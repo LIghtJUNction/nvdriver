@@ -106,8 +106,8 @@ const NOTE_GSP_ADA_STATUS_MAILBOX: u32 = 0x4753_0026;
 const NOTE_GSP_ADA_LIBOS_LOG: u32 = 0x4753_0028;
 // Radix3 maps each 4 KiB page independently. Keep coherent allocations below
 // the Linux DMA-direct allocator's maximum order, even without an IOMMU.
-const GSP_IMAGE_DMA_CHUNK: usize = 512 * 1024;
-const GSP_IMAGE_DMA_SEGMENTS: usize = 128;
+const GSP_IMAGE_DMA_CHUNK: usize = 128 * 1024;
+const GSP_IMAGE_DMA_SEGMENTS: usize = 512;
 
 static mut GSP_ABI: GspAbiVersion = DEFAULT_GSP_ABI;
 
@@ -368,6 +368,7 @@ struct R620PreparedDma {
     signature: Option<DmaBuffer>,
     queues: R620QueueDma,
     sysmem_flush: Option<DmaBuffer>,
+    fecs_event: Option<DmaBuffer>,
     boot: Option<DmaBuffer>,
     wpr: Option<DmaBuffer>,
     fwsec: Option<DmaBuffer>,
@@ -476,6 +477,7 @@ impl R620PreparedDma {
             }
             ptr::addr_of_mut!((*p).boot).write(None);
             ptr::addr_of_mut!((*p).sysmem_flush).write(None);
+            ptr::addr_of_mut!((*p).fecs_event).write(None);
             ptr::addr_of_mut!((*p).wpr).write(None);
             ptr::addr_of_mut!((*p).fwsec).write(None);
             ptr::addr_of_mut!((*p).fwsec_descriptor).write(None);
@@ -528,6 +530,9 @@ impl R620PreparedDma {
             boot.release(dma);
         }
         owner.queues.release(dma);
+        if let Some(buffer) = owner.fecs_event.take() {
+            buffer.release(dma);
+        }
         if let Some(buffer) = owner.sysmem_flush.take() {
             buffer.release(dma);
         }
@@ -991,6 +996,12 @@ const RM_REQ_FREE: u32 = 3;
 #[cfg(not(nv_rs_edu_guest))]
 const RM_REQ_SET_PAGE_DIRECTORY: u32 = 4;
 #[cfg(not(nv_rs_edu_guest))]
+const RM_REQ_TLB_INVALIDATE: u32 = 5;
+#[cfg(not(nv_rs_edu_guest))]
+const RM_REQ_BIND_CHANNEL: u32 = 6;
+#[cfg(not(nv_rs_edu_guest))]
+const RM_REQ_BAR1_INIT: u32 = 7;
+#[cfg(not(nv_rs_edu_guest))]
 const NOTE_RM_FWD_CONTROL: u32 = 0x4753_0030;
 #[cfg(not(nv_rs_edu_guest))]
 const NOTE_RM_FWD_ALLOC: u32 = 0x4753_0031;
@@ -1036,14 +1047,56 @@ struct RmForward {
     usd_fb: [u8; 1032],
     chan_params: [u8; CHANNEL_ALLOC_PARAMS_620],
     chan_ctl: [u8; PROMOTE_FAULT_METHOD_BUFFERS_PARAMS],
+    devinfo_buf: [u8; RM_DEVINFO_BYTES],
+    promote_buf: [u8; 0x230],
+    gr_buffers_loaded: bool,
+    gr_global_init: bool,
+    golden_done: bool,
+    gr_size: [u32; 0x1a],
+    gr_align: [u32; 0x1a],
+    gr_global_pa: [u64; 12],
+    gr_global_size: [u64; 12],
+    bind_ids: [u32; 12],
+    bind_vas: [u64; 12],
+    bind_count: usize,
     tsgs: [TsgMethodBuffers; RM_TSG_MAX],
+    channels: [R620Channel; RM_CHAN_MAX],
+    runlist: [u8; 64],
+    runlist_valid: [bool; 64],
+    runlist_loaded: bool,
     next_chid: u32,
     fb_top: u64,
+    bar1_ready: bool,
+    bar1_pt_base: u64,
     next_internal: u32,
 }
 
 #[cfg(not(nv_rs_edu_guest))]
 const RM_TSG_MAX: usize = 16;
+
+#[cfg(not(nv_rs_edu_guest))]
+const RM_CHAN_MAX: usize = 64;
+
+#[cfg(not(nv_rs_edu_guest))]
+const RM_DEVINFO_ENTRY_BYTES: usize = 108;
+
+#[cfg(not(nv_rs_edu_guest))]
+const RM_DEVINFO_BYTES: usize = 0xc + 32 * RM_DEVINFO_ENTRY_BYTES;
+
+/// Per-channel metadata kept on the CPU side for R620 GSP-RM channels so CPU-owned
+/// controls (`0xc36f_0108` `GET_WORK_SUBMIT_TOKEN`) can compute the doorbell token
+/// and populate the error notifier without forwarding to GSP-RM.
+#[cfg(not(nv_rs_edu_guest))]
+#[derive(Clone, Copy)]
+struct R620Channel {
+    used: bool,
+    client: u32,
+    object: u32,
+    tsg: u32,
+    chid: u32,
+    engine_type: u32,
+    err_token: u64,
+}
 
 /// The fault method buffers CPU-RM keeps for a channel group it forwarded to GSP-RM.
 #[cfg(not(nv_rs_edu_guest))]
@@ -1053,6 +1106,8 @@ struct TsgMethodBuffers {
     client: u32,
     tsg: u32,
     buffers: [MemDescParams; 2],
+    ctx_promoted: bool,
+    ctx_pa: [u64; 3],
 }
 
 #[cfg(not(nv_rs_edu_guest))]
@@ -1092,16 +1147,46 @@ static mut RM_FORWARD: RmForward = RmForward {
     usd_fb: [0; 1032],
     chan_params: [0; CHANNEL_ALLOC_PARAMS_620],
     chan_ctl: [0; PROMOTE_FAULT_METHOD_BUFFERS_PARAMS],
+    devinfo_buf: [0; RM_DEVINFO_BYTES],
+    promote_buf: [0; 0x230],
+    gr_buffers_loaded: false,
+    gr_global_init: false,
+    golden_done: false,
+    gr_size: [0; 0x1a],
+    gr_align: [0; 0x1a],
+    gr_global_pa: [0; 12],
+    gr_global_size: [0; 12],
+    bind_ids: [0; 12],
+    bind_vas: [0; 12],
+    bind_count: 0,
     tsgs: [const {
         TsgMethodBuffers {
             used: false,
             client: 0,
             tsg: 0,
             buffers: [MemDescParams { base: 0, size: 0, address_space: 0, cache_attrib: 0 }; 2],
+            ctx_promoted: false,
+            ctx_pa: [0; 3],
         }
     }; RM_TSG_MAX],
+    channels: [const {
+        R620Channel {
+            used: false,
+            client: 0,
+            object: 0,
+            tsg: 0,
+            chid: 0,
+            engine_type: 0,
+            err_token: 0,
+        }
+    }; RM_CHAN_MAX],
+    runlist: [0; 64],
+    runlist_valid: [false; 64],
+    runlist_loaded: false,
     next_chid: 0,
     fb_top: 0,
+    bar1_ready: false,
+    bar1_pt_base: 0,
     next_internal: 0xfe00_0000,
 };
 
@@ -1176,8 +1261,31 @@ impl RmForward {
 fn rm_forward_publish(pci: *mut c_void) {
     let state = rm_forward();
     state.pci = pci;
-    // A new runtime boots GSP-RM again; it knows nothing of the shared-data page yet.
+    // A new runtime boots GSP-RM again; it knows nothing of the shared-data page or GR buffers yet.
     state.usd_sent = false;
+    state.runlist_loaded = false;
+    state.gr_buffers_loaded = false;
+    state.gr_global_init = false;
+    state.golden_done = false;
+    for x in state.gr_global_pa.iter_mut() {
+        unsafe { ptr::write_volatile(x, 0) };
+    }
+    for x in state.gr_global_size.iter_mut() {
+        unsafe { ptr::write_volatile(x, 0) };
+    }
+    state.fb_top = 0;
+    state.bar1_ready = false;
+    state.bar1_pt_base = 0;
+    for t in state.tsgs.iter_mut() {
+        t.used = false;
+        t.ctx_promoted = false;
+        for x in t.ctx_pa.iter_mut() {
+            unsafe { ptr::write_volatile(x, 0) };
+        }
+    }
+    for c in state.channels.iter_mut() {
+        c.used = false;
+    }
 }
 
 /// The shared-data page allocation (0 before the first RM_USER_SHARED_DATA object).
@@ -1294,7 +1402,30 @@ fn rm_install_fb_region(state: &mut RmForward, client: u32) -> bool {
     let Some((base, last)) = parse_r620_fb_region(&state.usd_fb) else {
         return false;
     };
-    unsafe { crate::rmapi_node::register_r620_video_region(client, subdevice, base, last) }
+    // Carve a permanent 1 MiB slice at the top of the usable FB region for the
+    // 1:1 BAR1 identity page tables so user `0x40` allocations and client teardown
+    // never overwrite or free them.
+    let usable_last = if last > base + 0x20_0000 {
+        let pt_base = ((last + 1) - 0x10_0000) & !0xffff;
+        if !state.bar1_ready && pt_base > base {
+            state.bar1_pt_base = pt_base;
+            state.request = RmRequest {
+                kind: RM_REQ_BAR1_INIT,
+                client,
+                parent: 0,
+                object: subdevice,
+                class_or_cmd: 0,
+                params: ptr::null_mut(),
+                params_len: 0,
+                status: 0,
+            };
+            let _ = unsafe { nv_rs_runtime_request_rm(state.pci) };
+        }
+        pt_base - 1
+    } else {
+        last
+    };
+    unsafe { crate::rmapi_node::register_r620_video_region(client, subdevice, base, usable_last) }
 }
 
 #[cfg(not(nv_rs_edu_guest))]
@@ -1306,15 +1437,29 @@ fn r620_target_is_mirrorable(state: &RmForward, client: u32, object: u32) -> boo
 }
 
 #[cfg(not(nv_rs_edu_guest))]
+fn r620_object_is_gsp_only(state: &RmForward, client: u32, object: u32) -> bool {
+    state.entries.iter().any(|entry| {
+        entry.used
+            && entry.mirrored
+            && entry.client == client
+            && entry.object == object
+            && rm_mirror_class(entry.class).is_none()
+    })
+}
+
+#[cfg(not(nv_rs_edu_guest))]
 const fn should_r620_forward_control(
     cmd: u32,
     status: u32,
     gsp_owned: bool,
     target_is_mirrorable: bool,
+    target_is_gsp_only: bool,
 ) -> bool {
     target_is_mirrorable
         && !matches!(cmd, 0x2080_852e | 0x2080_a613 | 0x2080_a637)
-        && (status == RM_STATUS_NOT_SUPPORTED || gsp_owned)
+        && (status == RM_STATUS_NOT_SUPPORTED
+            || gsp_owned
+            || (target_is_gsp_only && status == 0x57))
 }
 
 #[cfg(not(nv_rs_edu_guest))]
@@ -1367,7 +1512,10 @@ pub fn r620_post_execute(escape: u32, top: &mut [u8], params: &mut [u8]) {
                     state.record(client, parent, object, class, params, false);
                 }
             } else if live
-                && (status == RM_STATUS_NOT_SUPPORTED || (matches!(class, 0x9067 | 0xc56f) && status == 0x57))
+                && (status == RM_STATUS_NOT_SUPPORTED
+                    || (status == 0x57
+                        && (matches!(class, 0x9067 | 0xc56f)
+                            || r620_object_is_gsp_only(state, client, parent))))
             {
                 state.request = RmRequest {
                     kind: RM_REQ_ALLOC,
@@ -1414,20 +1562,54 @@ pub fn r620_post_execute(escape: u32, top: &mut [u8], params: &mut [u8]) {
             let gsp_owned = matches!(
                 cmd,
                 0x0080_0289
+                    | 0x0080_0292
+                    | 0x2080_0102
+                    | 0x2080_012f
                     | 0x2080_014a
+                    | 0x2080_0170
+                    | 0x2080_1210
+                    | 0x2080_121b
+                    | 0x2080_1227
+                    | 0x2080_122a
+                    | 0x2080_122b
                     | 0x2080_1701
                     | 0x2080_1801
                     | 0x2080_1803
                     | 0x2080_1823
                     | 0x2080_182a
-                    | 0x2080_012f
-                    | 0x2080_0102
+                    | 0x2080_2a02
+                    | 0x2080_2a0a
+                    | 0x2080_2a0c
             );
+            // NV2080_CTRL_CMD_GR_GET_CTX_BUFFER_SIZE is CPU-side KernelGraphics on GSP-RM.
+            if live && cmd == 0x2080_1218 && params.len() >= 16 {
+                let client = rd_u32_le(top, 0);
+                let h_channel = rd_u32_le(params, 0);
+                if let Some(ch) = state
+                    .channels
+                    .iter()
+                    .find(|c| c.used && c.client == client && c.object == h_channel)
+                    .copied()
+                {
+                    let total = r620_gr_ctx_total_size(state, client, ch.tsg);
+                    wr_u64_le(params, 8, total);
+                    wr_u32_le(top, 28, 0);
+                    return;
+                }
+            }
             let status = rd_u32_le(top, 28);
-            let target_is_mirrorable =
-                r620_target_is_mirrorable(state, rd_u32_le(top, 0), rd_u32_le(top, 4));
+            let client = rd_u32_le(top, 0);
+            let object = rd_u32_le(top, 4);
+            let target_is_mirrorable = r620_target_is_mirrorable(state, client, object);
+            let target_is_gsp_only = r620_object_is_gsp_only(state, client, object);
             if !live
-                || !should_r620_forward_control(cmd, status, gsp_owned, target_is_mirrorable)
+                || !should_r620_forward_control(
+                    cmd,
+                    status,
+                    gsp_owned,
+                    target_is_mirrorable,
+                    target_is_gsp_only,
+                )
             {
                 return;
             }
@@ -1435,6 +1617,42 @@ pub fn r620_post_execute(escape: u32, top: &mut [u8], params: &mut [u8]) {
             if matches!(rd_u32_le(top, 8), 0x00de_0001 | 0x00de_0002) {
                 wr_u32_le(top, 28, 0);
                 return;
+            }
+            // NVC36F_CTRL_CMD_GPFIFO_GET_WORK_SUBMIT_TOKEN: computed on the CPU side
+            // (`kfifoGenerateWorkSubmitTokenHal_GA100`) and written to the channel's
+            // error notifier slot 1 (`kchannelNotifyWorkSubmitToken`), never forwarded to GSP-RM.
+            if cmd == 0xc36f_0108 && params.len() >= 4 {
+                if let Some(ch) = state
+                    .channels
+                    .iter()
+                    .find(|c| c.used && c.client == client && c.object == object)
+                    .copied()
+                {
+                    let eng = ch.engine_type as usize;
+                    let rl = if eng < state.runlist.len() && state.runlist_valid[eng] {
+                        u32::from(state.runlist[eng])
+                    } else {
+                        0
+                    };
+                    let token = ((rl & 0x7f) << 16) | (ch.chid & 0xfff);
+                    unsafe {
+                        nv_rs_bringup_note(state.pci, NOTE_RM_FWD_CONTROL, 0xd00b_0000 | (ch.engine_type & 0xff) << 8 | (rl & 0xff));
+                        nv_rs_bringup_note(state.pci, NOTE_RM_FWD_CONTROL, token);
+                    }
+                    wr_u32_le(params, 0, token);
+                    if ch.err_token != 0 {
+                        let mut rec = [0u8; 12];
+                        wr_u32_le(&mut rec, 8, token);
+                        let tail = 0xffff_0000u32.to_le_bytes();
+                        unsafe {
+                            nv_rs_rmapi_os_kernel_write(ch.err_token, 16, rec.as_ptr(), rec.len());
+                            core::sync::atomic::fence(core::sync::atomic::Ordering::Release);
+                            nv_rs_rmapi_os_kernel_write(ch.err_token, 28, tail.as_ptr(), tail.len());
+                        }
+                    }
+                    wr_u32_le(top, 28, 0);
+                    return;
+                }
             }
             state.request = RmRequest {
                 kind: RM_REQ_CONTROL,
@@ -1452,6 +1670,51 @@ pub fn r620_post_execute(escape: u32, top: &mut [u8], params: &mut [u8]) {
                 if status == 0 && cmd == 0x2080_1303 {
                     let _ = rm_install_fb_region(state, rd_u32_le(top, 0));
                 }
+                if status == 0 && cmd == 0x2080_0170 && params.len() >= 4 {
+                    // KernelRM hides SEC2 (0x26) and COPY4 (0xd / CE4); client work on CE4 faults with Xid 71.
+                    let n = (rd_u32_le(params, 0) as usize).min((params.len() - 4) / 4);
+                    let mut k = 0usize;
+                    for i in 0..n {
+                        let t = rd_u32_le(params, 4 + 4 * i);
+                        if t != 0x26 && t != 0xd {
+                            wr_u32_le(params, 4 + 4 * k, t);
+                            k += 1;
+                        }
+                    }
+                    for i in k..n {
+                        wr_u32_le(params, 4 + 4 * i, 0);
+                    }
+                    wr_u32_le(params, 0, k as u32);
+                }
+                if status == 0 && cmd == 0x2080_2a0a && params.len() >= 136 {
+                    // KernelRM hides CE4 (0xd) and populates `present` (offset 128) after GSP fills `capsTbl[64][2]`.
+                    let (mut present, mut rd, mut wr) = (0u64, None, None);
+                    for ce in 0..64usize {
+                        if ce == 4 || ce >= 10 {
+                            params[ce * 2] = 0;
+                            params[ce * 2 + 1] = 0;
+                            continue;
+                        }
+                        if params[ce * 2] == 0 && params[ce * 2 + 1] == 0 {
+                            continue;
+                        }
+                        present |= 1u64 << ce;
+                        if params[ce * 2] & 0x01 == 0 {
+                            if rd.is_none() {
+                                rd = Some(ce);
+                            } else if wr.is_none() {
+                                wr = Some(ce);
+                            }
+                        }
+                    }
+                    if let Some(ce) = rd {
+                        params[ce * 2] |= 0x04;
+                    }
+                    if let Some(ce) = wr {
+                        params[ce * 2] |= 0x08;
+                    }
+                    wr_u64_le(params, 128, present);
+                }
             }
         }
         0x29 if top.len() >= 0x10 => {
@@ -1459,6 +1722,11 @@ pub fn r620_post_execute(escape: u32, top: &mut [u8], params: &mut [u8]) {
                 return;
             }
             let (client, object) = (rd_u32_le(top, 0), rd_u32_le(top, 8));
+            for ch in state.channels.iter_mut() {
+                if ch.used && ch.client == client && ch.object == object {
+                    ch.used = false;
+                }
+            }
             if state.forget(client, object) {
                 state.request = RmRequest {
                     kind: RM_REQ_FREE,
@@ -1537,6 +1805,12 @@ fn log_r620_incoming(pci: *mut c_void, incoming: &gsp_transport::R620Incoming<'_
                 (rd_u32_le(payload, 0), rd_u32_le(payload, 12), &text[..length])
             } else {
                 let word = |offset: usize| if payload.len() >= offset + 4 { rd_u32_le(payload, offset) } else { 0 };
+                if header.function == 0x1004 && payload.len() >= 40 {
+                    unsafe {
+                        nv_rs_gsp_event_log(pci, 0x1004_0001, word(16), word(36), ptr::null(), 0);
+                        nv_rs_gsp_event_log(pci, 0x1004_0002, word(32), word(28), ptr::null(), 0);
+                    }
+                }
                 (word(0), word(4), &[][..])
             };
             unsafe { nv_rs_gsp_event_log(pci, header.function, a, b, text.as_ptr(), text.len() as u32) };
@@ -1754,16 +2028,24 @@ fn rm_send_control(
     }
 }
 
-/// Takes `bytes` of framebuffer from the top of the region GSP-RM reported, and records it
-/// as a video object of the client so the local allocator does not hand it out again.
+/// Takes `bytes` of framebuffer from the top of the region GSP-RM reported, aligned to `align`,
+/// and records it as a video object of the client so the local allocator does not hand it out again.
 #[cfg(not(nv_rs_edu_guest))]
-fn rm_fb_internal_alloc(state: &mut RmForward, client: u32, parent: u32, bytes: u64) -> Option<u64> {
+fn rm_fb_internal_alloc_aligned(
+    state: &mut RmForward,
+    client: u32,
+    parent: u32,
+    bytes: u64,
+    align: u64,
+) -> Option<u64> {
     let (base, last) = unsafe { crate::rmapi_node::r620_video_region(client, parent)? };
     if state.fb_top == 0 || state.fb_top > last + 1 {
         state.fb_top = (last + 1) & !0xfff;
     }
+    let align = align.max(0x1000);
+    let mask = align - 1;
     let bytes = (bytes + 0xfff) & !0xfff;
-    let start = state.fb_top.checked_sub(bytes)?;
+    let start = state.fb_top.checked_sub(bytes)? & !mask;
     if start < base {
         return None;
     }
@@ -1774,6 +2056,11 @@ fn rm_fb_internal_alloc(state: &mut RmForward, client: u32, parent: u32, bytes: 
     }
     state.fb_top = start;
     Some(start)
+}
+
+#[cfg(not(nv_rs_edu_guest))]
+fn rm_fb_internal_alloc(state: &mut RmForward, client: u32, parent: u32, bytes: u64) -> Option<u64> {
+    rm_fb_internal_alloc_aligned(state, client, parent, bytes, 0x1000)
 }
 
 /// Zeroes framebuffer through the PRAMIN window (the CPU has no BAR1/BAR2 mapping yet).
@@ -1801,20 +2088,168 @@ fn rm_fb_zero(io: &mut LockedGpuRegisters, address: u64, bytes: u64) -> bool {
 #[cfg(not(nv_rs_edu_guest))]
 unsafe extern "C" {
     fn nv_rs_rmapi_os_page_phys(token: u64, page_index: u64, phys: *mut u64) -> u32;
+    fn nv_rs_pci_bar1_bytes(pci: *mut c_void, bytes: *mut u64) -> i32;
+    fn nv_rs_pci_bar1_map(pci: *mut c_void, offset: u64, bytes: u64) -> i32;
+    fn nv_rs_pci_bar1_unmap(pci: *mut c_void);
+    fn nv_rs_pci_bar1_read32(pci: *mut c_void, offset: u64, value: *mut u32) -> i32;
+    fn nv_rs_pci_bar1_write32(pci: *mut c_void, offset: u64, value: u32) -> i32;
+}
+
+/// Maps video memory 1:1 into BAR1 under GSP-RM's `bar1PdeBase` root using MMU v2
+/// 2 MiB leaf PTEs, flushes the MMU TLB, and verifies bidirectional BAR1<->PRAMIN access.
+#[cfg(not(nv_rs_edu_guest))]
+#[inline(never)]
+fn rm_setup_bar1_identity(
+    owner: &R620PreparedDma,
+    io: &mut LockedGpuRegisters,
+    state: &mut RmForward,
+) -> u32 {
+    const WINDOW: u32 = 0x1700;
+    const PRAMIN: u32 = 0x70_0000;
+    const fn pde_vid(pa: u64) -> u64 {
+        (pa >> 4) | 0x2
+    }
+    const fn pte_vid(pa: u64) -> u64 {
+        (pa >> 4) | 0x1
+    }
+    fn pramin_rd32(io: &mut LockedGpuRegisters, addr: u64) -> Option<u32> {
+        io.write(WINDOW, (addr >> 16) as u32).ok()?;
+        io.read(PRAMIN + ((addr & 0xffff) as u32)).ok()
+    }
+    fn pramin_rd64(io: &mut LockedGpuRegisters, addr: u64) -> Option<u64> {
+        let lo = pramin_rd32(io, addr)?;
+        let hi = pramin_rd32(io, addr + 4)?;
+        Some(u64::from(lo) | (u64::from(hi) << 32))
+    }
+    fn pramin_wr32(io: &mut LockedGpuRegisters, addr: u64, v: u32) -> bool {
+        io.write(WINDOW, (addr >> 16) as u32).is_ok()
+            && io.write(PRAMIN + ((addr & 0xffff) as u32), v).is_ok()
+    }
+    fn pramin_wr64(io: &mut LockedGpuRegisters, addr: u64, v: u64) -> bool {
+        pramin_wr32(io, addr, v as u32) && pramin_wr32(io, addr + 4, (v >> 32) as u32)
+    }
+
+    if state.bar1_ready {
+        return 0;
+    }
+    let Some(root) = owner.identity.bar1_pde_base.filter(|&r| r != 0 && (r & 0xfff) == 0) else {
+        unsafe { nv_rs_bringup_note(state.pci, NOTE_RM_FWD_ALLOC, 0x4231_e001) };
+        return 0x65;
+    };
+    let pt_base = state.bar1_pt_base;
+    if pt_base == 0 || (pt_base & 0xfff) != 0 {
+        unsafe { nv_rs_bringup_note(state.pci, NOTE_RM_FWD_ALLOC, 0x4231_e002) };
+        return 0x65;
+    }
+    let mut bar1_size = 0u64;
+    if unsafe { nv_rs_pci_bar1_bytes(state.pci, &mut bar1_size) } != 0 || bar1_size == 0 {
+        unsafe { nv_rs_bringup_note(state.pci, NOTE_RM_FWD_ALLOC, 0x4231_e003) };
+        return 0x65;
+    }
+    let fb_bytes = owner.identity.framebuffer_bytes.unwrap_or(pt_base + 0x10_0000);
+    let fb_aligned = (fb_bytes + (512 << 20) - 1) & !((512 << 20) - 1);
+    let len = bar1_size.min(fb_aligned);
+    let n_pd0 = ((len + (512 << 20) - 1) >> 29).clamp(1, 250) as usize;
+    let pd2 = pt_base;
+    let pd1 = pt_base + 0x1000;
+    let pd0 = pt_base + 0x2000;
+    let test_page = pt_base + 0xf_f000;
+    if !rm_fb_zero(io, pd2, ((2 + n_pd0) as u64) << 12) {
+        unsafe { nv_rs_bringup_note(state.pci, NOTE_RM_FWD_ALLOC, 0x4231_e004) };
+        return 0x65;
+    }
+    let Ok(saved_win) = io.read(WINDOW) else { return 0x65 };
+    let old_root = pramin_rd64(io, root).unwrap_or(0);
+    let mut va = 0u64;
+    let mut cur_win = u32::MAX;
+    while va < len {
+        let addr = pd0 + (va >> 21) * 16;
+        let win = (addr >> 16) as u32;
+        if win != cur_win {
+            if io.write(WINDOW, win).is_err() {
+                let _ = io.write(WINDOW, saved_win);
+                return 0x65;
+            }
+            cur_win = win;
+        }
+        let off = (addr & 0xffff) as u32;
+        let pte = pte_vid(va);
+        if io.write(PRAMIN + off, pte as u32).is_err()
+            || io.write(PRAMIN + off + 4, (pte >> 32) as u32).is_err()
+        {
+            let _ = io.write(WINDOW, saved_win);
+            return 0x65;
+        }
+        va += 0x20_0000;
+    }
+    for i in 0..n_pd0 {
+        if !pramin_wr64(io, pd1 + (i as u64) * 8, pde_vid(pd0 + ((i as u64) << 12))) {
+            let _ = io.write(WINDOW, saved_win);
+            return 0x65;
+        }
+    }
+    if !pramin_wr64(io, pd2, pde_vid(pd1)) || !pramin_wr64(io, root, pde_vid(pd2)) {
+        let _ = io.write(WINDOW, saved_win);
+        return 0x65;
+    }
+    let _ = io.write(WINDOW, saved_win);
+    if rm_tlb_invalidate_locked(io) != 0 {
+        let _ = pramin_wr64(io, root, old_root);
+        let _ = io.write(WINDOW, saved_win);
+        unsafe { nv_rs_bringup_note(state.pci, NOTE_RM_FWD_ALLOC, 0x4231_e005) };
+        return 0x65;
+    }
+    // Bidirectional BAR1 <-> PRAMIN sanity check on the reserved scratch page.
+    let _ = pramin_wr32(io, test_page, 0x6a10_2b1a);
+    let _ = pramin_wr32(io, test_page + 4, 0);
+    let _ = io.write(WINDOW, saved_win);
+    let mut got = 0u32;
+    let mut flush = 0u32;
+    let mapped = unsafe { nv_rs_pci_bar1_map(state.pci, test_page, 0x1000) } == 0;
+    if mapped {
+        unsafe {
+            let _ = nv_rs_pci_bar1_read32(state.pci, 0, &mut got);
+            let _ = nv_rs_pci_bar1_write32(state.pci, 4, 0x51de_0ba1);
+            let _ = nv_rs_pci_bar1_read32(state.pci, 4, &mut flush);
+            nv_rs_pci_bar1_unmap(state.pci);
+        }
+    }
+    let back = pramin_rd32(io, test_page + 4).unwrap_or(0);
+    let _ = io.write(WINDOW, saved_win);
+    if !mapped || got != 0x6a10_2b1a || back != 0x51de_0ba1 {
+        let _ = pramin_wr64(io, root, old_root);
+        let _ = io.write(WINDOW, saved_win);
+        let _ = rm_tlb_invalidate_locked(io);
+        unsafe {
+            nv_rs_bringup_note(state.pci, NOTE_RM_FWD_ALLOC, 0x4231_dead);
+            nv_rs_bringup_note(state.pci, NOTE_RM_FWD_ALLOC, got);
+            nv_rs_bringup_note(state.pci, NOTE_RM_FWD_ALLOC, back);
+        }
+        return 0x65;
+    }
+    state.bar1_ready = true;
+    unsafe { nv_rs_bringup_note(state.pci, NOTE_RM_FWD_ALLOC, 0x4231_0000 | (n_pd0 as u32)) };
+    0
 }
 
 /// `memdescGetPhysAddr` for a client memory object: its aperture, base and size.
 #[cfg(not(nv_rs_edu_guest))]
-fn rm_client_memory(client: u32, handle: u32) -> Option<MemDescParams> {
+fn rm_client_memory_at(client: u32, handle: u32, offset: u64) -> Option<MemDescParams> {
     let (video, _gpu, token, size, _kind) = unsafe { crate::rmapi_node::lookup_memory(client, handle)? };
     if video {
-        return Some(MemDescParams { base: token, size, address_space: ADDR_FBMEM, cache_attrib: 1 });
+        return Some(MemDescParams { base: token.wrapping_add(offset), size, address_space: ADDR_FBMEM, cache_attrib: 1 });
     }
+    let page = offset >> 12;
     let mut phys = 0u64;
-    if unsafe { nv_rs_rmapi_os_page_phys(token, 0, &mut phys) } != 0 {
+    if unsafe { nv_rs_rmapi_os_page_phys(token, page, &mut phys) } != 0 {
         return None;
     }
-    Some(MemDescParams { base: phys, size, address_space: ADDR_SYSMEM, cache_attrib: 0 })
+    Some(MemDescParams { base: phys + (offset & 0xfff), size, address_space: ADDR_SYSMEM, cache_attrib: 0 })
+}
+
+#[cfg(not(nv_rs_edu_guest))]
+fn rm_client_memory(client: u32, handle: u32) -> Option<MemDescParams> {
+    rm_client_memory_at(client, handle, 0)
 }
 
 /// The channel group's fault method buffers, built and promoted to GSP-RM on first use
@@ -1860,7 +2295,14 @@ fn rm_tsg_method_buffers(
         return Err(status);
     }
     if let Some(slot) = state.tsgs.iter_mut().find(|t| !t.used) {
-        *slot = TsgMethodBuffers { used: true, client, tsg, buffers };
+        *slot = TsgMethodBuffers {
+            used: true,
+            client,
+            tsg,
+            buffers,
+            ctx_promoted: false,
+            ctx_pa: [0; 3],
+        };
     }
     Ok(buffers)
 }
@@ -1894,10 +2336,10 @@ fn rm_channel_alloc(
         Ok(buffers) => buffers,
         Err(status) => return status,
     };
-    let Some(mut userd) = rm_client_memory(client, rd_u32_le(params, 36)) else {
+    let userd_off = rd_u64_le(params, 72);
+    let Some(mut userd) = rm_client_memory_at(client, rd_u32_le(params, 36), userd_off) else {
         return RM_STATUS_INVALID_OBJECT_HANDLE;
     };
-    userd.base += rd_u64_le(params, 72);
     userd.size = 512;
     let error_handle = rd_u32_le(params, 0);
     let error_notifier = if error_handle != 0 {
@@ -1926,6 +2368,7 @@ fn rm_channel_alloc(
         process_id: 0,
     };
     let mut status = RM_STATUS_INVALID_STATE;
+    let mut alloc_chid = inputs.chid;
     for _ in 0..8 {
         if encode_channel_alloc_620(
             unsafe { &mut *ptr::addr_of_mut!(state.chan_params) },
@@ -1947,13 +2390,716 @@ fn rm_channel_alloc(
             nv_rs_bringup_note(state.pci, NOTE_RM_FWD_ALLOC, 0xc400_0000 | inputs.chid);
             nv_rs_bringup_note(state.pci, NOTE_RM_FWD_ALLOC, status);
         }
+        alloc_chid = inputs.chid;
         inputs.chid += 1;
         if status == 0 {
             break;
         }
     }
     state.next_chid = inputs.chid;
+    if status == 0 {
+        if !state.runlist_loaded {
+            rm_load_runlists(owner, io, frame, state, client, subdevice);
+        }
+        let mut engine_type = rd_u32_le(params, 136);
+        if engine_type == 0 {
+            if let Some(tsg) = state
+                .entries
+                .iter()
+                .find(|e| e.used && e.client == client && e.object == parent && e.class == 0xa06c)
+            {
+                if tsg.len >= 16 {
+                    engine_type = rd_u32_le(&tsg.params, 12);
+                }
+            }
+        }
+        if engine_type == 0 {
+            engine_type = 1;
+        }
+        let err_token = if error_handle != 0 {
+            match unsafe { crate::rmapi_node::lookup_memory(client, error_handle) } {
+                Some((false, _, token, _, _)) => token,
+                _ => 0,
+            }
+        } else {
+            0
+        };
+        if let Some(slot) = state
+            .channels
+            .iter_mut()
+            .find(|c| !c.used || (c.client == client && c.object == object))
+        {
+            *slot = R620Channel {
+                used: true,
+                client,
+                object,
+                tsg: parent,
+                chid: alloc_chid,
+                engine_type,
+                err_token,
+            };
+        }
+    }
     status
+}
+
+#[cfg(not(nv_rs_edu_guest))]
+#[inline(never)]
+fn rm_load_runlists(
+    owner: &mut R620PreparedDma,
+    io: &mut LockedGpuRegisters,
+    frame: &mut [u8],
+    state: &mut RmForward,
+    client: u32,
+    subdevice: u32,
+) {
+    let mut base = 0u32;
+    for _ in 0..4 {
+        let buf = unsafe {
+            core::slice::from_raw_parts_mut(
+                ptr::addr_of_mut!(state.devinfo_buf).cast::<u8>(),
+                RM_DEVINFO_BYTES,
+            )
+        };
+        zero_bytes_novec(buf);
+        wr_u32_le(buf, 0, base);
+        let st = rm_send_control(owner, io, frame, state, (client, subdevice, 0x2080_1112), buf);
+        if st != 0 {
+            return;
+        }
+        let n = rd_u32_le(buf, 4).min(32);
+        for i in 0..n as usize {
+            let e = 0xc + RM_DEVINFO_ENTRY_BYTES * i;
+            let eng = rd_u32_le(buf, e + 8) as usize;
+            let rl = rd_u32_le(buf, e + 12);
+            if eng < state.runlist.len() {
+                state.runlist[eng] = rl as u8;
+                state.runlist_valid[eng] = true;
+            }
+        }
+        if buf[8] == 0 {
+            break;
+        }
+        base += n;
+    }
+    state.runlist_loaded = true;
+}
+
+#[cfg(not(nv_rs_edu_guest))]
+fn rm_tlb_invalidate_locked(io: &mut LockedGpuRegisters) -> u32 {
+    const VF_MMU_INVALIDATE: u32 = 0xb8_30b0;
+    for _ in 0..10_000 {
+        if io.read(VF_MMU_INVALIDATE).is_ok_and(|v| v & (1 << 31) == 0) {
+            break;
+        }
+        unsafe { nv_rs_os_busy_us(1) };
+    }
+    if io.write(VF_MMU_INVALIDATE, (1u32 << 31) | 0x3).is_err() {
+        return 0x65;
+    }
+    for _ in 0..10_000 {
+        if io.read(VF_MMU_INVALIDATE).is_ok_and(|v| v & (1 << 31) == 0) {
+            return 0;
+        }
+        unsafe { nv_rs_os_busy_us(1) };
+    }
+    0x65
+}
+
+/// Captures the GR0 golden context image once per boot by creating a short-lived kernel
+/// channel + VA space, promoting the GR context buffers with VAs, and allocating `ADA_A` (0xc997).
+#[cfg(not(nv_rs_edu_guest))]
+#[inline(never)]
+fn rm_ensure_golden(
+    owner: &mut R620PreparedDma,
+    io: &mut LockedGpuRegisters,
+    frame: &mut [u8],
+    state: &mut RmForward,
+    src_client: u32,
+    src_subdev: u32,
+) -> u32 {
+    if state.golden_done {
+        return 0;
+    }
+    const GOLD_CLIENT: u32 = 0xc1d0_f000;
+    const GOLD_DEVICE: u32 = 0x5c00_f001;
+    const GOLD_SUBDEV: u32 = 0x5c00_f002;
+    const GOLD_VAS: u32 = 0x5c00_f003;
+    const GOLD_CHAN: u32 = 0x5c00_f004;
+    const GOLD_GR: u32 = 0x5c00_f005;
+
+    let main_sz = (u64::from(state.gr_size[0]) + 0xfff) & !0xfff;
+    let patch_sz = (u64::from(state.gr_size[0x10]) + 0xfff) & !0xfff;
+    let mut mthd_sz_buf = [0u8; 4];
+    let st_mthd = rm_send_control(owner, io, frame, state, (src_client, src_subdev, 0x2080_2a08), &mut mthd_sz_buf);
+    let mthd_sz = u64::from(rd_u32_le(&mthd_sz_buf, 0));
+    if st_mthd != 0 || mthd_sz == 0 || main_sz == 0 {
+        return if st_mthd != 0 { st_mthd } else { RM_STATUS_INVALID_STATE };
+    }
+    let Some(main_pa) = rm_fb_internal_alloc_aligned(state, src_client, src_subdev, main_sz, 0x1000) else {
+        return 0x51;
+    };
+    let Some(patch_pa) = rm_fb_internal_alloc_aligned(state, src_client, src_subdev, patch_sz.max(0x1000), 0x1000) else {
+        return 0x51;
+    };
+    let Some(inst_pa) = rm_fb_internal_alloc_aligned(state, src_client, src_subdev, 0x1000, 0x1000) else {
+        return 0x51;
+    };
+    let Some(userd_pa) = rm_fb_internal_alloc_aligned(state, src_client, src_subdev, 0x1000, 0x1000) else {
+        return 0x51;
+    };
+    let Some(mthd_pa) = rm_fb_internal_alloc_aligned(state, src_client, src_subdev, (mthd_sz + 0xfff) & !0xfff, 0x1000) else {
+        return 0x51;
+    };
+    let _ = rm_fb_zero(io, main_pa, main_sz);
+    let _ = rm_fb_zero(io, patch_pa, patch_sz.max(0x1000));
+    let _ = rm_fb_zero(io, inst_pa, 0x1000);
+    let _ = rm_fb_zero(io, userd_pa, 0x1000);
+    let _ = rm_fb_zero(io, mthd_pa, (mthd_sz + 0xfff) & !0xfff);
+
+    // Build non-overlapping 64 KiB-aligned VAs for [0, 2, 3, 4, 5, 6, 9, 10(unmapped), 11].
+    let ids: [u16; 9] = [0, 2, 3, 4, 5, 6, 9, 10, 11];
+    let mut pas = [0u64; 9];
+    let mut szs = [0u64; 9];
+    let mut gvas = [0u64; 9];
+    let mut cur_va = 0x1_2000_0000u64;
+    for i in 0..9 {
+        let id = ids[i] as usize;
+        let (pa, sz) = match id {
+            0 => (main_pa, main_sz),
+            2 => (patch_pa, patch_sz),
+            _ => (state.gr_global_pa[id], state.gr_global_size[id]),
+        };
+        pas[i] = pa;
+        szs[i] = sz;
+        if id != 10 && pa != 0 && sz != 0 {
+            gvas[i] = cur_va;
+            cur_va = (cur_va + sz + 0xffff) & !0xffff;
+        }
+    }
+
+    let Some((root_phys, pt_token)) = crate::uvm_node::r620_golden_map_pt_arrays(&ids, &gvas, &pas, &szs) else {
+        return 0x51;
+    };
+
+    // Allocate golden root client, device, subdevice, VA space in GSP-RM using state.devinfo_buf.
+    let tmp = unsafe {
+        core::slice::from_raw_parts_mut(ptr::addr_of_mut!(state.devinfo_buf).cast::<u8>(), 256)
+    };
+    let mut step = 1u32;
+    zero_bytes_novec(&mut tmp[..RM_ROOT_PARAMS]);
+    wr_u32_le(&mut tmp[..RM_ROOT_PARAMS], 0, GOLD_CLIENT);
+    let mut st = rm_send_alloc(owner, io, frame, state, (GOLD_CLIENT, 0, GOLD_CLIENT, RM_ROOT_CLASS), &mut tmp[..RM_ROOT_PARAMS]);
+    let client_created = st == 0;
+    if st == 0 {
+        step = 2;
+        zero_bytes_novec(&mut tmp[..0x38]);
+        st = rm_send_alloc(owner, io, frame, state, (GOLD_CLIENT, GOLD_CLIENT, GOLD_DEVICE, 0x80), &mut tmp[..0x38]);
+    }
+    if st == 0 {
+        step = 3;
+        zero_bytes_novec(&mut tmp[..4]);
+        st = rm_send_alloc(owner, io, frame, state, (GOLD_CLIENT, GOLD_DEVICE, GOLD_SUBDEV, 0x2080), &mut tmp[..4]);
+    }
+    if st == 0 {
+        step = 4;
+        zero_bytes_novec(&mut tmp[..0x38]);
+        // NV_VASPACE_ALLOCATION_FLAGS_IS_EXTERNALLY_OWNED (BIT(3)) required for SET_PAGE_DIRECTORY.
+        wr_u32_le(&mut tmp[..0x38], 4, 1 << 3);
+        wr_u64_le(&mut tmp[..0x38], 8, 1u64 << 49);
+        st = rm_send_alloc(owner, io, frame, state, (GOLD_CLIENT, GOLD_DEVICE, GOLD_VAS, 0x90f1), &mut tmp[..0x38]);
+    }
+    if st == 0 {
+        step = 5;
+        let spd_params = set_page_directory_params_620(root_phys, 4, true, GOLD_VAS);
+        let spd_payload = unsafe {
+            &mut *ptr::addr_of_mut!(state.devinfo_buf).cast::<[u8; SET_PAGE_DIRECTORY_PAYLOAD_BYTES]>()
+        };
+        encode_set_page_directory_620(spd_payload, GOLD_CLIENT, GOLD_DEVICE, &spd_params);
+        let seq = rm_next_sequence(state);
+        st = match owner.rm_rpc(io, frame, seq, func::SET_PAGE_DIRECTORY, spd_payload) {
+            Ok((r, _)) => r,
+            Err(s) => s.0,
+        };
+    }
+    if st == 0 {
+        step = 6;
+        let _ = rm_tlb_invalidate_locked(io);
+        zero_bytes_novec(&mut tmp[..152]);
+        wr_u32_le(&mut tmp[..152], 16, 0x20); // gpFifoEntries
+        wr_u32_le(&mut tmp[..152], 28, GOLD_VAS); // hVASpace
+        wr_u32_le(&mut tmp[..152], 136, 1); // engineType = NV2080_ENGINE_TYPE_GR0
+        let chid = state.next_chid;
+        state.next_chid += 1;
+        let inst = MemDescParams { base: inst_pa, size: 0x1000, address_space: ADDR_FBMEM, cache_attrib: 1 };
+        let inputs = ChannelAllocInputs {
+            chid,
+            instance: inst,
+            ramfc: MemDescParams { size: 0x200, ..inst },
+            userd: MemDescParams { base: userd_pa, size: 0x200, address_space: ADDR_FBMEM, cache_attrib: 1 },
+            mthdbuf: MemDescParams { base: mthd_pa, size: mthd_sz, address_space: ADDR_FBMEM, cache_attrib: 0 },
+            error_notifier: None,
+            privilege: 2, // PRIVILEGE_KERNEL
+            process_id: 0,
+        };
+        if encode_channel_alloc_620(unsafe { &mut *ptr::addr_of_mut!(state.chan_params) }, &tmp[..152], &inputs).is_ok() {
+            let wire = unsafe {
+                core::slice::from_raw_parts_mut(
+                    ptr::addr_of_mut!(state.chan_params).cast::<u8>(),
+                    CHANNEL_ALLOC_PARAMS_620,
+                )
+            };
+            st = rm_send_alloc(owner, io, frame, state, (GOLD_CLIENT, GOLD_DEVICE, GOLD_CHAN, 0xc56f), wire);
+        } else {
+            st = NvStatus::INVALID_ARGUMENT.0;
+        }
+    }
+    if st == 0 {
+        step = 7;
+        let p = unsafe {
+            core::slice::from_raw_parts_mut(ptr::addr_of_mut!(state.promote_buf).cast::<u8>(), 0x230)
+        };
+        zero_bytes_novec(p);
+        wr_u32_le(p, 0x00, 1); // engineType = GR0
+        wr_u32_le(p, 0x0c, GOLD_CLIENT);
+        wr_u32_le(p, 0x10, GOLD_CHAN);
+        let mut n = 0usize;
+        for i in 0..9 {
+            let id = ids[i];
+            if pas[i] == 0 {
+                continue;
+            }
+            let o = 0x30 + 0x20 * n;
+            if matches!(id, 0 | 2 | 9 | 10 | 11) {
+                wr_u64_le(p, o, pas[i]);
+                wr_u64_le(p, o + 0x10, szs[i]);
+                wr_u32_le(p, o + 0x18, if id == 9 { 5 } else { 4 });
+                p[o + 0x1e] = 1; // bInitialize
+            }
+            wr_u64_le(p, o + 0x08, gvas[i]);
+            p[o + 0x1c] = id as u8;
+            p[o + 0x1d] = (id >> 8) as u8;
+            p[o + 0x1f] = u8::from(gvas[i] == 0); // bNonmapped
+            n += 1;
+        }
+        wr_u32_le(p, 0x28, n as u32);
+        st = rm_send_control(owner, io, frame, state, (GOLD_CLIENT, GOLD_SUBDEV, 0x2080_012b), p);
+    }
+    if st == 0 {
+        step = 8;
+        st = rm_send_alloc(owner, io, frame, state, (GOLD_CLIENT, GOLD_CHAN, GOLD_GR, 0xc997), &mut []);
+    }
+    unsafe {
+        nv_rs_bringup_note(state.pci, NOTE_RM_FWD_ALLOC, 0xc990_0000 | ((step & 0xf) << 16) | (st & 0xffff));
+    }
+    if client_created {
+        let seq = rm_next_sequence(state);
+        let scratch = unsafe { &mut *ptr::addr_of_mut!(state.scratch) };
+        zero_bytes_novec(&mut scratch[..FREE_PAYLOAD_BYTES]);
+        wr_u32_le(scratch, 0x00, GOLD_CLIENT);
+        wr_u32_le(scratch, 0x08, GOLD_CLIENT);
+        let _ = owner.rm_rpc(io, frame, seq, func::FREE, &scratch[..FREE_PAYLOAD_BYTES]);
+    }
+    crate::uvm_node::r620_golden_destroy_pt(pt_token);
+    if st == 0 {
+        state.golden_done = true;
+        state.gr_global_init = true;
+    }
+    st
+}
+
+#[cfg(not(nv_rs_edu_guest))]
+#[inline(never)]
+fn rm_load_gr_buffers(
+    owner: &mut R620PreparedDma,
+    io: &mut LockedGpuRegisters,
+    frame: &mut [u8],
+    state: &mut RmForward,
+    client: u32,
+    subdevice: u32,
+) -> bool {
+    if state.gr_buffers_loaded {
+        return true;
+    }
+    let buf = unsafe {
+        core::slice::from_raw_parts_mut(
+            ptr::addr_of_mut!(state.devinfo_buf).cast::<u8>(),
+            0x680,
+        )
+    };
+    zero_bytes_novec(buf);
+    let st = rm_send_control(owner, io, frame, state, (client, subdevice, 0x2080_0a32), buf);
+    if st != 0 {
+        return false;
+    }
+    for i in 0..0x1a {
+        state.gr_size[i] = rd_u32_le(buf, 8 * i);
+        state.gr_align[i] = rd_u32_le(buf, 8 * i + 4);
+    }
+    const IDS: [usize; 6] = [3, 4, 5, 6, 10, 11];
+    const ENG: [usize; 6] = [0x11, 0x12, 0x13, 0x14, 0x18, 0x18];
+    for i in 0..6 {
+        let sz = (u64::from(state.gr_size[ENG[i]]) + 0xfff) & !0xfff;
+        state.gr_global_size[IDS[i]] = sz;
+        if sz != 0 {
+            let align = u64::from(state.gr_align[ENG[i]]).max(0x1000);
+            let Some(pa) = rm_fb_internal_alloc_aligned(state, client, subdevice, sz, align) else {
+                return false;
+            };
+            let _ = rm_fb_zero(io, pa, sz);
+            state.gr_global_pa[IDS[i]] = pa;
+        }
+    }
+    let fecs = (u64::from(state.gr_size[0x17]) + 0xfff) & !0xfff;
+    state.gr_global_size[9] = fecs;
+    if fecs != 0 {
+        let Ok(dma_buf) = DmaBuffer::allocate(&mut owner.dma, fecs) else {
+            return false;
+        };
+        let pa = dma_buf.mapping.address;
+        owner.fecs_event = Some(dma_buf);
+        state.gr_global_pa[9] = pa;
+    }
+    state.gr_buffers_loaded = true;
+    unsafe {
+        nv_rs_bringup_note(state.pci, NOTE_RM_FWD_ALLOC, 0x0a32_0000 | ((state.gr_size[0] >> 12) & 0xffff));
+    }
+    true
+}
+
+#[cfg(not(nv_rs_edu_guest))]
+#[inline(never)]
+fn rm_promote_gr_ctx_for_tsg(
+    owner: &mut R620PreparedDma,
+    io: &mut LockedGpuRegisters,
+    frame: &mut [u8],
+    state: &mut RmForward,
+    client: u32,
+    chan_handle: u32,
+) -> u32 {
+    let Some(ch) = state
+        .channels
+        .iter()
+        .find(|c| c.used && c.client == client && c.object == chan_handle)
+        .copied()
+    else {
+        return 0;
+    };
+    let Some(subdevice) = state
+        .entries
+        .iter()
+        .find(|e| e.used && e.mirrored && e.client == client && e.class == 0x2080)
+        .map(|e| e.object)
+    else {
+        return RM_STATUS_INVALID_STATE;
+    };
+    let Some(tsg_idx) = state
+        .tsgs
+        .iter()
+        .position(|t| t.used && t.client == client && t.tsg == ch.tsg)
+    else {
+        return RM_STATUS_INVALID_STATE;
+    };
+    if state.tsgs[tsg_idx].ctx_promoted {
+        return 0;
+    }
+    if !rm_load_gr_buffers(owner, io, frame, state, client, subdevice) {
+        return RM_STATUS_INVALID_STATE;
+    }
+    let gst = rm_ensure_golden(owner, io, frame, state, client, subdevice);
+    if gst != 0 {
+        return gst;
+    }
+    let ctx_sizes = [
+        (u64::from(state.gr_size[0]) + 0xfff) & !0xfff,
+        u64::from(state.gr_size[9]),
+        (u64::from(state.gr_size[0x10]) + 0xfff) & !0xfff,
+    ];
+    let mut pa = [0u64; 3];
+    for k in 0..3 {
+        let alloc_sz = (ctx_sizes[k] + 0xfff) & !0xfff;
+        if alloc_sz == 0 {
+            continue;
+        }
+        let Some(a) = rm_fb_internal_alloc_aligned(state, client, subdevice, alloc_sz, 0x1000) else {
+            return 0x51; // NV_ERR_NO_MEMORY
+        };
+        let _ = rm_fb_zero(io, a, alloc_sz);
+        pa[k] = a;
+    }
+    let p = unsafe {
+        core::slice::from_raw_parts_mut(ptr::addr_of_mut!(state.promote_buf).cast::<u8>(), 0x230)
+    };
+    zero_bytes_novec(p);
+    wr_u32_le(p, 0x00, 1); // engineType = GR0
+    wr_u32_le(p, 0x0c, client); // hChanClient
+    wr_u32_le(p, 0x10, chan_handle); // hObject
+    let mut n = 0usize;
+    for k in 0..3 {
+        if pa[k] == 0 {
+            continue;
+        }
+        let o = 0x30 + 0x20 * n;
+        wr_u64_le(p, o, pa[k]);
+        wr_u64_le(p, o + 0x10, ctx_sizes[k]);
+        wr_u32_le(p, o + 0x18, 4); // physAttr = vidmem
+        p[o + 0x1c] = k as u8;
+        p[o + 0x1d] = 0;
+        p[o + 0x1e] = 1; // bInitialize
+        p[o + 0x1f] = 1; // bNonmapped
+        n += 1;
+    }
+    if !state.gr_global_init {
+        for id in [9usize, 10, 11] {
+            let gpa = state.gr_global_pa[id];
+            if gpa == 0 {
+                continue;
+            }
+            let o = 0x30 + 0x20 * n;
+            wr_u64_le(p, o, gpa);
+            wr_u64_le(p, o + 0x10, state.gr_global_size[id]);
+            wr_u32_le(p, o + 0x18, if id == 9 { 5 } else { 4 });
+            p[o + 0x1c] = id as u8;
+            p[o + 0x1d] = 0;
+            p[o + 0x1e] = 1; // bInitialize
+            p[o + 0x1f] = 1; // bNonmapped
+            n += 1;
+        }
+    }
+    wr_u32_le(p, 0x28, n as u32);
+    let st = rm_send_control(owner, io, frame, state, (client, subdevice, 0x2080_012b), p);
+    unsafe {
+        nv_rs_bringup_note(state.pci, NOTE_RM_FWD_ALLOC, 0x012b_0000 | (st & 0xffff));
+    }
+    if st == 0 {
+        state.gr_global_init = true;
+        state.tsgs[tsg_idx].ctx_promoted = true;
+        state.tsgs[tsg_idx].ctx_pa = pa;
+    }
+    st
+}
+
+#[cfg(not(nv_rs_edu_guest))]
+#[inline(never)]
+fn rm_bind_channel_ctx(
+    owner: &mut R620PreparedDma,
+    io: &mut LockedGpuRegisters,
+    frame: &mut [u8],
+    state: &mut RmForward,
+    client: u32,
+    chan_handle: u32,
+) -> u32 {
+    let n = state.bind_count.min(12);
+    if n == 0 {
+        return 0;
+    }
+    let Some(subdevice) = state
+        .entries
+        .iter()
+        .find(|e| e.used && e.mirrored && e.client == client && e.class == 0x2080)
+        .map(|e| e.object)
+    else {
+        return RM_STATUS_INVALID_STATE;
+    };
+    let p = unsafe {
+        core::slice::from_raw_parts_mut(ptr::addr_of_mut!(state.promote_buf).cast::<u8>(), 0x230)
+    };
+    zero_bytes_novec(p);
+    wr_u32_le(p, 0x00, 1); // engineType = GR0
+    wr_u32_le(p, 0x0c, client);
+    wr_u32_le(p, 0x10, chan_handle);
+    wr_u32_le(p, 0x28, n as u32);
+    for i in 0..n {
+        let o = 0x30 + 0x20 * i;
+        wr_u64_le(p, o + 0x08, state.bind_vas[i]); // gpuVirtAddr
+        p[o + 0x1c] = state.bind_ids[i] as u8;
+        p[o + 0x1d] = (state.bind_ids[i] >> 8) as u8;
+        unsafe {
+            nv_rs_gsp_event_log(
+                state.pci,
+                0xb10d_0000 | (state.bind_ids[i] & 0xffff),
+                (state.bind_vas[i] >> 32) as u32,
+                state.bind_vas[i] as u32,
+                ptr::null(),
+                0,
+            );
+        }
+    }
+    let st = rm_send_control(owner, io, frame, state, (client, subdevice, 0x2080_012b), p);
+    unsafe {
+        nv_rs_bringup_note(state.pci, NOTE_RM_FWD_ALLOC, 0xb10d_0000 | (st & 0xffff));
+    }
+    st
+}
+
+/// Exact `subdeviceCtrlCmdKGrGetCtxBufferSize_IMPL` sum over the GR context buffers
+/// returned by `r620_retain_channel_into`.
+#[cfg(not(nv_rs_edu_guest))]
+fn r620_gr_ctx_total_size(state: &RmForward, client: u32, tsg_handle: u32) -> u64 {
+    let Some(tsg) = state
+        .tsgs
+        .iter()
+        .find(|t| t.used && t.client == client && t.tsg == tsg_handle && t.ctx_promoted)
+    else {
+        return 0;
+    };
+    let mut total = 0u64;
+    let mut prev_align = 0u64;
+    let mut add = |size: u64, align: u64| {
+        if size == 0 {
+            return;
+        }
+        let align = align.max(0x1000);
+        if prev_align != align {
+            total += align;
+            prev_align = align;
+        }
+        total += (size + align - 1) & !(align - 1);
+    };
+    let ctx_sizes = [
+        (u64::from(state.gr_size[0]) + 0xfff) & !0xfff,
+        (u64::from(state.gr_size[9]) + 0xfff) & !0xfff,
+        (u64::from(state.gr_size[0x10]) + 0xfff) & !0xfff,
+    ];
+    let ctx_aligns = [
+        u64::from(state.gr_align[0]).max(0x1000),
+        u64::from(state.gr_align[9]).max(0x1000),
+        u64::from(state.gr_align[0x10]).max(0x1000),
+    ];
+    for id in 0..3usize {
+        if tsg.ctx_pa[id] != 0 {
+            add(ctx_sizes[id], ctx_aligns[id]);
+        }
+    }
+    for (id, eng) in [
+        (3usize, 0x11usize),
+        (4, 0x12),
+        (5, 0x13),
+        (6, 0x14),
+        (9, 0x17),
+        (10, 0x18),
+        (11, 0x18),
+    ] {
+        if state.gr_global_pa[id] != 0 {
+            add(state.gr_global_size[id], u64::from(state.gr_align[eng]).max(0x1000));
+        }
+    }
+    total
+}
+
+/// Populates UVM `ChannelInfo` for an R620 GSP-RM channel (`UVM_REGISTER_CHANNEL`).
+#[cfg(not(nv_rs_edu_guest))]
+pub(crate) fn r620_retain_channel_into(
+    client: u32,
+    object: u32,
+    out: &mut nv_rs_core::uvm::va_space::ChannelInfo,
+) -> bool {
+    let state = rm_forward();
+    let Some(ch) = state
+        .channels
+        .iter()
+        .find(|c| c.used && c.client == client && c.object == object)
+        .copied()
+    else {
+        return false;
+    };
+    let eng = ch.engine_type as usize;
+    let rl = if eng < state.runlist.len() && state.runlist_valid[eng] {
+        u32::from(state.runlist[eng])
+    } else {
+        0
+    };
+    out.token = (u64::from(client) << 32) | u64::from(object);
+    out.runlist_id = rl;
+    out.tsg = Some(ch.tsg);
+    let mut k = 0usize;
+    if let Some(tsg) = state
+        .tsgs
+        .iter()
+        .find(|t| t.used && t.client == client && t.tsg == ch.tsg && t.ctx_promoted)
+    {
+        let ctx_sizes = [
+            (u64::from(state.gr_size[0]) + 0xfff) & !0xfff,
+            (u64::from(state.gr_size[9]) + 0xfff) & !0xfff,
+            (u64::from(state.gr_size[0x10]) + 0xfff) & !0xfff,
+        ];
+        let ctx_aligns = [
+            u64::from(state.gr_align[0]).max(0x1000),
+            u64::from(state.gr_align[9]).max(0x1000),
+            u64::from(state.gr_align[0x10]).max(0x1000),
+        ];
+        for id in 0..3usize {
+            if tsg.ctx_pa[id] != 0 && ctx_sizes[id] != 0 && k < out.resources.len() {
+                out.resources[k] = nv_rs_core::uvm::va_space::ChannelResource {
+                    id: id as u32,
+                    descriptor: tsg.ctx_pa[id],
+                    alignment: ctx_aligns[id],
+                    size: ctx_sizes[id],
+                    page_size: 0x1000,
+                };
+                k += 1;
+            }
+        }
+        for (id, eng) in [
+            (3usize, 0x11usize),
+            (4, 0x12),
+            (5, 0x13),
+            (6, 0x14),
+            (9, 0x17),
+            (10, 0x18),
+            (11, 0x18),
+        ] {
+            if state.gr_global_pa[id] != 0 && state.gr_global_size[id] != 0 && k < out.resources.len() {
+                out.resources[k] = nv_rs_core::uvm::va_space::ChannelResource {
+                    id: id as u32,
+                    descriptor: state.gr_global_pa[id] | if id == 9 { 1 << 63 } else { 0 },
+                    alignment: u64::from(state.gr_align[eng]).max(0x1000),
+                    size: state.gr_global_size[id],
+                    page_size: 0x1000,
+                };
+                k += 1;
+            }
+        }
+    }
+    out.resource_count = k;
+    true
+}
+
+/// Handles UVM `bind_channel` for an R620 GSP-RM channel.
+#[cfg(not(nv_rs_edu_guest))]
+pub(crate) fn r620_bind_channel(client: u32, handle: u32, resources: &[(u32, u64)]) -> Option<u32> {
+    let state = rm_forward();
+    if !state
+        .channels
+        .iter()
+        .any(|c| c.used && c.client == client && c.object == handle)
+    {
+        return None;
+    }
+    if resources.is_empty() || state.pci.is_null() {
+        return Some(0);
+    }
+    let n = resources.len().min(12);
+    for i in 0..n {
+        state.bind_ids[i] = resources[i].0;
+        state.bind_vas[i] = resources[i].1;
+    }
+    state.bind_count = n;
+    state.request = RmRequest {
+        kind: RM_REQ_BIND_CHANNEL,
+        client,
+        parent: 0,
+        object: handle,
+        class_or_cmd: 0,
+        params: ptr::null_mut(),
+        params_len: 0,
+        status: 0,
+    };
+    if unsafe { nv_rs_runtime_request_rm(state.pci) } != 0 {
+        Some(0x0f)
+    } else {
+        Some(state.request.status)
+    }
 }
 
 #[cfg(not(nv_rs_edu_guest))]
@@ -1988,8 +3134,17 @@ fn service_r620_rm(lease: &GpuLease, frame: &mut [u8], pci: *mut c_void) -> i32 
         rm_send_control(owner, &mut guard, frame, state, (client, object, class_or_cmd), params)
     } else if kind == RM_REQ_ALLOC && class_or_cmd == 0xc56f {
         rm_channel_alloc(owner, &mut guard, frame, state, (client, parent, object), params)
+    } else if kind == RM_REQ_ALLOC && class_or_cmd == 0xc9c0 {
+        let pst = rm_promote_gr_ctx_for_tsg(owner, &mut guard, frame, state, client, parent);
+        if pst != 0 {
+            pst
+        } else {
+            rm_send_alloc(owner, &mut guard, frame, state, (client, parent, object, class_or_cmd), params)
+        }
     } else if kind == RM_REQ_ALLOC {
         rm_send_alloc(owner, &mut guard, frame, state, (client, parent, object, class_or_cmd), params)
+    } else if kind == RM_REQ_BIND_CHANNEL {
+        rm_bind_channel_ctx(owner, &mut guard, frame, state, client, object)
     } else if kind == RM_REQ_SET_PAGE_DIRECTORY {
         let sequence = rm_next_sequence(state);
         let mut payload = [0u8; SET_PAGE_DIRECTORY_PAYLOAD_BYTES];
@@ -2003,6 +3158,10 @@ fn service_r620_rm(lease: &GpuLease, frame: &mut [u8], pci: *mut c_void) -> i32 
             }
             Err(_) => NvStatus::INVALID_ARGUMENT.0,
         }
+    } else if kind == RM_REQ_TLB_INVALIDATE {
+        rm_tlb_invalidate_locked(&mut guard)
+    } else if kind == RM_REQ_BAR1_INIT {
+        rm_setup_bar1_identity(owner, &mut guard, state)
     } else {
         let sequence = rm_next_sequence(state);
         let scratch = &mut state.scratch;
@@ -2015,7 +3174,11 @@ fn service_r620_rm(lease: &GpuLease, frame: &mut [u8], pci: *mut c_void) -> i32 
         }
     };
     let note = if kind == RM_REQ_CONTROL { NOTE_RM_FWD_CONTROL } else { NOTE_RM_FWD_ALLOC };
-    if kind != RM_REQ_FREE && kind != RM_REQ_SET_PAGE_DIRECTORY {
+    if kind == RM_REQ_SET_PAGE_DIRECTORY {
+        unsafe {
+            nv_rs_bringup_note(pci, NOTE_RM_FWD_ALLOC, 0x90f1_0000 | (status & 0xffff));
+        }
+    } else if kind != RM_REQ_FREE && kind != RM_REQ_TLB_INVALIDATE && kind != RM_REQ_BAR1_INIT {
         unsafe {
             nv_rs_bringup_note(pci, note, class_or_cmd);
             nv_rs_bringup_note(pci, note, status);
@@ -2047,6 +3210,26 @@ fn r620_runtime_park(lease: &GpuLease, frame: &mut [u8], pci: *mut c_void) {
 #[cfg(not(nv_rs_edu_guest))]
 pub(crate) fn r620_runtime_live() -> bool {
     !rm_forward().pci.is_null()
+}
+
+/// Invalidates the GPU MMU TLB on the live R620 Ada runtime.
+#[cfg(not(nv_rs_edu_guest))]
+pub(crate) fn r620_flush_tlb() -> bool {
+    let state = rm_forward();
+    if state.pci.is_null() {
+        return false;
+    }
+    state.request = RmRequest {
+        kind: RM_REQ_TLB_INVALIDATE,
+        client: 0,
+        parent: 0,
+        object: 0,
+        class_or_cmd: 0,
+        params: ptr::null_mut(),
+        params_len: 0,
+        status: 0,
+    };
+    unsafe { nv_rs_runtime_request_rm(state.pci) == 0 }
 }
 
 /// Mirrors an externally-owned VA space and installs its page directory in GSP-RM.
@@ -4559,33 +5742,57 @@ mod tests {
             0x2080_a612,
             RM_STATUS_NOT_SUPPORTED,
             false,
-            true
+            true,
+            false,
         ));
-        assert!(should_r620_forward_control(0x2080_a612, 0x57, true, true));
+        assert!(should_r620_forward_control(
+            0x2080_a612,
+            0x57,
+            true,
+            true,
+            false,
+        ));
+        assert!(should_r620_forward_control(
+            0x906f_0101,
+            0x57,
+            false,
+            true,
+            true,
+        ));
         assert!(!should_r620_forward_control(
             0x2080_a612,
             RM_STATUS_NOT_SUPPORTED,
             false,
-            false
+            false,
+            false,
         ));
-        assert!(!should_r620_forward_control(0x2080_a612, 0x57, false, true));
+        assert!(!should_r620_forward_control(
+            0x2080_a612,
+            0x57,
+            false,
+            true,
+            false,
+        ));
         assert!(!should_r620_forward_control(
             0x2080_852e,
             RM_STATUS_NOT_SUPPORTED,
             false,
-            true
+            true,
+            false,
         ));
         assert!(!should_r620_forward_control(
             0x2080_a613,
             RM_STATUS_NOT_SUPPORTED,
             false,
-            true
+            true,
+            false,
         ));
         assert!(!should_r620_forward_control(
             0x2080_a637,
             RM_STATUS_NOT_SUPPORTED,
             false,
-            true
+            true,
+            false,
         ));
     }
 

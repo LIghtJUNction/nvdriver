@@ -1021,10 +1021,11 @@ pub(crate) fn ga10x_gpu(gpu: u32) -> bool {
     ga10x::is_ga10x(gpu)
 }
 
-/// A leaf PTE for a GA10x GPU: the Volta kinds UVM uses mapped to Ampere's (GENERIC_16BX2 0xfe -> GENERIC_MEMORY 0x06,
-/// SMSKED_MESSAGE 0xca -> 0x0f; NVIDIA's Ampere `dev_mmu.h`).
+/// A leaf PTE for a Turing+ (GA10x / R620 Ada) GPU: the Volta kinds UVM uses mapped to
+/// Turing+/Ampere/Ada's (`GENERIC_16BX2 0xfe -> GENERIC_MEMORY 0x06`, `SMSKED_MESSAGE 0xca -> 0x0f`;
+/// `tu102/dev_mmu.h`).
 pub(crate) fn ga10x_kind(gpu: u32, pte: u64) -> u64 {
-    if pte & 1 == 0 || !ga10x_gpu(gpu) {
+    if pte & 1 == 0 || !(ga10x_gpu(gpu) || crate::gsp_bringup::r620_runtime_live()) {
         return pte;
     }
     let kind = match (pte >> 56) & 0xff {

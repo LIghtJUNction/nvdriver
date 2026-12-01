@@ -465,6 +465,49 @@ fn alloc_tree(token: u64, gpu_id: u32) -> Option<&'static mut SysmemPageTree> {
     }
 }
 
+/// Creates a temporary 5-level sysmem GPU page-table tree for the R620 golden context channel
+/// and maps `(va, pa, size, is_video)` regions as 4 KiB RW-atomic pages.
+#[cfg(not(nv_rs_edu_guest))]
+#[inline(never)]
+pub(crate) fn r620_golden_map_pt_arrays(
+    ids: &[u16],
+    gvas: &[u64],
+    pas: &[u64],
+    szs: &[u64],
+) -> Option<(u64, u64)> {
+    const GOLD_PT_TOKEN: u64 = 0xffff_0000_0000_0001;
+    let tree = alloc_tree(GOLD_PT_TOKEN, 0)?;
+    let n = ids.len().min(gvas.len()).min(pas.len()).min(szs.len());
+    for idx in 0..n {
+        let (va, pa, size) = (gvas[idx], pas[idx], szs[idx]);
+        if va == 0 || pa == 0 || size == 0 {
+            continue;
+        }
+        let video = ids[idx] != 9;
+        let pages = (size + PAGE_4K - 1) / PAGE_4K;
+        for i in 0..pages {
+            if !tree.map_page_4k(
+                va + i * PAGE_4K,
+                pa + i * PAGE_4K,
+                video,
+                Protection::ReadWriteAtomic,
+                true,
+            ) {
+                tree.destroy();
+                return None;
+            }
+        }
+    }
+    Some((tree.root_phys, GOLD_PT_TOKEN))
+}
+
+#[cfg(not(nv_rs_edu_guest))]
+pub(crate) fn r620_golden_destroy_pt(token: u64) {
+    if let Some(tree) = find_tree_mut(token) {
+        tree.destroy();
+    }
+}
+
 #[derive(Clone, Copy)]
 struct SemPool {
     active: bool,
@@ -823,9 +866,11 @@ impl Backend for KernelUvmBackend {
         channel: &RmUserObject,
         out: &mut ChannelInfo,
     ) -> Result<NvStatus, Unavailable> {
-        // a GA10x channel lives in GSP-RM; its context buffers come from the kernel side (ga10x_objects.rs)
+        // a GA10x or R620 Ada channel lives in GSP-RM; its context buffers come from the kernel side
         #[cfg(not(nv_rs_edu_guest))]
-        if crate::gsp_route::ga10x_retain_into(channel.client, channel.object, out) {
+        if crate::gsp_route::ga10x_retain_into(channel.client, channel.object, out)
+            || crate::gsp_bringup::r620_retain_channel_into(channel.client, channel.object, out)
+        {
             return Ok(status::OK);
         }
         let (runlist_id, group_id, _chid, _inst_addr, ctx_vram, ctx_size) =
@@ -905,9 +950,11 @@ impl Backend for KernelUvmBackend {
     ) -> Result<NvStatus, Unavailable> {
         let client = (channel >> 32) as u32;
         let handle = channel as u32;
-        // GA10x: GSP-RM binds the buffers at UVM's VAs (PROMOTE_CTX); the mappings are in place
+        // GA10x / R620 Ada: GSP-RM binds the buffers at UVM's VAs (PROMOTE_CTX); the mappings are in place
         #[cfg(not(nv_rs_edu_guest))]
-        if let Some(st) = crate::gsp_route::ga10x_bind(client, handle, resources) {
+        if let Some(st) = crate::gsp_route::ga10x_bind(client, handle, resources)
+            .or_else(|| crate::gsp_bringup::r620_bind_channel(client, handle, resources))
+        {
             return Ok(NvStatus(st));
         }
         let gpu_id = match unsafe { rmapi_node::channel_gpu_id(client, handle) } {

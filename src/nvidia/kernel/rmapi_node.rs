@@ -1060,7 +1060,9 @@ pub(crate) unsafe fn deactivate_runtime(pci: *mut core::ffi::c_void) {
 #[cfg(not(nv_rs_edu_guest))]
 pub(crate) unsafe fn flush_gpu_tlb(gpu_id: u32, pdb_phys: u64) {
     unsafe {
-        if crate::gsp_route::ga10x_flush(gpu_id).is_some() {
+        if crate::gsp_route::ga10x_flush(gpu_id).is_some()
+            || crate::gsp_bringup::r620_flush_tlb()
+        {
             return;
         }
         (&mut *ptr::addr_of_mut!(LIVE_ENGINES)).flush_gpu_tlb(gpu_id, pdb_phys);

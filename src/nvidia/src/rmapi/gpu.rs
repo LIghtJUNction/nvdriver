@@ -4980,8 +4980,11 @@ impl<const N: usize, A: RmAlloc> Objects for Bound<'_, N, A> {
             memory::CLASS_VIRTUAL => self.virtual_memory(object, params),
             memory::CLASS_USER_SHARED_DATA => self.user_shared_data(object),
             memory::CLASS_OS_DESCRIPTOR => self.os_descriptor_memory(object, params, scope),
-            memory::CLASS_USERMODE | 0xc461 => {
+            memory::CLASS_USERMODE => {
                 self.register_window(object, 0x81_0000, 0x1_0000, true)
+            }
+            0xc461 | 0xc561 | 0xc661 => {
+                self.register_window(object, 0xbb_0000, 0x1_0000, true)
             }
             memory::CLASS_SUBDEVICE_MASTER => self.register_window(object, 0, 0x1000, false),
             channel::CLASS_GROUP => self.channel_group(object, params, scope),

@@ -215,6 +215,7 @@ pub fn decode_nvkv<'a>(
 pub struct R620StaticInfo<'a> {
     pub chip_sub_revision: Option<u8>,
     pub framebuffer_bytes: Option<u64>,
+    pub bar1_pde_base: Option<u64>,
     pub gpu_name: Option<&'a [u8]>,
     pub gpu_gid_sha1: Option<[u8; 16]>,
 }
@@ -226,6 +227,8 @@ pub struct R620GpuIdentity {
     gid: [u8; 16],
     pub boot42: Option<u32>,
     pub chip_sub_revision: Option<u8>,
+    pub framebuffer_bytes: Option<u64>,
+    pub bar1_pde_base: Option<u64>,
 }
 
 impl R620GpuIdentity {
@@ -235,6 +238,8 @@ impl R620GpuIdentity {
             gid: [0; 16],
             boot42: None,
             chip_sub_revision: None,
+            framebuffer_bytes: None,
+            bar1_pde_base: None,
         }
     }
 
@@ -252,18 +257,24 @@ impl R620GpuIdentity {
             .unwrap_or_default();
         self.set(name, info.gpu_gid_sha1.unwrap_or_default());
         self.chip_sub_revision = info.chip_sub_revision;
+        self.framebuffer_bytes = info.framebuffer_bytes;
+        self.bar1_pde_base = info.bar1_pde_base;
     }
 
     pub fn copy_from(&mut self, source: &Self) {
         self.set(source.name().unwrap_or_default(), source.gid);
         self.boot42 = source.boot42;
         self.chip_sub_revision = source.chip_sub_revision;
+        self.framebuffer_bytes = source.framebuffer_bytes;
+        self.bar1_pde_base = source.bar1_pde_base;
     }
 
     pub fn clear(&mut self) {
         self.set(&[], [0; 16]);
         self.boot42 = None;
         self.chip_sub_revision = None;
+        self.framebuffer_bytes = None;
+        self.bar1_pde_base = None;
     }
 
     pub fn gid(&self) -> Option<[u8; 16]> {
@@ -287,13 +298,14 @@ impl<'a> R620StaticInfo<'a> {
                             Some(u8::try_from(revision).map_err(|_| INVALID)?);
                     }
                     (0x1010, Value::U64(bytes)) => facts.framebuffer_bytes = Some(bytes),
+                    (0x1020, Value::U64(base)) => facts.bar1_pde_base = Some(base),
                     (0x2000, Value::Array { width: 1, bytes }) => {
                         facts.gpu_name = Some(bytes.strip_suffix(&[0]).ok_or(INVALID)?);
                     }
                     (0x2002, Value::Array { width: 1, bytes }) => {
                         facts.gpu_gid_sha1 = Some(bytes.try_into().map_err(|_| INVALID)?);
                     }
-                    (0x0004 | 0x1010 | 0x2000 | 0x2002, _) => return Err(INVALID),
+                    (0x0004 | 0x1010 | 0x1020 | 0x2000 | 0x2002, _) => return Err(INVALID),
                     _ => {}
                 }
             }

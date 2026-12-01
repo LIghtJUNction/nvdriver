@@ -17,7 +17,7 @@
 /* R620 keeps two Radix3 allocations live, each with up to 128 segments.
  * The remaining slots cover the roots, signature, boot and queue buffers.
  */
-#define NV_RS_DMA_SLOTS (2 * 128 + 32)
+#define NV_RS_DMA_SLOTS (2 * 512 + 64)
 /*
  * Per-allocation ceiling. No GSP boot request needs one huge coherent buffer: the
  * `kgspCreateRadix3` page tables are a separate 69,632-byte allocation for the
