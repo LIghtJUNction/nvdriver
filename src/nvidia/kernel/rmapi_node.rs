@@ -622,10 +622,10 @@ pub(crate) unsafe fn bind_channel_context(
 
 /// Clears `bIsContextBound` and evicts the channel context on `UVM_UNREGISTER_CHANNEL`.
 #[cfg(not(nv_rs_edu_guest))]
-pub(crate) unsafe fn stop_channel_context(client: u32, handle: u32) {
+pub(crate) unsafe fn stop_channel_context(client: u32, handle: u32, immediate: bool) {
     unsafe {
         // a GA10x channel lives in GSP-RM; it is stopped and its context evicted there
-        if crate::gsp_route::ga10x_stop_channel(client, handle).is_some() {
+        if crate::gsp_route::ga10x_stop_channel(client, handle, immediate).is_some() {
             return;
         }
         let ptr = RMAPI_NODE_PTR;
@@ -1610,16 +1610,14 @@ pub unsafe extern "C" fn nv_rs_rmapi_gpu_remove(
         // a GA10x GPU's GSP-RM ends while the PCI lease (BAR0, DMA) still exists
         #[cfg(not(nv_rs_edu_guest))]
         {
-            crate::ga10x::end(gpu_id);
+            if let Err(e) = crate::ga10x::end(gpu_id) {
+                return e;
+            }
             crate::gsp_route::forget_gpu(gpu_id);
         }
         // Devices bound to the GPU go first, whoever owns them.
         #[cfg(not(nv_rs_edu_guest))]
-        (&mut *node).detach_full(
-            &mut KernelOs,
-            &mut *ptr::addr_of_mut!(LIVE_ENGINES),
-            gpu_id,
-        );
+        (&mut *node).detach_full(&mut KernelOs, &mut *ptr::addr_of_mut!(LIVE_ENGINES), gpu_id);
         #[cfg(nv_rs_edu_guest)]
         (&mut *node).detach_with(&mut KernelOs, gpu_id);
         match (&mut *node).gpus.remove(gpu_id) {
@@ -2115,6 +2113,41 @@ pub unsafe extern "C" fn nv_rs_rmapi_gpu_open(node: *mut Node, minor: u32) -> i3
             Ok(()) => 0,
             Err(error) => error,
         }
+    }
+}
+
+/// # Safety
+/// `node` was initialized; the caller holds the node mutex.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn nv_rs_rmapi_gpu_open_count(node: *mut Node, minor: u32) -> i32 {
+    if !valid(node) {
+        return EINVAL;
+    }
+    unsafe { (&*node).gpus.open_count(minor) }
+        .map(|n| n.min(i32::MAX as u32) as i32)
+        .unwrap_or(-19)
+}
+
+/// # Safety
+/// The caller holds the node mutex and excludes new opens/runtime starts.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn nv_rs_rmapi_gpu_prepare_reload(node: *mut Node, minor: u32) -> i32 {
+    if unsafe { nv_rs_rmapi_gpu_open_count(node, minor) } != 0 {
+        return -16;
+    }
+    #[cfg(not(nv_rs_edu_guest))]
+    {
+        let Some(gpu_id) = (unsafe { (&*node).gpus.gpu_id_of_minor(minor) }) else {
+            return -19;
+        };
+        if !crate::ga10x::gsp_enabled() {
+            return -95;
+        }
+        crate::ga10x::prepare_reload(gpu_id).err().unwrap_or(0)
+    }
+    #[cfg(nv_rs_edu_guest)]
+    {
+        -95
     }
 }
 

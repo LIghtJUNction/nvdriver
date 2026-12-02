@@ -1,0 +1,111 @@
+{
+  "evidence_id": "ev_fd6bf0ba155686c299197b7de34c907a5b6a42e317debc1b40f1d55f5c0bf581",
+  "evidence_format": 2,
+  "subject": {
+    "identity": {
+      "kind": "file",
+      "sha256": "5269a23ffba19a17fe16f076463e7ad4151254659441d1711bee6c6221ff6f4b",
+      "selection": null,
+      "format": "unknown",
+      "architecture": null
+    },
+    "name": "nv-kernel.o_binary",
+    "local_path": "/workspace/scratch/7b7432f87390/rea580-readonly/driver-580.178.04/kernel/nvidia/nv-kernel.o_binary"
+  },
+  "provider": {
+    "id": "rea-analysis-view",
+    "name": "REA analysis view projection",
+    "version": "1"
+  },
+  "analysis_profile": null,
+  "predicate_type": "rea.analysis-view",
+  "operation": "inspect_analysis_view",
+  "parameters": {
+    "parent_evidence_id": "ev_6a8141ec14b1016ca57d3bc8ef0b668b948a069abde6aab040257dc6edd4d266",
+    "view": {
+      "kind": "summary"
+    }
+  },
+  "raw_result": null,
+  "normalized_result": {
+    "kind": "summary",
+    "view": {
+      "kind": "summary"
+    },
+    "parent_evidence_id": "ev_6a8141ec14b1016ca57d3bc8ef0b668b948a069abde6aab040257dc6edd4d266",
+    "parent_digest": "6a8141ec14b1016ca57d3bc8ef0b668b948a069abde6aab040257dc6edd4d266",
+    "view_digest": "6cd4cff070eb698808e5c7d65715f8367c43053ad5f9ad409c9a491df3a07b31",
+    "artifact": {
+      "path": "/workspace/scratch/7b7432f87390/rea580-readonly/driver-580.178.04/kernel/nvidia/nv-kernel.o_binary",
+      "sha256": "5269a23ffba19a17fe16f076463e7ad4151254659441d1711bee6c6221ff6f4b"
+    },
+    "coverage": {
+      "status": "complete-within-view",
+      "examined": 1,
+      "total": 1,
+      "next_offset": null,
+      "exhausted": true
+    },
+    "limitations": [
+      "A non-zero process exit is preserved as an observed command result.",
+      "Disassembly is scoped to the caller-selected symbol using the provider's matching and symbol-boundary semantics; an empty match does not establish artifact-wide absence.",
+      "The executable implementation, version and supported formats are unknown because no reliable identity probe was performed.",
+      "When both are available, pre-run and post-run digests detect artifact changes across the provider call but cannot prove the exact bytes consumed during the call."
+    ],
+    "unknowns": [
+      "This retained command observation does not establish current target state or global analysis coverage."
+    ],
+    "source_provider": {
+      "id": "objdump.command",
+      "name": "objdump command",
+      "version": null
+    },
+    "source_analysis_profile_digest": null,
+    "source_parameters": {
+      "path": "/workspace/scratch/7b7432f87390/rea580-readonly/driver-580.178.04/kernel/nvidia/nv-kernel.o_binary",
+      "operation": "disassemble",
+      "follow_debug_links": false,
+      "symbol": "_nv041439rm",
+      "command_timeout_ms": 30000,
+      "provider_executable": "objdump",
+      "command_arguments": [
+        "--disassemble=_nv041439rm",
+        "/workspace/scratch/7b7432f87390/rea580-readonly/driver-580.178.04/kernel/nvidia/nv-kernel.o_binary"
+      ]
+    },
+    "parent_operation": "inspect_with_objdump",
+    "summary": {
+      "exit_code": 0,
+      "signal": null,
+      "output_budget_bytes": 16777216,
+      "output_budget_source": "default",
+      "output_truncated": false,
+      "completion_status": "complete",
+      "artifact_sha256_after": "5269a23ffba19a17fe16f076463e7ad4151254659441d1711bee6c6221ff6f4b",
+      "artifact_changed": false,
+      "available_counts": {
+        "stdout_utf16_units": 5827,
+        "stderr_utf16_units": 0
+      }
+    }
+  },
+  "confidence": "derived",
+  "authority": "shipped-artifact",
+  "environment": null,
+  "limitations": [
+    "A non-zero process exit is preserved as an observed command result.",
+    "Disassembly is scoped to the caller-selected symbol using the provider's matching and symbol-boundary semantics; an empty match does not establish artifact-wide absence.",
+    "The executable implementation, version and supported formats are unknown because no reliable identity probe was performed.",
+    "When both are available, pre-run and post-run digests detect artifact changes across the provider call but cannot prove the exact bytes consumed during the call."
+  ],
+  "relationship_coverage": null,
+  "locations": [
+    {
+      "kind": "artifact-path",
+      "path": "/workspace/scratch/7b7432f87390/rea580-readonly/driver-580.178.04/kernel/nvidia/nv-kernel.o_binary"
+    }
+  ],
+  "evidence_links": [
+    "ev_6a8141ec14b1016ca57d3bc8ef0b668b948a069abde6aab040257dc6edd4d266"
+  ]
+}

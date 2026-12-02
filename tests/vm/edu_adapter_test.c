@@ -28,6 +28,9 @@
 #else
 #include <asm/unaligned.h>
 #endif
+/* The EDU fixture has no Ada GSP runtime; it must not expose its reload gate. */
+bool nv_rs_ga10x_gsp_enabled(void);
+bool nv_rs_ga10x_gsp_enabled(void) { return false; }
 void nv_rs_uvm_unmap_gpu_dev(struct device *dev) { (void)dev; }
 void *nv_rs_uvm_kvzalloc(size_t size) { return kvzalloc(size, GFP_KERNEL); }
 void nv_rs_uvm_kvfree(void *ptr) { kvfree(ptr); }

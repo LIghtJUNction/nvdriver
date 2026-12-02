@@ -1,0 +1,84 @@
+{
+  "schema": "nvdriver-r580-userspace-source-v1",
+  "nvidia_version": "580.178.04",
+  "architecture": "x86_64",
+  "repository": "https://developer.download.nvidia.com/compute/cuda/repos/debian12/x86_64/",
+  "package_index": "https://developer.download.nvidia.com/compute/cuda/repos/debian12/x86_64/Packages.gz",
+  "total_download_bytes": 8669850,
+  "packages": [
+    {
+      "package": "libcuda1",
+      "version": "580.178.04-1",
+      "url": "https://developer.download.nvidia.com/compute/cuda/repos/debian12/x86_64/libcuda1_580.178.04-1_amd64.deb",
+      "bytes": 7169180,
+      "sha256": "ee46711cbc3c786e12a691c5ae049482eeb8303c07718d47c407ba0d34e58f60",
+      "filename": "libcuda1_580.178.04-1_amd64.deb",
+      "payloads": [
+        {
+          "path": "usr/lib/x86_64-linux-gnu/libcuda.so.580.178.04",
+          "bytes": 96284520,
+          "sha256": "dcdf334aeb177c95b3385b797c9b871d03a287895713c6d107f79096b0985aa9",
+          "filename": "libcuda.so.580.178.04",
+          "mode": "0644"
+        }
+      ]
+    },
+    {
+      "package": "libnvidia-ml1",
+      "version": "580.178.04-1",
+      "url": "https://developer.download.nvidia.com/compute/cuda/repos/debian12/x86_64/libnvidia-ml1_580.178.04-1_amd64.deb",
+      "bytes": 749390,
+      "sha256": "aecbc21c833bd1fe989944cb2505dca2f03d06f58f4fe5d656e8fbce7e9fb2de",
+      "filename": "libnvidia-ml1_580.178.04-1_amd64.deb",
+      "payloads": [
+        {
+          "path": "usr/lib/x86_64-linux-gnu/libnvidia-ml.so.580.178.04",
+          "bytes": 2291896,
+          "sha256": "451ad740fe549ed7023570fda15ba2762f6fb29ea50afe468b0eb5e74246a4c1",
+          "filename": "libnvidia-ml.so.580.178.04",
+          "mode": "0644"
+        }
+      ]
+    },
+    {
+      "package": "nvidia-driver-cuda",
+      "version": "580.178.04-1",
+      "url": "https://developer.download.nvidia.com/compute/cuda/repos/debian12/x86_64/nvidia-driver-cuda_580.178.04-1_amd64.deb",
+      "bytes": 619062,
+      "sha256": "b961ebdacb5399e4771aaa0e684a4d6040c1b03d9e0c804155b9687c1f03885f",
+      "filename": "nvidia-driver-cuda_580.178.04-1_amd64.deb",
+      "payloads": [
+        {
+          "path": "usr/bin/nvidia-smi",
+          "bytes": 1244096,
+          "sha256": "b5f7f696f1d8b7ad033ebb4fedbda38afd58f9913ad8c31f0bf23066ec9dc62c",
+          "filename": "nvidia-smi",
+          "mode": "0755"
+        }
+      ]
+    },
+    {
+      "package": "libnvidia-pkcs11-openssl3",
+      "version": "580.178.04-1",
+      "url": "https://developer.download.nvidia.com/compute/cuda/repos/debian12/x86_64/libnvidia-pkcs11-openssl3_580.178.04-1_amd64.deb",
+      "bytes": 132218,
+      "sha256": "f2e290a85aab06ce06a29bb9b2a09cb90309d9d9b00f2b618df3bfe02377d504",
+      "filename": "libnvidia-pkcs11-openssl3_580.178.04-1_amd64.deb",
+      "payloads": [
+        {
+          "path": "usr/lib/x86_64-linux-gnu/libnvidia-pkcs11-openssl3.so.580.178.04",
+          "bytes": 14336,
+          "sha256": "4da03b7d3c0ab3c6dafd9818dce15741f8fe6a2bdd7bf9ed25e9036aca602f47",
+          "filename": "libnvidia-pkcs11-openssl3.so.580.178.04",
+          "mode": "0644"
+        }
+      ]
+    }
+  ],
+  "links": {
+    "libcuda.so": "libcuda.so.1",
+    "libcuda.so.1": "libcuda.so.580.178.04",
+    "libnvidia-ml.so": "libnvidia-ml.so.1",
+    "libnvidia-ml.so.1": "libnvidia-ml.so.580.178.04"
+  }
+}

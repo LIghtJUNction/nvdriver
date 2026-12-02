@@ -1559,9 +1559,74 @@ impl ContinuationAssembler {
     }
 }
 
+/// Notification from `rpc_post_event_v17_00`, used by R620's `_kgspRpcPostEvent`.
+#[derive(Debug, PartialEq, Eq)]
+pub struct PostEvent<'a> {
+    pub client: u32,
+    pub event: u32,
+    pub notify_index: u32,
+    pub data: u32,
+    pub info: u16,
+    pub status: NvStatus,
+    pub notify_list: bool,
+    pub event_data: &'a [u8],
+}
+
+impl<'a> PostEvent<'a> {
+    pub fn decode(payload: &'a [u8]) -> Result<Self, Error> {
+        // The flexible member starts at 29, before the C struct's tail padding.
+        let tail = payload.get(29..).ok_or(Error::BufferTooSmall)?;
+        let data_size = rd_u32(payload, 24) as usize;
+        let event_data = tail.get(..data_size).ok_or(Error::BadLength)?;
+        Ok(Self {
+            client: rd_u32(payload, 0),
+            event: rd_u32(payload, 4),
+            notify_index: rd_u32(payload, 8),
+            data: rd_u32(payload, 12),
+            info: u16::from_le_bytes([payload[16], payload[17]]),
+            status: NvStatus(rd_u32(payload, 20)),
+            notify_list: payload[28] != 0,
+            event_data,
+        })
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn post_event_decodes_list_flag_and_bounds_variable_data() {
+        let mut payload = [0xaa; 36];
+        for (offset, value) in [(0, 3), (4, 7), (8, 12), (12, 21), (20, 65), (24, 3)] {
+            wr_u32(&mut payload, offset, value);
+        }
+        payload[16..18].copy_from_slice(&123u16.to_le_bytes());
+        payload[28..32].copy_from_slice(&[1, 9, 8, 7]);
+        assert_eq!(
+            PostEvent::decode(&payload),
+            Ok(PostEvent {
+                client: 3,
+                event: 7,
+                notify_index: 12,
+                data: 21,
+                info: 123,
+                status: NvStatus(65),
+                notify_list: true,
+                event_data: &[9, 8, 7],
+            })
+        );
+        assert_eq!(
+            PostEvent::decode(&payload[..28]),
+            Err(Error::BufferTooSmall)
+        );
+        assert_eq!(PostEvent::decode(&payload[..31]), Err(Error::BadLength));
+        wr_u32(&mut payload, 24, 0);
+        payload[28] = 0;
+        let single = PostEvent::decode(&payload[..29]).unwrap();
+        assert!(!single.notify_list);
+        assert!(single.event_data.is_empty());
+    }
 
     #[test]
     fn rpc_header_matches_nv054965rm_layout() {

@@ -1,6 +1,8 @@
 #define NV_RS_DMA_HOST_FIXTURE
 #include "../../kernel-open/nvidia/dma_adapter.c"
 #include <stdio.h>
+/* The capacity test also attempts an allocation after filling every slot. */
+_Static_assert(MOCK_DMA_RECORDS > NV_RS_DMA_SLOTS, "DMA mock must cover a full context");
 static unsigned assertions;
 #define CHECK(x) do{assertions++;if(!(x)){fprintf(stderr,"failed line%d: %s\n",__LINE__,#x);abort();}}while(0)
 static struct nv_rs_pci device;

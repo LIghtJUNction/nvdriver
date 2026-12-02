@@ -79,6 +79,7 @@ pub mod gsp_image;
 pub mod gsp_live;
 pub mod gsp_rpc;
 pub mod gsp_sequencer;
+pub mod gsp_shutdown;
 pub mod gsp_transport;
 pub mod gsp_ucode;
 pub mod gv100_ce_scrub;

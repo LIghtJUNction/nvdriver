@@ -7,7 +7,7 @@ use core::ffi::c_void;
 use core::{mem, ptr, slice};
 use nv_rs_abi::NvStatus;
 use nv_rs_core::uvm::gpu_ops::Unavailable;
-use nv_rs_core::uvm::ioctl::{self, MappingAttributes};
+use nv_rs_core::uvm::ioctl::{self, ClientAbi, MappingAttributes};
 use nv_rs_core::uvm::mmu_v2;
 use nv_rs_core::uvm::replayable_faults::{CoalescedFault, FaultMapResult, FaultPageMapper};
 use nv_rs_core::uvm::status;
@@ -17,6 +17,7 @@ use nv_rs_core::uvm::va_space::{
 };
 
 unsafe extern "C" {
+    fn nv_rs_uvm_uses_r620() -> bool;
     fn nv_rs_uvm_dev_get(gpu_id: u32) -> *mut c_void;
     fn nv_rs_uvm_dev_put(dev_ptr: *mut c_void);
     fn nv_rs_uvm_alloc_pt_page_for_dev(
@@ -974,7 +975,7 @@ impl Backend for KernelUvmBackend {
     fn stop_channel(&mut self, channel: u64) -> Result<(), Unavailable> {
         let client = (channel >> 32) as u32;
         let handle = channel as u32;
-        unsafe { rmapi_node::stop_channel_context(client, handle) };
+        unsafe { rmapi_node::stop_channel_context(client, handle, true) };
         Ok(())
     }
 
@@ -1576,6 +1577,14 @@ pub unsafe extern "C" fn nv_rs_uvm_file_init(file: *mut UvmFile) -> i32 {
     }
 }
 
+fn client_abi() -> ClientAbi {
+    if unsafe { nv_rs_uvm_uses_r620() } {
+        ClientAbi::R620
+    } else {
+        ClientAbi::R580
+    }
+}
+
 /// Returns 0 and writes `size` for a known UVM ioctl, 1 for `UVM_DEINITIALIZE` (no copy),
 /// or `-ENOSYS` for an unknown command.
 ///
@@ -1591,7 +1600,7 @@ pub unsafe extern "C" fn nv_rs_uvm_route_size(command: u32, size: *mut usize) ->
             ptr::write(size, 0);
             return 1;
         }
-        match ioctl::route_of(command) {
+        match ioctl::route_for_abi(command, client_abi()) {
             Some(route) => {
                 ptr::write(size, route.size);
                 0
@@ -1638,7 +1647,10 @@ pub unsafe extern "C" fn nv_rs_uvm_file_ioctl(
         let mut backend = KernelUvmBackend;
         *ptr::addr_of_mut!(CURRENT_UVM_FILE) = file as usize;
         let rc = match (&mut *file).ioctl(
-            &Environment::PROPRIETARY_BUILD,
+            &Environment {
+                client_abi: client_abi(),
+                ..Environment::PROPRIETARY_BUILD
+            },
             &mut backend,
             command,
             slice,
@@ -1661,7 +1673,7 @@ pub unsafe extern "C" fn nv_rs_uvm_route_status_offset(command: u32, offset: *mu
         if offset.is_null() {
             return EINVAL;
         }
-        match ioctl::route_of(command) {
+        match ioctl::route_for_abi(command, client_abi()) {
             Some(route) => {
                 ptr::write(offset, route.status);
                 0

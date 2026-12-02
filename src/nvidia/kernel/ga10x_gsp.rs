@@ -48,6 +48,8 @@ unsafe extern "C" {
         text: *const u8,
         len: u32,
     );
+    fn nv_rs_ga10x_route_trace() -> bool;
+    fn nv_rs_ga10x_client_abi_supported() -> bool;
     fn nv_rs_ga10x_cfg_read32(pci: *mut c_void, offset: u32, value: *mut u32) -> i32;
     fn nv_rs_ga10x_cfg_write32(pci: *mut c_void, offset: u32, value: u32) -> i32;
     fn nv_rs_ga10x_pci_info(pci: *mut c_void, info: *mut PciInfo) -> i32;
@@ -291,24 +293,31 @@ pub(crate) struct DmaBuf {
     pub backing: Backing,
     pub mapping: DeviceMapping,
     pub live: bool,
+    /// A release failure after unmap must not cause a second unmap on retry.
+    pub mapped: bool,
 }
 
 impl DmaBuf {
     /// Allocates into `self` (no move of the descriptor: large moves lower to `memcpy`).
     #[inline(never)]
     pub fn alloc_into(&mut self, dma: &mut LinuxDma, bytes: u64) -> Result<(), i32> {
-        let backing = dma
+        if self.live {
+            return Err(EBUSY);
+        }
+        self.backing = dma
             .allocate(fw::align_up(bytes, GSP_PAGE), GSP_PAGE)
             .map_err(|e| e.0)?;
-        match dma.map(&backing) {
+        self.live = true;
+        self.mapped = false;
+        match dma.map(&self.backing) {
             Ok(mapping) => {
-                self.backing = backing;
                 self.mapping = mapping;
-                self.live = true;
+                self.mapped = true;
                 Ok(())
             }
             Err(e) => {
-                let _ = dma.release(&backing);
+                // Keep the backing descriptor if release itself fails.
+                let _ = self.try_free(dma);
                 Err(e.0)
             }
         }
@@ -318,12 +327,20 @@ impl DmaBuf {
         self.mapping.address
     }
 
-    pub fn free(&mut self, dma: &mut LinuxDma) {
+    pub fn try_free(&mut self, dma: &mut LinuxDma) -> Result<(), i32> {
         if self.live {
-            let _ = dma.unmap(&self.backing, &self.mapping);
-            let _ = dma.release(&self.backing);
+            if self.mapped {
+                dma.unmap(&self.backing, &self.mapping).map_err(|e| e.0)?;
+                self.mapped = false;
+            }
+            dma.release(&self.backing).map_err(|e| e.0)?;
             self.live = false;
         }
+        Ok(())
+    }
+
+    pub fn free(&mut self, dma: &mut LinuxDma) {
+        let _ = self.try_free(dma);
     }
 
     pub fn write(&self, dma: &mut LinuxDma, off: u64, src: &[u8]) -> Result<(), i32> {
@@ -416,6 +433,7 @@ pub(crate) struct Ga10xGsp {
     stale: [(u32, u32); 8],
     stale_next: usize,
     pub running: bool,
+    shutdown: nv_rs_core::gpu::gsp_shutdown::Shutdown,
     pub in_lockdown: bool,
     pub last_os_error: u32,
     seq_mismatch: u32,
@@ -584,6 +602,7 @@ impl Ga10xGsp {
             backing,
             mapping,
             live: true,
+            mapped: true,
         };
         buf.write(&mut self.dma, u64::from(u.sig_base_img), sig)?;
         self.note(
@@ -815,8 +834,7 @@ impl Ga10xGsp {
             return self.booter_build_from_blob(which, blob, false);
         }
         let (load_name, unload_name) =
-            nv_rs_core::gpu::gsp_ucode::booter_firmware_names(self.fw_family)
-                .ok_or(EOPNOTSUPP)?;
+            nv_rs_core::gpu::gsp_ucode::booter_firmware_names(self.fw_family).ok_or(EOPNOTSUPP)?;
         let path = if which == 1 { unload_name } else { load_name };
         let (data, size, handle) = self.request_fw_path(path)?;
         let blob = unsafe { core::slice::from_raw_parts(data, size) };
@@ -839,7 +857,13 @@ impl Ga10xGsp {
         unsafe { ptr::write_volatile(dst.add(raw.len()), 0) };
         let (mut data, mut size, mut handle) = (ptr::null(), 0usize, ptr::null_mut());
         let rc = unsafe {
-            nv_rs_firmware_request(self.pci, dst.cast_const(), &mut data, &mut size, &mut handle)
+            nv_rs_firmware_request(
+                self.pci,
+                dst.cast_const(),
+                &mut data,
+                &mut size,
+                &mut handle,
+            )
         };
         if rc != 0 || data.is_null() {
             if !handle.is_null() {
@@ -933,7 +957,13 @@ impl Ga10xGsp {
             self.fw_family,
             GspFwRelease::V580_178_04,
         ) else {
-            self.error(b"gsp firmware: no 580.178.04 image for family\0", 0, 0, 0, 0);
+            self.error(
+                b"gsp firmware: no 580.178.04 image for family\0",
+                0,
+                0,
+                0,
+                0,
+            );
             return Err(EOPNOTSUPP);
         };
         let (mut data, mut size, mut handle) = (ptr::null(), 0usize, ptr::null_mut());
@@ -956,7 +986,13 @@ impl Ga10xGsp {
     fn gsprm_copy(&mut self, file: &[u8]) -> Result<(), i32> {
         let elf = GspFirmware::parse(file).map_err(|_| EINVAL)?;
         if !elf.validate_version(GSP_RM_VERSION) {
-            self.error(b"gsp firmware: unsupported .fwversion (want 580.178.04)\0", 0, 0, 0, 0);
+            self.error(
+                b"gsp firmware: unsupported .fwversion (want 580.178.04)\0",
+                0,
+                0,
+                0,
+                0,
+            );
             return Err(EINVAL);
         }
         let image = elf.fwimage().ok_or(EINVAL)?;
@@ -1228,6 +1264,18 @@ impl Ga10xGsp {
         rx: &mut [u8],
         timeout_ms: u64,
     ) -> Result<(u32, usize), i32> {
+        self.wait_reply(function, seq, rx, timeout_ms, true)
+    }
+
+    #[inline(never)]
+    fn wait_reply(
+        &mut self,
+        function: u32,
+        seq: u32,
+        rx: &mut [u8],
+        timeout_ms: u64,
+        abandon_on_error: bool,
+    ) -> Result<(u32, usize), i32> {
         let end = now_ns() + timeout_ms * 1_000_000;
         loop {
             let left = end.saturating_sub(now_ns()) / 1000;
@@ -1246,7 +1294,9 @@ impl Ga10xGsp {
                     (msg_r << 32) | msg_w,
                 );
                 self.dump(b"rpc timeout regs\0");
-                self.mark_stale(function, seq);
+                if abandon_on_error {
+                    self.mark_stale(function, seq);
+                }
                 return Err(ETIMEDOUT);
             }
             // whatever ends the wait early, the request stays known: its reply, if it still comes, is dropped
@@ -1254,7 +1304,9 @@ impl Ga10xGsp {
                 Ok(Some(m)) => m,
                 Ok(None) => continue,
                 Err(e) => {
-                    self.mark_stale(function, seq);
+                    if abandon_on_error {
+                        self.mark_stale(function, seq);
+                    }
                     return Err(e);
                 }
             };
@@ -1300,7 +1352,9 @@ impl Ga10xGsp {
                 continue;
             }
             if let Err(e) = self.event(&m) {
-                self.mark_stale(function, seq);
+                if abandon_on_error {
+                    self.mark_stale(function, seq);
+                }
                 return Err(e);
             }
         }
@@ -1367,10 +1421,25 @@ impl Ga10xGsp {
                     );
                 }
             }
+            function::EVENT_POST_EVENT => {
+                if !unsafe { nv_rs_ga10x_route_trace() } {
+                    return Ok(());
+                }
+                use nv_rs_core::gpu::gsp_rpc::PostEvent;
+                match PostEvent::decode(p) {
+                    Ok(event) => self.note(
+                        b"GSP POST_EVENT (client, event, notify index, status)\0",
+                        u64::from(event.client),
+                        u64::from(event.event),
+                        u64::from(event.notify_index),
+                        u64::from(event.status.0),
+                    ),
+                    Err(_) => self.note(b"malformed GSP POST_EVENT (length)\0", n as u64, 0, 0, 0),
+                }
+            }
             function::EVENT_GSP_POST_NOCAT_RECORD
             | function::EVENT_UCODE_LIBOS_PRINT
             | function::EVENT_PERF_BRIDGELESS_INFO_UPDATE
-            | function::EVENT_POST_EVENT
             | function::GSP_SET_SYSTEM_INFO
             | function::SET_REGISTRY => {}
             f => self.note(
@@ -1387,6 +1456,9 @@ impl Ga10xGsp {
     /// One RPC: the request, then its reply (`(rpc_result, reply payload bytes)`; up to `rx.len()` copied).
     #[inline(never)]
     pub fn rpc(&mut self, function: u32, tx: &[u8], rx: &mut [u8]) -> Result<(u32, usize), i32> {
+        if self.shutdown.started() {
+            return Err(EBUSY);
+        }
         if !self.running {
             return Err(ENODEV);
         }
@@ -1406,6 +1478,9 @@ impl Ga10xGsp {
     ) -> Result<(u32, usize), i32> {
         if !self.running {
             return Err(ENODEV);
+        }
+        if self.shutdown.started() {
+            return Err(EBUSY);
         }
         let tx_len = tx_len.min(buf.len());
         let seq = self.rpc_seq;
@@ -1664,22 +1739,14 @@ impl Ga10xGsp {
                 .unwrap_or(0)
         };
         let vram_lim = unsafe { nv_rs_vram_limit_mb() };
-        let fb_mb = (nv_rs_core::mmu::vram::clamp_vram_bytes(
-            u64::from(raw_fb_mb) << 20,
-            vram_lim,
-        ) >> 20) as u32;
-        let has_frts =
-            !self.is_fmc_boot() && self.fw_family != GspFirmwareChipFamily::Ga100;
-        self.layout = fw::fb_layout_for_family(fb_mb, self.rd(0x62_5f04), has_frts).map_err(|e| {
-            self.error(
-                b"usable FB size register\0",
-                u64::from(fb_mb),
-                0,
-                0,
-                0,
-            );
-            fw_errno(e)
-        })?;
+        let fb_mb = (nv_rs_core::mmu::vram::clamp_vram_bytes(u64::from(raw_fb_mb) << 20, vram_lim)
+            >> 20) as u32;
+        let has_frts = !self.is_fmc_boot() && self.fw_family != GspFirmwareChipFamily::Ga100;
+        self.layout =
+            fw::fb_layout_for_family(fb_mb, self.rd(0x62_5f04), has_frts).map_err(|e| {
+                self.error(b"usable FB size register\0", u64::from(fb_mb), 0, 0, 0);
+                fw_errno(e)
+            })?;
         if !self.is_fmc_boot() {
             self.booter_build(0)?;
             self.booter_build(1)?;
@@ -1954,8 +2021,7 @@ impl Ga10xGsp {
                 os_version: 0,
                 cc_scratch_val: 0,
             };
-            nv_rs_core::gpu::gsp_boot::bootstrap_riscv_os_early(&mut io, &args)
-                .map_err(|_| EIO)?;
+            nv_rs_core::gpu::gsp_boot::bootstrap_riscv_os_early(&mut io, &args).map_err(|_| EIO)?;
             let mut fmc_ok = false;
             let fmc_end = now_ns() + 5_000_000_000;
             loop {
@@ -2067,76 +2133,75 @@ impl Ga10xGsp {
 
     // ---- unload ----
 
-    /// GSP-RM unload, FWSEC-SB, Booter Unload; then both falcons are reset. Returns whether the falcons are known
-    /// to be stopped (only then may the system memory they used be freed).
+    /// The normal 580 unload order: reset GSP, FWSEC-SB, Booter Unload when
+    /// WPR2 is up, then confirm both falcons stopped. REA symbols and addresses
+    /// are recorded in reports/ga10x-unload-580-rea/FINDINGS.json.
+    /// Unlike stock's ordinary removal, prepare_reload retains ownership on
+    /// any unconfirmed step so the caller cannot unbind a live DMA owner.
     #[inline(never)]
-    fn unload(&mut self) -> bool {
+    fn stop_firmware(&mut self) -> Result<(), i32> {
         if self.rd(0) == u32::MAX {
-            self.error(b"unload: BAR0 reads all-ones (device gone)\0", 0, 0, 0, 0);
-            self.running = false;
-            return true;
-        }
-        if self.running {
-            let un = [0u8; 8]; // rpc_unloading_guest_driver_v1F_07: bInPMTransition 0, bGc6Entering 0, newLevel 0
-            let mut none = [0u8; 0];
-            let r = self.rpc(function::UNLOADING_GUEST_DRIVER, &un, &mut none);
-            if !poll_sleep(2_000_000, || self.frd(GSP, 0x040) == 0x8000_0000) {
-                self.error(
-                    b"unload: GSP mailbox0 after UNLOADING_GUEST_DRIVER (want 80000000)\0",
-                    u64::from(self.frd(GSP, 0x040)),
-                    r.err().unwrap_or(0) as u64,
-                    0,
-                    0,
-                );
-            }
-            self.running = false;
-        }
-        if !self.is_fmc_boot() && (self.rd(0x1f_a828) >> 4) != 0 && self.booter_unload.buf.live {
-            let _ = self.flcn_reset(GSP);
-            if self.fwsec_sb.buf.live {
-                let r = self.run(2, GSP, 0, None);
-                self.note(
-                    b"fwsec-sb: result, status\0",
-                    r.err().unwrap_or(0) as u64,
-                    u64::from(self.rd(0x1400 + 0x15 * 4) & 0xffff),
-                    0,
-                    0,
-                );
-            }
-            let r = self.run(1, SEC2, 0xff, Some(0xff));
-            self.note(
-                b"booter-unload: result, WPR2 lo, hi\0",
-                r.err().unwrap_or(0) as u64,
-                u64::from(self.rd(0x1f_a824)),
-                u64::from(self.rd(0x1f_a828)),
-                0,
-            );
+            self.error(b"unload: BAR0 unavailable, stop unconfirmed\0", 0, 0, 0, 0);
+            return Err(ENODEV);
         }
         if self.is_fmc_boot() {
-            // Wait for GSP RISC-V core to halt/idle after UNLOADING_GUEST_DRIVER before resetting falcon.
-            let _ = poll_sleep(500_000, || {
+            if !poll_sleep(500_000, || {
                 self.frd(GSP, RV + 0x388) & 0x80 == 0 || self.frd(GSP, 0x040) == 0x8000_0000
-            });
+            }) {
+                return Err(ETIMEDOUT);
+            }
             let mut io = PciRegIo(self.pci);
-            return nv_rs_core::gpu::gsp_boot::reset_gsp_falcon_gh100(&mut io).is_ok();
+            nv_rs_core::gpu::gsp_boot::reset_gsp_falcon_gh100(&mut io).map_err(|_| EIO)?;
+            self.running = false;
+            return Ok(());
         }
-        // the falcons must not touch system memory any more: both reset and their state checked
-        let gsp = self.flcn_reset(GSP);
-        let sec2 = self.flcn_reset(SEC2);
-        if gsp.is_err() || sec2.is_err() {
-            self.error(
-                b"unload: falcon reset failed (GSP, SEC2): system memory kept\0",
-                gsp.err().unwrap_or(0) as u64,
-                sec2.err().unwrap_or(0) as u64,
+        self.flcn_reset(GSP)?;
+        if self.fwsec_sb.buf.mapped {
+            let r = self.run(2, GSP, 0, None);
+            self.note(
+                b"fwsec-sb: result, status\0",
+                r.as_ref().err().copied().unwrap_or(0) as u64,
+                u64::from(self.rd(0x1400 + 0x15 * 4) & 0xffff),
                 0,
                 0,
             );
-            return false;
+            r?;
+            // 580.178.04 _nv041253rm (FWSEC-SB): HS halt alone does not
+            // establish success. The SB completion registers must agree.
+            if self.rd(0x11_8128) & 1 == 0
+                || self.rd(0x11_8234) & 0xff != 0xff
+                || self.rd(0x1454) & 0xffff != 0
+            {
+                return Err(EREMOTEIO);
+            }
         }
-        true
+        if self.rd(0x1f_a828) >> 4 != 0 {
+            if !self.booter_unload.buf.mapped {
+                self.error(b"unload: WPR2 active without Booter Unload\0", 0, 0, 0, 0);
+                return Err(EREMOTEIO);
+            }
+            let (mailbox0, _) = self.run(1, SEC2, 0xff, Some(0xff))?;
+            let wpr2 = self.rd(0x1f_a828);
+            self.note(
+                b"booter-unload: mailbox0, WPR2 lo, hi\0",
+                u64::from(mailbox0),
+                u64::from(self.rd(0x1f_a824)),
+                u64::from(wpr2),
+                0,
+            );
+            // _nv055383rm requires mailbox0 == 0; _nv041251rm also checks
+            // that normal (non-GC6) Booter Unload actually disabled WPR2.
+            if mailbox0 != 0 || wpr2 >> 4 != 0 {
+                return Err(EREMOTEIO);
+            }
+        }
+        self.flcn_reset(GSP)?;
+        self.flcn_reset(SEC2)?;
+        self.running = false;
+        Ok(())
     }
     #[inline(never)]
-    fn free_all(&mut self) {
+    fn free_all(&mut self) -> Result<(), i32> {
         let dma = &mut self.dma;
         for hs in [
             &mut self.booter_load,
@@ -2144,7 +2209,7 @@ impl Ga10xGsp {
             &mut self.fwsec_sb,
             &mut self.frts,
         ] {
-            hs.buf.free(dma);
+            hs.buf.try_free(dma)?;
         }
         for b in [
             &mut self.boot,
@@ -2156,14 +2221,15 @@ impl Ga10xGsp {
             &mut self.shm,
             &mut self.sysmem_flush,
         ] {
-            b.free(dma);
+            b.try_free(dma)?;
         }
         for b in self.logs.iter_mut() {
-            b.free(dma);
+            b.try_free(dma)?;
         }
         for b in self.image.iter_mut() {
-            b.free(dma);
+            b.try_free(dma)?;
         }
+        Ok(())
     }
 
     fn release_os(&mut self) {
@@ -2177,33 +2243,97 @@ impl Ga10xGsp {
         }
     }
 
-    /// Ends GSP-RM and frees what can be freed: system memory only once the falcons are stopped (otherwise it is
-    /// kept: a leak rather than a device writing into reused pages), then bus mastering and the DMA context.
+    /// Continue a bounded shutdown without losing a pending RPC or DMA owner.
     #[inline(never)]
-    pub fn fini(&mut self) {
-        let stopped = self.unload();
-        if stopped {
-            if self.bus_master {
-                unsafe { nv_rs_pci_bus_master(self.pci, false) };
-                self.bus_master = false;
-            }
-            // the falcons are stopped: point the flush registers away from the page before it is freed, so no stale
-            // IOVA is left for a later flush (a fault under a translating IOMMU)
-            if self.sysmem_flush.live && self.rd(0) != u32::MAX {
-                self.wr(0x10_0c10, 0);
-                self.wr(0x10_0c40, 0);
-            }
-            self.free_all();
-            if self.dma_open && self.dma.close_in_place().is_ok() {
-                self.dma_open = false;
-            }
+    pub fn fini(&mut self) -> Result<(), i32> {
+        let mut shutdown = self.shutdown;
+        let result = shutdown.advance(self);
+        self.shutdown = shutdown;
+        if let Err(e) = result {
+            self.error(
+                b"shutdown incomplete: phase, errno, firmware status; ownership retained\0",
+                shutdown.phase() as u64,
+                e as u64,
+                u64::from(shutdown.firmware_status()),
+                0,
+            );
+        }
+        result
+    }
+}
+
+impl nv_rs_core::gpu::gsp_shutdown::ShutdownOps for Ga10xGsp {
+    fn firmware_running(&self) -> bool {
+        self.running
+    }
+
+    fn send_unload(&mut self) -> Result<u32, i32> {
+        let sequence = self.rpc_seq;
+        // Eight bytes occupy one queue element. push publishes the write
+        // pointer only after the complete message has been written.
+        self.push(function::UNLOADING_GUEST_DRIVER, &[0u8; 8], sequence)?;
+        self.rpc_seq = self.rpc_seq.wrapping_add(1);
+        Ok(sequence)
+    }
+
+    fn wait_unload(&mut self, sequence: u32) -> Result<u32, i32> {
+        self.wait_reply(
+            function::UNLOADING_GUEST_DRIVER,
+            sequence,
+            &mut [],
+            RPC_TIMEOUT_MS,
+            false,
+        )
+        .map(|(status, _)| status)
+    }
+
+    fn wait_suspend(&mut self) -> Result<(), i32> {
+        if poll_sleep(2_000_000, || self.frd(GSP, 0x040) == 0x8000_0000) {
+            Ok(())
+        } else {
+            Err(ETIMEDOUT)
+        }
+    }
+
+    fn stop_firmware(&mut self) -> Result<(), i32> {
+        Ga10xGsp::stop_firmware(self)
+    }
+
+    fn retire_dma(&mut self) -> Result<(), i32> {
+        if self.bus_master {
+            unsafe { nv_rs_pci_bus_master(self.pci, false) };
+            self.bus_master = false;
+        }
+        if self.sysmem_flush.mapped {
+            self.wr(0x10_0c10, 0);
+            self.wr(0x10_0c40, 0);
+        }
+        self.free_all()?;
+        if self.dma_open {
+            self.dma.close_in_place().map_err(|e| e.0)?;
+            self.dma_open = false;
         }
         self.release_os();
+        Ok(())
     }
 }
 
 /// Boots GSP-RM on the GA102 at `pci`. On failure everything is undone (as far as the hardware allows).
-pub(crate) fn boot(pci: *mut c_void) -> Result<Heap<Ga10xGsp>, i32> {
+pub(crate) fn boot(pci: *mut c_void, retained: &mut *mut Ga10xGsp) -> Result<Heap<Ga10xGsp>, i32> {
+    // The unified runtime builds R580 RM allocation payloads (including cid at
+    // +0x84). A reported R620 version is not an ABI translation. Reject before
+    // acquiring DMA or touching GPU registers.
+    if !unsafe { nv_rs_ga10x_client_abi_supported() } {
+        error(
+            pci,
+            b"unified GSP requires R580 userspace and rm_api=580; R620 ABI unsupported\0",
+            0,
+            0,
+            0,
+            0,
+        );
+        return Err(EOPNOTSUPP);
+    }
     // Safety: every field of Ga10xGsp is valid all-zero (integers, bools, raw pointers, `LinuxDma` = no context).
     let mut h = unsafe { Heap::<Ga10xGsp>::zeroed() }.ok_or(ENOMEM)?;
     let g = h.get();
@@ -2250,10 +2380,9 @@ pub(crate) fn boot(pci: *mut c_void) -> Result<Heap<Ga10xGsp>, i32> {
     let r = g.init().and_then(|()| g.boot());
     if let Err(e) = r {
         error(pci, b"boot failed\0", e as u64, 0, 0, 0);
-        g.fini();
-        if g.dma_open {
-            // system memory kept on purpose (the falcons were not confirmed stopped): leak the state
-            let _ = h.into_raw();
+        if g.fini().is_err() {
+            // The outer GPU slot owns this failed boot and can retry preparation.
+            *retained = h.into_raw();
         }
         return Err(e);
     }

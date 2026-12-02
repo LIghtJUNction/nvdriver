@@ -85,6 +85,8 @@ pub(crate) struct Ga10xGpu {
     /// Runlist of each RM engine type (`NV2080_ENGINE_TYPE`: GR0 1, COPY0.. 9..), from GSP-RM's device info.
     pub runlist: [u8; 0x40],
     pub runlist_valid: [bool; 0x40],
+    objects_released: bool,
+    teardown_done: bool,
 }
 
 const SCRATCH_BYTES: usize = fw::MAX_ELEMENT_BYTES;
@@ -426,37 +428,39 @@ impl Ga10xGpu {
         Ok(())
     }
 
-    /// Everything goes: the kernel-side objects, the events, the memory, then GSP-RM itself.
+    /// Preserve the complete GPU owner until firmware and both DMA contexts
+    /// have retired. An ENDING slot can resume this operation after a timeout.
     #[inline(never)]
-    fn teardown(&mut self) {
-        crate::ga10x_events::stop(self);
-        crate::ga10x_objects::release_all(self);
-        for i in [3usize, 4, 5, 6, 10, 11] {
-            let (pa, sz) = (self.gr_global_pa[i], self.gr_global_size[i]);
-            self.mem.free(pa, sz);
+    fn teardown(&mut self) -> Result<(), i32> {
+        if self.teardown_done {
+            return Ok(());
         }
-        self.mem.fini();
+        crate::ga10x_events::stop(self)?;
         if !self.gsp.is_null() {
             let gsp = unsafe { &mut *self.gsp };
-            gsp.fini();
-            if gsp.dma_closed() {
-                // GSP-RM and the falcons are stopped: the system memory of the GPU's objects can go too
-                self.sys.close();
-                drop(unsafe { Heap::from_raw(self.gsp) });
-            } else {
-                ga10x_gsp::error(
-                    self.pci,
-                    b"GSP-RM not confirmed stopped: its system memory is kept\0",
-                    0,
-                    0,
-                    0,
-                    0,
-                );
+            gsp.fini()?;
+            if !gsp.dma_closed() {
+                return Err(EBUSY);
             }
+        }
+        if !self.objects_released {
+            crate::ga10x_objects::release_all(self);
+            for i in [3usize, 4, 5, 6, 10, 11] {
+                let (pa, sz) = (self.gr_global_pa[i], self.gr_global_size[i]);
+                self.mem.free(pa, sz);
+            }
+            self.objects_released = true;
+        }
+        self.sys.close()?;
+        self.mem.fini();
+        if !self.gsp.is_null() {
+            drop(unsafe { Heap::from_raw(self.gsp) });
             self.gsp = ptr::null_mut();
         }
         ga10x_gsp::free(self.scratch);
         self.scratch = ptr::null_mut();
+        self.teardown_done = true;
+        Ok(())
     }
 }
 
@@ -535,19 +539,29 @@ fn boot(pci: *mut c_void, gpu_id: u32) -> Result<(), i32> {
         if g.scratch.is_null() {
             return Err(ENOMEM);
         }
-        g.gsp = ga10x_gsp::boot(pci)
-            .inspect_err(|_| ga10x_gsp::free(g.scratch))?
-            .into_raw();
+        match ga10x_gsp::boot(pci, &mut g.gsp) {
+            Ok(gsp) => g.gsp = gsp.into_raw(),
+            Err(e) => {
+                if g.gsp.is_null() {
+                    ga10x_gsp::free(g.scratch);
+                } else {
+                    slot.gpu.store(h.into_raw(), Ordering::Relaxed);
+                }
+                return Err(e);
+            }
+        }
         if let Err(e) = g.boot_rm() {
             ga10x_gsp::error(
                 pci,
-                b"kernel-side RM setup failed: GSP-RM unloaded (error)\0",
+                b"kernel-side RM setup failed: preparing GSP shutdown (error)\0",
                 e as u64,
                 0,
                 0,
                 0,
             );
-            g.teardown();
+            if g.teardown().is_err() {
+                slot.gpu.store(h.into_raw(), Ordering::Relaxed);
+            }
             return Err(e);
         }
         Ok(h.into_raw())
@@ -559,7 +573,9 @@ fn boot(pci: *mut c_void, gpu_id: u32) -> Result<(), i32> {
             Ok(())
         }
         Err(e) => {
-            slot.state.store(FREE, Ordering::Release);
+            let retained = !slot.gpu.load(Ordering::Relaxed).is_null();
+            slot.state
+                .store(if retained { ENDING } else { FREE }, Ordering::Release);
             Err(e)
         }
     }
@@ -596,31 +612,51 @@ pub(crate) fn open(pci: *mut c_void, level: u32) -> Result<(), i32> {
     Ok(())
 }
 
-/// The GPU goes away (`nv_rs_rmapi_gpu_remove`, under the RM API node's lock): GSP-RM unloads, all state goes.
+/// Close runtime admission before stopping firmware while PCI remains bound.
+/// The caller holds the RM node mutex and has excluded open/start users.
 #[inline(never)]
-pub(crate) fn end(gpu_id: u32) {
+pub(crate) fn prepare_reload(gpu_id: u32) -> Result<(), i32> {
     for s in SLOTS.iter() {
-        if s.gpu_id.load(Ordering::Relaxed) != gpu_id
-            || s.state
-                .compare_exchange(ACTIVE, ENDING, Ordering::AcqRel, Ordering::Relaxed)
-                .is_err()
-        {
+        if s.gpu_id.load(Ordering::Relaxed) != gpu_id {
             continue;
         }
-        let p = s.gpu.swap(ptr::null_mut(), Ordering::AcqRel);
-        if let Some(mut h) = unsafe { Heap::from_raw(p) } {
-            h.get().teardown();
-            drop(h);
+        let state = s.state.load(Ordering::Acquire);
+        if state == BOOTING {
+            return Err(EBUSY);
         }
-        s.state.store(FREE, Ordering::Release);
+        if state != ACTIVE && state != ENDING {
+            continue;
+        }
+        s.state.store(ENDING, Ordering::Release);
+        let p = s.gpu.load(Ordering::Relaxed);
+        if !p.is_null() {
+            return unsafe { (&mut *p).teardown() };
+        }
     }
+    // No runtime ever started, so there is no GSP DMA owner to stop.
+    Ok(())
 }
 
-/// Every GA10x GPU ends (module unload).
+/// PCI removal only drops a slot after preparation really completed.
+#[inline(never)]
+pub(crate) fn end(gpu_id: u32) -> Result<(), i32> {
+    prepare_reload(gpu_id)?;
+    for s in SLOTS.iter() {
+        if s.gpu_id.load(Ordering::Relaxed) == gpu_id && s.state.load(Ordering::Acquire) == ENDING {
+            let p = s.gpu.swap(ptr::null_mut(), Ordering::AcqRel);
+            drop(unsafe { Heap::from_raw(p) });
+            s.state.store(FREE, Ordering::Release);
+        }
+    }
+    Ok(())
+}
+
+/// Every GA10x GPU ends (module unload). Failed owners remain pinned.
 pub(crate) fn end_all() {
     for s in SLOTS.iter() {
-        if s.state.load(Ordering::Acquire) == ACTIVE {
-            end(s.gpu_id.load(Ordering::Relaxed));
+        let state = s.state.load(Ordering::Acquire);
+        if state == ACTIVE || state == ENDING {
+            let _ = end(s.gpu_id.load(Ordering::Relaxed));
         }
     }
 }

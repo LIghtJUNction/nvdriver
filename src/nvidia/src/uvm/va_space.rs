@@ -17,6 +17,7 @@
 //! `UVM_FD_INITIALIZING` and `NV_ERR_BUSY_RETRY` cannot occur), managed memory (a range
 //! created by `mmap` is tracked but never populated), tools, peer access, ATS.
 use super::gpu_ops::Unavailable;
+use super::ioctl::ClientAbi;
 use super::ioctl::{self, errno, get32, get64, put32, put64, uuid, MappingAttributes};
 use super::status;
 use nv_rs_abi::NvStatus;
@@ -41,6 +42,7 @@ pub fn is_cpu_uuid(uuid: &[u8; 16]) -> bool {
 /// Properties of the running system the handlers depend on.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct Environment {
+    pub client_abi: ClientAbi,
     /// `uvm_va_space_mm_enabled_system()`: `UVM_CAN_USE_MMU_NOTIFIERS()` and the module
     /// parameter `uvm_enable_va_space_mm`.
     pub va_space_mm: bool,
@@ -56,6 +58,7 @@ impl Environment {
     /// The module of the proprietary package on x86-64 with four-level paging:
     /// `UVM_CAN_USE_MMU_NOTIFIERS()` is 0 in its `uvm_linux.h`.
     pub const PROPRIETARY_BUILD: Self = Self {
+        client_abi: ClientAbi::R580,
         va_space_mm: false,
         pageable_memory: false,
         cpu_va_bits: 48,
@@ -1074,9 +1077,13 @@ impl<const R: usize, const C: usize> VaSpace<R, C> {
     }
 
     /// `uvm_api_free` -> `uvm_free`.
-    fn free(&mut self, backend: &mut impl Backend, block: &[u8]) -> Result<NvStatus, Unavailable> {
-        let (base, length) = (get64(block, 0), get64(block, 8));
-        if range_invalid(base, length, PAGE_SIZE_4K) {
+    fn free(
+        &mut self,
+        backend: &mut impl Backend,
+        base: u64,
+        requested_length: Option<u64>,
+    ) -> Result<NvStatus, Unavailable> {
+        if requested_length.is_some_and(|length| range_invalid(base, length, PAGE_SIZE_4K)) {
             return Ok(status::INVALID_ADDRESS);
         }
         let Some(index) = self.find(base) else {
@@ -1085,7 +1092,8 @@ impl<const R: usize, const C: usize> VaSpace<R, C> {
         let Some(range) = self.ranges[index] else {
             return Ok(status::INVALID_ADDRESS);
         };
-        if range.start != base || range.end != base + length - 1 {
+        let length = range.end - range.start + 1;
+        if range.start != base || requested_length.is_some_and(|requested| requested != length) {
             return Ok(status::INVALID_ADDRESS);
         }
         match range.kind {
@@ -1649,8 +1657,13 @@ impl<const R: usize, const C: usize> VaSpace<R, C> {
         &mut self,
         backend: &mut impl Backend,
         block: &[u8],
+        client_abi: ClientAbi,
     ) -> Result<NvStatus, Unavailable> {
-        let (client, object) = (get32(block, 0x10), get32(block, 0x14));
+        let offset = match client_abi {
+            ClientAbi::R580 => 0x10,
+            ClientAbi::R620 => 0,
+        };
+        let (client, object) = (get32(block, offset), get32(block, offset + 4));
         let Some(index) = self.channels.iter().position(|channel| {
             channel
                 .as_ref()
@@ -2231,7 +2244,7 @@ impl<const R: usize, const C: usize> File<R, C> {
     }
 
     /// `uvm_ioctl`: `block` is the parameter block the adapter copied in, exactly
-    /// `ioctl::route_of(command).size` bytes, and is copied back whatever the status.
+    /// The configured client ABI determines its size. It is copied back whatever the status.
     /// `mm_target` is consulted by `UVM_MM_INITIALIZE` only (the file named by the `uvmFd`
     /// word at offset 0). Returns what the system call returns: 0 or a negative errno.
     pub fn ioctl(
@@ -2246,7 +2259,7 @@ impl<const R: usize, const C: usize> File<R, C> {
             return Ok(0);
         }
         // uvm_test_ioctl without uvm_enable_builtin_tests.
-        let Some(route) = ioctl::route_of(command) else {
+        let Some(route) = ioctl::route_for_abi(command, environment.client_abi) else {
             return Ok(-errno::ENOSYS);
         };
         if block.len() != route.size {
@@ -2413,7 +2426,7 @@ impl<const R: usize, const C: usize> KernelFile<R, C> {
         if command == ioctl::UVM_DEINITIALIZE {
             return Ok(0);
         }
-        let Some(route) = ioctl::route_of(command) else {
+        let Some(route) = ioctl::route_for_abi(command, environment.client_abi) else {
             return Ok(-errno::ENOSYS);
         };
         if block.len() != route.size {
@@ -2722,13 +2735,18 @@ impl<const R: usize, const C: usize> VaSpace<R, C> {
             }
             ioctl::UVM_UNREGISTER_GPU_VASPACE => self.unregister_gpu_va_space(backend, block)?,
             ioctl::UVM_REGISTER_CHANNEL => self.register_channel(backend, block)?,
-            ioctl::UVM_UNREGISTER_CHANNEL => self.unregister_channel(backend, block)?,
+            ioctl::UVM_UNREGISTER_CHANNEL => {
+                self.unregister_channel(backend, block, environment.client_abi)?
+            }
             ioctl::UVM_CREATE_EXTERNAL_RANGE => self.create_external_range(block),
             ioctl::UVM_MAP_EXTERNAL_ALLOCATION => {
                 self.map_external_allocation(environment, backend, block)?
             }
             ioctl::UVM_UNMAP_EXTERNAL => self.unmap_external(backend, block)?,
-            ioctl::UVM_FREE => self.free(backend, block)?,
+            ioctl::UVM_FREE => {
+                let length = (environment.client_abi == ClientAbi::R580).then(|| get64(block, 8));
+                self.free(backend, get64(block, 0), length)?
+            }
             ioctl::UVM_VALIDATE_VA_RANGE => self.validate_va_range(block),
             ioctl::UVM_MAP_DYNAMIC_PARALLELISM_REGION => {
                 self.map_sked_reflected(environment, backend, block)?

@@ -17,8 +17,17 @@ for line in assembly.splitlines():
 all_fns=set(frames)|set(pushes);usage={f:frames.get(f,0)+pushes.get(f,0) for f in all_fns};maximum=max(usage.values(),default=0)
 dynamic=bool(re.search(r'\bsub\s+%[^,]+,%rsp',assembly))
 checks={'no_unsupported_GOT_relocations':'GOT' not in relocations,'no_SIMD_x87_registers':not re.search(r'%(?:[xyz]mm\d+|mm\d+|st(?:\(|\b))',assembly),'no_Rust_unwind_sections':not re.search(r'\.eh_frame|\.gcc_except_table',sections),'bounded_fixed_function_stack':maximum<=1024,'no_dynamic_RSP_subtraction':not dynamic,'entrypoint_present':'vm_rust_backing' in run('nm','--defined-only',str(obj))}
-rustc_env=os.environ.get('RUSTC');rustup_bin=shutil.which('rustup') or (str(Path.home()/'.cargo/bin/rustup') if (Path.home()/'.cargo/bin/rustup').exists() else None)
-compiler=Path(rustc_env) if rustc_env else (Path(run(rustup_bin,'which','rustc').strip()) if rustup_bin else Path(shutil.which('rustc') or str(Path.home()/'.cargo/bin/rustc')))
-flags=next(l.split('=',1)[1].strip('"') for l in (R/'tools/vm/build_guest_test.sh').read_text().splitlines() if l.startswith('RUSTFLAGS='))
+# Read the actual make recipe inputs, including utils.mk kernel hardening.
+flags=(O/'rust-flags.txt').read_text().strip()
+compiler_name=(O/'rust-compiler.txt').read_text().strip()
+compiler=Path(shutil.which(compiler_name) or compiler_name).resolve()
+config_path=Path(os.environ.get('KERNEL_OUTPUT',f'/lib/modules/{os.uname().release}/build'))/'.config'
+config=config_path.read_text()
+ibt='CONFIG_X86_KERNEL_IBT=y' in config
+rethunk=any(n+'=y' in config for n in ('CONFIG_MITIGATION_RETHUNK','CONFIG_RETHUNK'))
+retpoline=any(n+'=y' in config for n in ('CONFIG_MITIGATION_RETPOLINE','CONFIG_RETPOLINE'))
+checks['target_kernel_ibt_flags']=not ibt or ('-Z cf-protection=branch' in flags and '-C jump-tables=no' in flags)
+checks['no_naked_ret_under_rethunk']=not rethunk or not re.search(r'\tretq?\b',assembly)
+checks['no_bare_indirect_branch_under_retpoline']=not retpoline or not re.search(r'\t(?:callq?|jmpq?)\s+\*',assembly)
 d={'passed':all(checks.values()),'checks':checks,'largest_conservative_function_stack_bytes':maximum,'fixed_frame_bytes':frames,'conservative_frame_bytes':usage,'compiler':{'path':str(compiler),'sha256':hashlib.sha256(compiler.read_bytes()).hexdigest(),'version':run(str(compiler),'-vV')},'flags':flags,'module_sha256':hashlib.sha256(module.read_bytes()).hexdigest(),'rust_object_sha256':hashlib.sha256(obj.read_bytes()).hexdigest(),'scope':'Guest-only image structure/codegen checks. Runtime success is recorded separately. Per-function bound is not a full call-chain proof.'}
 (R/'reports/vm-rust-object-validation.json').write_text(json.dumps(d,indent=2)+'\n');print('Guest Rust object validation:',checks,'maxframe=',maximum);assert d['passed']

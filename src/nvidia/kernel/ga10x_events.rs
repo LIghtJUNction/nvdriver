@@ -312,12 +312,17 @@ pub(crate) fn arm(g: &mut Ga10xGpu) {
 
 /// At teardown: the enables off, the handler and the vector freed.
 #[inline(never)]
-pub(crate) fn stop(g: &mut Ga10xGpu) {
+pub(crate) fn stop(g: &mut Ga10xGpu) -> Result<(), i32> {
     let e = &g.ev;
     e.on.store(false, Ordering::Release);
     let irq = e.irq.swap(core::ptr::null_mut(), Ordering::AcqRel);
     if !irq.is_null() {
-        unsafe { nv_rs_irq_close(irq) };
+        let error = unsafe { nv_rs_irq_close(irq) };
+        if error != 0 {
+            // close failed before freeing the handler; retain it for retry.
+            e.irq.store(irq, Ordering::Release);
+            return Err(error);
+        }
         ga10x_gsp::note(
             g.pci,
             b"events: stopped (interrupts, GR0 seen, posts, busy retries)\0",
@@ -328,6 +333,7 @@ pub(crate) fn stop(g: &mut Ga10xGpu) {
         );
     }
     e.armed.store(false, Ordering::Release);
+    Ok(())
 }
 
 /// The deferred retry (rmapi_node.c's work item, under the RM API node's lock): every slot still pending on a GA10x

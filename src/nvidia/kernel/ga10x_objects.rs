@@ -66,7 +66,6 @@ pub(crate) const fn ctx_sizes_for_family(
 }
 
 const ST_NO_MEMORY: u32 = 0x51;
-const ST_INSUFFICIENT_RESOURCES: u32 = 0x1a;
 const ST_INVALID_ARGUMENT: u32 = 0x1f;
 const ST_INVALID_STATE: u32 = 0x40;
 const ST_NOT_SUPPORTED: u32 = 0x56;
@@ -251,17 +250,17 @@ impl SysPool {
         );
     }
     #[inline(never)]
-    pub fn close(&mut self) {
+    pub fn close(&mut self) -> Result<(), i32> {
         if !self.open {
-            return;
+            return Ok(());
         }
         let (chunks, dma) = (&mut self.chunks, &mut self.dma);
         for c in chunks.iter_mut() {
-            c.free(dma);
+            c.try_free(dma)?;
         }
-        if self.dma.close_in_place().is_ok() {
-            self.open = false;
-        }
+        self.dma.close_in_place().map_err(|e| e.0)?;
+        self.open = false;
+        Ok(())
     }
 }
 
@@ -493,9 +492,8 @@ pub(crate) fn tsg_alloc(
     }
 }
 
-/// `FERMI_CONTEXT_SHARE_A`: the kernel side picks the subcontext id (params: hVASpace, flags, subctxId): ASYNC
-/// (flags 1) the highest free one, SYNC the lowest (`kctxshareInitCommon`); the id stays taken until the share is
-/// freed.
+/// `FERMI_CONTEXT_SHARE_A`: select the subcontext ID using `kctxshareInitCommon`'s
+/// heap ordering. Reserve it after the firmware accepts the allocation.
 #[inline(never)]
 pub(crate) fn ctxshare_alloc(
     g: &mut Ga10xGpu,
@@ -514,15 +512,19 @@ pub(crate) fn ctxshare_alloc(
     if params.len() < 12 {
         return Err(EINVAL);
     }
-    let used = g.objs.tsg[t].subctx;
-    let async_ = fw::rd32(params, 4).unwrap_or(0) & 1 != 0;
-    let id = if async_ {
-        (0..64).rev().find(|&i| used & (1 << i) == 0)
+    use nv_rs_core::rmapi::channel::{select_veid, MAX_SUBCONTEXTS};
+
+    let limit = if g.gr_max_subctx == 0 {
+        MAX_SUBCONTEXTS
     } else {
-        (0..64).find(|&i| used & (1 << i) == 0)
+        g.gr_max_subctx
     };
-    let Some(id) = id else {
-        return Ok(ST_INSUFFICIENT_RESOURCES);
+    let used = g.objs.tsg[t].subctx;
+    let flags = fw::rd32(params, 4).map_err(|_| EINVAL)?;
+    let requested = fw::rd32(params, 8).map_err(|_| EINVAL)?;
+    let id = match select_veid(used, limit, flags, requested) {
+        Ok(id) => id,
+        Err(status) => return Ok(status.0),
     };
     fw::wr32(params, 8, id).map_err(|_| EINVAL)?;
     let st = g.rm_alloc(client, parent, object, 0x9067, params)?;
@@ -1111,8 +1113,9 @@ fn ptimer(g: &Ga10xGpu) -> u64 {
 /// channel's error notifier, `NvNotification` slot `NV_CHANNELGPFIFO_NOTIFICATION_TYPE_WORK_SUBMIT_TOKEN` (1):
 /// timeStamp (PTIMER ns), info32 = token, info16 = 0, status = IN_PROGRESS | 0x7fff, the status written last. libcuda
 /// reads the token there and rings the doorbell only once it has it.
+/// Returns the token and notifier RM status; absent notifiers remain successful.
 #[inline(never)]
-pub(crate) fn work_submit_token(g: &mut Ga10xGpu, client: u32, object: u32) -> Option<u32> {
+pub(crate) fn work_submit_token(g: &mut Ga10xGpu, client: u32, object: u32) -> Option<(u32, u32)> {
     let c = g.objs.chan(client, object)?;
     let ch = g.objs.chan[c];
     let t = g.objs.tsg(client, ch.tsg)?;
@@ -1124,21 +1127,30 @@ pub(crate) fn work_submit_token(g: &mut Ga10xGpu, client: u32, object: u32) -> O
     if engine >= g.runlist.len() || !g.runlist_valid[engine] {
         return None;
     }
-    let token = u32::from(g.runlist[engine]) << 16 | (ch.chid & 0xfff);
+    let token = (u32::from(g.runlist[engine]) & 0x7f) << 16 | (ch.chid & 0xfff);
     if ch.err != 0 {
-        // NvNotification slot 1: timeStamp, info32, then info16 + status (written last)
         let ns = ptimer(g);
-        let mut rec = [0u8; 12];
-        let _ = fw::wr64(&mut rec, 0, ns);
-        let _ = fw::wr32(&mut rec, 8, token);
-        let tail = 0xffff_0000u32.to_le_bytes();
-        unsafe {
-            nv_rs_rmapi_os_kernel_write(ch.err, 16, rec.as_ptr(), rec.len());
-            core::sync::atomic::fence(core::sync::atomic::Ordering::Release);
-            nv_rs_rmapi_os_kernel_write(ch.err, 28, tail.as_ptr(), tail.len());
+        // Original 580 _nv046727rm: info16, info32, timestamp high/low, status.
+        // This Ada notifier is backed by the 4 KiB descriptor from channel_alloc.
+        let writes = nv_rs_core::rmapi::channel_image::notification(
+            16,
+            [(ns >> 32) as u32, ns as u32],
+            token,
+            0,
+            0xffff,
+        );
+        for (offset, value, bytes) in writes {
+            if offset == 30 {
+                core::sync::atomic::fence(core::sync::atomic::Ordering::Release);
+            }
+            let word = value.to_le_bytes();
+            let st = unsafe { nv_rs_rmapi_os_kernel_write(ch.err, offset, word.as_ptr(), bytes) };
+            if st != 0 {
+                return Some((token, nv_rs_core::rmapi::status::INVALID_STATE.0));
+            }
         }
     }
-    Some(token)
+    Some((token, 0))
 }
 
 /// UVM stops a channel before it unmaps the channel's context buffers (`uvm_va_space_destroy` ->
@@ -1152,6 +1164,7 @@ pub(crate) fn stop_channel(
     client: u32,
     subdevice: u32,
     handle: u32,
+    immediate: bool,
 ) -> Result<u32, i32> {
     let c = g.objs.chan(client, handle).ok_or(EINVAL)?;
     let tsg = g.objs.chan[c].tsg;
@@ -1162,10 +1175,10 @@ pub(crate) fn stop_channel(
             1
         }
     });
-    let mut p = [1u8];
+    let mut p = [u8::from(immediate)];
     let st = g.rm_control(client, handle, 0xa06f_0112, &mut p)?;
     let mut st2 = 0u32;
-    if engine == 1 && subdevice != 0 {
+    if st == 0 && engine == 1 && subdevice != 0 {
         let mut e = [0u8; 20];
         for (o, v) in [(0usize, 1u32), (4, client), (12, client), (16, handle)] {
             fw::wr32(&mut e, o, v).map_err(|_| EINVAL)?;

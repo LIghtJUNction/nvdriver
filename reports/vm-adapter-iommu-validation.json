@@ -10,7 +10,7 @@
       "gpu_cleanup_retries": 1,
       "gpu_register_checks": 11,
       "gpu_operation_checks": 22,
-      "dma_poll_reads": 16,
+      "dma_poll_reads": 36,
       "host_os_checks": 9,
       "host_irq_checks": 8,
       "thread_state_checks": 12,
@@ -40,7 +40,7 @@
       "gpu_cleanup_retries": 1,
       "gpu_register_checks": 11,
       "gpu_operation_checks": 22,
-      "dma_poll_reads": 16,
+      "dma_poll_reads": 36,
       "host_os_checks": 9,
       "host_irq_checks": 8,
       "thread_state_checks": 12,
@@ -66,19 +66,13 @@
     }
   ],
   "command": [
-    "sudo",
-    "-n",
-    "-u",
-    "geodd",
-    "-g",
-    "kvm",
     "qemu-system-x86_64",
     "-machine",
     "q35,accel=kvm",
     "-cpu",
     "host",
     "-m",
-    "512",
+    "1024",
     "-smp",
     "2",
     "-nodefaults",
@@ -94,9 +88,9 @@
     "-device",
     "edu,addr=01.0,dma_mask=4294967295",
     "-kernel",
-    "/home/geodd/nvidia-driver-rs/target/vm/vmlinuz",
+    "/home/lightjunction/Documents/GITHUB/nvdriver/target/vm/vmlinuz",
     "-initrd",
-    "/home/geodd/nvidia-driver-rs/target/vm/initramfs.cpio.gz",
+    "/home/lightjunction/Documents/GITHUB/nvdriver/target/vm/initramfs.cpio.gz",
     "-append",
     "console=ttyS0 rdinit=/init panic=-1 nokaslr ignore_loglevel intel_iommu=on iommu.strict=1",
     "-device",
@@ -104,9 +98,9 @@
   ],
   "scope": "Real Linux PCI/MMIO/coherent-DMA/IRQ adapters and Rust-backed unpublished GV100-format page tables and coherent instance blocks in QEMU EDU, not NVIDIA hardware or CUDA parity. Production adapter sources use guest-only EDU admission macro.",
   "inputs": {
-    "target/vm/vmlinuz": "cf1e0253b927894015bc84e39ba3b481a3b034230caf81db2fc4dced3dcf5576",
-    "target/vm/initramfs.cpio.gz": "ecdfb2bfff27ab1d391665bb77b77814e49551f575308a6e18260774e7771688",
-    "target/vm-module/nv_rs_edu_test.ko": "ca429f493ca7b3357248c966269eeee2ae5073810b9b3792034f194a2ea0151a"
+    "target/vm/vmlinuz": "a9276f97f7c61c575953f325d8beb7fdecbf04d88eda78fe527bab6ba40a112a",
+    "target/vm/initramfs.cpio.gz": "b298dc12b9f0e0153b9c05636400ef34caad94ca46f0e347d331c98e86deefae",
+    "target/vm-module/nv_rs_edu_test.ko": "98d780a96ef752e79bc137c287c26ff2b2b673ac991a38c475607d7aebe90f2c"
   },
   "specification": "https://www.qemu.org/docs/master/specs/edu.html"
 }

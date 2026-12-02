@@ -1,0 +1,430 @@
+{
+  "schema": "nvdriver-ada-cuda-notifier-validation-v1",
+  "recorded_at": "2026-12-02T14:51:21.577Z",
+  "workspace": "/home/lightjunction/Documents/GITHUB/nvdriver",
+  "repository": {
+    "branch": "master",
+    "head": "7853379",
+    "state": "existing uncommitted changes preserved; no commit or push"
+  },
+  "candidate": {
+    "path": "kernel-open/nvidia_rs.ko",
+    "srcversion": "AE8961008BA81E61FFD436A",
+    "vermagic": "7.3.6-arch1-1 SMP preempt mod_unload",
+    "sha256": "72092c6e11e2b06bf847f204f6ff740b0c2831d10a3b2bc41695e269c136b778",
+    "build_id": "608977a248baac452ab5bdb40511986746354b61",
+    "parameter_names": [
+      "NVreg_EnableMSI",
+      "NVreg_ForceP2P",
+      "NVreg_RegistryDwords",
+      "NVreg_RegistryDwordsPerDevice",
+      "NVreg_SystemMemoryPoolRetainMB",
+      "bringup",
+      "bringup_bar1",
+      "disable_ecc",
+      "driver_version",
+      "dyn_bar1_p2p",
+      "enable_resizable_bar",
+      "force_p2p",
+      "force_pcie_gen",
+      "ga10x_events",
+      "ga10x_gsp",
+      "gsp_abi",
+      "gsp_route_trace",
+      "hardware_inventory",
+      "idle_pstate",
+      "idle_pstate_delay_s",
+      "live_pci_irq",
+      "nvlink",
+      "pci_target",
+      "protocol_version",
+      "registry_dwords",
+      "rm_api",
+      "run_selftest",
+      "runtime_engines",
+      "system_memory_pool_retain_mb",
+      "unlock_ada_tensor",
+      "unpriv_profiling",
+      "v100_hbm_ndiv",
+      "v100_hbm_ndiv_map",
+      "v100_p0_gpc_ndiv",
+      "v100_p0_gpc_ndiv_map",
+      "v100_p0_volt_uv",
+      "vram_limit_mb"
+    ],
+    "errors": []
+  },
+  "full_gate": {
+    "started_at": "2026-12-02T14:00:08.941833+00:00",
+    "log": "target/cuda-notifier-preflight-validate-all.log",
+    "archive": "target/validation-archive/2026-12-02-before-notifier-fix",
+    "state": "completed",
+    "exit_code": 0,
+    "host_gpu_test": false,
+    "environment": {
+      "NV_RS_LIVE_CONTROL_GUEST": "1",
+      "RUST_TEST_THREADS": "1",
+      "CARGO_BUILD_JOBS": "1",
+      "CARGO_PROFILE_DEV_DEBUG": "0",
+      "CARGO_PROFILE_TEST_DEBUG": "0",
+      "CARGO_TARGET_DIR": "target/validate-cargo"
+    },
+    "completed_at": "2026-12-02T14:03:34.782560+00:00",
+    "steps": [
+      "PASS fmt",
+      "PASS clippy",
+      "PASS test",
+      "PASS dev_reload_gate",
+      "PASS cuda_preflight",
+      "PASS cuda_replay_preflight",
+      "PASS capture_restore_preflight",
+      "PASS ga10x_work_submit",
+      "PASS ga10x_dma_retirement",
+      "PASS ga10x_prepare_handler",
+      "PASS test_device_software",
+      "PASS test_software_manager",
+      "PASS test_timeout_runtime",
+      "PASS test_pf_software",
+      "PASS test_dma_bridge",
+      "PASS test_clock_store",
+      "PASS test_file_cleanup",
+      "PASS test_gpu_arch_codegen",
+      "PASS test_gpu_registry",
+      "PASS test_pci_bridge",
+      "PASS test_registry_bridge",
+      "PASS test_rom_capture_bridge",
+      "PASS test_system_memory_bridge",
+      "PASS test_thread_state_bridge",
+      "PASS test_wpr_shadow_owner",
+      "SKIP test_native_compute (see target/validate-logs/test_native_compute.log)",
+      "PASS test_kernel_module_gate",
+      "PASS test_kernel_archive",
+      "PASS test_gpu_firmware_owner",
+      "PASS test_lsf_image_owner",
+      "PASS modules",
+      "PASS audit",
+      "PASS native_codegen",
+      "SKIP gsp_620_headers (see target/validate-logs/gsp_620_headers.log)",
+      "PASS guest_build",
+      "PASS initramfs",
+      "PASS guest",
+      "PASS guest_iommu",
+      "PASS result_gate",
+      "PASS live"
+    ],
+    "counts": {
+      "PASS": 38,
+      "FAIL": 0,
+      "SKIP": 2
+    },
+    "rust_tests": {
+      "passed": 1007,
+      "failed": 0
+    },
+    "job_id": "c8c43f13e036d275d51aad497a4b08a3-2b",
+    "receipt_sha256": "23b5cf64e762becd70627e50c93f0ca797ab0f23f0fcacb30024e41ed1608c03",
+    "scope": "software checks and isolated QEMU EDU/production control guests; no physical GPU passthrough"
+  },
+  "post_gate_checks": [
+    {
+      "name": "strict replay CLI parsing",
+      "job_id": "c8c43f13e036d275d51aad497a4b08a3-2e",
+      "passed": 20,
+      "failed": 0,
+      "exit_code": 0
+    },
+    {
+      "name": "required loaded/candidate GNU build IDs",
+      "job_id": "a3ed0544590c15cd41fd9e87e97302c9-33",
+      "passed": 14,
+      "failed": 0,
+      "exit_code": 0,
+      "receipt": {
+        "record": "target/cuda-notifier-preflight-final-checks.json",
+        "sha256": "acd0ce90de120df77110f9ed578b83d448469f183f53d5beec72041669b5f234"
+      }
+    }
+  ],
+  "original_580_evidence": [
+    {
+      "path": "reports/ada-cuda-notifier-580-rea/contract.json",
+      "sha256": "d5e7126514e5b596c656e77e0319fa7746afcf31229b03b96d53add16cc6f184"
+    },
+    {
+      "path": "reports/ada-cuda-notifier-580-rea/notifier.json",
+      "sha256": "dad70747f516d19f309f32fc84cdcdc2f96bb7d03a78c6fddd04917141018dde"
+    },
+    {
+      "path": "reports/ada-cuda-notifier-580-rea/stop.json",
+      "sha256": "cf5bacb6656c81d18d264f992e84924e8e333555b02a8de69b5eb4b0c42e2bf8"
+    }
+  ],
+  "prepared_userspace": {
+    "directory": "/home/lightjunction/Documents/GITHUB/nvdriver/target/r580-userspace/580.178.04",
+    "files": [
+      {
+        "file": "libcuda.so.580.178.04",
+        "bytes": 96284520,
+        "sha256": "dcdf334aeb177c95b3385b797c9b871d03a287895713c6d107f79096b0985aa9",
+        "matches": true
+      },
+      {
+        "file": "libnvidia-ml.so.580.178.04",
+        "bytes": 2291896,
+        "sha256": "451ad740fe549ed7023570fda15ba2762f6fb29ea50afe468b0eb5e74246a4c1",
+        "matches": true
+      },
+      {
+        "file": "nvidia-smi",
+        "bytes": 1244096,
+        "sha256": "b5f7f696f1d8b7ad033ebb4fedbda38afd58f9913ad8c31f0bf23066ec9dc62c",
+        "matches": true
+      },
+      {
+        "file": "libnvidia-pkcs11-openssl3.so.580.178.04",
+        "bytes": 14336,
+        "sha256": "4da03b7d3c0ab3c6dafd9818dce15741f8fe6a2bdd7bf9ed25e9036aca602f47",
+        "matches": true
+      }
+    ],
+    "links": [
+      {
+        "name": "libcuda.so",
+        "target": "libcuda.so.1",
+        "matches": true
+      },
+      {
+        "name": "libcuda.so.1",
+        "target": "libcuda.so.580.178.04",
+        "matches": true
+      },
+      {
+        "name": "libnvidia-ml.so",
+        "target": "libnvidia-ml.so.1",
+        "matches": true
+      },
+      {
+        "name": "libnvidia-ml.so.1",
+        "target": "libnvidia-ml.so.580.178.04",
+        "matches": true
+      }
+    ],
+    "manifest_sha256": "f36e1f9302a6f39e3fef803a3a78da4238e0d9564c057c20fbd5b2d3f8942a07"
+  },
+  "actual_metadata_preflight": {
+    "schema": "nvdriver-cuda-preflight-v1",
+    "status": "blocked",
+    "target": {
+      "rm_api": "580",
+      "driver_version": "580.178.04"
+    },
+    "loaded_reported_version": "620.73.04",
+    "reported_version_defaulted": true,
+    "module_identity": {
+      "status": "mismatch",
+      "srcversion_match": false,
+      "build_id_match": false,
+      "loaded_binary_sha256": null
+    },
+    "observed": {
+      "observed_at": "2026-12-02T14:48:46.869329+00:00",
+      "boot_id": "2a899068-4a42-4d4d-9619-fffee354f5ff",
+      "kernel": "7.3.6-arch1-1",
+      "loaded": {
+        "present": true,
+        "state": "live",
+        "srcversion": "5BF3066DA5437ED9A486B3A",
+        "build_id": "a4092eb09c21b85529db21e8b1d808c3aa22a201",
+        "parameters": {
+          "rm_api": "620",
+          "driver_version": "(null)",
+          "gsp_abi": "620",
+          "ga10x_gsp": "Y"
+        }
+      },
+      "candidate": {
+        "path": "kernel-open/nvidia_rs.ko",
+        "srcversion": "AE8961008BA81E61FFD436A",
+        "vermagic": "7.3.6-arch1-1 SMP preempt mod_unload",
+        "sha256": "72092c6e11e2b06bf847f204f6ff740b0c2831d10a3b2bc41695e269c136b778",
+        "build_id": "608977a248baac452ab5bdb40511986746354b61",
+        "parameter_names": [
+          "NVreg_EnableMSI",
+          "NVreg_ForceP2P",
+          "NVreg_RegistryDwords",
+          "NVreg_RegistryDwordsPerDevice",
+          "NVreg_SystemMemoryPoolRetainMB",
+          "bringup",
+          "bringup_bar1",
+          "disable_ecc",
+          "driver_version",
+          "dyn_bar1_p2p",
+          "enable_resizable_bar",
+          "force_p2p",
+          "force_pcie_gen",
+          "ga10x_events",
+          "ga10x_gsp",
+          "gsp_abi",
+          "gsp_route_trace",
+          "hardware_inventory",
+          "idle_pstate",
+          "idle_pstate_delay_s",
+          "live_pci_irq",
+          "nvlink",
+          "pci_target",
+          "protocol_version",
+          "registry_dwords",
+          "rm_api",
+          "run_selftest",
+          "runtime_engines",
+          "system_memory_pool_retain_mb",
+          "unlock_ada_tensor",
+          "unpriv_profiling",
+          "v100_hbm_ndiv",
+          "v100_hbm_ndiv_map",
+          "v100_p0_gpc_ndiv",
+          "v100_p0_gpc_ndiv_map",
+          "v100_p0_volt_uv",
+          "vram_limit_mb"
+        ],
+        "errors": []
+      },
+      "installed": {
+        "path": "/lib/modules/7.3.6-arch1-1/updates/nvidia_rs.ko",
+        "srcversion": "5BF3066DA5437ED9A486B3A",
+        "vermagic": "7.3.6-arch1-1 SMP preempt mod_unload",
+        "sha256": "e0253c80a813b383e2d88747eb2221b0f7e20334bce9a6ec64ab3b61d41cd92b",
+        "build_id": "a4092eb09c21b85529db21e8b1d808c3aa22a201",
+        "parameter_names": [
+          "NVreg_EnableMSI",
+          "NVreg_ForceP2P",
+          "NVreg_RegistryDwords",
+          "NVreg_RegistryDwordsPerDevice",
+          "NVreg_SystemMemoryPoolRetainMB",
+          "bringup",
+          "bringup_bar1",
+          "disable_ecc",
+          "driver_version",
+          "dyn_bar1_p2p",
+          "enable_resizable_bar",
+          "experimental_r620_ada",
+          "force_p2p",
+          "ga10x_events",
+          "ga10x_gsp",
+          "gsp_abi",
+          "gsp_route_trace",
+          "hardware_inventory",
+          "live_pci_irq",
+          "nvlink",
+          "pci_target",
+          "protocol_version",
+          "registry_dwords",
+          "rm_api",
+          "run_selftest",
+          "runtime_engines",
+          "system_memory_pool_retain_mb",
+          "unlock_ada_tensor",
+          "unpriv_profiling",
+          "v100_hbm_ndiv",
+          "v100_p0_gpc_ndiv",
+          "v100_p0_volt_uv"
+        ],
+        "errors": []
+      },
+      "modprobe_options": {
+        "lines": [
+          "options nvidia_rs pci_target=* runtime_engines=1 rm_api=620 experimental_r620_ada=1"
+        ],
+        "options": [
+          {
+            "name": "pci_target",
+            "value": "*"
+          },
+          {
+            "name": "runtime_engines",
+            "value": "1"
+          },
+          {
+            "name": "rm_api",
+            "value": "620"
+          },
+          {
+            "name": "experimental_r620_ada",
+            "value": "1"
+          }
+        ],
+        "error": null
+      },
+      "libraries": {
+        "cuda": {
+          "path": "/home/lightjunction/Documents/GITHUB/nvdriver/target/r580-userspace/580.178.04/libcuda.so.1",
+          "resolved": "/home/lightjunction/Documents/GITHUB/nvdriver/target/r580-userspace/580.178.04/libcuda.so.580.178.04",
+          "version": "580.178.04",
+          "source": "explicit --libdir",
+          "version_basis": "resolved filename"
+        },
+        "nvml": {
+          "path": "/home/lightjunction/Documents/GITHUB/nvdriver/target/r580-userspace/580.178.04/libnvidia-ml.so.1",
+          "resolved": "/home/lightjunction/Documents/GITHUB/nvdriver/target/r580-userspace/580.178.04/libnvidia-ml.so.580.178.04",
+          "version": "580.178.04",
+          "source": "explicit --libdir",
+          "version_basis": "resolved filename"
+        }
+      },
+      "golden": {
+        "path": "captures/golden/stock-620.73.04.json",
+        "driver": "stock 620.73.04 (open modules, kernel 7.3.6, RTX 4060 Laptop)",
+        "error": null
+      },
+      "metadata_read_errors": []
+    },
+    "blockers": [
+      {
+        "code": "loaded_candidate_mismatch",
+        "message": "The loaded module and candidate have different srcversion values.",
+        "next_step": "Use the validated module through the project's authorized reload/boot procedure; editing or rebuilding the source alone does not replace the loaded module."
+      },
+      {
+        "code": "loaded_build_id_mismatch",
+        "message": "The loaded and candidate GNU build IDs differ.",
+        "next_step": "Reconcile which build is running before using candidate validation results."
+      },
+      {
+        "code": "client_abi_mismatch",
+        "message": "Loaded rm_api='620', reported version='620.73.04'; the unified candidate requires 580/580.178.04.",
+        "next_step": "Prepare a matched R580 module and userspace environment; preserve the historical R620 captures."
+      },
+      {
+        "code": "golden_mismatch",
+        "message": "Matching stock golden is unavailable: driver='stock 620.73.04 (open modules, kernel 7.3.6, RTX 4060 Laptop)'; wrong driver metadata",
+        "next_step": "Select a genuine stock 580.178.04 capture; never relabel the R620 golden or generate a golden from the candidate."
+      }
+    ],
+    "warnings": [
+      "The installed module differs from the candidate; the next boot may load an older build again. Review the installation and initramfs through the project's authorized procedure.",
+      "Next-boot modprobe options include parameters absent from this candidate: experimental_r620_ada. Review them before installing or booting this candidate.",
+      "Next-boot modprobe options include rm_api=620; the unified candidate requires rm_api=580. The current loaded parameters do not update boot configuration."
+    ],
+    "limits": [
+      "Matching srcversion/build ID is metadata correlation, not a measured hash of the loaded binary.",
+      "Library versions are inferred from resolved filenames; no library was loaded or executed. Cache/path selection does not cover arbitrary application RUNPATH or LD_PRELOAD.",
+      "Installed-module metadata does not inspect initramfs contents.",
+      "A ready result only means these metadata checks passed. Run tools/dev_health.sh pre and follow the hardware authorization rules before any bounded probe."
+    ]
+  },
+  "hardware_acceptance": {
+    "attempted": false,
+    "status": "pending matched original 580 boot and genuine stock golden",
+    "host_reboot": false,
+    "module_unload": false,
+    "system_installation": false
+  },
+  "limits": [
+    "Notification bridge failures map to 0x40 by project policy; individual original memory stores do not return bridge status.",
+    "Original STOP upper interface is void; no STOP fix is claimed in this round.",
+    "POST_EVENT delivery and user wakeup remain unverified; no demonstrated cause of the prior CUDA context hang.",
+    "Post-gate CLI and build-ID-only tooling changes received focused checks; full-gate counts describe the recorded earlier script revision.",
+    "Equal srcversion values do not identify these Rust builds; require matching GNU build IDs as well, without claiming a measured hash of loaded memory.",
+    "Original stock 580 modules/firmware and a real stock 580 golden are not yet accepted."
+  ]
+}

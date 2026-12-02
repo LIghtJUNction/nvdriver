@@ -1,0 +1,54 @@
+{
+  "schema": "nvdriver-r580-stock-source-v1",
+  "nvidia_version": "580.178.04",
+  "architecture": "x86_64",
+  "source_prefix": "usr/src/nvidia-580.178.04",
+  "source_file_count": 469,
+  "prepared_file_count": 471,
+  "prepared_tree_sha256": "d8da48dd7976d999fa0d8f545ac34170aa73aa770b985e59f98ae04a4257d237",
+  "assets": [
+    {
+      "id": "source",
+      "filename": "nvidia-kernel-source-580-open_580.178.04-1ubuntu1_amd64.deb",
+      "url": "https://developer.download.nvidia.com/compute/cuda/repos/ubuntu2404/x86_64/nvidia-kernel-source-580-open_580.178.04-1ubuntu1_amd64.deb",
+      "bytes": 7965796,
+      "sha256": "c9ee5284527b3e9bcdbfaa3c71e6c5e31c7be12df50ca5ab010527db4b8601a6"
+    },
+    {
+      "id": "pahole",
+      "filename": "pahole-580.178.04.sh",
+      "url": "https://raw.githubusercontent.com/NVIDIA/open-gpu-kernel-modules/580.178.04/kernel-open/pahole.sh",
+      "bytes": 1911,
+      "sha256": "4df8e7e73795e50d7bf7bd22289bc8eb38ba82f90f3faa329ed41f666516e104"
+    },
+    {
+      "id": "firmware",
+      "filename": "nvidia-firmware-580_580.178.04-1ubuntu1_amd64.deb",
+      "url": "https://developer.download.nvidia.com/compute/cuda/repos/ubuntu2404/x86_64/nvidia-firmware-580_580.178.04-1ubuntu1_amd64.deb",
+      "bytes": 74818152,
+      "sha256": "b8f0a99f6f1e9f4ff91e1b30f6109509cb72fc2b6ac6cec76e9d050ef98e24b3"
+    }
+  ],
+  "key_payloads": {
+    "core": {
+      "path": "source/nvidia/nv-kernel.o_binary",
+      "bytes": 17319944,
+      "sha256": "43d59d125312df2cfed9231deb1b77a4dd17fa142470a1f9e46e08eff9a046e5",
+      "mode": "0644"
+    },
+    "pahole": {
+      "path": "source/pahole.sh",
+      "bytes": 1911,
+      "sha256": "4df8e7e73795e50d7bf7bd22289bc8eb38ba82f90f3faa329ed41f666516e104",
+      "mode": "0755"
+    },
+    "firmware": {
+      "path": "firmware/nvidia/580.178.04/gsp_ga10x.bin",
+      "bytes": 75028464,
+      "sha256": "3b89a63f2e7a0b496113d6e727564e902456fd81017b21d35d3eaba76b24dab2",
+      "mode": "0644"
+    }
+  },
+  "firmware_member": "lib/firmware/nvidia/580.178.04/gsp_ga10x.bin",
+  "total_download_bytes": 82785859
+}

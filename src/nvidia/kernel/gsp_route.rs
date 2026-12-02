@@ -377,14 +377,14 @@ pub(crate) fn pre(
     match cmd {
         // NVC36F_CTRL_CMD_GPFIFO_GET_WORK_SUBMIT_TOKEN
         0xc36f_0108 if is_gsp_channel_class(m.class) && params.len() >= 4 => {
-            if let Some(token) = objs::work_submit_token(g, client, object) {
+            if let Some((token, st)) = objs::work_submit_token(g, client, object) {
                 wr(params, 0, token);
-                wr(top, 28, 0);
+                wr(top, 28, st);
                 trace(
-                    b"kernel-side: work submit token (channel, token)\0",
+                    b"kernel-side: work submit token (channel, token, status)\0",
                     object,
                     token,
-                    0,
+                    st,
                     0,
                 );
                 return Some(0);
@@ -506,6 +506,15 @@ pub(crate) fn pre(
         params.len() as u32,
         err(r),
     );
+    // Stock GSP clients return remote errors before processing local interrupts.
+    if cmd == nv_rs_core::rmapi::gpu::CMD_MC_SERVICE_INTERRUPTS {
+        let st = match r {
+            Err(crate::ga10x_gsp::ETIMEDOUT) => 0x65, // NV_ERR_TIMEOUT
+            _ => status(r),
+        };
+        wr(top, 28, st);
+        return Some(0);
+    }
     // Only fall back to nvdriver's native server when GSP-RM explicitly reports NOT_SUPPORTED
     // (or a transport error occurs); return real GSP-RM status codes (e.g. INVALID_ARGUMENT) directly.
     match r {
@@ -949,7 +958,9 @@ fn channel(
         err_pa as u32,
         (err_pa >> 32) as u32,
     );
-    objs::channel_alloc(g, client, parent, object, class, p, userd_pa, err_pa, err_token)
+    objs::channel_alloc(
+        g, client, parent, object, class, p, userd_pa, err_pa, err_token,
+    )
 }
 
 fn subdevice_of(client: u32, gpu: u32) -> Option<u32> {
@@ -1091,14 +1102,16 @@ pub unsafe extern "C" fn nv_rs_gpu_events(
 /// UVM stops a channel (`stop_channel_context`, before it unmaps the channel's buffers): a GA10x channel lives in
 /// GSP-RM, so the stop and the eviction of its GR context go there. `None`: not a GA10x channel.
 #[inline(never)]
-pub(crate) fn ga10x_stop_channel(client: u32, handle: u32) -> Option<u32> {
+pub(crate) fn ga10x_stop_channel(client: u32, handle: u32, immediate: bool) -> Option<u32> {
     let m = find(client, handle)?;
     if !is_gsp_channel_class(m.class) {
         return None;
     }
     let g = ga10x::get(m.gpu)?;
     let sub = subdevice_of(client, m.gpu).unwrap_or(0);
-    Some(status(objs::stop_channel(g, client, sub, handle)))
+    Some(status(objs::stop_channel(
+        g, client, sub, handle, immediate,
+    )))
 }
 
 /// True when `gpu` is a Turing–Blackwell GPU run by GSP-RM.

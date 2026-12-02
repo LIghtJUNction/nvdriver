@@ -4,9 +4,13 @@
 #   sh tools/ioctl_capture/capture_stock.sh swap      # unload nvidia_rs, load stock nvidia + nvidia-uvm
 #   sh tools/ioctl_capture/capture_stock.sh run NAME -- CMD...   # record CMD into captures/NAME.jsonl
 #   sh tools/ioctl_capture/capture_stock.sh restore   # unload stock, reload nvidia_rs via dev_reload.sh
+# NV_CAPTURE_LIBRARY_PATH optionally sets the workload's LD_LIBRARY_PATH after sudo.
 #
 # Needs the stock modules built for the running kernel (STOCK_SRC, default
 # ../nvidia-open-620.73.04/kernel-open) and the user's explicit approval for the swap.
+# Swap and restore use NV_RS_DEV_RELOAD_BDF to select the laptop's only NVIDIA GPU.
+# The automated restore is the legacy R620 path. Both swap and restore reject a
+# candidate without its explicit R620 experiment parameter before changing drivers.
 # Never reset the GPU or reboot from here. A command that times out is a stop signal.
 set -u
 cd "$(dirname "$0")/../.." || exit 2
@@ -27,28 +31,56 @@ bounded() { # bounded SECONDS CMD...: run, report and fail if it does not return
     wait "$pid"
 }
 
+# Keep upstream's capture-only variable as a fallback for existing callers.
+NV_RS_DEV_RELOAD_BDF=${NV_RS_DEV_RELOAD_BDF:-${NV_RS_CAPTURE_BDF:-}}
+export NV_RS_DEV_RELOAD_BDF
+
+capture_target() {
+    target=${NV_RS_DEV_RELOAD_BDF:-}
+    if ! printf '%s\n' "$target" | grep -qxE '[0-9a-f]{4,8}:[0-9a-f]{2}:[01][0-9a-f]\.[0-7]'; then
+        echo "set NV_RS_DEV_RELOAD_BDF to the GPU selected for capture" >&2
+        return 2
+    fi
+    found=0
+    for pci in /sys/bus/pci/devices/*; do
+        [ -r "$pci/vendor" ] && [ -r "$pci/class" ] || continue
+        vendor=$(cat "$pci/vendor") && class=$(cat "$pci/class") || return 1
+        case "$vendor:$class" in
+            0x10de:0x03*)
+                if [ "${pci##*/}" != "$target" ]; then
+                    echo "refusing stock swap: another NVIDIA GPU is present at ${pci##*/}" >&2
+                    return 2
+                fi
+                found=1
+                ;;
+        esac
+    done
+    [ "$found" -eq 1 ] || { echo "selected NVIDIA GPU $target is unavailable" >&2; return 2; }
+}
+
+restore_preflight() {
+    candidate=kernel-open/nvidia_rs.ko
+    [ -f "$candidate" ] || { echo "build $candidate before switching drivers" >&2; return 2; }
+    if ! parameters=$(modinfo -p "$candidate"); then
+        echo "refusing R620 restore: cannot inspect candidate module parameters" >&2
+        return 2
+    fi
+    if ! printf '%s\n' "$parameters" | grep -q '^experimental_r620_ada:'; then
+        echo "refusing R620 restore: this candidate does not expose experimental_r620_ada. The unified R580 candidate needs matched R580 userspace and a separately validated restore path; no driver change was attempted." >&2
+        return 2
+    fi
+}
+
 case "${1:-}" in
 swap)
-    # Opt-in: the swap unbinds a GPU from nvidia_rs and loads the stock modules. Name the one device.
-    CAPTURE_BDF=${NV_RS_CAPTURE_BDF:-}
-    case "$CAPTURE_BDF" in
-    *:*:*.*) ;;
-    *) echo "refusing: set NV_RS_CAPTURE_BDF=<domain:bus:dev.fn> (the one GPU the swap may unbind)"; exit 2 ;;
-    esac
-    for d in /sys/bus/pci/drivers/nvidia_rs/*:*:*.*; do
-        [ -e "$d" ] || continue
-        [ "${d##*/}" = "$CAPTURE_BDF" ] || { echo "refusing: nvidia_rs is also bound to ${d##*/}"; exit 2; }
-    done
-    [ ! -f tools/dev_health.sh ] || sh tools/dev_health.sh pre || exit 1
+    sh tools/dev_health.sh pre || exit 1
+    capture_target || exit "$?"
     for m in nvidia.ko nvidia-uvm.ko; do
         [ -f "$STOCK_SRC/$m" ] || { echo "missing $STOCK_SRC/$m"; exit 2; }
     done
-    sudo systemctl stop nvidia-persistenced 2>/dev/null
-    for d in /sys/bus/pci/drivers/nvidia_rs/*:*:*.*; do
-        [ -e "$d" ] || continue
-        bounded 60 sh -c "echo ${d##*/} | sudo tee /sys/bus/pci/drivers/nvidia_rs/unbind >/dev/null" || exit 1
-    done
-    for m in nvidia_rs nvidia_uvm nvidia; do
+    restore_preflight || exit "$?"
+    sh tools/dev_reload.sh --unload-only || exit "$?"
+    for m in nvidia_uvm nvidia; do
         [ -e "/sys/module/$m" ] || continue
         bounded 90 sudo rmmod "$m" || exit 1
     done
@@ -60,15 +92,41 @@ swap)
 run)
     name=${2:?capture name}; shift 2
     [ "${1:-}" = "--" ] && shift
-    gcc -shared -fPIC -O1 -o "$SHIM_DIR/nv_ioctl_capture.so" tools/ioctl_capture/nv_ioctl_capture.c -ldl || exit 2
+    capture_abi=${NV_CAPTURE_UVM_ABI:-}
+    if [ -z "$capture_abi" ] && [ -r /sys/module/nvidia_rs/parameters/rm_api ]; then
+        capture_abi=$(cat /sys/module/nvidia_rs/parameters/rm_api) || exit 2
+    fi
+    capture_abi=${capture_abi:-620}
+    case "$capture_abi" in
+        580|620) ;;
+        *) echo "NV_CAPTURE_UVM_ABI must be 580 or 620" >&2; exit 2 ;;
+    esac
+    gcc -shared -fPIC -O1 -pthread -o "$SHIM_DIR/nv_ioctl_capture.so" tools/ioctl_capture/nv_ioctl_capture.c -ldl || exit 2
     out=captures/$name.jsonl
-    : > "$out"
+    : > "$out" || exit 2
+    set -- timeout -k 5 30 "$@"
+    if [ -n "${NV_CAPTURE_LIBRARY_PATH:-}" ]; then
+        set -- "LD_LIBRARY_PATH=$NV_CAPTURE_LIBRARY_PATH" "$@"
+    fi
     # CAPTURE_SUDO=sudo is needed against nvidia_rs when dev mode makes the nodes root-only.
-    ${CAPTURE_SUDO:-} env NV_CAPTURE_OUT="$(pwd)/$out" LD_PRELOAD="$(pwd)/$SHIM_DIR/nv_ioctl_capture.so" timeout -k 5 120 "$@" \
+    ${CAPTURE_SUDO:-} env NV_CAPTURE_OUT="$(pwd)/$out" NV_CAPTURE_UVM_ABI="$capture_abi" \
+        LD_PRELOAD="$(pwd)/$SHIM_DIR/nv_ioctl_capture.so" "$@" \
         > "captures/$name.stdout" 2> "captures/$name.stderr"
-    echo "exit=$? records=$(wc -l < "$out")"
+    result=$?
+    echo "exit=$result records=$(wc -l < "$out")"
+    exit "$result"
     ;;
 restore)
+    capture_target || exit "$?"
+    shift
+    if [ -e /sys/module/nvidia_rs/initstate ]; then
+        state=$(cat /sys/module/nvidia_rs/initstate) || exit 1
+        if [ "$state" != live ]; then
+            echo "refusing restore while nvidia_rs is $state" >&2
+            exit 1
+        fi
+    fi
+    restore_preflight || exit "$?"
     sync; sudo sh -c 'echo 3 > /proc/sys/vm/drop_caches; echo 1 > /proc/sys/vm/compact_memory'
     for m in nvidia_uvm nvidia; do
         [ -e "/sys/module/$m" ] || continue
@@ -76,12 +134,7 @@ restore)
     done
     # nvidia-modprobe made real nodes (major != nvidia_rs's misc 10) that would shadow our symlinks.
     sudo rm -f /dev/nvidia-uvm /dev/nvidia-uvm-tools /dev/nvidia0 /dev/nvidiactl
-    # Reloading nvidia_rs needs tools/dev_reload.sh (development-mode tooling, separate PR).
-    if [ -f tools/dev_reload.sh ]; then
-        NV_RS_DEV_RELOAD_BDF=${NV_RS_CAPTURE_BDF:-} sh tools/dev_reload.sh
-    else
-        echo "stock modules unloaded; load nvidia_rs yourself (tools/dev_reload.sh is not in this tree)"
-    fi
+    sh tools/dev_reload.sh rm_api=620 gsp_abi=620 "$@" || exit "$?"
     sudo udevadm trigger --action=add --subsystem-match=misc
     ;;
 *)

@@ -291,7 +291,7 @@ fn call_in(
     command: u32,
     fill: &[(usize, &[u8])],
 ) -> (u32, Vec<u8>) {
-    let route = ioctl::route_of(command).unwrap();
+    let route = ioctl::route_for_abi(command, environment.client_abi).unwrap();
     let mut block = vec![0u8; route.size];
     // A stale status must be overwritten.
     put32(&mut block, route.status, 0xdead_beef);
@@ -437,6 +437,79 @@ fn unregister_channel(file: &mut TestFile, mock: &mut Mock, channel: u32) -> u32
         ],
     )
     .0
+}
+
+#[test]
+fn r620_unregister_channel_uses_compact_parameters() {
+    let (mut file, mut mock) = ready();
+    assert_eq!(
+        register_channel(
+            &mut file,
+            &mut mock,
+            &UUID_A,
+            0x60,
+            0x2_0560_1000,
+            0x10_0000
+        ),
+        0
+    );
+    mock.taken();
+    let environment = Environment {
+        client_abi: ioctl::ClientAbi::R620,
+        ..ENV
+    };
+    let (result, block) = call_in(
+        &environment,
+        &mut file,
+        &mut mock,
+        ioctl::UVM_UNREGISTER_CHANNEL,
+        &[
+            (0, &0xc1d0_0001u32.to_le_bytes()),
+            (4, &0x60u32.to_le_bytes()),
+        ],
+    );
+    assert_eq!(block.len(), 12);
+    assert_eq!(ioctl::get32(&block, 8), 0);
+    assert_eq!(result, 0);
+    assert_eq!(file.va_space().unwrap().registered_channels(), 0);
+    let operations = mock.taken();
+    assert_eq!(operations[0], "stop_channel 9060");
+    assert_eq!(operations.last().unwrap(), "release_channel 9060");
+}
+
+#[test]
+fn r620_uvm_free_uses_the_full_range_at_base() {
+    let (mut file, mut mock) = ready();
+    let base = 0x200000u64;
+    assert_eq!(
+        range(
+            &mut file,
+            &mut mock,
+            ioctl::UVM_CREATE_EXTERNAL_RANGE,
+            base,
+            0x2000
+        ),
+        0
+    );
+    let environment = Environment {
+        client_abi: ioctl::ClientAbi::R620,
+        ..ENV
+    };
+    let mut free = |address: u64| {
+        call_in(
+            &environment,
+            &mut file,
+            &mut mock,
+            ioctl::UVM_FREE,
+            &[(0, &address.to_le_bytes())],
+        )
+    };
+    assert_eq!(free(base + 0x1000).0, ADDRESS);
+    let (result, block) = free(base);
+    assert_eq!(block.len(), 16);
+    assert_eq!(ioctl::get32(&block, 8), 0);
+    assert_eq!(result, 0);
+    assert_eq!(free(base).0, ADDRESS);
 }
 
 /// An initialized file with GPU A registered together with its GPU VA space.

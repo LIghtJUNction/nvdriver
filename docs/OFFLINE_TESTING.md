@@ -14,3 +14,8 @@ headers, and CrashCat packet decoding.
 
 Set `NV_RS_FUZZ_ITERS` to increase the number of generated cases. The suite runs
 without a GPU or a loaded kernel module.
+
+For an isolated production-module control check, set
+`NV_RS_LIVE_CONTROL_GUEST=1` when running `bash tools/validate_all.sh`.
+The control probe loads and unloads the built module in QEMU/KVM without
+PCI passthrough.

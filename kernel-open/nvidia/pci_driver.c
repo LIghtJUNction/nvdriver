@@ -134,7 +134,13 @@ static void nv_rs_remove(struct pci_dev *pdev)
     /* No engines/IRQs are active during current preparation. Future runtime
      * must quiesce them before this final driver-reference handoff. */
     nv_rs_hwmon_unregister(pdev);
-    nv_rs_rmapi_node_gpu_remove(pdev);
+    if (nv_rs_rmapi_node_gpu_remove(pdev)) {
+        /* PCI remove cannot reject unbind. Preserve the entire driver owner
+         * when shutdown is unconfirmed; do not mark its PCI lease removed. */
+        dev_err(&pdev->dev, "remove retained GPU owner after incomplete shutdown\n");
+        pci_set_drvdata(pdev, NULL);
+        return;
+    }
     pci_set_drvdata(pdev, NULL);
     nv_rs_gpu_owner_remove(owner);
 }
@@ -389,6 +395,7 @@ static const struct pci_device_id nv_rs_ids[] = {
 /* No MODULE_DEVICE_TABLE: do not autoload/compete for devices by product list. */
 static struct pci_driver nv_rs_driver = {
     .name = "nvidia_rs", .id_table = nv_rs_ids,
+    .dev_groups = nv_rs_rmapi_device_groups,
     .probe = nv_rs_probe, .remove = nv_rs_remove,
     .shutdown = nv_rs_shutdown,
     .err_handler = &nv_rs_err_handlers,

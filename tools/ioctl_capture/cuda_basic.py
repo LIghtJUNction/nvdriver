@@ -11,7 +11,7 @@ cuda = ctypes.CDLL("libcuda.so.1")
 
 def ok(name, rc):
     print(f"{name}: {rc}", flush=True)
-    if rc != 0 and name != "cuCtxDestroy_v2":
+    if rc != 0:
         sys.exit(f"{name} failed with {rc}")
 
 
@@ -27,6 +27,8 @@ dst = (ctypes.c_ubyte * 4096)()
 ok("cuMemcpyHtoD_v2", cuda.cuMemcpyHtoD_v2(ptr, src, 4096))
 ok("cuMemcpyDtoH_v2", cuda.cuMemcpyDtoH_v2(dst, ptr, 4096))
 ok("cuCtxSynchronize", cuda.cuCtxSynchronize())
-print("roundtrip_match", bytes(src) == bytes(dst), flush=True)
+match = bytes(src) == bytes(dst)
+print("roundtrip_match", match, flush=True)
 ok("cuMemFree_v2", cuda.cuMemFree_v2(ptr))
 ok("cuCtxDestroy_v2", cuda.cuCtxDestroy_v2(ctx))
+sys.exit(0 if match else 1)

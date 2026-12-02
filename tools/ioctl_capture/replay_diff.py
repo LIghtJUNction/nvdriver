@@ -47,7 +47,10 @@ def step_of(rec):
             return {"kind": "alloc", "class": u32(top, 12), "size": u32(top, sz_off), "status": u32(top, st_off)}
         if nr == 0x29:
             return {"kind": "free", "status": u32(top, 12)}
-    return {"kind": "ioctl", "node": kind, "nr": nr, "status": "ok"}
+    step = {"kind": "ioctl", "node": kind, "nr": nr, "status": "ok"}
+    if kind == "uvm" and "rm_status" in rec:
+        step["rm_status"] = rec["rm_status"]
+    return step
 
 
 def key(step):
@@ -87,6 +90,9 @@ def diff_workload(name, gold, cand):
                 if gs["status"] != cs["status"] or gs.get("size") != cs.get("size"):
                     issues.append(f"{name}: {key(gs)}: stock status={gs['status']} size={gs.get('size')} "
                                   f"ours status={cs['status']} size={cs.get('size')}")
+                if "rm_status" in gs and gs["rm_status"] != cs.get("rm_status"):
+                    issues.append(f"{name}: {key(gs)}: stock UVM rm_status={gs['rm_status']} "
+                                  f"ours rm_status={cs.get('rm_status', 'unrecorded')}")
         else:
             for gs in gold[g0:g1]:
                 issues.append(f"{name}: missing in ours: {sig(gs)}")
@@ -134,4 +140,5 @@ def main():
     sys.exit(a.fn(a) or 0)
 
 
-main()
+if __name__ == "__main__":
+    main()

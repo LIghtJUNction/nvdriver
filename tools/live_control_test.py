@@ -26,10 +26,16 @@ def expect_errno(name,fn,value):
  except OSError as e:check(name,e.errno==value)
  else:check(name,False)
 
+def check_version_mismatch(fd):
+ bad=bytearray(72)
+ bad[8:12]=b'bad\0'
+ expect_errno('mismatched version EINVAL',lambda:call(fd,210,bad),errno.EINVAL)
+ check('mismatch still copies correct version',bytes(bad[8:]).split(b'\0')[0]==b'580.178.04')
+
 fd=os.open('/dev/nvidia-rsctl',os.O_RDWR);other=os.open('/dev/nvidia-rsctl',os.O_RDWR)
 try:
  b=bytearray(72);struct.pack_into('<I',b,0,ord('2'));call(fd,210,b);check('version query',bytes(b[8:]).split(b'\0')[0]==b'580.178.04')
- bad=bytearray(72);bad[8:12]=b'bad\0';expect_errno('mismatched version EINVAL',lambda:call(fd,210,bad),errno.EINVAL);check('mismatch still copies correct version',bytes(bad[8:]).split(b'\0')[0]==b'580.178.04')
+ check_version_mismatch(fd)
  h=root(fd);g=root(other);check('per-file roots distinct',h!=g)
  c=bytearray(struct.pack('<IIIIQII',h,h,0xd02,0,0,0,0));call(other,0x2a,c);check('foreign client rejected',struct.unpack_from('<I',c,28)[0]==0x23)
  e=bytearray(struct.pack('<IIII',h,0,1234,0));call(fd,206,e);check('event allocation',struct.unpack_from('<I',e,12)[0]==0)
