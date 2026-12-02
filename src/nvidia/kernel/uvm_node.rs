@@ -388,12 +388,26 @@ fn find_tree_by_client_and_gpu_mut(
 /// 20 GiB of peer memory the V100's stores into it ran at a quarter of the speed.
 #[cfg(not(nv_rs_edu_guest))]
 #[inline(never)]
-fn map_peer_bar1(tree: &mut SysmemPageTree, base: u64, bus: u64, length: u64, attributes: &MappingAttributes) -> NvStatus {
-    let (p, _) = mmu_v2::decode_external_attrs(attributes.mapping_type, attributes.caching_type, false);
-    let p = if matches!(p, Protection::ReadWriteAtomic) { Protection::ReadWrite } else { p };
+fn map_peer_bar1(
+    tree: &mut SysmemPageTree,
+    base: u64,
+    bus: u64,
+    length: u64,
+    attributes: &MappingAttributes,
+) -> NvStatus {
+    let (p, _) =
+        mmu_v2::decode_external_attrs(attributes.mapping_type, attributes.caching_type, false);
+    let p = if matches!(p, Protection::ReadWriteAtomic) {
+        Protection::ReadWrite
+    } else {
+        p
+    };
     let mut cur = 0u64;
     while cur < length {
-        if (base + cur) & (PAGE_2M - 1) == 0 && (bus + cur) & (PAGE_2M - 1) == 0 && length - cur >= PAGE_2M {
+        if (base + cur) & (PAGE_2M - 1) == 0
+            && (bus + cur) & (PAGE_2M - 1) == 0
+            && length - cur >= PAGE_2M
+        {
             let pte = mmu_v2::make_pte_4k_kind(bus + cur, false, p, false, mmu_v2::PTE_KIND_PITCH);
             match tree.write_pte_2m(base + cur, pte) {
                 HugeMapResult::Mapped => {
@@ -404,7 +418,14 @@ fn map_peer_bar1(tree: &mut SysmemPageTree, base: u64, bus: u64, length: u64, at
                 HugeMapResult::HasSubtable => {}
             }
         }
-        if !tree.map_page_4k_kind(base + cur, bus + cur, false, p, false, mmu_v2::PTE_KIND_PITCH) {
+        if !tree.map_page_4k_kind(
+            base + cur,
+            bus + cur,
+            false,
+            p,
+            false,
+            mmu_v2::PTE_KIND_PITCH,
+        ) {
             return status::NO_MEMORY;
         }
         cur += PAGE_4K;
@@ -462,49 +483,6 @@ fn alloc_tree(token: u64, gpu_id: u32) -> Option<&'static mut SysmemPageTree> {
         Some(&mut slice[pos])
     } else {
         None
-    }
-}
-
-/// Creates a temporary 5-level sysmem GPU page-table tree for the R620 golden context channel
-/// and maps `(va, pa, size, is_video)` regions as 4 KiB RW-atomic pages.
-#[cfg(not(nv_rs_edu_guest))]
-#[inline(never)]
-pub(crate) fn r620_golden_map_pt_arrays(
-    ids: &[u16],
-    gvas: &[u64],
-    pas: &[u64],
-    szs: &[u64],
-) -> Option<(u64, u64)> {
-    const GOLD_PT_TOKEN: u64 = 0xffff_0000_0000_0001;
-    let tree = alloc_tree(GOLD_PT_TOKEN, 0)?;
-    let n = ids.len().min(gvas.len()).min(pas.len()).min(szs.len());
-    for idx in 0..n {
-        let (va, pa, size) = (gvas[idx], pas[idx], szs[idx]);
-        if va == 0 || pa == 0 || size == 0 {
-            continue;
-        }
-        let video = ids[idx] != 9;
-        let pages = (size + PAGE_4K - 1) / PAGE_4K;
-        for i in 0..pages {
-            if !tree.map_page_4k(
-                va + i * PAGE_4K,
-                pa + i * PAGE_4K,
-                video,
-                Protection::ReadWriteAtomic,
-                true,
-            ) {
-                tree.destroy();
-                return None;
-            }
-        }
-    }
-    Some((tree.root_phys, GOLD_PT_TOKEN))
-}
-
-#[cfg(not(nv_rs_edu_guest))]
-pub(crate) fn r620_golden_destroy_pt(token: u64) {
-    if let Some(tree) = find_tree_mut(token) {
-        tree.destroy();
     }
 }
 
@@ -719,7 +697,9 @@ impl Backend for KernelUvmBackend {
         let _st = unsafe { rmapi_node::set_vaspace_page_directory(client, handle, None) };
         // GA10x: when GSP-RM refused the UNSET, its channels may still walk the tree: it is kept (a leak, not a reuse)
         #[cfg(not(nv_rs_edu_guest))]
-        if _st != status::OK && find_tree(gpu_va_space).is_some_and(|t| crate::gsp_route::ga10x_gpu(t.gpu_id)) {
+        if _st != status::OK
+            && find_tree(gpu_va_space).is_some_and(|t| crate::gsp_route::ga10x_gpu(t.gpu_id))
+        {
             return Ok(());
         }
         if let Some(tree) = find_tree_mut(gpu_va_space) {
@@ -753,7 +733,12 @@ impl Backend for KernelUvmBackend {
         // (uncached, no atomics, pitch): a PCIe write to the peer's BAR; no mailbox
         #[cfg(not(nv_rs_edu_guest))]
         if is_peer_vram {
-            if let Some(bus) = crate::gsp_route::ga10x_peer_bar1(tree.gpu_id, mem_gpu_id, token_or_vram + offset, length) {
+            if let Some(bus) = crate::gsp_route::ga10x_peer_bar1(
+                tree.gpu_id,
+                mem_gpu_id,
+                token_or_vram + offset,
+                length,
+            ) {
                 return Ok(map_peer_bar1(tree, base, bus, length, attributes));
             }
         }
@@ -823,7 +808,12 @@ impl Backend for KernelUvmBackend {
             } else {
                 let mut p = 0u64;
                 if unsafe {
-                    nv_rs_rmapi_os_page_dma(tree.gpu_id, token_or_vram, start_page + page_idx, &mut p)
+                    nv_rs_rmapi_os_page_dma(
+                        tree.gpu_id,
+                        token_or_vram,
+                        start_page + page_idx,
+                        &mut p,
+                    )
                 } != 0
                 {
                     return Ok(status::INVALID_ARGUMENT);
@@ -866,11 +856,9 @@ impl Backend for KernelUvmBackend {
         channel: &RmUserObject,
         out: &mut ChannelInfo,
     ) -> Result<NvStatus, Unavailable> {
-        // a GA10x or R620 Ada channel lives in GSP-RM; its context buffers come from the kernel side
+        // a GA10x channel lives in GSP-RM; its context buffers come from the kernel side (ga10x_objects.rs)
         #[cfg(not(nv_rs_edu_guest))]
-        if crate::gsp_route::ga10x_retain_into(channel.client, channel.object, out)
-            || crate::gsp_bringup::r620_retain_channel_into(channel.client, channel.object, out)
-        {
+        if crate::gsp_route::ga10x_retain_into(channel.client, channel.object, out) {
             return Ok(status::OK);
         }
         let (runlist_id, group_id, _chid, _inst_addr, ctx_vram, ctx_size) =
@@ -912,7 +900,10 @@ impl Backend for KernelUvmBackend {
             return Ok(status::OK);
         }
         // bit 63 of a GA10x resource address marks system memory (the FECS event buffer)
-        let (descriptor, video) = (resource.descriptor & !(1u64 << 63), resource.descriptor >> 63 == 0);
+        let (descriptor, video) = (
+            resource.descriptor & !(1u64 << 63),
+            resource.descriptor >> 63 == 0,
+        );
         let pages = resource.size / PAGE_4K;
         for i in 0..pages {
             if !tree.map_page_4k(
@@ -950,11 +941,9 @@ impl Backend for KernelUvmBackend {
     ) -> Result<NvStatus, Unavailable> {
         let client = (channel >> 32) as u32;
         let handle = channel as u32;
-        // GA10x / R620 Ada: GSP-RM binds the buffers at UVM's VAs (PROMOTE_CTX); the mappings are in place
+        // GA10x: GSP-RM binds the buffers at UVM's VAs (PROMOTE_CTX); the mappings are in place
         #[cfg(not(nv_rs_edu_guest))]
-        if let Some(st) = crate::gsp_route::ga10x_bind(client, handle, resources)
-            .or_else(|| crate::gsp_bringup::r620_bind_channel(client, handle, resources))
-        {
+        if let Some(st) = crate::gsp_route::ga10x_bind(client, handle, resources) {
             return Ok(NvStatus(st));
         }
         let gpu_id = match unsafe { rmapi_node::channel_gpu_id(client, handle) } {
@@ -1161,7 +1150,7 @@ impl Backend for KernelUvmBackend {
             }
             if !on_demand {
                 for tree in trees.iter_mut() {
-                    if tree.active {
+                    if tree.active && tree.owner == owner {
                         let dma = unsafe { nv_rs_uvm_cpu_to_dma(tree.gpu_id, cpu) };
                         if dma == 0
                             || !tree.map_page_4k(va, dma, false, Protection::ReadWriteAtomic, false)
@@ -1180,7 +1169,7 @@ impl Backend for KernelUvmBackend {
             for i in 0..allocated {
                 if !on_demand {
                     for tree in trees.iter() {
-                        if tree.active {
+                        if tree.active && tree.owner == owner {
                             tree.unmap_page_4k(base + (i as u64) * PAGE_4K);
                         }
                     }
@@ -1193,8 +1182,12 @@ impl Backend for KernelUvmBackend {
             unsafe { nv_rs_uvm_kvfree(ptr_array.cast()) };
             if !on_demand {
                 for tree in trees.iter() {
-                    if tree.active {
-                        unsafe { rmapi_node::flush_gpu_tlb(tree.gpu_id, tree.root_phys) };
+                    if tree.active && tree.owner == owner {
+                        if !unsafe {
+                            rmapi_node::flush_gpu_tlb_trylock(tree.gpu_id, tree.root_phys)
+                        } {
+                            TLB_FLUSH_PENDING.store(true, core::sync::atomic::Ordering::Release);
+                        }
                     }
                 }
             }
@@ -1202,8 +1195,10 @@ impl Backend for KernelUvmBackend {
         }
         if !on_demand {
             for tree in trees.iter() {
-                if tree.active {
-                    unsafe { rmapi_node::flush_gpu_tlb(tree.gpu_id, tree.root_phys) };
+                if tree.active && tree.owner == owner {
+                    if !unsafe { rmapi_node::flush_gpu_tlb_trylock(tree.gpu_id, tree.root_phys) } {
+                        TLB_FLUSH_PENDING.store(true, core::sync::atomic::Ordering::Release);
+                    }
                 }
             }
         }
@@ -1221,8 +1216,12 @@ impl Backend for KernelUvmBackend {
     }
 
     fn managed_unmap(&mut self, base: u64) -> Result<(), Unavailable> {
+        let owner = unsafe { *ptr::addr_of!(CURRENT_UVM_FILE) };
         let table = unsafe { &mut *ptr::addr_of_mut!(MANAGED_RANGES) };
-        if let Some(slot) = table.iter_mut().find(|e| e.active && e.base == base) {
+        if let Some(slot) = table
+            .iter_mut()
+            .find(|e| e.active && e.owner == owner && e.base == base)
+        {
             free_managed_range_slot(slot);
         }
         Ok(())
@@ -1333,18 +1332,21 @@ impl ManagedRange {
 }
 
 static mut MANAGED_RANGES: KernelVec<ManagedRange> = KernelVec::new();
+static TLB_FLUSH_PENDING: core::sync::atomic::AtomicBool =
+    core::sync::atomic::AtomicBool::new(false);
 
 fn free_managed_range_slot(slot: &mut ManagedRange) {
     if !slot.active {
         return;
     }
+    let owner = slot.owner;
     let pages = slot.pages as usize;
     let ptr_array = slot.cpu_pages;
     let base = slot.base;
     let trees = unsafe { &*ptr::addr_of!(PAGE_TREES) };
     for i in 0..pages {
         for tree in trees.iter() {
-            if tree.active {
+            if tree.active && tree.owner == owner {
                 tree.unmap_page_4k(base + (i as u64) * PAGE_4K);
             }
         }
@@ -1359,8 +1361,10 @@ fn free_managed_range_slot(slot: &mut ManagedRange) {
         unsafe { nv_rs_uvm_kvfree(ptr_array.cast()) };
     }
     for tree in trees.iter() {
-        if tree.active {
-            unsafe { rmapi_node::flush_gpu_tlb(tree.gpu_id, tree.root_phys) };
+        if tree.active && tree.owner == owner {
+            if !unsafe { rmapi_node::flush_gpu_tlb_trylock(tree.gpu_id, tree.root_phys) } {
+                TLB_FLUSH_PENDING.store(true, core::sync::atomic::Ordering::Release);
+            }
         }
     }
     *slot = ManagedRange::empty();
@@ -1422,8 +1426,7 @@ impl FaultPageMapper for ManagedFaultMapper {
             }
             {
                 active_trees += 1;
-                let is_faulting =
-                    self.faulting_gpu_id != 0 && tree.gpu_id == self.faulting_gpu_id;
+                let is_faulting = self.faulting_gpu_id != 0 && tree.gpu_id == self.faulting_gpu_id;
                 // Finding A (integrated / unified-memory THP preservation): if the
                 // faulting VA lies inside a 2 MiB-aligned sub-range whose 512 backing
                 // pages are DMA-contiguous and 2 MiB-aligned on this GPU, install a single
@@ -1466,8 +1469,7 @@ impl FaultPageMapper for ManagedFaultMapper {
                     }
                 }
                 let dma = unsafe { nv_rs_uvm_cpu_to_dma(tree.gpu_id, cpu) };
-                if dma != 0
-                    && tree.map_page_4k(va, dma, false, Protection::ReadWriteAtomic, false)
+                if dma != 0 && tree.map_page_4k(va, dma, false, Protection::ReadWriteAtomic, false)
                 {
                     mapped_any = true;
                     if is_faulting {
@@ -1514,7 +1516,9 @@ pub unsafe extern "C" fn nv_rs_uvm_service_replayable_faults(
             ptr::write(cancelled_va_out, 0);
         }
         let mut mapper = ManagedFaultMapper { faulting_gpu_id: 0 };
-        if let Some((summary, cancelled_gpu_id)) = rmapi_node::service_replayable_faults(&mut mapper) {
+        if let Some((summary, cancelled_gpu_id)) =
+            rmapi_node::service_replayable_faults(&mut mapper)
+        {
             if !pages_mapped_out.is_null() {
                 ptr::write(pages_mapped_out, summary.pages_mapped);
             }
@@ -1522,7 +1526,8 @@ pub unsafe extern "C" fn nv_rs_uvm_service_replayable_faults(
                 ptr::write(
                     replays_out,
                     u32::from(
-                        summary.replay_issued != nv_rs_core::uvm::replayable_faults::ReplayType::None,
+                        summary.replay_issued
+                            != nv_rs_core::uvm::replayable_faults::ReplayType::None,
                     ),
                 );
             }
@@ -1611,6 +1616,14 @@ pub unsafe extern "C" fn nv_rs_uvm_file_ioctl(
     unsafe {
         if !valid(file) || (block.is_null() && length != 0) {
             return EINVAL;
+        }
+        if TLB_FLUSH_PENDING.swap(false, core::sync::atomic::Ordering::AcqRel) {
+            let trees = &*ptr::addr_of!(PAGE_TREES);
+            for tree in trees.iter() {
+                if tree.active {
+                    rmapi_node::flush_gpu_tlb(tree.gpu_id, tree.root_phys);
+                }
+            }
         }
         let slice = if length == 0 {
             &mut []

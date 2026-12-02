@@ -66,7 +66,7 @@ parser.add_argument("--module-param", action="append", default=[], metavar="KEY=
                          "against `modinfo -p`; the four parameters this tool sets itself "
                          "(pci_target, hardware_inventory, bringup, bringup_bar1) are refused. "
                          "Use it for the V100-only knobs a GB207 run must override, e.g. "
-                         "--module-param nvlink=0 (v100_hbm_ndiv and v100_p0_gpc_ndiv default to stock 0)")
+                         "--module-param v100_hbm_ndiv=0 --module-param nvlink=0")
 arguments = parser.parse_args()
 # Validate the extra parameters before the root check: a wrong key or a duplicate
 # must fail whether or not the caller can load a module.
@@ -162,6 +162,7 @@ try:
         raise RuntimeError("release failed")
     step = run("insmod", str(MODULE), f"pci_target={bdf}", "hardware_inventory=1",
                f"bringup={arguments.bringup}",
+               *(["runtime_engines=0"] if "runtime_engines" not in extra else []),
                *(["bringup_bar1=1"] if arguments.bringup_bar1 else []),
                *[f"{key}={value}" for key, value in extra.items()])
     report["steps"].append(step)

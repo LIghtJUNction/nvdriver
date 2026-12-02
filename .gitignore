@@ -27,10 +27,13 @@ __pycache__/
 /_stage/
 /tmp/
 
+/captures/.build/
+/captures/ours/
+/captures/stock/
+/captures/baseline/
+/captures/*.jsonl
+/captures/*.stdout
+/captures/*.stderr
 /.geg/
 /.codegraph/
-captures/.build/
-captures/ours/
-reports/emergency-*/
-reports/vm-rust-object-validation.json
-captures/stock/
+/reports/emergency-*/

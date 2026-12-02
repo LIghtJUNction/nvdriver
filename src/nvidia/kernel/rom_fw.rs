@@ -311,7 +311,8 @@ impl<I: OwnedCandidate> Pipeline<I> {
             }
             let gpu = self.gpu.as_ref().ok_or(FinishError::Unavailable(-19))?;
             let _operation = gpu.lock_register_io().map_err(FinishError::Unavailable)?;
-            let (architecture, implementation) = gpu.identity().map_err(FinishError::Unavailable)?;
+            let (architecture, implementation) =
+                gpu.identity().map_err(FinishError::Unavailable)?;
             let factory = nv_rs_core::gpu::rom_dcb_factory::Gv100PfFactory::select(
                 architecture,
                 implementation,

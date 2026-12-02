@@ -207,7 +207,6 @@ struct Resource {
 }
 
 pub struct Server<const C: usize, const R: usize, A: RmAlloc = DefaultAlloc> {
-    client_abi: client::ClientAbi,
     clients: Slab<Client, C, A>,
     resources: Slab<Resource, R, A>,
     /// RsServer `clientCurrentHandleIndex`.
@@ -228,54 +227,72 @@ pub const fn is_null_command(cmd: u32) -> bool {
     cmd & 0x3fff == 0
 }
 
+/// R620 (620.73.04) resized RM controls whose parameter struct size changed relative to
+/// the 580.178.04 export table (`captures/golden/controls.tsv`).
+pub const fn r620_resized_control(cmd: u32) -> Option<u32> {
+    match cmd {
+        0x0073_010c => Some(20),
+        0x2080_0102 => Some(588),
+        0x2080_0110 => Some(68),
+        0x2080_019f => Some(688),
+        0x2080_121b => Some(10_264),
+        0x2080_3002 => Some(27_704),
+        0x2080_852e => Some(1_432),
+        0x2080_a612 => Some(54_352),
+        0x2080_a618 => Some(20_512),
+        0x2081_0108 => Some(1_376),
+        _ => None,
+    }
+}
+
+/// Returns `true` when `size` matches either the 580.178.04 table size, the 620.73.04
+/// resized control size, or the deprecated `0x101` (40-byte) build-version converter.
+pub fn control_size_matches(cmd: u32, size: u32) -> bool {
+    if cmd == client::CMD_BUILD_VERSION {
+        return size == 40;
+    }
+    control_info(cmd)
+        .is_some_and(|m| m.param_size == size || r620_resized_control(cmd) == Some(size))
+}
+
+/// Static synthetic descriptors for controls handled outside the 580 class export table
+/// (`0x3d0f` OS-Unix 620 control, `0x20801802` bus info v1).
+const SYNTH_CMD_3D0F: ControlMethod = ControlMethod {
+    class: 0,
+    id: 0x0000_3d0f,
+    flags: 0x48,
+    access_right: 0,
+    param_size: 4,
+    handler: 0,
+};
+const SYNTH_CMD_2080_1802: ControlMethod = ControlMethod {
+    class: 0x4b01b3,
+    id: 0x2080_1802,
+    flags: 0x48,
+    access_right: 0,
+    param_size: 16,
+    handler: 0,
+};
+
 /// `_nv054283rm` (rmapiutilGetControlInfo): the class is named by the command's upper half
 /// and only that class's own export table is searched.
 pub fn control_info(cmd: u32) -> Option<&'static ControlMethod> {
-    if let Some(desc) = resources::lookup(cmd >> 16)
-        && let Some(method) = object_method(desc.internal_class, cmd)
-    {
+    if let Some(desc) = resources::lookup(cmd >> 16) {
+        if let Some(method) = object_method(desc.internal_class, cmd) {
+            return Some(method);
+        }
+    }
+    if let Some(method) = METHODS.iter().find(|method| method.id == cmd) {
         return Some(method);
     }
-    METHODS.iter().find(|method| method.id == cmd)
-}
-
-pub(crate) const fn r620_resized_control(cmd: u32) -> bool {
-    matches!(
-        cmd,
-        0x2080_012f
-            | 0x2081_0108
-            | 0x2080_0102
-            | 0x2080_121b
-            | 0x2080_019f
-            | 0x2080_3002
-            | 0x2080_852e
-            | 0x2080_8536
-            | 0x2080_853a
-            | 0x2080_853b
-            | 0x2080_a60b
-            | 0x2080_a610
-            | 0x2080_a612
-            | 0x2080_a613
-            | 0x2080_a616
-            | 0x2080_a618
-            | 0x2080_a61a
-            | 0x2080_a637
-    )
+    match cmd {
+        0x0000_3d0f => Some(&SYNTH_CMD_3D0F),
+        0x2080_1802 => Some(&SYNTH_CMD_2080_1802),
+        _ => None,
+    }
 }
 
 fn find_method(class: u32, cmd: u32) -> Option<&'static ControlMethod> {
-    // R620 Subdevice export. Keep it separate from the generated R580 catalog.
-    const BUS_GET_PCI_INFO_V2: ControlMethod = ControlMethod {
-        class: 0x4b01b3,
-        id: crate::rmapi::gpu::CMD_PCI_INFO_V2,
-        flags: 0x10518,
-        access_right: 0,
-        param_size: 28,
-        handler: 0,
-    };
-    if class == BUS_GET_PCI_INFO_V2.class && cmd == BUS_GET_PCI_INFO_V2.id {
-        return Some(&BUS_GET_PCI_INFO_V2);
-    }
     METHODS
         .binary_search_by(|method| (method.class, method.id).cmp(&(class, cmd)))
         .ok()
@@ -299,19 +316,11 @@ fn object_method(class: u32, cmd: u32) -> Option<&'static ControlMethod> {
 impl<const C: usize, const R: usize, A: RmAlloc> Server<C, R, A> {
     pub const fn new() -> Self {
         Self {
-            client_abi: client::ClientAbi::R580,
             clients: Slab::new(),
             resources: Slab::new(),
             client_index: 0,
             order: DynVec::new(),
         }
-    }
-    /// Selects the userspace ABI before admitting any clients.
-    pub fn set_client_abi(&mut self, abi: client::ClientAbi) {
-        self.client_abi = abi;
-    }
-    pub fn client_abi(&self) -> client::ClientAbi {
-        self.client_abi
     }
     pub fn client_count(&self) -> usize {
         self.clients.iter().flatten().count()
@@ -645,8 +654,7 @@ impl<const C: usize, const R: usize, A: RmAlloc> Server<C, R, A> {
             Ok(size) => size as usize,
             Err(status) => return status,
         };
-        // The 620 userspace allocates RM_USER_SHARED_DATA both without and with parameters.
-        if params.len() != expected && request.class != 0xde {
+        if params.len() != expected {
             return status::INVALID_ARGUMENT;
         }
         if request.flags & ALLOC_FLAG_SERIALIZED != 0 {
@@ -1059,21 +1067,21 @@ impl<const C: usize, const R: usize, A: RmAlloc> Server<C, R, A> {
                 entry.invalidated = true;
             }
             objects.destruct(&object);
-            if let Some(nested_handle) = nested
-                && let Some(nested_slot) = self.resource_slot(object.client, nested_handle)
-            {
-                // If the nested handle is already on our pending list after `position`
-                // (e.g. a group's 0x90 child freed by 0x93 while invalidating a TSG),
-                // destroy and remove it right here so it is gone on later frees.
-                let in_list = self.order.as_slice()[position + 1..].contains(&nested_slot);
-                if in_list {
-                    if let Some(nested_res) = self.resources[nested_slot].take() {
-                        objects.destruct(&nested_res.object());
+            if let Some(nested_handle) = nested {
+                if let Some(nested_slot) = self.resource_slot(object.client, nested_handle) {
+                    // If the nested handle is already on our pending list after `position`
+                    // (e.g. a group's 0x90 child freed by 0x93 while invalidating a TSG),
+                    // destroy and remove it right here so it is gone on later frees.
+                    let in_list = self.order.as_slice()[position + 1..].contains(&nested_slot);
+                    if in_list {
+                        if let Some(nested_res) = self.resources[nested_slot].take() {
+                            objects.destruct(&nested_res.object());
+                        }
+                    } else if target.is_some() {
+                        // Outside the target's list (e.g. a device-parented channel's
+                        // RM-allocated 0xa06c group): free after this list completes.
+                        deferred_nested = Some((object.client, nested_handle));
                     }
-                } else if target.is_some() {
-                    // Outside the target's list (e.g. a device-parented channel's
-                    // RM-allocated 0xa06c group): free after this list completes.
-                    deferred_nested = Some((object.client, nested_handle));
                 }
             }
         }
@@ -1146,19 +1154,10 @@ impl<const C: usize, const R: usize, A: RmAlloc> Server<C, R, A> {
         if self.clients[slot].is_some_and(|client| client.owner != caller.owner) {
             return ControlPlan::Done(status::INVALID_CLIENT);
         }
-        let r620_gpu_name = request.cmd == crate::rmapi::gpu::CMD_GPU_NAME_STRING
-            && request.params_size == crate::rmapi::gpu::R620_GPU_NAME_PARAMS_SIZE;
-        // Parameter structures that grew between 580 and 620; GSP-RM validates them.
-        // The R620 NVML ABI grows these PMGR/thermal arrays. The 620.73.04
-        // library was seen issuing these sizes at 0xc1d76..0xc2600 and
-        // 0x107ffb..0x11583f; GSP-RM owns their validation and payloads.
-        let r620_resized =
-            self.client_abi == client::ClientAbi::R620 && r620_resized_control(request.cmd);
-        if (!r620_gpu_name
-            && !r620_resized
-            && control_info(request.cmd)
-                .is_some_and(|method| method.param_size != request.params_size))
-            || (request.params_size != 0) != request.pointer_nonnull
+        if control_info(request.cmd).is_some_and(|method| {
+            method.param_size != request.params_size
+                && r620_resized_control(request.cmd) != Some(request.params_size)
+        }) || (request.params_size != 0) != request.pointer_nonnull
         {
             return ControlPlan::Done(status::INVALID_ARGUMENT);
         }
@@ -1190,7 +1189,7 @@ impl<const C: usize, const R: usize, A: RmAlloc> Server<C, R, A> {
             if !self.client_exists(request.client) {
                 return status::INVALID_CLIENT;
             }
-            return client::build_version(self.client_abi, params, writes);
+            return client::build_version(params, writes);
         }
         let Some(object) = self.object(request.client, request.object) else {
             return status::OBJECT_NOT_FOUND;
@@ -1230,7 +1229,7 @@ impl<const C: usize, const R: usize, A: RmAlloc> Server<C, R, A> {
             return objects.control(&object, method, params);
         }
         match request.cmd {
-            client::CMD_BUILD_VERSION_V2 => client::build_version_v2(self.client_abi, params),
+            client::CMD_BUILD_VERSION_V2 => client::build_version_v2(params),
             client::CMD_FEATURES => client::features(system, params),
             client::CMD_ATTACHED_IDS => client::attached_ids(system, params),
             client::CMD_ID_INFO => client::id_info(system, params),

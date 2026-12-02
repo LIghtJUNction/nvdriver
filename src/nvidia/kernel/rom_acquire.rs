@@ -97,13 +97,12 @@ impl Attempt {
                     error: Error::Factory(status),
                     owner: None,
                 })?;
-            let factory =
-                Gv100PfFactory::select(architecture, implementation, runtime).map_err(|status| {
-                    Failure {
-                        error: Error::Factory(status),
-                        owner: None,
-                    }
-                })?;
+            let factory = Gv100PfFactory::select(architecture, implementation, runtime).map_err(
+                |status| Failure {
+                    error: Error::Factory(status),
+                    owner: None,
+                },
+            )?;
             let core = rom_acquire::supplied(
                 binding,
                 factory,
@@ -174,9 +173,12 @@ impl Attempt {
             }
             let mut io = self.gpu.lock_register_io().map_err(Error::Unavailable)?;
             let (architecture, implementation) = self.gpu.identity().map_err(Error::Unavailable)?;
-            let selection =
-                nv_rs_core::gpu::rom::PromSelection::select(architecture, implementation, self.runtime)
-                    .map_err(Error::Factory)?;
+            let selection = nv_rs_core::gpu::rom::PromSelection::select(
+                architecture,
+                implementation,
+                self.runtime,
+            )
+            .map_err(Error::Factory)?;
             let result = self
                 .core
                 .resume_prom(state, selection, gpu921, &mut io)

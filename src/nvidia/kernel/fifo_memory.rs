@@ -60,7 +60,8 @@ impl FifoMemory {
                 if bits == 0 || bits > 40 {
                     return Err(Error::Lifetime(-22));
                 }
-                let backend = LinuxDma::from_owned_pci(pci, u32::from(bits)).map_err(Error::Backend)?;
+                let backend =
+                    LinuxDma::from_owned_pci(pci, u32::from(bits)).map_err(Error::Backend)?;
                 match Manager::new_retaining(
                     backend,
                     Constraints {

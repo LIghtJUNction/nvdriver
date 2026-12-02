@@ -142,9 +142,9 @@ impl SmallVm {
                     gpu: Some(gpu),
                 });
             }
-            let Some(pointer) =
-                NonNull::new(nv_rs_clock_store_alloc(mem::size_of::<Workspace>()).cast::<Workspace>())
-            else {
+            let Some(pointer) = NonNull::new(
+                nv_rs_clock_store_alloc(mem::size_of::<Workspace>()).cast::<Workspace>(),
+            ) else {
                 return Err(PrepareFailure {
                     error: Error::Gpu(-12),
                     owner: None,

@@ -209,10 +209,14 @@ pub unsafe fn run(gpu: &GpuLease) -> i32 {
             Ok(lock) => lock,
             Err(_) => return -5,
         };
-        check!(vm_nano_call_irqoff((&mut context as *mut Schedule<'_>).cast(), schedule_irqoff) == 0); //6
+        check!(
+            vm_nano_call_irqoff((&mut context as *mut Schedule<'_>).cast(), schedule_irqoff) == 0
+        ); //6
         check!(event.flags() == Ok(0x14)); //7
         context.ns = 20_000_000;
-        check!(vm_nano_call_irqoff((&mut context as *mut Schedule<'_>).cast(), schedule_irqoff) == 0); //8
+        check!(
+            vm_nano_call_irqoff((&mut context as *mut Schedule<'_>).cast(), schedule_irqoff) == 0
+        ); //8
         drop(operation);
         let start = LinuxClock.monotonic_ns();
         loop {

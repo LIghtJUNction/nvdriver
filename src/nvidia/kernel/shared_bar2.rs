@@ -452,9 +452,9 @@ impl<R> SharedBar2<R> {
                     })
                 }
             };
-            let Some(pointer) =
-                NonNull::new(nv_rs_clock_store_alloc(mem::size_of::<Stored<R>>()).cast::<Stored<R>>())
-            else {
+            let Some(pointer) = NonNull::new(
+                nv_rs_clock_store_alloc(mem::size_of::<Stored<R>>()).cast::<Stored<R>>(),
+            ) else {
                 return Err(Failure {
                     error: Error::Memory(-12),
                     owner: None,
@@ -526,8 +526,13 @@ impl<R> SharedBar2<R> {
             }
             state.fault_bytes = extent.1;
             state.arena = Some(
-                match LinuxArena::prepare(pci, bits, capacity(state.plan)?, Architecture::Volta, false)
-                {
+                match LinuxArena::prepare(
+                    pci,
+                    bits,
+                    capacity(state.plan)?,
+                    Architecture::Volta,
+                    false,
+                ) {
                     Ok(a) => a,
                     Err(f) => {
                         state.arena = f.owner;
