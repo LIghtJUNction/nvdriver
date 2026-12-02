@@ -328,18 +328,14 @@ impl<P: Providers> ClockStore<P> {
     /// Caller establishes actual physical HAL/access prerequisites, module
     /// execution context and removal/operation policy documented by adopt.
     pub unsafe fn initialize(&mut self) -> Result<(), Error> {
-        unsafe {
-            self.run(false)
-        }
+        unsafe { self.run(false) }
     }
     /// Original selected021074 software reset, including observed-null return.
     ///
     /// # Safety
     /// Same actual owner, module context and access-policy contract as initialize.
     pub unsafe fn reset(&mut self) -> Result<(), Error> {
-        unsafe {
-            self.run(true)
-        }
+        unsafe { self.run(true) }
     }
     unsafe fn run(&mut self, reset: bool) -> Result<(), Error> {
         unsafe {

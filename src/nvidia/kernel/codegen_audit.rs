@@ -44,7 +44,7 @@ unsafe fn gv100_nonstall_service(
     routes: Option<&StallRoutes<'_>>,
     dispatch: IrqDispatch,
 ) -> Result<nonstall::ServiceResult, nv_rs_abi::NvStatus> {
-    nonstall::service(&mut unsafe { pci.irq_registers() }, state, routes, dispatch)
+    unsafe { nonstall::service(&mut pci.irq_registers(), state, routes, dispatch) }
 }
 #[unsafe(no_mangle)]
 pub static NV_RS_AUDIT_GV100_TIMER_ACK: unsafe fn(
@@ -290,7 +290,7 @@ unsafe fn pmu_deferred(
     pci: &crate::pci::LinuxPci,
     services: &mut dyn nv_rs_core::gpu::pmu_deferred::Services,
 ) -> Result<nv_rs_core::gpu::bringup::ExecutedStatus, nv_rs_abi::NvStatus> {
-    state.deliver(policy, cursors, reason, &mut unsafe { pci.irq_registers() }, services)
+    unsafe { state.deliver(policy, cursors, reason, &mut pci.irq_registers(), services) }
 }
 #[unsafe(no_mangle)]
 pub static NV_RS_AUDIT_GV100_PMU_DEFERRED_WORKER: fn(

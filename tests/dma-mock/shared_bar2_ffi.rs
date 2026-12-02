@@ -47,12 +47,15 @@ unsafe fn root(gpu: *mut kernel_gpu::KernelGpu, pci: *mut c_void) -> SharedBar2<
     unsafe {
         fixture_fault_size_config(0x20000000, 128, 0);
         let lease = kernel_gpu::GpuLease::acquire_pinned(gpu).unwrap();
-        let fault =
-            match fault_owner::FaultOwner::prepare_default(lease, pci, 32, SizePolicy::HardwareDefault)
-            {
-                Ok(o) => o,
-                Err(_) => panic!("fault size"),
-            };
+        let fault = match fault_owner::FaultOwner::prepare_default(
+            lease,
+            pci,
+            32,
+            SizePolicy::HardwareDefault,
+        ) {
+            Ok(o) => o,
+            Err(_) => panic!("fault size"),
+        };
         let root = match SharedBar2::prepare_after_admission(fault, pci, 32, plan(), GpuId(3)) {
             Ok(o) => o,
             Err(e) => panic!("shared root {:?}", e.error),

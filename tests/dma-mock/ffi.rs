@@ -193,7 +193,8 @@ unsafe extern "C" fn destroy_gpu_owner(owner: *mut c_void) {
 }
 unsafe extern "C" fn retry_gpu_owner(owner: *mut c_void) {
     unsafe {
-        (*(*owner.cast::<GpuTestOwner>()).retries).fetch_add(1, core::sync::atomic::Ordering::AcqRel);
+        (*(*owner.cast::<GpuTestOwner>()).retries)
+            .fetch_add(1, core::sync::atomic::Ordering::AcqRel);
     }
 }
 unsafe fn prepare_pinned_gpu(

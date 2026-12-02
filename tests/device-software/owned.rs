@@ -82,14 +82,10 @@ unsafe extern "C" fn retry(p: *mut c_void) {
     }
 }
 unsafe extern "C" fn lock(p: *mut c_void) -> i32 {
-    unsafe {
-        fixture_operation_lock((*p.cast::<Owner>()).operation)
-    }
+    unsafe { fixture_operation_lock((*p.cast::<Owner>()).operation) }
 }
 unsafe extern "C" fn unlock(p: *mut c_void) {
-    unsafe {
-        fixture_operation_unlock((*p.cast::<Owner>()).operation)
-    }
+    unsafe { fixture_operation_unlock((*p.cast::<Owner>()).operation) }
 }
 unsafe fn make() -> (*mut gpu::KernelGpu, *mut c_void, Arc<Counts>) {
     unsafe {

@@ -67,9 +67,7 @@ impl<C: Callback> NanoTimer<C> {
     /// active module context; on invalid-context Drop, the complete owner leaks.
     #[allow(clippy::result_large_err)] // returning ownership needs no allocation
     pub unsafe fn create(gpu: GpuLease, callback: C) -> Result<Self, CreateFailure<C>> {
-        unsafe {
-            Self::create_with(gpu, callback, nv_rs_nano_create)
-        }
+        unsafe { Self::create_with(gpu, callback, nv_rs_nano_create) }
     }
     /// Closed580 uses timer_list: ns/1000 truncated to u32, then jiffies.
     /// # Safety
@@ -77,9 +75,7 @@ impl<C: Callback> NanoTimer<C> {
     /// profile, not GPU architecture or a guessed timer resolution, chooses this.
     #[allow(clippy::result_large_err)]
     pub unsafe fn create_jiffy(gpu: GpuLease, callback: C) -> Result<Self, CreateFailure<C>> {
-        unsafe {
-            Self::create_with(gpu, callback, nv_rs_nano_create_jiffy)
-        }
+        unsafe { Self::create_with(gpu, callback, nv_rs_nano_create_jiffy) }
     }
     #[allow(clippy::result_large_err)]
     unsafe fn create_with(

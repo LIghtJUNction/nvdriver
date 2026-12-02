@@ -55,9 +55,7 @@ impl Drop for LockGuard {
 
 #[inline(always)]
 unsafe fn iface_mut() -> &'static mut UvmInterfaceRegistry {
-    unsafe {
-        &mut *ptr::addr_of_mut!(UVM_IFACE)
-    }
+    unsafe { &mut *ptr::addr_of_mut!(UVM_IFACE) }
 }
 
 /// Registers a live GV100 Tesla V100 GPU UUID (16 GiB or 32 GiB) in the RM↔UVM interface table.
@@ -301,10 +299,7 @@ pub unsafe extern "C" fn nv_rs_uvm_iface_get_nvlink_info(
 
 #[unsafe(no_mangle)]
 #[inline(never)]
-pub unsafe extern "C" fn nv_rs_uvm_iface_query_caps(
-    device: u64,
-    out_caps: *mut UvmGpuCaps,
-) -> u32 {
+pub unsafe extern "C" fn nv_rs_uvm_iface_query_caps(device: u64, out_caps: *mut UvmGpuCaps) -> u32 {
     unsafe {
         if out_caps.is_null() {
             return NvStatus::INVALID_ARGUMENT.0;
@@ -489,13 +484,8 @@ pub unsafe extern "C" fn nv_rs_uvm_iface_set_page_directory(
         let iface = iface_mut();
         let prev_hw = iface.vas_hw_info(va_space);
         let user_vas = iface.vas_user_handles(va_space);
-        match iface.set_page_directory(
-            va_space,
-            phys_address,
-            num_entries,
-            vidmem_aperture,
-            pasid,
-        ) {
+        match iface.set_page_directory(va_space, phys_address, num_entries, vidmem_aperture, pasid)
+        {
             Ok(addr) => {
                 if let Some((user_client, user_va_space)) = user_vas {
                     let _ = crate::rmapi_node::set_vaspace_page_directory_full(
@@ -704,7 +694,8 @@ pub unsafe extern "C" fn nv_rs_uvm_iface_channel_allocate(
                                         h, gpu_id, runlist, hw_tsg_id, inst_phys, userd_phys,
                                     );
                                     let scratch = &mut *ptr::addr_of_mut!(UVM_RUNLIST_SCRATCH);
-                                    let n = iface.collect_runlist_channels(gpu_id, runlist, scratch);
+                                    let n =
+                                        iface.collect_runlist_channels(gpu_id, runlist, scratch);
                                     crate::rmapi_node::uvm_hw_submit_ce_runlist(
                                         gpu_id,
                                         runlist,
@@ -927,7 +918,8 @@ pub unsafe extern "C" fn nv_rs_uvm_iface_dup_allocation(
             return NvStatus::INVALID_ARGUMENT.0;
         }
         let _guard = LockGuard::acquire();
-        match iface_mut().dup_allocation(src_va_space, src_address, dst_va_space, dst_va_alignment) {
+        match iface_mut().dup_allocation(src_va_space, src_address, dst_va_space, dst_va_alignment)
+        {
             Ok(addr) => {
                 *dst_address_out = addr;
                 NvStatus::OK.0
@@ -1356,9 +1348,11 @@ pub unsafe extern "C" fn nv_rs_uvm_iface_init_fault_info(
         let iface = iface_mut();
         match iface.init_fault_info(device) {
             Ok((r, nr)) => {
-                let (bar0, ring_cpu, handle) = iface
-                    .device_live_fault_backing(device)
-                    .unwrap_or((0, 0, (device as u32) | 0x4600_0000));
+                let (bar0, ring_cpu, handle) = iface.device_live_fault_backing(device).unwrap_or((
+                    0,
+                    0,
+                    (device as u32) | 0x4600_0000,
+                ));
                 *replayable_sz_out = r;
                 *non_replayable_sz_out = nr;
                 *bar0_vaddr_out = bar0 as u64;
@@ -1428,7 +1422,8 @@ pub unsafe extern "C" fn nv_rs_uvm_iface_get_external_alloc_ptes(
                     let is_peer_vram =
                         is_video && vas_gpu_id != 0 && mem_gpu_id != 0 && vas_gpu_id != mem_gpu_id;
                     let peer_id = if is_peer_vram {
-                        let Some(pid) = crate::rmapi_node::ensure_p2p_peer_id(vas_gpu_id, mem_gpu_id)
+                        let Some(pid) =
+                            crate::rmapi_node::ensure_p2p_peer_id(vas_gpu_id, mem_gpu_id)
                         else {
                             return NV_ERR_NOT_SUPPORTED.0;
                         };
@@ -1446,9 +1441,9 @@ pub unsafe extern "C" fn nv_rs_uvm_iface_get_external_alloc_ptes(
                         // Preserve `ReadWriteAtomic` (`ATOMIC_DISABLE=0`) over NVLink 2.0 peers (`uvm_volta_mmu.c:178-251`),
                         // and downgrade to `ReadWrite` (`ATOMIC_DISABLE=1`) only for PCIe P2P peers.
                         cached = false;
-                        let has_nvlink = crate::rmapi_node::nvlink_link_count(vas_gpu_id, mem_gpu_id)
-                            > 0
-                            && crate::rmapi_node::nvlink_link_count(mem_gpu_id, vas_gpu_id) > 0;
+                        let has_nvlink =
+                            crate::rmapi_node::nvlink_link_count(vas_gpu_id, mem_gpu_id) > 0
+                                && crate::rmapi_node::nvlink_link_count(mem_gpu_id, vas_gpu_id) > 0;
                         prot = mmu_v2::peer_protection(prot, has_nvlink);
                     }
                     let kind = if is_peer_vram {
@@ -1464,7 +1459,13 @@ pub unsafe extern "C" fn nv_rs_uvm_iface_get_external_alloc_ptes(
                             token_or_vram + byte_off
                         } else {
                             let mut p = 0u64;
-                            if nv_rs_rmapi_os_page_dma(vas_gpu_id, token_or_vram, byte_off / 4096, &mut p) != 0 {
+                            if nv_rs_rmapi_os_page_dma(
+                                vas_gpu_id,
+                                token_or_vram,
+                                byte_off / 4096,
+                                &mut p,
+                            ) != 0
+                            {
                                 return NvStatus::INVALID_ARGUMENT.0;
                             }
                             p
@@ -1532,7 +1533,13 @@ pub unsafe extern "C" fn nv_rs_uvm_iface_get_external_alloc_phys_addrs(
                             token_or_vram + byte_off
                         } else {
                             let mut p = 0u64;
-                            if nv_rs_rmapi_os_page_dma(vas_gpu_id, token_or_vram, byte_off / 4096, &mut p) != 0 {
+                            if nv_rs_rmapi_os_page_dma(
+                                vas_gpu_id,
+                                token_or_vram,
+                                byte_off / 4096,
+                                &mut p,
+                            ) != 0
+                            {
                                 return NvStatus::INVALID_ARGUMENT.0;
                             }
                             p
@@ -1566,7 +1573,8 @@ pub unsafe extern "C" fn nv_rs_uvm_iface_get_channel_resource_ptes(
             return NvStatus::INVALID_ARGUMENT.0;
         }
         let _guard = LockGuard::acquire();
-        if let Err(st) = iface_mut().get_channel_resource_ptes(va_space, resource_descriptor, offset, size)
+        if let Err(st) =
+            iface_mut().get_channel_resource_ptes(va_space, resource_descriptor, offset, size)
         {
             return st.0;
         }
@@ -1854,7 +1862,11 @@ fn aes256_expand_key(key: &[u8; 32], rk: &mut [u32; 60]) {
 fn gf_xtime(a: u8) -> u8 {
     let hi = a & 0x80;
     let s = a << 1;
-    if hi != 0 { s ^ 0x1b } else { s }
+    if hi != 0 {
+        s ^ 0x1b
+    } else {
+        s
+    }
 }
 
 #[inline(never)]
@@ -2098,8 +2110,8 @@ impl Sha256State {
     const fn new() -> Self {
         Self {
             h: [
-                0x6a09e667, 0xbb67ae85, 0x3c6ef372, 0xa54ff53a,
-                0x510e527f, 0x9b05688c, 0x1f83d9ab, 0x5be0cd19,
+                0x6a09e667, 0xbb67ae85, 0x3c6ef372, 0xa54ff53a, 0x510e527f, 0x9b05688c, 0x1f83d9ab,
+                0x5be0cd19,
             ],
             buf_len: 0,
             total_len: 0,
@@ -2121,7 +2133,10 @@ impl Sha256State {
         while i < 64 {
             let s0 = w[i - 15].rotate_right(7) ^ w[i - 15].rotate_right(18) ^ (w[i - 15] >> 3);
             let s1 = w[i - 2].rotate_right(17) ^ w[i - 2].rotate_right(19) ^ (w[i - 2] >> 10);
-            w[i] = w[i - 16].wrapping_add(s0).wrapping_add(w[i - 7]).wrapping_add(s1);
+            w[i] = w[i - 16]
+                .wrapping_add(s0)
+                .wrapping_add(w[i - 7])
+                .wrapping_add(s1);
             i += 1;
         }
         let mut a = self.h[0];
@@ -2228,14 +2243,22 @@ unsafe fn hmac_sha256_two(key: &[u8; 32], msg1: &[u8], msg2: &[u8], out: &mut [u
             i += 1;
         }
         let mut inner = Sha256State::new();
-        inner.update(&scratch.hmac_ipad, &mut scratch.sha_block, &mut scratch.sha_w);
+        inner.update(
+            &scratch.hmac_ipad,
+            &mut scratch.sha_block,
+            &mut scratch.sha_w,
+        );
         inner.update(msg1, &mut scratch.sha_block, &mut scratch.sha_w);
         inner.update(msg2, &mut scratch.sha_block, &mut scratch.sha_w);
         let mut inner_hash = [0u8; 32];
         inner.finalize(&mut scratch.sha_block, &mut scratch.sha_w, &mut inner_hash);
 
         let mut outer = Sha256State::new();
-        outer.update(&scratch.hmac_opad, &mut scratch.sha_block, &mut scratch.sha_w);
+        outer.update(
+            &scratch.hmac_opad,
+            &mut scratch.sha_block,
+            &mut scratch.sha_w,
+        );
         outer.update(&inner_hash, &mut scratch.sha_block, &mut scratch.sha_w);
         outer.finalize(&mut scratch.sha_block, &mut scratch.sha_w, out);
     }
@@ -2685,16 +2708,17 @@ pub unsafe extern "C" fn nv_rs_uvm_iface_get_p2p_caps(
         }
         let _guard = LockGuard::acquire();
         let iface = iface_mut();
-        let (peer_a, peer_b, nvlink_links) = match (iface.device_hw_ids(dev_a), iface.device_hw_ids(dev_b)) {
-            (Some((g_a, _)), Some((g_b, _))) if g_a != 0 && g_b != 0 && g_a != g_b => {
-                let nvl = crate::rmapi_node::nvlink_link_count(g_a, g_b);
-                match crate::rmapi_node::p2p_peer_ids(g_a, g_b) {
-                    Some((pa, pb)) => (u32::from(pa), u32::from(pb), nvl),
-                    None => (INVALID_PEER_ID, INVALID_PEER_ID, nvl),
+        let (peer_a, peer_b, nvlink_links) =
+            match (iface.device_hw_ids(dev_a), iface.device_hw_ids(dev_b)) {
+                (Some((g_a, _)), Some((g_b, _))) if g_a != 0 && g_b != 0 && g_a != g_b => {
+                    let nvl = crate::rmapi_node::nvlink_link_count(g_a, g_b);
+                    match crate::rmapi_node::p2p_peer_ids(g_a, g_b) {
+                        Some((pa, pb)) => (u32::from(pa), u32::from(pb), nvl),
+                        None => (INVALID_PEER_ID, INVALID_PEER_ID, nvl),
+                    }
                 }
-            }
-            _ => (INVALID_PEER_ID, INVALID_PEER_ID, 0),
-        };
+                _ => (INVALID_PEER_ID, INVALID_PEER_ID, 0),
+            };
         let link = PeerLink {
             link_type: if nvlink_links > 0 {
                 UvmLinkType::NvLink2

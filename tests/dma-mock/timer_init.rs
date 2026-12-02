@@ -5,8 +5,6 @@ mod clock;
 mod dma;
 #[path = "../../src/nvidia/kernel/gpu.rs"]
 mod gpu;
-#[path = "../../src/nvidia/kernel/pci.rs"]
-mod pci;
 #[path = "../../src/nvidia/kernel/timer.rs"]
 mod timer;
 use core::{

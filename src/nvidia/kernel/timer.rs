@@ -243,9 +243,7 @@ pub(crate) unsafe fn service_interrupt<F: FnOnce()>(
     kind: interrupt::Kind,
     callback: Option<F>,
 ) -> Result<bool, NvStatus> {
-    unsafe {
-        interrupt::service_legacy(&mut pci.irq_registers(), kind, callback)
-    }
+    unsafe { interrupt::service_legacy(&mut pci.irq_registers(), kind, callback) }
 }
 
 /// Service PTIMER when the live legacy FIFO deadline callback is registered.
