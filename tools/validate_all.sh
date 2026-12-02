@@ -30,6 +30,7 @@ optional_step() {
 step fmt cargo fmt --all -- --check
 step clippy cargo clippy --workspace --all-targets -- -D warnings
 step test cargo test --workspace
+step nvdriverctl python3 tools/test_nvdriverctl.py
 step dev_reload_gate python3 tools/test_dev_reload_gate.py
 step dev_health_userspace python3 tools/test_dev_health_userspace.py
 step cuda_preflight python3 tools/test_cuda_preflight.py

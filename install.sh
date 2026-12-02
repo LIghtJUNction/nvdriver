@@ -232,6 +232,13 @@ for ko in "${KO_FILES[@]}"; do
 done
 sudo depmod -a "$KREL"
 
+sudo install -Dm0755 tools/nvdriverctl /usr/local/bin/nvdriverctl
+for script in dev_mode.sh dev_health.sh dev_reload.sh bind_dev_nodes.sh; do
+  sudo install -Dm0755 "tools/$script" "/usr/local/share/nvdriver/tools/$script"
+done
+sudo install -Dm0644 packaging/arch/62-nvdriver-dev.rules \
+  /usr/local/share/nvdriver/packaging/arch/62-nvdriver-dev.rules
+
 if [ "$CONFIGURE_MODPROBE" = "1" ]; then
   echo "== configure modprobe & autoload =="
   sudo tee /etc/modprobe.d/nvdriver.conf >/dev/null <<'EOF'

@@ -15,6 +15,9 @@ kernel ABI. Arch kernels are rolling releases. A prebuilt module package must
 depend on the exact recorded kernel version. Use the source package to rebuild
 against newer Arch kernels.
 
+The archive also stages `/usr/bin/nvdriverctl` and its development scripts
+under `/usr/share/nvdriver`. Packages shipping the CLI should depend on `python`.
+
 Arch packaging skips module BTF generation because the current pahole build
 cannot encode the linked module DWARF. Kbuild and the project module audit
 still run.

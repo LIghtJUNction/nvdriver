@@ -108,7 +108,8 @@ Key tunable parameters:
 - `live_pci_irq=1` *(default)* — Enables storm-guarded hardware MSI-X/PCI IRQ servicing across PFIFO, PGRAPH, PMU, THERM, and HUB/MMU (`live_pci_irq=0` to disable).
 - `enable_resizable_bar=1` *(default)* — Automatically expands BAR1 to the largest supported ReBAR aperture.
 - `force_p2p=0x11` *(default)* — Enables PCIe P2P Read+Write (`0x211` opts into PCIe P2P Atomics).
-- `gsp_abi=620` *(default)* — Selects GSP-RM `620.70.06` / `620.73.04` MCTP+NVDM framing for Turing–Blackwell–Rubin (`580` for `580.178.04` compat); independent of `driver_version=580.178.04` (which sets the userspace NVML/`libcuda` version string — pass e.g. `driver_version=620.73.04` on 620 userspace hosts).
+- `rm_api=580` *(default)* — Selects the userspace UVM ioctl layout (`580` or `620`). The reported version defaults to `580.178.04` or `620.73.04` respectively. Set `driver_version` to override the reported string.
+- `gsp_abi=620` *(default)* — Selects GSP-RM `620.70.06` / `620.73.04` MCTP+NVDM framing in the alternate GSP path (`580` for `580.178.04`).
 - `ga10x_gsp=1` *(default)* — Turing through Blackwell (`TU10x`/`TU11x`, `GA100`/`GA10x`, `AD10x`, `GH100`, `GB10x`/`GB20x`) GPUs boot GSP-RM `580.178.04` through `ga10x_gsp.rs` (pinned to `580.178.04` regardless of `gsp_abi`) and run the kernel side of split RM in `ga10x*.rs`; `0` leaves them to `gsp_bringup`'s path.
 - `ga10x_events=1` *(default)* — RM events from the GR / copy-engine non-stall interrupts on GA10x and GV100, so blocking-sync waits wake at once instead of on libcuda's 100 ms timer.
 - `system_memory_pool_retain_mb=0` *(default)* — Trims cached system-memory pages on client close so `MemAvailable` stays accurate.
@@ -125,6 +126,41 @@ Key tunable parameters:
    install nvidia_uvm /bin/false
    ```
 3. **Load `nvidia_rs` with live runtime engines** (for example via `./install.sh` with `MODPROBE_ARGS="pci_target=* runtime_engines=1"`), and run unmodified `nvidia-smi` / CUDA workloads through `tools/rmapi_namespace_launcher.py` (which bind-mounts `/sys/module/nvidia_rs` → `/sys/module/nvidia` so NVML sees `/sys/module/nvidia/initstate` == `live`).
+
+### Manage nvdriver with `nvdriverctl`
+
+Use `./tools/nvdriverctl` in a checkout or `nvdriverctl` after installing it.
+The CLI requires Python 3.
+
+```sh
+nvdriverctl versions
+nvdriverctl status
+sudo nvdriverctl set-version r580
+nvdriverctl dev status
+nvdriverctl dev on
+nvdriverctl dev health pre
+nvdriverctl dev reload --bdf 0000:01:00.0 --module /path/to/nvidia_rs.ko --profile r580 --libdir /path/to/r580-userspace
+nvdriverctl dev off
+```
+
+`set-version` writes `/etc/modprobe.d/99-nvdriverctl.conf` for the next load
+through modprobe. It reports conflicting version parameters from other
+modprobe files so they can be reconciled. If the module is loaded from an
+initramfs, regenerate that image with your distribution's tooling before
+booting. `status` shows the running module parameters and modprobe options
+separately.
+
+`r580` pairs 580.178.04 userspace with the unified R580 GSP runtime. `r620`
+selects the alternate GSP bring-up path with 620.73.04 userspace. Its GSP
+loader accepts firmware 620.70.06 and 620.73.04. The profiles describe
+interfaces, with physical validation tracked in [the handoff](HANDOFF.md).
+
+`dev on` installs the root-only device rule for the next device creation.
+`dev reload` and `dev unload --bdf BDF` use the existing single-GPU reload
+script and health checks. Reload uses `insmod`, so pass `--profile` to apply
+one of the version profiles to that invocation. The paired userspace selected
+with `--libdir` is used for both pre-unbind and post-load NVML checks. Keep it
+compatible with the loaded module and the candidate when doing a live reload.
 
 ### Live `/sys/class/hwmon` Telemetry & Runtime Clock Tuning
 Every GPU exposes a native Linux `hwmon` sensor node (`name = nvdriver`) readable by `lm-sensors`, `btop`, `nvtop`, and Prometheus `node_exporter`, and GV100 clocks can be adjusted live without reloading `nvidia_rs.ko`:
