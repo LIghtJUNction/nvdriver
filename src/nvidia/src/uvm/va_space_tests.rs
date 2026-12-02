@@ -3180,6 +3180,192 @@ fn managed_policy_tracking_prefetch_and_range_group_migration() {
 }
 
 #[test]
+fn unregister_gpu_clears_peers_discard_unmaps_and_kernel_file_release_resets_state() {
+    fn run(file: &mut File<32, 4>, mock: &mut Mock, cmd: u32, block: &mut [u8]) -> u32 {
+        assert_eq!(
+            file.ioctl(&ENV, mock, cmd, block, MmTarget::NotUvm)
+                .unwrap(),
+            0
+        );
+        let off = ioctl::route_of(cmd).unwrap().status;
+        u32::from_le_bytes(block[off..off + 4].try_into().unwrap())
+    }
+
+    let mut mock = Mock::default();
+    let mut file = File::<32, 4>::open();
+    let mut init = vec![0u8; 0x10];
+    assert_eq!(
+        run(&mut file, &mut mock, ioctl::UVM_INITIALIZE, &mut init),
+        0
+    );
+
+    // Register GPU A + GPU B and enable peer access between them.
+    let mut reg_a = vec![0u8; 0x28];
+    reg_a[..16].copy_from_slice(&UUID_A);
+    assert_eq!(
+        run(&mut file, &mut mock, ioctl::UVM_REGISTER_GPU, &mut reg_a),
+        0
+    );
+    let mut reg_b = vec![0u8; 0x28];
+    reg_b[..16].copy_from_slice(&UUID_B);
+    assert_eq!(
+        run(&mut file, &mut mock, ioctl::UVM_REGISTER_GPU, &mut reg_b),
+        0
+    );
+    let mut peer = vec![0u8; 0x24];
+    peer[..16].copy_from_slice(&UUID_A);
+    peer[16..32].copy_from_slice(&UUID_B);
+    assert_eq!(
+        run(
+            &mut file,
+            &mut mock,
+            ioctl::UVM_ENABLE_PEER_ACCESS,
+            &mut peer
+        ),
+        0
+    );
+
+    // Unregister GPU A and re-register it: stale peer bit must be cleared so re-enable succeeds.
+    let mut unreg_a = vec![0u8; 0x14];
+    unreg_a[..16].copy_from_slice(&UUID_A);
+    assert_eq!(
+        run(
+            &mut file,
+            &mut mock,
+            ioctl::UVM_UNREGISTER_GPU,
+            &mut unreg_a
+        ),
+        0
+    );
+    assert_eq!(
+        run(&mut file, &mut mock, ioctl::UVM_REGISTER_GPU, &mut reg_a),
+        0
+    );
+    assert_eq!(
+        run(
+            &mut file,
+            &mut mock,
+            ioctl::UVM_ENABLE_PEER_ACCESS,
+            &mut peer
+        ),
+        0
+    );
+
+    // Register VA space on GPU A, mmap a managed range, and verify UVM_DISCARD_FLAGS_UNMAP unmaps GPU PTEs.
+    let mut reg_va = vec![0u8; 0x20];
+    reg_va[..16].copy_from_slice(&UUID_A);
+    assert_eq!(
+        run(
+            &mut file,
+            &mut mock,
+            ioctl::UVM_REGISTER_GPU_VASPACE,
+            &mut reg_va
+        ),
+        0
+    );
+    // Empty VMA (end <= start) must return -EINVAL instead of panicking.
+    let empty_vma = Vma {
+        start: 0x4000_0000,
+        end: 0x4000_0000,
+        offset: 0x4000_0000,
+        shared_rw: true,
+        same_mm: true,
+    };
+    assert_eq!(
+        file.mmap(&ENV, &mut mock, &empty_vma).unwrap(),
+        -ioctl::errno::EINVAL
+    );
+
+    let vma = Vma {
+        start: 0x4000_0000,
+        end: 0x4001_0000,
+        offset: 0x4000_0000,
+        shared_rw: true,
+        same_mm: true,
+    };
+    assert_eq!(file.mmap(&ENV, &mut mock, &vma).unwrap(), 0);
+    let _ = mock.taken();
+
+    let mut discard = vec![0u8; 0x20];
+    put64(&mut discard, 0, 0x4000_0000);
+    put64(&mut discard, 8, 0x1_0000);
+    put64(&mut discard, 16, 1); // UVM_DISCARD_FLAGS_UNMAP
+    assert_eq!(
+        run(&mut file, &mut mock, ioctl::UVM_DISCARD, &mut discard),
+        0
+    );
+    assert_eq!(mock.taken(), vec!["managed_unmap_gpu 101 40000000 10000"]);
+
+    // KernelFile::release must reset peer bits, range groups, and tools state for in-place reuse.
+    let mut kfile = KernelFile::<16, 4>::new();
+    let mut kinit = vec![0u8; 0x10];
+    assert_eq!(
+        kfile
+            .ioctl(
+                &ENV,
+                &mut mock,
+                ioctl::UVM_INITIALIZE,
+                &mut kinit,
+                false,
+                None
+            )
+            .unwrap(),
+        0
+    );
+    let mut rg = vec![0u8; 0x10];
+    assert_eq!(
+        kfile
+            .ioctl(
+                &ENV,
+                &mut mock,
+                ioctl::UVM_CREATE_RANGE_GROUP,
+                &mut rg,
+                false,
+                None
+            )
+            .unwrap(),
+        0
+    );
+    let old_rg_id = u64::from_le_bytes(rg[0..8].try_into().unwrap());
+    assert_eq!(old_rg_id, 1);
+    kfile.release(&mut mock).unwrap();
+
+    // Re-initialize the same KernelFile: range group counter & table must be fresh.
+    assert_eq!(
+        kfile
+            .ioctl(
+                &ENV,
+                &mut mock,
+                ioctl::UVM_INITIALIZE,
+                &mut kinit,
+                false,
+                None
+            )
+            .unwrap(),
+        0
+    );
+    let mut destroy_old = vec![0u8; 0x10];
+    put64(&mut destroy_old, 0, old_rg_id);
+    assert_eq!(
+        kfile
+            .ioctl(
+                &ENV,
+                &mut mock,
+                ioctl::UVM_DESTROY_RANGE_GROUP,
+                &mut destroy_old,
+                false,
+                None
+            )
+            .unwrap(),
+        0
+    );
+    assert_eq!(
+        u32::from_le_bytes(destroy_old[8..12].try_into().unwrap()),
+        status::OBJECT_NOT_FOUND.0
+    );
+}
+
+#[test]
 fn set_range_group_matches_580_layout_and_non_migratable_migration() {
     fn run(file: &mut File<32, 4>, mock: &mut Mock, cmd: u32, block: &mut [u8]) -> u32 {
         assert_eq!(

@@ -387,7 +387,9 @@ impl PowerPolicyState {
         self.policy_type = policy_type;
         self.target_flag = target_flag;
         if policy_type == 1 {
-            self.limit_mw = limit_mw.clamp(self.min_limit_mw, self.max_limit_mw);
+            let lo = self.min_limit_mw.min(self.max_limit_mw);
+            let hi = self.min_limit_mw.max(self.max_limit_mw);
+            self.limit_mw = limit_mw.clamp(lo, hi);
         }
         Ok(rpc)
     }
@@ -454,10 +456,12 @@ impl PowerCapGovernor {
             return target_ndiv;
         }
         const IDLE_BASE_MW: u32 = 100_000;
-        let span_mw = self.max_tdp_mw.saturating_sub(IDLE_BASE_MW).max(1);
-        let avail_mw = limit_mw.saturating_sub(IDLE_BASE_MW).min(span_mw);
-        let ndiv_span = u32::from(target_ndiv.saturating_sub(self.floor_ndiv));
-        let cap = self.floor_ndiv + ((ndiv_span * avail_mw) / span_mw) as u16;
+        let span_mw = u64::from(self.max_tdp_mw.saturating_sub(IDLE_BASE_MW).max(1));
+        let avail_mw = u64::from(limit_mw.saturating_sub(IDLE_BASE_MW)).min(span_mw);
+        let ndiv_span = u64::from(target_ndiv.saturating_sub(self.floor_ndiv));
+        let cap = self
+            .floor_ndiv
+            .saturating_add(((ndiv_span * avail_mw) / span_mw) as u16);
         self.closed_loop_cap = cap.clamp(self.floor_ndiv, target_ndiv);
         self.closed_loop_cap
     }
@@ -577,10 +581,20 @@ impl FanPolicyState {
     /// Computes raw PWM high-time ticks (`NV_THERM_PWM1_HI`) from percentage `pct`,
     /// clamped to `[min_pct, max_pct]` and rounded to nearest tick.
     pub const fn compute_pwm_hi(&self, pct: u8) -> u32 {
-        let clamped = if pct < self.min_pct {
+        let lo = if self.min_pct <= self.max_pct {
             self.min_pct
-        } else if pct > self.max_pct {
+        } else {
             self.max_pct
+        };
+        let hi = if self.max_pct >= self.min_pct {
+            self.max_pct
+        } else {
+            self.min_pct
+        };
+        let clamped = if pct < lo {
+            lo
+        } else if pct > hi {
+            hi
         } else {
             pct
         };
@@ -589,14 +603,14 @@ impl FanPolicyState {
 
     /// Computes linear fan curve percentage from `temp` between `temp_min` and `temp_max`.
     pub const fn curve_pct(&self, temp: NvTemp, temp_min: NvTemp, temp_max: NvTemp) -> u8 {
-        if temp.0 <= temp_min.0 || temp_max.0 <= temp_min.0 {
+        if self.max_pct <= self.min_pct || temp.0 <= temp_min.0 || temp_max.0 <= temp_min.0 {
             return self.min_pct;
         }
         if temp.0 >= temp_max.0 {
             return self.max_pct;
         }
-        let span_t = (temp_max.0 - temp_min.0) as u64;
-        let cur_t = (temp.0 - temp_min.0) as u64;
+        let span_t = (temp_max.0 as i64 - temp_min.0 as i64) as u64;
+        let cur_t = (temp.0 as i64 - temp_min.0 as i64) as u64;
         let span_p = (self.max_pct - self.min_pct) as u64;
         self.min_pct + ((cur_t * span_p) / span_t) as u8
     }
@@ -728,5 +742,24 @@ mod tests {
         assert!(cap_200 > 74 && cap_200 < 172);
         // Full 300 W TDP restores unthrottled target NDIV.
         assert_eq!(gov.tick(300_000, 172, None), 172);
+
+        // High-TDP open-loop calculation must not overflow u32.
+        let mut big_gov = PowerCapGovernor::new(1_200_000, 100, 5000);
+        let cap = big_gov.tick(900_000, 5000, None);
+        assert!(cap > 100 && cap < 5000);
+
+        // Inverted fan min/max or wide negative-to-positive temperature range must not panic.
+        let mut inverted = FanPolicyState::active_default();
+        inverted.min_pct = 80;
+        inverted.max_pct = 40;
+        assert_eq!(
+            inverted.curve_pct(
+                NvTemp::from_celsius(60),
+                NvTemp::from_celsius(-40),
+                NvTemp::from_celsius(90)
+            ),
+            80
+        );
+        assert_eq!(inverted.compute_pwm_hi(50), 540);
     }
 }

@@ -1233,6 +1233,58 @@ fn hardware_fuse_sha1_uuid_matches_gv100_b3_silicon() {
 }
 
 #[test]
+fn try_compute_gpu_uuid_from_fuses_rejects_failed_or_sentinel_reads() {
+    let healthy = |off: u64| -> Option<u32> {
+        Some(match off {
+            0x2_125c => 0x1,
+            0x2_1260 => 0x19,
+            0x2_1264 => 0x1172_1089,
+            0x2_1268 => 0x0,
+            0x2_126c => 0x12,
+            0x2_1270 => 0x1fd,
+            0x2_1274 => 0x3,
+            0x0 => 0x1400_00a1,
+            0xa00 => 0x140a_1000,
+            _ => return None,
+        })
+    };
+    assert_eq!(
+        try_compute_gpu_uuid_from_fuses(healthy),
+        Some([
+            0xe0, 0x25, 0x06, 0xf1, 0x56, 0x52, 0x85, 0xf5, 0x99, 0x9e, 0x65, 0xc8, 0xe8, 0xde,
+            0xe0, 0x30
+        ])
+    );
+    // Any failed fuse read must return None so facts.uuid stays zeroed for fallback.
+    assert_eq!(
+        try_compute_gpu_uuid_from_fuses(|off| if off == 0x2_1264 { None } else { healthy(off) }),
+        None
+    );
+    // Any 0xbad-prefixed PRI error word must be rejected.
+    assert_eq!(
+        try_compute_gpu_uuid_from_fuses(|off| {
+            if off == 0x2_126c {
+                Some(0xbadf_5040)
+            } else {
+                healthy(off)
+            }
+        }),
+        None
+    );
+    // Bus-loss 0xffff_ffff must also be rejected.
+    assert_eq!(
+        try_compute_gpu_uuid_from_fuses(|off| {
+            if off == 0x0 {
+                Some(u32::MAX)
+            } else {
+                healthy(off)
+            }
+        }),
+        None
+    );
+}
+
+#[test]
 fn nv50_p2p_alloc_and_free_matches_nv049876rm() {
     use crate::rmapi::client::UserWrites;
     use crate::rmapi::escape;
@@ -3541,6 +3593,62 @@ fn info_v2_short_buffers_are_rejected_without_panic() {
         assert_eq!(gpu_info_v2(buffer), status::INVALID_ARGUMENT);
         assert_eq!(bus_info_v2(0, buffer), status::INVALID_ARGUMENT);
     }
+}
+
+#[test]
+fn failsafe_unknown_temperature_and_gp100_default_clocks_match_issue_141() {
+    use crate::rmapi::nvml_ctrl;
+    // 1. Newly constructed GpuFacts must NOT fabricate a plausible healthy temperature (30/35 C):
+    //    temp_celsius starts at 0 (unknown) so fan daemons fail safe until live 0x20400 succeeds.
+    let gp100 = GpuFacts::new(0x1300_00a1, 0x15f8_10de, 0x118f_10de, 0xa1);
+    assert_eq!(gp100.temp_celsius, 0);
+    // GP100 (Tesla P100) stock defaults: 715.5 MHz HBM2, 1189.5 MHz base / 1328 MHz boost.
+    assert_eq!(gp100.live_mclk_khz, 715_500);
+    assert_eq!(gp100.live_gpc_khz, 1_189_500);
+    assert_eq!(
+        GpuFacts::arch_clock_defaults(0x1300_00a1),
+        (1_189_500, 1_328_000, 715_500)
+    );
+    // GV100 (Tesla V100) preserves 1290 / 1530 / 877.5 MHz.
+    assert_eq!(
+        GpuFacts::arch_clock_defaults(0x1400_00a1),
+        (1_290_000, 1_530_000, 877_500)
+    );
+
+    // 2. thermal_channel_status fails closed with NOT_SUPPORTED when temp_celsius == 0.
+    let mut tchs = [0u8; 1832];
+    tchs[4..8].copy_from_slice(&1u32.to_le_bytes());
+    assert_eq!(
+        nvml_ctrl::thermal_channel_status(0, &mut tchs),
+        status::NOT_SUPPORTED
+    );
+    assert_eq!(nvml_ctrl::thermal_channel_status(42, &mut tchs), status::OK);
+
+    // 3. thermal_system_execute_v2 leaves temp-read opcode unexecuted when temp_celsius == 0,
+    //    and succeeds once a valid live reading arrives.
+    let mut therm = [0u8; 1432];
+    therm[0..4].copy_from_slice(&1u32.to_le_bytes());
+    therm[8..12].copy_from_slice(&0x2cu32.to_le_bytes());
+    therm[20..24].copy_from_slice(&1u32.to_le_bytes());
+    therm[32..36].copy_from_slice(&0x1500u32.to_le_bytes()); // GET_THERMAL_SENSOR_TEMP
+    assert_eq!(
+        nvml_ctrl::thermal_system_execute_v2(0, &mut therm),
+        status::OK
+    );
+    assert_eq!(u32::from_le_bytes(therm[16..20].try_into().unwrap()), 0); // ok_count == 0
+    assert_eq!(u32::from_le_bytes(therm[28..32].try_into().unwrap()), 0); // executed == 0
+    assert_eq!(
+        u32::from_le_bytes(therm[24..28].try_into().unwrap()),
+        status::NOT_SUPPORTED.0
+    );
+
+    therm[16..20].copy_from_slice(&0u32.to_le_bytes());
+    assert_eq!(
+        nvml_ctrl::thermal_system_execute_v2(42, &mut therm),
+        status::OK
+    );
+    assert_eq!(u32::from_le_bytes(therm[16..20].try_into().unwrap()), 1);
+    assert_eq!(u32::from_le_bytes(therm[40..44].try_into().unwrap()), 42);
 }
 
 /// A GTX 1660 SUPER (TU116, PMC_BOOT_0 0x168000a1), run by GSP-RM on the split-RM path.

@@ -1390,46 +1390,75 @@ impl LiveEngine {
     /// Submits a GV100 CE runlist containing all active UVM channels on `runlist`,
     /// and caches them so subsequent RM user runlist rebuilds preserve them.
     #[inline(never)]
-    pub fn uvm_submit_ce_runlist(&mut self, runlist: u32, entries: &[(u16, u16, u64, u64)]) {
-        if !self.active || self.pci.is_null() || (runlist as usize) >= MAX_RUNLISTS {
-            return;
+    pub fn uvm_submit_ce_runlist(
+        &mut self,
+        runlist: u32,
+        entries: &[(u16, u16, u64, u64)],
+    ) -> NvStatus {
+        if !self.active || self.pci.is_null() {
+            return status::INVALID_STATE;
+        }
+        if (runlist as usize) >= MAX_RUNLISTS {
+            return status::INVALID_ARGUMENT;
         }
         let rl = runlist as usize;
-        self.uvm_rl_entries[rl].clear_and_free();
+        let mut next = KernelVec::new();
         for &src in entries.iter() {
-            let _ = self.uvm_rl_entries[rl].push(src);
+            if next.push(src).is_none() {
+                next.clear_and_free();
+                return status::NO_MEMORY;
+            }
         }
+        let mut prev = core::mem::replace(&mut self.uvm_rl_entries[rl], next);
         let gpu_id = self.gpu_id;
-        if self.runlist_begin(gpu_id, runlist) != status::OK {
-            return;
+        let st = self.runlist_begin(gpu_id, runlist);
+        if st != status::OK {
+            let mut failed = core::mem::replace(&mut self.uvm_rl_entries[rl], prev);
+            failed.clear_and_free();
+            return st;
         }
-        let _ = self.runlist_submit(gpu_id, runlist);
+        let st = self.runlist_submit(gpu_id, runlist);
+        if st != status::OK {
+            let mut failed = core::mem::replace(&mut self.uvm_rl_entries[rl], prev);
+            failed.clear_and_free();
+            return st;
+        }
+        prev.clear_and_free();
+        status::OK
     }
 
     /// Phase 1 of `_nv028267rm` UVM CE channel teardown: disable channel, preempt TSG, bus flush.
     #[inline(never)]
-    pub fn uvm_disable_preempt_ce_channel(&mut self, hw_tsg_id: u32, hw_chid: u32) {
+    pub fn uvm_disable_preempt_ce_channel(&mut self, hw_tsg_id: u32, hw_chid: u32) -> NvStatus {
         if !self.active || self.pci.is_null() {
-            return;
+            return status::INVALID_STATE;
         }
         let gpu_id = self.gpu_id;
-        let _ = self.disable(gpu_id, hw_chid);
-        let _ = self.preempt_group(gpu_id, hw_tsg_id, true, None);
+        let st = self.disable(gpu_id, hw_chid);
+        if st != status::OK {
+            return st;
+        }
+        let st = self.preempt_group(gpu_id, hw_tsg_id, true, None);
         self.flush_bus();
+        st
     }
 
     /// Phase 2 of `_nv028267rm` UVM CE channel teardown (after runlist removal): flush runlist,
     /// snapshot channel status, unbind CCSR, and flush bus.
     #[inline(never)]
-    pub fn uvm_finish_unbind_ce_channel(&mut self, hw_chid: u32) {
+    pub fn uvm_finish_unbind_ce_channel(&mut self, hw_chid: u32) -> NvStatus {
         if !self.active || self.pci.is_null() {
-            return;
+            return status::INVALID_STATE;
         }
         let gpu_id = self.gpu_id;
         self.runlist_flush(gpu_id);
-        let _ = self.channel_status(gpu_id, hw_chid);
-        let _ = self.unbind(gpu_id, hw_chid);
+        let ch_st = self.channel_status(gpu_id, hw_chid);
+        if ch_st == u32::MAX {
+            return status::RESOURCE_LOST;
+        }
+        let st = self.unbind(gpu_id, hw_chid);
         self.flush_bus();
+        st
     }
 
     /// Migrates a UVM VA space's top-level PDE3 to UVM's externally allocated page directory

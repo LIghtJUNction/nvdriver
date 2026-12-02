@@ -864,6 +864,12 @@ impl<const R: usize, const C: usize> VaSpace<R, C> {
             self.remove_gpu_va_space(backend, id)?;
         }
         self.gpus[usize::from(id)] = None;
+        // uvm_va_space_unregister_gpu (`uvm_va_space.c:1072`): disable peer access for all peers.
+        for other in 0..MAX_GPUS as u8 {
+            if let Some((word, mask)) = Self::peer_pair_bit(id, other) {
+                self.enabled_peers[word] &= !mask;
+            }
+        }
         for range in self.ranges.iter_mut().flatten() {
             match &mut range.kind {
                 RangeKind::SemaphorePool {
@@ -2180,6 +2186,30 @@ impl<const R: usize, const C: usize> VaSpace<R, C> {
                 backend.release_gpu(gpu as u8)?;
             }
         }
+        for map in self.maps.iter_mut() {
+            *map = core::hint::black_box(None);
+        }
+        for word in self.enabled_peers.iter_mut() {
+            *word = core::hint::black_box(0);
+        }
+        for slot in self.range_groups.iter_mut() {
+            *slot = core::hint::black_box(0);
+        }
+        for flag in self.range_group_prevent_migration.iter_mut() {
+            *flag = core::hint::black_box(false);
+        }
+        for active in self.tools_queue_active.iter_mut() {
+            *active = core::hint::black_box(false);
+        }
+        self.flags = 0;
+        self.mm_state = MmState::Uninitialized;
+        self.range_group_counter = 0;
+        self.mps_server_id = 0;
+        self.mps_client_server_id = 0;
+        self.tools_event_mask = 0;
+        self.tools_counter_mask = 0;
+        self.tools_notification_threshold = 1;
+        self.tools_tracker_initialized = false;
         Ok(())
     }
 }
@@ -2395,8 +2425,8 @@ impl<const R: usize, const C: usize> File<R, C> {
         if va_space.mm_enabled(environment) && !same_mm {
             return Ok(-errno::EOPNOTSUPP);
         }
-        // UVM mappings require offset == VA, shared and writable.
-        if start != offset || !shared_rw {
+        // UVM mappings require non-empty VMA, offset == VA, shared and writable.
+        if end <= start || start != offset || !shared_rw {
             return Ok(-errno::EINVAL);
         }
         // uvm_va_range_create_mmap, then the ranges that expect an mmap of their extent.
@@ -2602,7 +2632,7 @@ impl<const R: usize, const C: usize> KernelFile<R, C> {
         if self.va_space.mm_enabled(environment) && !same_mm {
             return Ok(-errno::EOPNOTSUPP);
         }
-        if start != offset || !shared_rw {
+        if end <= start || start != offset || !shared_rw {
             return Ok(-errno::EINVAL);
         }
         let result = match self.va_space.insert(
@@ -2756,6 +2786,13 @@ impl<const R: usize, const C: usize> VaSpace<R, C> {
                 if flags != 0 && flags != 1 {
                     status::INVALID_ARGUMENT
                 } else if self.is_managed_range(base, length) {
+                    if flags == 1 {
+                        for gpu in self.gpus.iter().flatten() {
+                            if let Some(token) = gpu.va_space {
+                                backend.managed_unmap_gpu(token, base, length)?;
+                            }
+                        }
+                    }
                     status::OK
                 } else {
                     status::INVALID_ADDRESS

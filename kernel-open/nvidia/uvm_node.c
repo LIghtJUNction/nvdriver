@@ -410,8 +410,10 @@ void nv_rs_uvm_free_pt_page(void *cpu_ptr)
 
 void nv_rs_uvm_write64(void *cpu_ptr, u32 offset, u64 val)
 {
-    if (cpu_ptr && offset <= PAGE_SIZE - sizeof(u64))
+    if (cpu_ptr && offset <= PAGE_SIZE - sizeof(u64)) {
+        smp_wmb();
         WRITE_ONCE(*(u64 *)((u8 *)cpu_ptr + offset), val);
+    }
 }
 
 int nv_rs_uvm_insert_page(void *vma_ptr, u64 addr, void *cpu_ptr)
@@ -480,6 +482,8 @@ static long nv_rs_uvm_ioctl(struct file *file, unsigned int cmd, unsigned long a
     u8 *buf = NULL;
     int route, rc;
 
+    if (!handle)
+        return -EBADFD;
     route = nv_rs_uvm_route_size(cmd, &size);
     if (route < 0)
         return route;

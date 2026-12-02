@@ -270,6 +270,9 @@ pub trait SystemView {
 /// 0x21b `NV0000_CTRL_CMD_GPU_GET_PCI_INFO` (`_nv019632rm` -> `_nv031429rm`, 12 bytes):
 /// input `gpuId` (+0), outputs `domain` (+4, u32), `bus` (+8, u16), `slot` (+10, u16).
 pub fn get_pci_info<S: SystemView>(system: &S, params: &mut [u8]) -> NvStatus {
+    if params.len() < 12 {
+        return status::INVALID_PARAM_STRUCT;
+    }
     let gpu_id = get(params, 0);
     let Some((domain, bus, slot)) = system.pci_info(gpu_id) else {
         return status::OBJECT_NOT_FOUND;
@@ -284,6 +287,9 @@ pub fn get_pci_info<S: SystemView>(system: &S, params: &mut [u8]) -> NvStatus {
 /// input `gpuId` (+0), outputs `drainState` (+4, u32) and `flags` (+8, u32) from the probed
 /// GPU table (`gpumgr+0x48`, +0x59 / +0x5a). Returns `OBJECT_NOT_FOUND` (0x57) for an unknown id.
 pub fn query_drain_state<S: SystemView>(system: &S, params: &mut [u8]) -> NvStatus {
+    if params.len() < 12 {
+        return status::INVALID_PARAM_STRUCT;
+    }
     let gpu_id = get(params, 0);
     let found = (0..MAX_GPUS)
         .map_while(|index| system.probed(index))
@@ -300,6 +306,9 @@ pub fn query_drain_state<S: SystemView>(system: &S, params: &mut [u8]) -> NvStat
 /// validates that `gpuId` (+0) is present in the non-excluded probed GPU list; returns
 /// `OK` if found or `INVALID_ARGUMENT` (0x1f) otherwise.
 pub fn wait_attach_nodes<S: SystemView>(system: &S, params: &[u8]) -> NvStatus {
+    if params.len() < 4 {
+        return status::INVALID_PARAM_STRUCT;
+    }
     let gpu_id = get(params, 0);
     if is_listed(system, gpu_id) {
         status::OK
@@ -310,6 +319,9 @@ pub fn wait_attach_nodes<S: SystemView>(system: &S, params: &[u8]) -> NvStatus {
 
 /// 0x27b `NV0000_CTRL_CMD_GPU_GET_MEMOP_ENABLE` (4 bytes): the system property +0x67.
 pub fn memop_enable<S: SystemView>(system: &S, params: &mut [u8]) -> NvStatus {
+    if params.len() < 4 {
+        return status::INVALID_PARAM_STRUCT;
+    }
     put(params, 0, u32::from(system.memop()));
     status::OK
 }
@@ -317,6 +329,9 @@ pub fn memop_enable<S: SystemView>(system: &S, params: &mut [u8]) -> NvStatus {
 /// 0x136 `NV0000_CTRL_CMD_SYSTEM_GET_FABRIC_STATUS` (4 bytes). Without property +0x6c the
 /// answer is 1; with it 4 when +0x6d is set, otherwise 3 or 2 by +0x6e.
 pub fn fabric_status<S: SystemView>(system: &S, params: &mut [u8]) -> NvStatus {
+    if params.len() < 4 {
+        return status::INVALID_PARAM_STRUCT;
+    }
     let [manager, d, e] = system.fabric();
     let value = match (manager, d, e) {
         (false, _, _) => 1,
@@ -333,6 +348,9 @@ pub fn fabric_status<S: SystemView>(system: &S, params: &mut [u8]) -> NvStatus {
 /// terminator pass, any other value has to be an attached GPU. Nothing is detached: on
 /// Linux a GPU leaves the attached table when its device node is closed for the last time.
 pub fn detach_ids<S: SystemView>(system: &S, params: &mut [u8]) -> NvStatus {
+    if params.len() < 4 {
+        return status::INVALID_PARAM_STRUCT;
+    }
     let first = get(params, 0);
     if first == ATTACH_ALL_PROBED || first == INVALID_ID || find_attached(system, first).is_some() {
         status::OK
@@ -352,6 +370,9 @@ fn get(params: &[u8], offset: usize) -> u32 {
 /// 0x1f0 `NV0000_CTRL_CMD_SYSTEM_GET_FEATURES` (4 bytes). Bit 0 is always set by the closed
 /// handler; bit 3 needs IMEX channels; bit 4 the test-only-code property.
 pub fn features<S: SystemView>(system: &S, params: &mut [u8]) -> NvStatus {
+    if params.len() < 4 {
+        return status::INVALID_PARAM_STRUCT;
+    }
     let mut mask = 1;
     if system.imex_channel_count() != 0 {
         mask |= 8;
@@ -366,6 +387,9 @@ pub fn features<S: SystemView>(system: &S, params: &mut [u8]) -> NvStatus {
 /// 0x214 `NV0000_CTRL_CMD_GPU_GET_PROBED_IDS` (384 bytes): `gpuIds[32]`, `excludedGpuIds[32]`
 /// and a third array at 0x100 that is written only for the listed GPUs.
 pub fn probed_ids<S: SystemView>(system: &S, params: &mut [u8]) -> NvStatus {
+    if params.len() < 384 {
+        return status::INVALID_PARAM_STRUCT;
+    }
     let (mut listed, mut excluded) = (0, 0);
     for index in 0..MAX_GPUS {
         let Some(gpu) = system.probed(index) else {
@@ -398,6 +422,9 @@ fn is_listed<S: SystemView>(system: &S, gpu_id: u32) -> bool {
 /// 0x215 `NV0000_CTRL_CMD_GPU_ATTACH_IDS` (132 bytes). On Linux this only validates the
 /// ids against the probed list; the adapter is initialized by opening its device node.
 pub fn attach_ids<S: SystemView>(system: &S, params: &mut [u8]) -> NvStatus {
+    if params.len() < 4 * MAX_GPUS {
+        return status::INVALID_PARAM_STRUCT;
+    }
     if get(params, 0) == ATTACH_ALL_PROBED {
         return status::OK;
     }
@@ -503,6 +530,9 @@ pub fn p2p_get_caps_v2<S: SystemView>(system: &S, params: &mut [u8]) -> NvStatus
 
 /// 0x201 `NV0000_CTRL_CMD_GPU_GET_ATTACHED_IDS` (128 bytes).
 pub fn attached_ids<S: SystemView>(system: &S, params: &mut [u8]) -> NvStatus {
+    if params.len() < 4 * MAX_GPUS {
+        return status::INVALID_PARAM_STRUCT;
+    }
     let mut count = 0;
     while count < MAX_GPUS {
         let Some(gpu) = system.attached(count) else {
@@ -547,6 +577,9 @@ fn id_words<S: SystemView>(system: &S, gpu_id: u32) -> Result<[u32; 7], NvStatus
 /// 0x205 `NV0000_CTRL_CMD_GPU_GET_ID_INFO_V2` (32 bytes). A GPU that is not attached is an
 /// invalid argument and leaves the block untouched.
 pub fn id_info_v2<S: SystemView>(system: &S, params: &mut [u8]) -> NvStatus {
+    if params.len() < 32 {
+        return status::INVALID_PARAM_STRUCT;
+    }
     match id_words(system, get(params, 0)) {
         Ok(words) => {
             for (index, word) in words.iter().enumerate() {
@@ -561,6 +594,9 @@ pub fn id_info_v2<S: SystemView>(system: &S, params: &mut [u8]) -> NvStatus {
 /// 0x202 `NV0000_CTRL_CMD_GPU_GET_ID_INFO` (40 bytes): the V2 answer around the unused
 /// `szName` pointer at 0x10, which is left as the caller sent it.
 pub fn id_info<S: SystemView>(system: &S, params: &mut [u8]) -> NvStatus {
+    if params.len() < 40 {
+        return status::INVALID_PARAM_STRUCT;
+    }
     match id_words(system, get(params, 0)) {
         Ok(words) => {
             put(params, 4, words[0]);
@@ -581,6 +617,9 @@ pub fn id_info<S: SystemView>(system: &S, params: &mut [u8]) -> NvStatus {
 /// instances gets one record with both instance ids invalid. GV100 has no MIG, so only that
 /// record is produced here.
 pub fn active_device_ids<S: SystemView>(system: &S, params: &mut [u8]) -> NvStatus {
+    if params.len() < 4 + 12 * MAX_GPUS {
+        return status::INVALID_PARAM_STRUCT;
+    }
     let mut count = 0;
     for index in 0..MAX_GPUS {
         let Some(gpu) = system.probed(index) else {
@@ -603,6 +642,9 @@ pub fn active_device_ids<S: SystemView>(system: &S, params: &mut [u8]) -> NvStat
 /// by one record per defined group. This driver defines no boost groups, so only the count
 /// is written, as the original does for an empty manager.
 pub fn boost_group_info(params: &mut [u8]) -> NvStatus {
+    if params.len() < 4 {
+        return status::INVALID_PARAM_STRUCT;
+    }
     put(params, 0, 0);
     status::OK
 }
@@ -612,34 +654,43 @@ pub fn boost_group_info(params: &mut [u8]) -> NvStatus {
 /// `p2pCaps[8][8]` (+72), `p2pOptimalReadCEs[8][8]` (+328), `p2pOptimalWriteCEs[8][8]` (+584),
 /// `p2pCapsStatus[8][8]` (+840). Self-entries report loopback caps (`0x67` on GV100).
 pub fn p2p_caps_matrix(system: &dyn SystemView, params: &mut [u8]) -> NvStatus {
+    if params.len() < 1352 {
+        return status::INVALID_PARAM_STRUCT;
+    }
     let count_a = get(params, 0) as usize;
     let count_b = get(params, 4) as usize;
     if count_a == 0 || count_a > 8 || count_b > 8 {
         return status::INVALID_ARGUMENT;
-    }
-    for byte in &mut params[72..1352] {
-        *byte = core::hint::black_box(0);
     }
     let is_attached = |id: u32| {
         (0..MAX_GPUS)
             .filter_map(|i| system.attached(i))
             .any(|g| g.gpu_id == id)
     };
+    // Validate all requested GPU IDs before clearing or mutating the output arrays so
+    // an invalid group leaves the caller's parameter block untouched.
+    for a in 0..count_a {
+        if !is_attached(get(params, 8 + 4 * a)) {
+            return status::INVALID_ARGUMENT;
+        }
+    }
+    for b in 0..count_b {
+        if !is_attached(get(params, 40 + 4 * b)) {
+            return status::INVALID_ARGUMENT;
+        }
+    }
+    for byte in &mut params[72..1352] {
+        *byte = core::hint::black_box(0);
+    }
     let effective_b = if count_b == 0 { count_a } else { count_b };
     for a in 0..count_a {
         let id_a = get(params, 8 + 4 * a);
-        if !is_attached(id_a) {
-            return status::INVALID_ARGUMENT;
-        }
         for b in 0..effective_b {
             let id_b = if count_b == 0 {
                 get(params, 8 + 4 * b)
             } else {
                 get(params, 40 + 4 * b)
             };
-            if !is_attached(id_b) {
-                return status::INVALID_ARGUMENT;
-            }
             let idx = a * 8 + b;
             if id_a == id_b {
                 put(params, 72 + 4 * idx, 0x67);
@@ -699,6 +750,9 @@ fn put_string(params: &mut [u8], offset: usize, text: &[u8]) {
 /// 0x13e `NV0000_CTRL_CMD_SYSTEM_GET_BUILD_VERSION_V2` (1032 bytes). The original clears
 /// the block before filling the four 256-byte strings and the two changelist numbers.
 pub fn build_version_v2(params: &mut [u8]) -> NvStatus {
+    if params.len() < 1032 {
+        return status::INVALID_PARAM_STRUCT;
+    }
     for byte in params.iter_mut() {
         *byte = core::hint::black_box(0);
     }
@@ -734,6 +788,9 @@ pub struct UserWrites {
 /// three strings are copied and the changelist numbers stored.
 pub fn build_version(params: &mut [u8], writes: &mut UserWrites) -> NvStatus {
     writes.count = 0;
+    if params.len() < 40 {
+        return status::INVALID_PARAM_STRUCT;
+    }
     let texts = [DRIVER_VERSION_Z, VERSION_Z, TITLE_Z];
     let required = TITLE_Z
         .len()
@@ -851,6 +908,9 @@ impl ShareList {
         params: &[u8],
         client_exists: impl Fn(u32) -> bool,
     ) -> NvStatus {
+        if params.len() < 12 {
+            return status::INVALID_PARAM_STRUCT;
+        }
         let policy = SharePolicy::decode(params);
         if policy.kind >= SHARE_TYPE_MAX {
             return status::INVALID_ARGUMENT;
@@ -1164,5 +1224,108 @@ pub(crate) mod tests {
         assert_eq!(get(&mat, 72 + 4), 0x57);
         assert_eq!(get(&mat, 72 + 4 * 8), 0x57);
         assert_eq!(get(&mat, 72 + 4 * 9), 0x67);
+    }
+
+    #[test]
+    fn short_param_buffers_return_invalid_param_struct() {
+        let mut short = [0u8; 3];
+        let mut writes = UserWrites::default();
+        assert_eq!(
+            get_pci_info(&ONE, &mut [0u8; 11]),
+            status::INVALID_PARAM_STRUCT
+        );
+        assert_eq!(
+            query_drain_state(&ONE, &mut [0u8; 11]),
+            status::INVALID_PARAM_STRUCT
+        );
+        assert_eq!(
+            wait_attach_nodes(&ONE, &short),
+            status::INVALID_PARAM_STRUCT
+        );
+        assert_eq!(memop_enable(&ONE, &mut short), status::INVALID_PARAM_STRUCT);
+        assert_eq!(
+            fabric_status(&ONE, &mut short),
+            status::INVALID_PARAM_STRUCT
+        );
+        assert_eq!(detach_ids(&ONE, &mut short), status::INVALID_PARAM_STRUCT);
+        assert_eq!(features(&ONE, &mut short), status::INVALID_PARAM_STRUCT);
+        assert_eq!(
+            probed_ids(&ONE, &mut [0u8; 383]),
+            status::INVALID_PARAM_STRUCT
+        );
+        assert_eq!(
+            attach_ids(&ONE, &mut [0u8; 127]),
+            status::INVALID_PARAM_STRUCT
+        );
+        assert_eq!(
+            attached_ids(&ONE, &mut [0u8; 127]),
+            status::INVALID_PARAM_STRUCT
+        );
+        assert_eq!(
+            id_info_v2(&ONE, &mut [0u8; 31]),
+            status::INVALID_PARAM_STRUCT
+        );
+        assert_eq!(id_info(&ONE, &mut [0u8; 39]), status::INVALID_PARAM_STRUCT);
+        assert_eq!(
+            active_device_ids(&ONE, &mut [0u8; 387]),
+            status::INVALID_PARAM_STRUCT
+        );
+        assert_eq!(boost_group_info(&mut short), status::INVALID_PARAM_STRUCT);
+        assert_eq!(
+            p2p_caps_matrix(&ONE, &mut [0u8; 1351]),
+            status::INVALID_PARAM_STRUCT
+        );
+        assert_eq!(
+            build_version_v2(&mut [0u8; 1031]),
+            status::INVALID_PARAM_STRUCT
+        );
+        assert_eq!(
+            build_version(&mut [0u8; 39], &mut writes),
+            status::INVALID_PARAM_STRUCT
+        );
+        let mut shares = ShareList::new();
+        assert_eq!(
+            shares.set_inherited(1, &[0u8; 11], |_| true),
+            status::INVALID_PARAM_STRUCT
+        );
+    }
+
+    #[test]
+    fn p2p_caps_matrix_leaves_output_untouched_on_invalid_gpu_id() {
+        struct OneAttached;
+        impl SystemView for OneAttached {
+            fn probed(&self, _: usize) -> Option<ProbedGpu> {
+                None
+            }
+            fn attached(&self, i: usize) -> Option<AttachedGpu> {
+                (i == 0).then_some(AttachedGpu {
+                    gpu_id: 0x0100,
+                    gpu_instance: 0,
+                    device_instance: 0,
+                    subdevice_instance: 0,
+                    board_id: 0,
+                    numa_id: INVALID_ID,
+                    sli_status: 0,
+                    flags: IdFlags::default(),
+                })
+            }
+            fn imex_channel_count(&self) -> u32 {
+                0
+            }
+        }
+        let mut mat = [0xa5u8; 1352];
+        put(&mut mat, 0, 1);
+        put(&mut mat, 4, 2);
+        put(&mut mat, 8, 0x0100);
+        put(&mut mat, 40, 0x0100);
+        put(&mut mat, 44, 0x9999); // unattached GPU in grpB
+        assert_eq!(
+            p2p_caps_matrix(&OneAttached, &mut mat),
+            status::INVALID_ARGUMENT
+        );
+        assert!(
+            mat[72..1352].iter().all(|&b| b == 0xa5),
+            "failed p2p_caps_matrix must not clobber output arrays"
+        );
     }
 }

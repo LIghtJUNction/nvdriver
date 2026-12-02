@@ -514,16 +514,24 @@ pub fn thermal_system_execute_v2(temp_celsius: i32, params: &mut [u8]) -> NvStat
                 ok_count = ok_count.saturating_add(1);
             }
             0x101 | 0x301 if arg == 1 => {
-                put(params, base, 0);
-                put(params, base + 4, 1);
-                put(params, base + 16, temp_c);
-                ok_count = ok_count.saturating_add(1);
+                if temp_celsius > 0 {
+                    put(params, base, 0);
+                    put(params, base + 4, 1);
+                    put(params, base + 16, temp_c);
+                    ok_count = ok_count.saturating_add(1);
+                } else {
+                    put(params, base, status::NOT_SUPPORTED.0);
+                }
             }
             0x1500 if arg == 0 => {
-                put(params, base, 0);
-                put(params, base + 4, 1);
-                put(params, base + 16, temp_c);
-                ok_count = ok_count.saturating_add(1);
+                if temp_celsius > 0 {
+                    put(params, base, 0);
+                    put(params, base + 4, 1);
+                    put(params, base + 16, temp_c);
+                    ok_count = ok_count.saturating_add(1);
+                } else {
+                    put(params, base, status::NOT_SUPPORTED.0);
+                }
             }
             _ => {}
         }
@@ -744,6 +752,9 @@ pub fn perf_get_perf_decrease_info_a014(params: &mut [u8]) -> NvStatus {
 pub fn thermal_channel_status(temp_celsius: i32, params: &mut [u8]) -> NvStatus {
     if params.len() < 1832 {
         return status::INVALID_PARAM_STRUCT;
+    }
+    if temp_celsius <= 0 {
+        return status::NOT_SUPPORTED;
     }
     let req_mask = get(params, 4);
     zero_slice(params);
