@@ -1,8 +1,11 @@
 # Replay testing against the stock driver
 
-The committed transcripts record stock NVIDIA 620.73.04 open modules on the RTX 4060 Laptop
-(AD107). They remain historical evidence and the input to the offline table test. The unified
-R580 candidate requires its own genuine stock 580.178.04 transcript for live comparison.
+The committed transcripts record stock NVIDIA open modules on the RTX 4060 Laptop
+(AD107). The 620.73.04 capture remains the input to the offline table test. The
+[580.178.04 capture](../captures/golden/stock-580.178.04.json) provides the live
+comparison baseline for the unified R580 candidate. Stock R580 passed NVML and
+the CUDA context and memory-copy workload. Candidate acceptance on AD107 is
+tracked in [the handoff](../HANDOFF.md).
 Three layers:
 
 | Layer | Needs hardware | Command | Catches |

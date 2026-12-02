@@ -1,5 +1,29 @@
 # Rust NVIDIA driver reconstruction: handoff
 
+## AD107 R580 physical comparison — 2026-12-03 00:40 +08:00
+
+After the user rebooted into neutral mode, stock 580.178.04 bound the RTX 4060
+Laptop on kernel `7.3.6-arch1-1`. Both NVML workloads passed. CUDA created a
+context, allocated memory, verified a host/device data round trip, and destroyed
+the context. The [stock golden](captures/golden/stock-580.178.04.json) contains
+40, 98, and 576 ioctl records. Raw captures are under
+`target/r580-transition/stock-580/`.
+
+Stock unloaded cleanly and the validated `nvidia_rs` candidate bound the card
+with `rm_api=580 gsp_abi=580`. Its paired `nvidia-smi -L` reported no devices.
+The kernel logged `-ENOENT` for `nvidia/ad102/gsp/booter_load-580.bin` during
+GSP start. The health gate stopped the run before candidate CUDA replay. The
+candidate was left loaded and bound. See the [candidate log](target/r580-transition/candidate-firmware-errors.log).
+
+All four AD10x R580 boot components were extracted from the manifest-verified
+stock 580.178.04 object and installed under `/usr/lib/firmware/nvidia/ad102/gsp/`.
+The next probe reached GSP-RM staging. `Ga10xGsp::gsprm_copy` failed to allocate
+an order-9 DMA32 block (`-ENOMEM`) before firmware startup. Reclaiming clean
+caches and compacting memory made order-9 blocks available, but the bounded retry
+failed in the same allocation path. The candidate remains loaded and bound. Its
+CUDA context has not been reached, and no CUDA-capable Arch package default was
+validated for this card.
+
 ## Current Ada notifier and R580 readiness — 2026-12-02 23:11 +08:00
 
 The final full gate passed **39 PASS, 0 FAIL, 2 optional SKIP**, including **1007 passing Rust
