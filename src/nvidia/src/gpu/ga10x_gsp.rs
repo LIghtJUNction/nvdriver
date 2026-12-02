@@ -125,6 +125,22 @@ pub const fn align_down(v: u64, a: u64) -> u64 {
     v & !(a - 1)
 }
 
+/// What one PD0 page of the BAR1 window covers: 256 PTEs of 2 MiB.
+pub const BAR1_PD0_SPAN: u64 = 512 << 20;
+
+/// The 1:1 video-memory window nvdriver's kernel side puts in BAR1: `(bytes, PD0 pages)`. It is as long as BAR1, but
+/// no longer than video memory rounded up to one PD0. BAR1 can be shorter than one PD0 covers (256 MiB when Resizable
+/// BAR is off or the resize found no room), so the page count rounds up and the last PD0 is partial. `None`: no BAR1
+/// or no video memory, or more than the 512 GiB the window's single PD1 page reaches.
+pub const fn bar1_identity_extent(bar1_size: u64, fb_length: u64) -> Option<(u64, usize)> {
+    let fb = align_up(fb_length, BAR1_PD0_SPAN);
+    let len = if bar1_size < fb { bar1_size } else { fb };
+    if len == 0 || len > (512 << 30) {
+        return None;
+    }
+    Some((len, len.div_ceil(BAR1_PD0_SPAN) as usize))
+}
+
 /// Main GR context buffer size matching 580.178.04 `kgraphicsGetMainCtxBufferSize_IMPL`
 /// (`bIncludeSubctxHeader = true`): when per-subcontext headers are supported (`0x20800a48`),
 /// round `gr_size[0]` (`0x20800a32`) up to 4 KiB and append `max_subctx * 4 KiB`
@@ -1495,5 +1511,123 @@ mod tests {
         assert_eq!(main_ctx_buffer_size(0x15_6000, 64, true), 0x19_6000);
         // Without per-subcontext header support, keep the raw base size.
         assert_eq!(main_ctx_buffer_size(0x9_d800, 64, false), 0x9_d800);
+    }
+
+    #[test]
+    fn bar1_identity_extent_rounds_the_last_pd0_up() {
+        const MIB: u64 = 1 << 20;
+        const GIB: u64 = 1 << 30;
+        // GA107 (RTX A2000 8GB Laptop), BAR1 left at its 256 MiB power-on size: one partial PD0.
+        assert_eq!(
+            bar1_identity_extent(256 * MIB, 8 * GIB),
+            Some((256 * MIB, 1))
+        );
+        // The smallest size the card's Resizable BAR capability offers.
+        assert_eq!(bar1_identity_extent(64 * MIB, 8 * GIB), Some((64 * MIB, 1)));
+        // Whole PD0s are counted as before.
+        assert_eq!(
+            bar1_identity_extent(512 * MIB, 8 * GIB),
+            Some((512 * MIB, 1))
+        );
+        assert_eq!(bar1_identity_extent(8 * GIB, 8 * GIB), Some((8 * GIB, 16)));
+        // BAR1 longer than video memory: the window stops at video memory rounded up to one PD0.
+        assert_eq!(bar1_identity_extent(16 * GIB, 8 * GIB), Some((8 * GIB, 16)));
+        assert_eq!(
+            bar1_identity_extent(16 * GIB, 8 * GIB - 64 * MIB),
+            Some((8 * GIB, 16))
+        );
+        // No BAR1, no video memory, or more than one PD1 page reaches.
+        assert_eq!(bar1_identity_extent(0, 8 * GIB), None);
+        assert_eq!(bar1_identity_extent(256 * MIB, 0), None);
+        assert_eq!(bar1_identity_extent(1024 * GIB, 1024 * GIB), None);
+        assert_eq!(
+            bar1_identity_extent(512 * GIB, 512 * GIB),
+            Some((512 * GIB, 1024))
+        );
+    }
+
+    #[test]
+    fn ga107m_rtx3050_mobile_4gib_headless_wpr2_and_sysinfo() {
+        use crate::gpu::chip_arch::BootId;
+        use crate::gpu::gsp_boot::GspFirmwareChipFamily;
+        use crate::gpu::gsp_ucode;
+
+        let id = BootId::from_pmc_boot(0xb770_00a1, 0x1770_00a1);
+        let family = GspFirmwareChipFamily::from_boot_id(&id);
+        assert_eq!(family, GspFirmwareChipFamily::Ga10x);
+        assert!(gsp_ucode::bootloader_for(family).is_some());
+        let profile = id.profile().expect("GA107 profile");
+        assert_eq!(profile.boot42_arch, 0x17);
+        assert_eq!(profile.boot42_impl, 0x7);
+        assert_eq!(profile.compute_class, 0xc7c0);
+        assert_eq!(profile.three_d_class, 0xc797);
+        assert_eq!(profile.channel_class, 0xc56f);
+        assert_eq!(profile.copy_engine_class, 0xc7b5);
+        assert_eq!(profile.usermode_class, Some(0xc461));
+        assert_eq!(profile.gsp_firmware, Some("gsp_ga10x.bin"));
+        assert_eq!(
+            GspFirmwareChipFamily::from_boot_id(&BootId::from_pmc_boot(0x1770_00a1, 0x1770_0000)),
+            GspFirmwareChipFamily::Ga10x
+        );
+
+        // Headless Optimus GA107M (4 GiB VRAM, VGA workspace register = 0):
+        // VGA workspace defaults to top 1 MiB, FRTS reserves 1 MiB below it.
+        let mut l = fb_layout_for_family(4096, 0, true).unwrap();
+        assert_eq!(l.fb_size, 4096u64 << 20);
+        assert_eq!(l.vga_addr, (4096u64 << 20) - 0x10_0000);
+        assert_eq!(l.vga_size, 0x10_0000);
+        assert_eq!(l.frts_size, 0x10_0000);
+        assert_eq!(l.frts_addr, l.vga_addr - 0x10_0000);
+
+        let boot_len = gsp_ucode::bootloader_for(family).unwrap().image.len() as u64;
+        l.place_wpr2(boot_len, 74_985_472).unwrap();
+        assert!(l.nonwpr_addr < l.wpr2_addr);
+        assert!(l.wpr2_addr < l.heap_addr);
+        assert!(l.heap_addr + l.heap_size <= l.elf_addr);
+        assert!(l.elf_addr + l.elf_size <= l.boot_addr);
+        assert!(l.boot_addr + l.boot_size <= l.frts_addr);
+        assert_eq!(l.wpr2_addr + l.wpr2_size, l.frts_addr + l.frts_size);
+        // Must leave > 3.5 GiB client VRAM below non-WPR heap on a 4 GiB card.
+        assert!(l.nonwpr_addr > (3500u64 << 20));
+
+        // 4092 MiB usable FB variant (NV_USABLE_FB_SIZE_IN_MB trimmed by 4 MiB).
+        let mut l_trim = fb_layout_for_family(4092, 0, true).unwrap();
+        l_trim.place_wpr2(boot_len, 74_985_472).unwrap();
+        assert_eq!(l_trim.fb_size, 4092u64 << 20);
+        assert!(l_trim.nonwpr_addr > (3500u64 << 20));
+
+        // RTX 3050 Mobile (10de:25a2, Dell 1028:0b19, 32-bit BAR0, 4 GiB BAR1, FLR+, I/O BAR).
+        let mut buf = vec![0u8; SYSTEM_INFO_BYTES];
+        let s = SystemInfo {
+            bar0: 0x7100_0000,
+            bar1: 0x60_0000_0000,
+            bar3: 0x61_0000_0000,
+            io: 0x3000,
+            bdf: 0x0100,
+            pci_config_mirror_base: 0x08_8000,
+            pci_config_mirror_size: 0x1000,
+            vendor: 0x10de,
+            device: 0x25a2,
+            subsystem_vendor: 0x1028,
+            subsystem_device: 0x0b19,
+            revision: 0xa1,
+            behind_bridge: true,
+            flr_supported: true,
+            bar0_64b: false,
+            is_passthru: false,
+            link_cap: 0x0043_f104,
+            host_page_size: 4096,
+            ..SystemInfo::default()
+        };
+        write_system_info(&mut buf, &s).unwrap();
+        assert_eq!(rd64(&buf, 0x00).unwrap(), 0x7100_0000);
+        assert_eq!(rd64(&buf, 0x08).unwrap(), 0x60_0000_0000);
+        assert_eq!(rd64(&buf, 0x18).unwrap(), 0x3000);
+        assert_eq!(rd16(&buf, 0x58).unwrap(), 0x10de);
+        assert_eq!(rd16(&buf, 0x5a).unwrap(), 0x25a2);
+        assert_eq!(rd16(&buf, 0x5c).unwrap(), 0x1028);
+        assert_eq!(rd16(&buf, 0x5e).unwrap(), 0x0b19);
+        assert_eq!(rd32(&buf, 0x60).unwrap(), 0xa1);
+        assert_eq!(buf[0x7e], 0); // 32-bit BAR0
     }
 }

@@ -823,15 +823,17 @@ fn video_request(
         return Err(status::INVALID_ARGUMENT);
     }
     if fixed {
-        // The part of a fixed offset below the alignment comes off the size.
-        params.size -= params.offset % params.alignment;
+        // The part of a fixed offset below the alignment comes off the size. This is
+        // NvU64 arithmetic in the original: when that part exceeds the page-rounded size
+        // (an alignment hint larger than the page) it wraps rather than trapping.
+        params.size = params.size.wrapping_sub(params.offset % params.alignment);
     }
     // SMMU_ON_GPU ENABLE (attr2 9:8) is refused at the very end.
     if params.attr2 >> 8 & 3 == 2 {
         return Err(status::NOT_SUPPORTED);
     }
     params.offset = offset;
-    params.limit = params.size - 1;
+    params.limit = params.size.wrapping_sub(1);
     Ok(Video {
         offset,
         size: bytes,
@@ -1401,6 +1403,17 @@ pub struct Object {
     pub duped: bool,
 }
 
+/// How a video memory object counts in `NV2080_CTRL_GPU_PID_INFO_VIDEO_MEMORY_USAGE_DATA`.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum VideoShare {
+    /// The only object on its memory: `memPrivate`.
+    Private,
+    /// Shared, and this object allocated it (`isMemDescOwner`): `memSharedOwned`.
+    Owned,
+    /// Shared, and this object is a duplicate: `memSharedDuped`.
+    Duped,
+}
+
 /// One CPU mapping `NV_ESC_RM_MAP_MEMORY` made (the resource server's `RsCpuMapping`).
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct Mapping {
@@ -1679,6 +1692,56 @@ impl<A: RmAlloc> Table<A> {
         }
         Ok(total)
     }
+    /// Calls `each(client, bytes, share)` for every video memory object on `gpu`: what
+    /// `_gpuCollectMemInfo` adds up for `NV2080_CTRL_CMD_GPU_GET_PID_INFO`. `bytes` is the
+    /// object's length (`Memory::Length`). An object is shared when another object holds the
+    /// same memory (`pMemDesc->DupCount != 1`); found in O(N log N) using `self.scratch`.
+    pub fn video_usage(
+        &mut self,
+        gpu: u32,
+        mut each: impl FnMut(u32, u64, VideoShare),
+    ) -> Result<(), NvStatus> {
+        self.scratch.clear();
+        for object in self.objects.iter().flatten() {
+            if let Backing::Video { offset, bytes, .. } = object.backing {
+                if object.gpu == gpu && bytes != 0 {
+                    let ext = Extent {
+                        base: offset,
+                        last: offset.saturating_add(bytes - 1),
+                    };
+                    if !self.scratch.try_push(ext) {
+                        return Err(status::INSUFFICIENT_RESOURCES);
+                    }
+                }
+            }
+        }
+        sort_extents_by_base(self.scratch.as_mut_slice());
+        let sorted = self.scratch.as_slice();
+        for object in self.objects.iter().flatten() {
+            let Backing::Video { offset, bytes, .. } = object.backing else {
+                continue;
+            };
+            if object.gpu != gpu || bytes == 0 {
+                continue;
+            }
+            let last = offset.saturating_add(bytes - 1);
+            let first = sorted.partition_point(|e| e.base < offset);
+            let holders = sorted[first..]
+                .iter()
+                .take_while(|e| e.base == offset)
+                .filter(|e| e.last == last)
+                .count();
+            let share = if holders <= 1 {
+                VideoShare::Private
+            } else if object.duped {
+                VideoShare::Duped
+            } else {
+                VideoShare::Owned
+            };
+            each(object.client, object.size, share);
+        }
+        Ok(())
+    }
     /// Returns `(allocated_bytes, largest_free_bytes)` within `region` on `gpu` in
     /// O(N log N) using `self.scratch`, merging duplicate/overlapping physical ranges
     /// so duped or IPC-aliased handles are counted once.
@@ -1904,6 +1967,7 @@ pub fn map_direct(flags: u32) -> Result<u32, NvStatus> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    extern crate std;
 
     fn none(_: usize) -> Option<Extent> {
         None
@@ -1981,6 +2045,30 @@ mod tests {
             (reply.size, reply.alignment, reply.offset, reply.limit),
             (0x40_0000, 0x20_0000, 0x40_0000, 0x3f_ffff)
         );
+    }
+
+    #[test]
+    fn fixed_video_offset_below_alignment_larger_than_size_does_not_trap() {
+        // A fixed 4 KiB request with a 2 MiB alignment hint at an offset 128 KiB into a
+        // 2 MiB block: the part of the offset below the alignment (128 KiB) is larger than
+        // the page-rounded size (64 KiB). The original's NvU64 arithmetic wraps; it must
+        // not be an overflow trap (a kernel oops in the module build).
+        let mut block = [0u8; PARAMS];
+        put(&mut block, 0, 0xc1d0_0001);
+        put(&mut block, 8, FLAG_FIXED | FLAG_ALIGNMENT_HINT);
+        put_quad(&mut block, 64, 0x1000);
+        put_quad(&mut block, 72, 0x20_0000);
+        put_quad(&mut block, 80, 0x42_0000);
+        let region = VideoRegion {
+            base: 0,
+            last: 0x7_eef5_ffff,
+        };
+        let granted = video(&mut block, &region, &none).unwrap();
+        assert_eq!(granted.offset, 0x40_0000);
+        let reply = Params::read(&block);
+        assert_eq!(reply.alignment, 0x20_0000);
+        assert_eq!(reply.size, 0x1_0000u64.wrapping_sub(0x2_0000));
+        assert_eq!(reply.limit, reply.size.wrapping_sub(1));
     }
 
     #[test]
@@ -2120,5 +2208,72 @@ mod tests {
             table.video_heap_stats(7, region),
             Ok((0x1400_0000, 0x1000_0000))
         );
+    }
+
+    #[test]
+    fn video_usage_tells_private_owned_and_duplicated_objects_apart() {
+        let video = |offset: u64, bytes: u64| Backing::Video {
+            offset,
+            bytes,
+            page: PAGE_4K,
+            pte_kind: 0,
+        };
+        let object = |client: u32, handle: u32, gpu: u32, backing: Backing, duped: bool| Object {
+            client,
+            handle,
+            gpu,
+            size: match backing {
+                Backing::Video { bytes, .. } => bytes,
+                _ => 0x1000,
+            },
+            backing,
+            p2p: 0,
+            duped,
+        };
+        let mut table: Table = Table::new();
+        let shared = video(0x2000_0000, 0x0100_0000);
+        for o in [
+            // client 1: one object of its own, and the owner of a shared one
+            object(1, 1, 7, video(0x1000_0000, 0x0400_0000), false),
+            object(1, 2, 7, shared, false),
+            // client 2: a duplicate of it, and an object that starts at the same offset but is shorter
+            object(2, 3, 7, shared, true),
+            object(2, 4, 7, video(0x2000_0000, 0x0010_0000), false),
+            // another GPU, and memory that is not video memory: not reported
+            object(3, 5, 8, video(0x1000_0000, 0x0400_0000), false),
+            object(
+                1,
+                6,
+                7,
+                Backing::Virtual {
+                    space: 9,
+                    range: None,
+                },
+                false,
+            ),
+        ] {
+            table.insert(o).unwrap();
+        }
+        let mut seen = std::vec::Vec::new();
+        table
+            .video_usage(7, |client, bytes, share| seen.push((client, bytes, share)))
+            .unwrap();
+        seen.sort_by_key(|&(client, bytes, _)| (client, bytes));
+        assert_eq!(
+            seen,
+            [
+                (1, 0x0100_0000, VideoShare::Owned),
+                (1, 0x0400_0000, VideoShare::Private),
+                (2, 0x0010_0000, VideoShare::Private),
+                (2, 0x0100_0000, VideoShare::Duped),
+            ]
+        );
+        // the owner frees its handle: the duplicate is then the only holder
+        table.remove(1, 2).unwrap();
+        let mut seen = std::vec::Vec::new();
+        table
+            .video_usage(7, |client, bytes, share| seen.push((client, bytes, share)))
+            .unwrap();
+        assert!(seen.contains(&(2, 0x0100_0000, VideoShare::Private)));
     }
 }

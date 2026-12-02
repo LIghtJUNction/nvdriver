@@ -672,6 +672,10 @@ impl Backend for KernelUvmBackend {
         gpu: u8,
         rm: &RmUserObject,
     ) -> Result<Result<u64, NvStatus>, Unavailable> {
+        let st = unsafe { rmapi_node::uvm_may_use_rm_object(rm.control_fd, rm.client, rm.object) };
+        if st != status::OK {
+            return Ok(Err(st));
+        }
         let token = (u64::from(rm.client) << 32) | u64::from(rm.object);
         let gpu_id = unsafe { rmapi_node::gpu_id_of_minor(gpu) }.unwrap_or(0);
         if alloc_tree(token, gpu_id).is_none() {
@@ -718,6 +722,12 @@ impl Backend for KernelUvmBackend {
         offset: u64,
         attributes: &MappingAttributes,
     ) -> Result<NvStatus, Unavailable> {
+        let st = unsafe {
+            rmapi_node::uvm_may_use_rm_object(memory.control_fd, memory.client, memory.object)
+        };
+        if st != status::OK {
+            return Ok(st);
+        }
         let Some((is_video, mem_gpu_id, token_or_vram, size, obj_pte_kind)) =
             (unsafe { rmapi_node::lookup_memory(memory.client, memory.object) })
         else {
@@ -857,6 +867,12 @@ impl Backend for KernelUvmBackend {
         channel: &RmUserObject,
         out: &mut ChannelInfo,
     ) -> Result<NvStatus, Unavailable> {
+        let st = unsafe {
+            rmapi_node::uvm_may_use_rm_object(channel.control_fd, channel.client, channel.object)
+        };
+        if st != status::OK {
+            return Ok(st);
+        }
         // a GA10x channel lives in GSP-RM; its context buffers come from the kernel side (ga10x_objects.rs)
         #[cfg(not(nv_rs_edu_guest))]
         if crate::gsp_route::ga10x_retain_into(channel.client, channel.object, out) {

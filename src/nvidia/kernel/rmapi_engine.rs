@@ -1195,6 +1195,10 @@ impl LiveEngine {
         if page_count == 0 {
             return Some(());
         }
+        // `va_base` comes from the caller's dmaOffset: refuse a range that wraps the
+        // address space before any PTE is written, instead of an overflow trap.
+        let span = page_count.checked_mul(0x1000)?;
+        va_base.checked_add(span - 1)?;
         let mut idx = 0u64;
         while idx < page_count {
             let va = va_base + idx * 0x1000;
@@ -1233,6 +1237,11 @@ impl LiveEngine {
         if page_count == 0 {
             return Some(());
         }
+        // `va_base` comes from the caller's dmaOffset: refuse a range that wraps the
+        // address space before any PTE is written, instead of an overflow trap.
+        let span = page_count.checked_mul(0x1000)?;
+        va_base.checked_add(span - 1)?;
+        vram_phys.checked_add(span - 1)?;
         let kind_bits = (u64::from(pte_kind) & 0xff) << 56;
         let mut idx = 0u64;
         while idx < page_count {

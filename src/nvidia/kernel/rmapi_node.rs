@@ -229,6 +229,98 @@ pub(crate) unsafe fn ga10x_facts(gpu_id: u32, base: u64, last: u64, uuid: Option
     }
 }
 
+/// Updates `GpuFacts` and Linux `/sys/class/hwmon` from an active GSP-RM telemetry poll.
+/// The caller holds the RM API node's lock.
+#[cfg(not(nv_rs_edu_guest))]
+#[inline(never)]
+#[allow(clippy::too_many_arguments)]
+pub(crate) unsafe fn ga10x_publish_telemetry(
+    gpu_id: u32,
+    temp_c: Option<u32>,
+    power_mw: Option<u32>,
+    gpc_khz: Option<u32>,
+    mclk_khz: Option<u32>,
+    gpu_util_pct: Option<u32>,
+    mem_util_pct: Option<u32>,
+    power_cap_mw: u32,
+    temp_max_c: u32,
+    temp_crit_c: u32,
+) {
+    unsafe {
+        #[cfg(not(test))]
+        unsafe extern "C" {
+            fn nv_rs_hwmon_update(
+                gpu_id: u32,
+                temp_c: u32,
+                power_mw: u32,
+                volt_uv: u32,
+                gpc_mhz: u32,
+                mem_mhz: u32,
+                gpu_util_pct: u32,
+                mem_util_pct: u32,
+            );
+            fn nv_rs_hwmon_set_limits(
+                gpu_id: u32,
+                power_cap_mw: u32,
+                temp_max_c: u32,
+                temp_crit_c: u32,
+            );
+            fn nv_rs_hwmon_mark_polled(gpu_id: u32);
+        }
+        if power_cap_mw != 0 || temp_max_c != 0 || temp_crit_c != 0 {
+            #[cfg(not(test))]
+            nv_rs_hwmon_set_limits(gpu_id, power_cap_mw, temp_max_c, temp_crit_c);
+        }
+        #[cfg(not(test))]
+        nv_rs_hwmon_mark_polled(gpu_id);
+        let node_ptr = RMAPI_NODE_PTR;
+        if node_ptr.is_null() {
+            return;
+        }
+        let Some(f) = (*node_ptr).gpus.facts_mut(gpu_id) else {
+            return;
+        };
+        let mut updated = false;
+        if let Some(c) = temp_c {
+            f.temp_celsius = c as i32;
+            updated = true;
+        }
+        if let Some(mw) = power_mw {
+            f.live_power_mw = mw;
+            updated = true;
+        }
+        if let Some(khz) = gpc_khz {
+            f.live_gpc_khz = khz;
+            updated = true;
+        }
+        if let Some(khz) = mclk_khz {
+            f.live_mclk_khz = khz;
+            updated = true;
+        }
+        if let Some(pct) = gpu_util_pct {
+            f.live_gpu_util_pct = pct;
+            updated = true;
+        }
+        if let Some(pct) = mem_util_pct {
+            f.live_mem_util_pct = pct;
+            updated = true;
+        }
+        if updated {
+            #[cfg(not(test))]
+            nv_rs_hwmon_update(
+                gpu_id,
+                f.temp_celsius.max(0) as u32,
+                f.live_power_mw,
+                f.live_volt_uv,
+                f.live_gpc_khz / 1000,
+                f.live_mclk_khz / 1000,
+                f.live_gpu_util_pct,
+                f.live_mem_util_pct,
+            );
+        }
+    }
+}
+
 /// Bytes of a GV100's video memory its BAR1 identity window maps from VRAM 0 (bar1_bringup's first 2 GiB - 2 MiB,
 /// or what `extend_bar1_identity_map` extended it to); 0 without a window.
 #[cfg(not(nv_rs_edu_guest))]
@@ -407,6 +499,48 @@ pub(crate) unsafe fn gpu_id_of_minor(minor: u8) -> Option<u32> {
             return None;
         }
         (&*ptr).gpus.gpu_id_of_minor(u32::from(minor))
+    }
+}
+
+/// Whether the process calling into `/dev/nvidia-rs-uvm` may use the RM object
+/// `(client, handle)` it names in a `uvm_rm_user_object_t` (`rmCtrlFd`, `hClient`, `hObject`).
+/// The original dups that object through RM, so the RM dup share policy applies
+/// (`Server::may_share`): the `/dev/nvidiactl` file behind `control_fd` owns the client, the
+/// client was created by the calling process, the caller is admin, or the object was shared
+/// with it. The caller holds the RM API node's lock (the UVM ioctl path takes it).
+#[cfg(not(nv_rs_edu_guest))]
+pub(crate) unsafe fn uvm_may_use_rm_object(
+    control_fd: i32,
+    client: u32,
+    handle: u32,
+) -> nv_rs_abi::NvStatus {
+    unsafe extern "C" {
+        fn nv_rs_rmapi_os_ctl_fd_owner(descriptor: i32) -> u64;
+        fn nv_rs_os_tgid() -> u32;
+        fn nv_rs_os_capable_admin() -> bool;
+    }
+    unsafe {
+        let ptr = RMAPI_NODE_PTR;
+        if ptr.is_null() {
+            return nv_rs_core::rmapi::status::INVALID_STATE;
+        }
+        // 0: not a control-node descriptor of this process. Kernel-internal clients are
+        // created with owner 0, so that must not compare equal to anything.
+        let owner = match nv_rs_rmapi_os_ctl_fd_owner(control_fd) {
+            0 => u64::MAX,
+            owner => owner,
+        };
+        let caller = Caller {
+            owner,
+            pid: nv_rs_os_tgid(),
+            admin: nv_rs_os_capable_admin(),
+            gpu_access: 0,
+            pinned: false,
+        };
+        match (&*ptr).server.may_share(&caller, client, handle) {
+            Ok(()) => nv_rs_core::rmapi::status::OK,
+            Err(st) => st,
+        }
     }
 }
 
