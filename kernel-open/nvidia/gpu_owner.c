@@ -28,6 +28,7 @@ struct nv_rs_gpu_owner {
     struct nv_rs_gpu_key key;
     struct miscdevice open_device;
     bool open_registered;
+    bool open_requires_rmapi;
     bool registered,owns_pci;
     struct mutex runtime_lock;
     struct completion runtime_ready;
@@ -758,13 +759,15 @@ static int open_gpu(struct inode *inode, struct file *file)
 {
     struct miscdevice *device = file->private_data;
     struct nv_rs_gpu_owner *owner = container_of(device, struct nv_rs_gpu_owner, open_device);
-    int minor, result;
+    int minor = -1, result;
 
     /* Count this open against the same freeze gate as the RM device open.
      * misc_open retains the registration until this callback returns. */
-    minor = nv_rs_rmapi_owner_open_begin(owner);
-    if (minor < 0)
-        return minor;
+    if (owner->open_requires_rmapi) {
+        minor = nv_rs_rmapi_owner_open_begin(owner);
+        if (minor < 0)
+            return minor;
+    }
 
     /* If the background runtime worker already owns a live, ready session,
      * reuse it instead of re-entering first-open under misc_mtx (#57).
@@ -784,7 +787,8 @@ static int open_gpu(struct inode *inode, struct file *file)
     } else {
         result = nv_rs_gpu_first_open(&owner->key);
     }
-    nv_rs_rmapi_owner_open_end(minor);
+    if (minor >= 0)
+        nv_rs_rmapi_owner_open_end(minor);
     return result;
 }
 
@@ -794,7 +798,7 @@ static const struct file_operations gpu_open_operations = {
     /* Match stock 580.178.04 nvidia_fops: omit .llseek (NULL -> -ESPIPE on all kernels). */
 };
 
-int nv_rs_gpu_owner_register_open(struct nv_rs_gpu_owner *owner)
+int nv_rs_gpu_owner_register_open(struct nv_rs_gpu_owner *owner, bool requires_rmapi)
 {
     struct device *device = nv_rs_pci_device(owner->pci);
     int error;
@@ -810,6 +814,7 @@ int nv_rs_gpu_owner_register_open(struct nv_rs_gpu_owner *owner)
     owner->open_device.minor = MISC_DYNAMIC_MINOR;
     owner->open_device.mode = 0600;
     owner->open_device.fops = &gpu_open_operations;
+    owner->open_requires_rmapi = requires_rmapi;
     error = misc_register(&owner->open_device);
     if (!error)
         owner->open_registered = true;

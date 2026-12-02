@@ -102,7 +102,7 @@ static int nv_rs_probe(struct pci_dev *pdev, const struct pci_device_id *id)
     info.subvendor = pdev->subsystem_vendor; info.subdevice = pdev->subsystem_device;
     error = nv_rs_gpu_owner_create(lease, &info, &owner);
     if (error) goto fail_lease;
-    error = nv_rs_gpu_owner_register_open(owner);
+    error = nv_rs_gpu_owner_register_open(owner, true);
     if (error) {
         nv_rs_gpu_owner_remove(owner);
         return error;

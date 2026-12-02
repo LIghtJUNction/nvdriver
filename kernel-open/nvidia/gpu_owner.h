@@ -15,7 +15,9 @@ void nv_rs_gpu_owner_queue_destroy(void);
 /* Takes the caller's PCI lease only on success; engine/IRQ state is quiescent. */
 int nv_rs_gpu_owner_create(struct nv_rs_pci *, const struct nv_rs_probe_info *, struct nv_rs_gpu_owner **);
 /* Exclusive probe owns a newly published owner through registration. */
-int nv_rs_gpu_owner_register_open(struct nv_rs_gpu_owner *);
+/* Production PCI diagnostics share the RM node's admission gate.
+ * A standalone adapter can use the diagnostic node without an RM inventory. */
+int nv_rs_gpu_owner_register_open(struct nv_rs_gpu_owner *, bool requires_rmapi);
 /* Process context only; retires the prepared registry key, then may sleep
  * waiting for a sequence mutex. Caller holds no lock a sequence needs.
  * No owner access after return. Hardware must already be quiescent. */
