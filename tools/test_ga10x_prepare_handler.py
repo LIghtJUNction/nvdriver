@@ -20,6 +20,8 @@ FUNCTIONS = (
     ("bool", "nv_rs_ga10x_client_abi_supported"),
     ("bool", "nv_rs_rmapi_reload_supported"),
     ("ssize_t", "prepare_reload_store"),
+    ("int", "nv_rs_rmapi_owner_open_begin"),
+    ("void", "nv_rs_rmapi_owner_open_end"),
     ("int", "nv_rs_rmapi_gpu_open_file"),
     ("int", "nv_rs_rmapi_kernel_open_gpu"),
     ("int", "nv_rs_rmapi_external_get"),
@@ -137,6 +139,7 @@ struct nv_rs_rmapi_gpu_node {
     struct miscdevice misc;
     bool live;
     bool reload_frozen;
+    bool remove_pending;
     struct pci_dev *pdev;
     struct nv_rs_gpu_owner *owner;
     atomic_t runtime_start_users;
@@ -149,6 +152,14 @@ static struct mutex nv_rs_rmapi_lock;
 static int state_storage;
 static void *nv_rs_rmapi_state;
 static int nv_rs_rmapi_owner_wq;
+static int nv_rs_rmapi_remove_work;
+static unsigned remove_retries;
+#define READ_ONCE(x) (x)
+static void schedule_work(int *work)
+{
+    assert(work == &nv_rs_rmapi_remove_work);
+    remove_retries++;
+}
 static struct pci_bus bus;
 static struct pci_dev card, other_card;
 static struct nv_rs_gpu_owner owner;
@@ -630,8 +641,34 @@ static void open_paths(void)
     assert_unlocked();
 }
 
+static void diagnostic_open_and_retained_remove(void)
+{
+    int minor;
+
+    reset_case("diagnostic first open and teardown use the same admission gate");
+    minor = nv_rs_rmapi_owner_open_begin(&owner);
+    assert(minor >= 0);
+    assert(prepare("1") == -EBUSY && !node()->reload_frozen);
+    nv_rs_rmapi_owner_open_end(minor);
+    assert(prepare("1") == 1 && node()->reload_frozen);
+    assert(nv_rs_rmapi_owner_open_begin(&owner) == -EBUSY);
+    assert_unlocked();
+
+    reset_case("last BAR1 export queues a retained remove retry");
+    assert(nv_rs_rmapi_external_get(&card) == 0);
+    assert(nv_rs_rmapi_external_get(&card) == 0);
+    node()->remove_pending = true;
+    remove_retries = 0;
+    nv_rs_rmapi_external_put(&card);
+    assert(!remove_retries);
+    nv_rs_rmapi_external_put(&card);
+    assert(remove_retries == 1);
+    assert_unlocked();
+}
+
 int main(void)
 {
+    diagnostic_open_and_retained_remove();
     abi_and_supported();
     invalid_prepare();
     busy_and_contention();

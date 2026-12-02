@@ -103,7 +103,12 @@ def main():
             "-kernel", str(kernel), "-initrd", str(image),
             "-append", "console=ttyS0 rdinit=/init loglevel=3 panic=-1",
         ]
-        result = subprocess.run(command, stdout=subprocess.PIPE, stderr=subprocess.STDOUT, timeout=90)
+        try:
+            result = subprocess.run(command, stdout=subprocess.PIPE, stderr=subprocess.STDOUT, timeout=90)
+        except subprocess.TimeoutExpired as error:
+            print((error.stdout or b"").decode(errors="replace"), end="")
+            print("QEMU guest timed out", file=sys.stderr)
+            return 1
     serial = result.stdout.decode(errors="replace")
     print(serial, end="")
     markers = re.findall(r"^NV_RS_LIVE_CONTROL_EXIT=(\d+)\r?$", serial, re.M)

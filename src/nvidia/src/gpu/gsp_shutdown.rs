@@ -6,6 +6,7 @@
 //! preserve one submitted request across timeouts, then require suspend,
 //! firmware stop and DMA retirement, in that order.
 
+const ENODEV: i32 = -19;
 const EREMOTEIO: i32 = -121;
 
 #[repr(u8)]
@@ -19,6 +20,7 @@ pub enum Phase {
     Retire = 4,
     Done = 5,
     Rejected = 6,
+    TransportStopped = 7,
 }
 
 /// All-zero is valid; ownership remains with the caller across every error.
@@ -65,12 +67,27 @@ impl Shutdown {
             }
         }
         if self.phase == Phase::Reply {
-            self.firmware_status = ops.wait_unload(self.sequence)?;
+            if !ops.firmware_running() {
+                self.phase = Phase::TransportStopped;
+                return Err(ENODEV);
+            }
+            self.firmware_status = match ops.wait_unload(self.sequence) {
+                Ok(status) => status,
+                Err(error) => {
+                    if !ops.firmware_running() {
+                        self.phase = Phase::TransportStopped;
+                    }
+                    return Err(error);
+                }
+            };
             if self.firmware_status != 0 {
                 self.phase = Phase::Rejected;
             } else {
                 self.phase = Phase::Suspend;
             }
+        }
+        if self.phase == Phase::TransportStopped {
+            return Err(ENODEV);
         }
         if self.phase == Phase::Rejected {
             return Err(EREMOTEIO);
@@ -102,6 +119,7 @@ mod tests {
         running: bool,
         fail: Option<&'static str>,
         status: u32,
+        stop_transport_on_reply: bool,
         calls: Vec<(&'static str, u32)>,
     }
 
@@ -134,6 +152,10 @@ mod tests {
         }
         fn wait_unload(&mut self, seq: u32) -> Result<u32, i32> {
             self.op("reply", seq)?;
+            if self.stop_transport_on_reply {
+                self.running = false;
+                return Err(ENODEV);
+            }
             Ok(self.status)
         }
         fn wait_suspend(&mut self) -> Result<(), i32> {
@@ -186,6 +208,16 @@ mod tests {
                 ("retire", 0)
             ]
         );
+    }
+
+    #[test]
+    fn stopped_transport_latches_failure_and_retains_dma() {
+        let (mut s, mut f) = (Shutdown::default(), Firmware::live());
+        f.stop_transport_on_reply = true;
+        assert_eq!(s.advance(&mut f), Err(ENODEV));
+        assert_eq!(s.phase(), Phase::TransportStopped);
+        assert_eq!(s.advance(&mut f), Err(ENODEV));
+        assert_eq!(f.calls, [("send", 37), ("reply", 37)]);
     }
 
     #[test]

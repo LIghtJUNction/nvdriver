@@ -106,6 +106,46 @@ pub fn gpu_get_pid_info(params: &mut [u8], mut memory: impl FnMut(u32) -> [u64; 
     status::OK
 }
 
+/// Accumulates memory totals into validated GET_PID_INFO entries without
+/// allocating a separate array of up to 200 process records.
+pub struct PidInfoUsage<'a> {
+    params: &'a mut [u8],
+    count: usize,
+}
+
+impl<'a> PidInfoUsage<'a> {
+    pub fn new(params: &'a mut [u8]) -> Result<Self, NvStatus> {
+        let status = gpu_get_pid_info(params, |_| [0; 3]);
+        if status != status::OK {
+            return Err(status);
+        }
+        let count = get(params, 0) as usize;
+        Ok(Self { params, count })
+    }
+
+    pub fn contains(&self, pid: u32) -> bool {
+        pid != 0 && (0..self.count).any(|i| self.matches(i, pid))
+    }
+
+    fn matches(&self, index: usize, pid: u32) -> bool {
+        let base = 8 + index * PID_INFO_ENTRY_BYTES;
+        get(self.params, base) == pid && get(self.params, base + 8) == status::OK.0
+    }
+
+    pub fn account(&mut self, pid: u32, bucket: usize, bytes: u64) {
+        for index in 0..self.count {
+            if self.matches(index, pid) {
+                let offset = 8 + index * PID_INFO_ENTRY_BYTES + 16 + bucket * 8;
+                let total = u64::from(get(self.params, offset))
+                    | (u64::from(get(self.params, offset + 4)) << 32);
+                let total = total.saturating_add(bytes);
+                put(self.params, offset, total as u32);
+                put(self.params, offset + 4, (total >> 32) as u32);
+            }
+        }
+    }
+}
+
 /// Reads `(bios_version, oem_version)` from the GPU's PROM BIT `'B'` (`BIOSDATA`) token
 /// at BAR0 `0x30_0000` without allocating a ROM buffer on the stack.
 #[inline(never)]
@@ -1620,6 +1660,31 @@ mod tests {
             gpu_get_pid_info(&mut params, |_| unreachable!()),
             status::INVALID_ARGUMENT
         );
+    }
+
+    #[test]
+    fn batched_pid_totals_match_per_entry_queries_with_duplicates() {
+        let mut params = [0xa5; 8 + MAX_GPU_PID_INFO * PID_INFO_ENTRY_BYTES];
+        put(&mut params, 0, 4);
+        for (index, (pid, kind)) in [(72, 0), (0, 0), (72, 4), (72, 0)].into_iter().enumerate() {
+            let base = 8 + index * PID_INFO_ENTRY_BYTES;
+            put(&mut params, base, pid);
+            put(&mut params, base + 4, kind);
+        }
+        let mut expected = params;
+        assert_eq!(
+            gpu_get_pid_info(&mut expected, |_| [0x1_0000_0003, 8192, 0]),
+            status::OK
+        );
+
+        let mut usage = PidInfoUsage::new(&mut params).expect("valid PID info");
+        assert!(usage.contains(72));
+        assert!(!usage.contains(0));
+        assert!(!usage.contains(73));
+        usage.account(72, 0, u32::MAX.into());
+        usage.account(72, 0, 4);
+        usage.account(72, 1, 8192);
+        assert_eq!(params, expected);
     }
 
     #[test]

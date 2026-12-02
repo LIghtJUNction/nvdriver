@@ -154,6 +154,12 @@ if sb_enabled; then
   done
 fi
 
+sudo install -Dm0755 tools/nvdriverctl /usr/local/bin/nvdriverctl
+for script in dev_mode.sh dev_health.sh dev_reload.sh bind_dev_nodes.sh; do
+  sudo install -Dm0755 "tools/$script" "/usr/local/share/nvdriver/tools/$script"
+done
+sudo install -Dm0644 packaging/arch/62-nvdriver-dev.rules \
+  /usr/local/share/nvdriver/packaging/arch/62-nvdriver-dev.rules
 echo "== unload =="
 PERSISTENCED_WAS_ACTIVE=0
 if systemctl is-active --quiet nvidia-persistenced 2>/dev/null; then
@@ -236,12 +242,6 @@ for ko in "${KO_FILES[@]}"; do
 done
 sudo depmod -a "$KREL"
 
-sudo install -Dm0755 tools/nvdriverctl /usr/local/bin/nvdriverctl
-for script in dev_mode.sh dev_health.sh dev_reload.sh bind_dev_nodes.sh; do
-  sudo install -Dm0755 "tools/$script" "/usr/local/share/nvdriver/tools/$script"
-done
-sudo install -Dm0644 packaging/arch/62-nvdriver-dev.rules \
-  /usr/local/share/nvdriver/packaging/arch/62-nvdriver-dev.rules
 
 if [ "$CONFIGURE_MODPROBE" = "1" ]; then
   echo "== configure modprobe & autoload =="

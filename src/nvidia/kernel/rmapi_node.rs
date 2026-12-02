@@ -815,15 +815,19 @@ pub(crate) unsafe fn bind_channel_context(
 
 /// Clears `bIsContextBound` and evicts the channel context on `UVM_UNREGISTER_CHANNEL`.
 #[cfg(not(nv_rs_edu_guest))]
-pub(crate) unsafe fn stop_channel_context(client: u32, handle: u32, immediate: bool) {
+pub(crate) unsafe fn stop_channel_context(
+    client: u32,
+    handle: u32,
+    immediate: bool,
+) -> nv_rs_abi::NvStatus {
     unsafe {
         // a GA10x channel lives in GSP-RM; it is stopped and its context evicted there
-        if crate::gsp_route::ga10x_stop_channel(client, handle, immediate).is_some() {
-            return;
+        if let Some(status) = crate::gsp_route::ga10x_stop_channel(client, handle, immediate) {
+            return nv_rs_abi::NvStatus(status);
         }
         let ptr = RMAPI_NODE_PTR;
         if ptr.is_null() {
-            return;
+            return nv_rs_core::rmapi::status::OK;
         }
         let node = &mut *ptr;
         if let Some(info) = node.classes.channels.channel_info(client, handle) {
@@ -839,6 +843,7 @@ pub(crate) unsafe fn stop_channel_context(client: u32, handle: u32, immediate: b
             }
         }
     }
+    nv_rs_core::rmapi::status::OK
 }
 
 /// Activates the live GV100 engine and exposes the usable VRAM heap (`usable - 512 MiB`) when
@@ -2265,13 +2270,11 @@ pub unsafe extern "C" fn nv_rs_rmapi_execute(
             &mut pending,
         );
         #[cfg(not(nv_rs_edu_guest))]
-        if value == 0 && escape == nv_rs_core::rmapi::escape::RM_ALLOC {
+        if value == 0
+            && matches!(escape, nv_rs_core::rmapi::escape::RM_ALLOC | nv_rs_core::rmapi::escape::RM_ALLOC_OBJECT)
+        {
             let word = |offset| nv_rs_core::gpu::ga10x_gsp::rd32(top, offset).unwrap_or(0);
-            let status_offset = match top.len() {
-                0x20 => Some(28),
-                0x30 => Some(40),
-                _ => None,
-            };
+            let status_offset = nv_rs_core::rmapi::node::status_offset(escape, top.len());
             if status_offset.is_some_and(|offset| word(offset) == 0)
                 && nv_rs_core::rmapi::escape::is_client_class(word(12))
             {
@@ -2431,8 +2434,10 @@ pub unsafe extern "C" fn nv_rs_rmapi_gpu_open_count(node: *mut Node, minor: u32)
 /// The caller holds the node mutex and excludes new opens/runtime starts.
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn nv_rs_rmapi_gpu_prepare_reload(node: *mut Node, minor: u32) -> i32 {
-    if unsafe { nv_rs_rmapi_gpu_open_count(node, minor) } != 0 {
-        return -16;
+    match unsafe { nv_rs_rmapi_gpu_open_count(node, minor) } {
+        count if count < 0 => return count,
+        0 => {}
+        _ => return -16,
     }
     #[cfg(not(nv_rs_edu_guest))]
     {

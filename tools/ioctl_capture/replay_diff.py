@@ -76,7 +76,10 @@ def cmd_golden(a):
 
 
 def sig(step):
-    return key(step) + f" status={step['status']}"
+    signature = key(step) + f" status={step['status']}"
+    if "rm_status" in step:
+        signature += f" rm_status={step['rm_status']}"
+    return signature
 
 
 def diff_workload(name, gold, cand):

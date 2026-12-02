@@ -81,11 +81,14 @@ def run(name, args):
             return refuse("bash arguments " + repr(args))
         return subprocess.run([str(root / "bin/sh"), *args], cwd=root, check=False).returncode
     if name == "systemctl":
-        if args == ["is-active", "--quiet", "nvidia-persistenced"]:
+        if args == ["show", "-p", "LoadState", "--value", "nvidia-persistenced"]:
+            print("not-found" if case == "missing_service" else "loaded")
             return 0
+        if args == ["is-active", "--quiet", "nvidia-persistenced"]:
+            return int(case == "missing_service")
         if args in (["stop", "nvidia-persistenced"], ["start", "nvidia-persistenced"]):
             record("service_" + args[0])
-            return 0
+            return 5 if case == "service_stop_failure" and args[0] == "stop" else 0
         return refuse("systemctl arguments " + repr(args))
     if name == "mountpoint":
         if len(args) != 2 or args[0] != "-q" or inside(args[1]) != root / "dev/nvidiactl":
@@ -225,6 +228,17 @@ class ReloadGateTests(unittest.TestCase):
         self.assertEqual((self.driver / "unbind").read_text(), BDF + "\n")
         self.assertFalse((self.driver / BDF).exists())
         self.assertFalse((self.root / "sys/module/nvidia_rs").exists())
+
+    def test_missing_persistence_unit_allows_reload(self) -> None:
+        result, events = self.run_case("missing_service")
+        self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
+        self.assertEqual(events, ["health_pre", "prepare", "prepare_complete", "alias_unbind", "unbind", "rmmod"])
+
+    def test_installed_service_stop_failure_preserves_driver(self) -> None:
+        result, events = self.run_case("service_stop_failure")
+        self.assertEqual(result.returncode, 5, result.stdout + result.stderr)
+        self.assertEqual(events, ["health_pre", "service_stop"])
+        self.assert_bound(events)
 
     def test_missing_attribute_refuses_ada_unbind(self) -> None:
         (self.device / "prepare_reload").unlink()

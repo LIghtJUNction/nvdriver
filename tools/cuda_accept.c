@@ -48,14 +48,18 @@ int main(void)
         return 2;
     r = alloc(&p, 4);
     printf("alloc=%d\n", r);
-    if (r)
-        return 2;
-    r = h2d(p, &in, 4);
-    printf("h2d=%d\n", r);
-    if (r)
-        return 2;
-    r = d2h(&out, p, 4);
-    printf("d2h=%d out=%08x match=%d\n", r, out, out == in);
-    printf("free=%d destroy=%d\n", freep(p), destroy(c));
-    return r || out != in ? 2 : 0;
+    int free_result = 0;
+    if (!r) {
+        r = h2d(p, &in, 4);
+        printf("h2d=%d\n", r);
+        if (!r) {
+            r = d2h(&out, p, 4);
+            printf("d2h=%d out=%08x match=%d\n", r, out, out == in);
+        }
+        free_result = freep(p);
+        printf("free=%d\n", free_result);
+    }
+    int destroy_result = destroy(c);
+    printf("destroy=%d\n", destroy_result);
+    return r || out != in || free_result || destroy_result ? 2 : 0;
 }

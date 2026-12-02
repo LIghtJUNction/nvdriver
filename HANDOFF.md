@@ -40,7 +40,7 @@ Stock unloaded cleanly and the validated `nvidia_rs` candidate bound the card
 with `rm_api=580 gsp_abi=580`. Its paired `nvidia-smi -L` reported no devices.
 The kernel logged `-ENOENT` for `nvidia/ad102/gsp/booter_load-580.bin` during
 GSP start. The health gate stopped the run before candidate CUDA replay. The
-candidate was left loaded and bound. See the [candidate log](target/r580-transition/candidate-firmware-errors.log).
+candidate was left loaded and bound. The local candidate log is `target/r580-transition/candidate-firmware-errors.log`.
 
 All four AD10x R580 boot components were extracted from the manifest-verified
 stock 580.178.04 object and installed under `/usr/lib/firmware/nvidia/ad102/gsp/`.
@@ -64,7 +64,7 @@ source patches. Original GA10x firmware and the four userspace payloads are prep
 and verified. The human-approved neutral boot override and original GA10x firmware
 have now been installed and read back successfully. The running driver remains unchanged;
 the user must perform the next reboot. See the
-[application receipt](target/r580-transition/apply-run.json).
+local application receipt `target/r580-transition/apply-run.json`.
 
 **Physical AD107 CUDA context creation remains unverified.** The healthy current boot
 still runs the old R620 module without a shutdown gate. Its empty pci_target behavior,

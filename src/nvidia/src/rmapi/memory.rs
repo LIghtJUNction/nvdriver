@@ -2107,31 +2107,49 @@ impl<A: RmAlloc> Table<A> {
         gpu: u32,
         mut matches_client: impl FnMut(u32) -> bool,
     ) -> [u64; 3] {
-        let mut private = 0u64;
-        let mut shared_owned = 0u64;
-        let mut shared_duped = 0u64;
+        let mut totals = [0u64; 3];
+        self.visit_video_usage(
+            gpu,
+            &mut totals,
+            |_, client| matches_client(client).then_some(client),
+            |totals, _, bucket, bytes| totals[bucket] = totals[bucket].saturating_add(bytes),
+        );
+        totals
+    }
+
+    /// Classifies each selected live video handle once, checking aliases
+    /// across all clients. The visitor receives its process key, bucket and size.
+    pub fn visit_video_usage<T>(
+        &self,
+        gpu: u32,
+        totals: &mut T,
+        mut select: impl FnMut(&T, u32) -> Option<u32>,
+        mut account: impl FnMut(&mut T, u32, usize, u64),
+    ) {
         for object in self.objects.iter().flatten() {
             if object.gpu != gpu
                 || object.handle == 0
                 || !matches!(object.backing, Backing::Video { .. })
-                || !matches_client(object.client)
             {
                 continue;
             }
+            let Some(process) = select(totals, object.client) else {
+                continue;
+            };
             let shared = self.objects.iter().flatten().any(|other| {
                 other.handle != 0
                     && !core::ptr::eq(other, object)
                     && backing_shares_resource(gpu, object.backing, other.gpu, other.backing)
             });
-            if !shared {
-                private = private.saturating_add(object.size);
+            let bucket = if !shared {
+                0
             } else if object.duped {
-                shared_duped = shared_duped.saturating_add(object.size);
+                2
             } else {
-                shared_owned = shared_owned.saturating_add(object.size);
-            }
+                1
+            };
+            account(totals, process, bucket, object.size);
         }
-        [private, shared_owned, shared_duped]
     }
 
     /// Total distinct bytes of video memory currently allocated on `gpu` in O(N log N)

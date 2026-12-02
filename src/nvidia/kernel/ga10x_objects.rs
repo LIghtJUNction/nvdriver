@@ -240,7 +240,8 @@ impl SysPool {
         }
         let n = (fw::align_up(bytes, 0x1000) >> 12) as usize;
         for c in 0..POOL_CHUNKS {
-            if !self.chunks[c].live {
+            if !self.chunks[c].mapped {
+                self.chunks[c].try_free(&mut self.dma)?;
                 self.chunks[c].alloc_into(&mut self.dma, POOL_CHUNK)?;
             }
             let mut i = 0usize;

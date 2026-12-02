@@ -30,6 +30,9 @@ int nv_rs_rmapi_node_gpu_reader(struct pci_dev *pdev,
                                 void (*release)(void *cookie), void *cookie);
 int nv_rs_rmapi_node_gpu_runtime(struct pci_dev *pdev, struct nv_rs_gpu_owner *owner);
 int nv_rs_rmapi_node_gpu_remove(struct pci_dev *pdev);
+void nv_rs_rmapi_node_retain_removed_gpu(struct pci_dev *pdev);
+int nv_rs_rmapi_owner_open_begin(struct nv_rs_gpu_owner *owner);
+void nv_rs_rmapi_owner_open_end(int minor);
 struct device *nv_rs_rmapi_gpu_device_get(u32 gpu_id);
 void nv_rs_rmapi_file_post(u64 owner);
 void nv_rs_rmapi_gpu_negotiate_dma(u32 gpu_id, unsigned int bits);

@@ -139,6 +139,7 @@ static void nv_rs_remove(struct pci_dev *pdev)
          * when shutdown is unconfirmed; do not mark its PCI lease removed. */
         dev_err(&pdev->dev, "remove retained GPU owner after incomplete shutdown\n");
         pci_set_drvdata(pdev, NULL);
+        nv_rs_rmapi_node_retain_removed_gpu(pdev);
         return;
     }
     pci_set_drvdata(pdev, NULL);

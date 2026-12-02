@@ -18,6 +18,7 @@
 #include <linux/firmware.h>
 #include "pci_adapter.h"
 #include "gpu_owner.h"
+#include "rmapi_node.h"
 struct nv_rs_gpu_owner {
     struct nv_rs_pci *pci;
     void *gpu;
@@ -757,6 +758,13 @@ static int open_gpu(struct inode *inode, struct file *file)
 {
     struct miscdevice *device = file->private_data;
     struct nv_rs_gpu_owner *owner = container_of(device, struct nv_rs_gpu_owner, open_device);
+    int minor, result;
+
+    /* Count this open against the same freeze gate as the RM device open.
+     * misc_open retains the registration until this callback returns. */
+    minor = nv_rs_rmapi_owner_open_begin(owner);
+    if (minor < 0)
+        return minor;
 
     /* If the background runtime worker already owns a live, ready session,
      * reuse it instead of re-entering first-open under misc_mtx (#57).
@@ -764,22 +772,20 @@ static int open_gpu(struct inode *inode, struct file *file)
      * instead of reporting false success or racing into first-open. Once a
      * stop and any AER recovery complete cleanly, allow first-open again. */
     if (smp_load_acquire(&owner->runtime_stopping) ||
-        smp_load_acquire(&owner->aer_recovering))
-        return -EBUSY;
-    if (smp_load_acquire(&owner->runtime_started)) {
-        if (smp_load_acquire(&owner->runtime_stopping) ||
-            smp_load_acquire(&owner->aer_recovering))
-            return -EBUSY;
-        return 0;
+        smp_load_acquire(&owner->aer_recovering)) {
+        result = -EBUSY;
+    } else if (smp_load_acquire(&owner->runtime_started)) {
+        result = smp_load_acquire(&owner->runtime_stopping) ||
+                 smp_load_acquire(&owner->aer_recovering) ? -EBUSY : 0;
+    } else if (READ_ONCE(owner->runtime_task) != NULL ||
+               smp_load_acquire(&owner->runtime_stopping) ||
+               smp_load_acquire(&owner->aer_recovering)) {
+        result = -EBUSY;
+    } else {
+        result = nv_rs_gpu_first_open(&owner->key);
     }
-    if (READ_ONCE(owner->runtime_task) != NULL ||
-        smp_load_acquire(&owner->runtime_stopping) ||
-        smp_load_acquire(&owner->aer_recovering))
-        return -EBUSY;
-
-    /* misc_open holds its registration lock through this callback.
-     * Remove joins the callback before retiring and freeing the owner. */
-    return nv_rs_gpu_first_open(&owner->key);
+    nv_rs_rmapi_owner_open_end(minor);
+    return result;
 }
 
 static const struct file_operations gpu_open_operations = {

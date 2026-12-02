@@ -271,7 +271,8 @@ def evaluate(snapshot):
     if golden.get("error") or stock_version(golden.get("driver")) != TARGET_VERSION:
         block("golden_mismatch", f"Matching stock golden is unavailable: driver={golden.get('driver')!r}; {golden.get('error') or 'wrong driver metadata'}", "Select a genuine stock 580.178.04 capture; never relabel the R620 golden or generate a golden from the candidate.")
     installed = snapshot.get("installed", {})
-    if installed.get("srcversion") and candidate.get("srcversion") and installed["srcversion"] != candidate["srcversion"]:
+    if any(installed.get(key) and candidate.get(key) and installed[key] != candidate[key]
+           for key in ("srcversion", "build_id")):
         warnings.append("The installed module differs from the candidate; the next boot may load an older build again. Review the installation and initramfs through the project's authorized procedure.")
     boot_options = snapshot.get("modprobe_options", {})
     if boot_options.get("error"):

@@ -291,7 +291,16 @@ fn fuzz_wrong_buffer_length_is_rejected() {
                 node.execute(&call, &mut top, &mut params, &mut UserWrites::default())
             }));
             assert!(r.is_ok(), "{:#x} len {len} panicked", m.id);
-            assert!(defined(word(&top, 28)), "{:#x} len {len}", m.id);
+            if len != m.param_size as usize {
+                assert_eq!(
+                    word(&top, 28),
+                    status::INVALID_ARGUMENT.0,
+                    "{:#x} len {len}",
+                    m.id
+                );
+            } else {
+                assert!(defined(word(&top, 28)), "{:#x} len {len}", m.id);
+            }
         }
     }
 }
@@ -324,14 +333,13 @@ fn fuzz_repeated_calls_are_stable() {
         }
         // Statuses never flip between repeats of a read-only query (state-changing
         // commands may legitimately move from OK to a refusal, but not back).
-        if seen[1] == seen[2] {
-            continue;
+        for pair in seen.windows(2) {
+            assert!(
+                pair[0].1 == 0 || pair[1].1 != 0,
+                "{:#x}: status regained OK after refusal",
+                m.id
+            );
         }
-        assert!(
-            seen[1].1 != 0 || seen[2].1 == 0,
-            "{:#x}: status regained OK after refusal",
-            m.id
-        );
     }
 }
 

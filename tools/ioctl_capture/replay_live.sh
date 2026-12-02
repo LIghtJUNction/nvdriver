@@ -3,7 +3,7 @@
 # transcript with NV_RS_REPLAY_GOLDEN (default: captures/golden/stock-620.73.04.json).
 #
 #   sh tools/ioctl_capture/replay_live.sh            # fail on a divergence not in captures/baseline/
-#   sh tools/ioctl_capture/replay_live.sh --update   # shrink the baseline after a complete replay
+#   sh tools/ioctl_capture/replay_live.sh --update   # accept current divergences after a complete replay
 #
 # Unified ga10x requires a stock 580 golden selected explicitly; its captures and
 # comparison baselines go to ours-580 and baseline-580, preserving the R620 files.
@@ -18,7 +18,7 @@ usage: replay_live.sh [--update]
        replay_live.sh --help | -h
 
 Run bounded capture and comparison workloads against the loaded driver.
---update shrinks comparison baselines only after a complete replay.
+--update records current divergences after a complete replay.
 
 Unified GA10x requires an explicit stock 580.178.04 golden:
   NV_RS_REPLAY_GOLDEN   Golden JSON path.
@@ -116,7 +116,7 @@ for name in nvidia-smi-L nvidia-smi cuda-basic; do
         nvidia-smi) set -- "$SMI" ;;
         cuda-basic) set -- python3 tools/ioctl_capture/cuda_basic.py ;;
     esac
-    NV_CAPTURE_LIBRARY_PATH="$LIBDIR" CAPTURE_SUDO='sudo -n' \
+    NV_CAPTURE_UVM_ABI="${rm_api:-${NV_CAPTURE_UVM_ABI:-}}" NV_CAPTURE_LIBRARY_PATH="$LIBDIR" CAPTURE_SUDO='sudo -n' \
         sh tools/ioctl_capture/capture_stock.sh run "$CAPTURE_DIR/$name" -- "$@"
     result=$?
     case "$result" in

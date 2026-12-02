@@ -361,14 +361,22 @@ fn ada_process_control(node: &Node, gpu: u32, cmd: u32, params: &mut [u8]) -> Op
                 .map(|mirror| visible_pid(node, mirror.client));
             Some(nvml_ctrl::gpu_get_class_pids(params, pids).0)
         }
-        nvml_ctrl::CMD_GPU_GET_PID_INFO => Some(
-            nvml_ctrl::gpu_get_pid_info(params, |pid| {
-                node.classes
-                    .memory
-                    .process_video_usage(gpu, |client| visible_pid(node, client) == pid)
-            })
-            .0,
-        ),
+        nvml_ctrl::CMD_GPU_GET_PID_INFO => {
+            let mut usage = match nvml_ctrl::PidInfoUsage::new(params) {
+                Ok(usage) => usage,
+                Err(status) => return Some(status.0),
+            };
+            node.classes.memory.visit_video_usage(
+                gpu,
+                &mut usage,
+                |usage, client| {
+                    let pid = visible_pid(node, client);
+                    usage.contains(pid).then_some(pid)
+                },
+                nvml_ctrl::PidInfoUsage::account,
+            );
+            Some(0)
+        }
         _ => None,
     }
 }
@@ -434,15 +442,13 @@ pub(crate) fn pre(
         return Some(0);
     }
     let is_ada = g.boot_id().arch_family() == Some(ArchFamily::Ada);
+    if m.class == 0x2080 && is_ada
+        && let Some(st) = ada_process_control(node, m.gpu, cmd, params)
+    {
+        wr(top, 28, st);
+        return Some(0);
+    }
     match cmd {
-        nvml_ctrl::CMD_GPU_GET_PIDS | nvml_ctrl::CMD_GPU_GET_PID_INFO
-            if m.class == 0x2080 && is_ada =>
-        {
-            if let Some(st) = ada_process_control(node, m.gpu, cmd, params) {
-                wr(top, 28, st);
-                return Some(0);
-            }
-        }
         // NV2080_CTRL_CMD_GPU_GET_PIDS, NV2080_CTRL_CMD_GPU_GET_PID_INFO (NVML's process list): the kernel side's own.
         // GSP-RM knows no processes and answers NOT_SUPPORTED.
         pi::CMD_GET_PIDS if m.class == 0x2080 => {
@@ -1791,7 +1797,9 @@ pub(crate) fn ga10x_stop_channel(client: u32, handle: u32, immediate: bool) -> O
     if !is_gsp_channel_class(m.class) {
         return None;
     }
-    let g = ga10x::get(m.gpu)?;
+    let Some(g) = ga10x::get(m.gpu) else {
+        return Some(ST_INVALID_STATE);
+    };
     let sub = subdevice_of(client, m.gpu).unwrap_or(0);
     Some(status(objs::stop_channel(
         g, client, sub, handle, immediate,

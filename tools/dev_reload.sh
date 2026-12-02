@@ -96,7 +96,10 @@ if [ -e /sys/module/nvidia_rs ]; then
     fi
     PERSISTED=0
     systemctl is-active --quiet nvidia-persistenced 2>/dev/null && PERSISTED=1
-    sudo -n timeout -k 5 30 systemctl stop nvidia-persistenced || exit "$?"
+    service_state=$(systemctl show -p LoadState --value nvidia-persistenced) || exit "$?"
+    if [ "$service_state" != not-found ]; then
+        sudo -n timeout -k 5 30 systemctl stop nvidia-persistenced || exit "$?"
+    fi
     H=$(holders)
     if [ -n "$H" ]; then
         echo "these processes hold nvidia_rs nodes; close them first:"

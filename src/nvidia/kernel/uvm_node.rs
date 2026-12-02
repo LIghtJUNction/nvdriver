@@ -1089,8 +1089,12 @@ impl Backend for KernelUvmBackend {
     fn stop_channel(&mut self, channel: u64) -> Result<(), Unavailable> {
         let client = (channel >> 32) as u32;
         let handle = channel as u32;
-        unsafe { rmapi_node::stop_channel_context(client, handle, true) };
-        Ok(())
+        let result = unsafe { rmapi_node::stop_channel_context(client, handle, true) };
+        if result == status::OK {
+            Ok(())
+        } else {
+            Err(Unavailable("GSP channel stop failed"))
+        }
     }
 
     fn release_channel(&mut self, _channel: u64) -> Result<(), Unavailable> {

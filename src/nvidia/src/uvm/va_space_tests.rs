@@ -193,8 +193,12 @@ impl Backend for Mock {
         ))
     }
     fn stop_channel(&mut self, channel: u64) -> Result<(), Unavailable> {
-        self.log.push(format!("stop_channel {channel:x}"));
-        Ok(())
+        let result = self.step("stop_channel", format!("stop_channel {channel:x}"));
+        if result == status::OK {
+            Ok(())
+        } else {
+            Err(Unavailable("channel stop rejected"))
+        }
     }
     fn release_channel(&mut self, channel: u64) -> Result<(), Unavailable> {
         self.log.push(format!("release_channel {channel:x}"));
@@ -1828,6 +1832,16 @@ fn channels_follow_uvm_register_channel() {
         unregister_channel(&mut file, &mut mock, 0x60),
         status::INVALID_CHANNEL.0
     );
+    let command = ioctl::UVM_UNREGISTER_CHANNEL;
+    let mut args = vec![0; ioctl::route_for_abi(command, ENV.client_abi).unwrap().size];
+    put32(&mut args, 0x10, 0xc1d0_0001);
+    put32(&mut args, 0x14, 0x66);
+    mock.fail = Some(("stop_channel", status::INVALID_STATE));
+    assert!(file
+        .ioctl(&ENV, &mut mock, command, &mut args, MmTarget::NotUvm)
+        .is_err());
+    assert_eq!(mock.taken(), ["stop_channel 9066"]);
+    mock.fail = None;
     assert_eq!(unregister_channel(&mut file, &mut mock, 0x66), 0);
     assert_eq!(
         mock.taken(),

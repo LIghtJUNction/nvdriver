@@ -11,10 +11,10 @@ import io
 import json
 import os
 from pathlib import Path
+import signal
 import stat
 import tarfile
 import tempfile
-import time
 import urllib.request
 
 
@@ -84,6 +84,10 @@ class NoRedirect(urllib.request.HTTPRedirectHandler):
         raise ValueError("refusing a redirect away from the fixed package URL")
 
 
+def download_timed_out(_signum, _frame):
+    raise TimeoutError("package download exceeded its time limit")
+
+
 def package_file(package, cache):
     destination = cache / package["filename"]
     if os.path.lexists(destination):
@@ -91,14 +95,19 @@ def package_file(package, cache):
         return destination, False
     with tempfile.NamedTemporaryFile(prefix=".r580-download-", dir=cache) as temporary:
         opener = urllib.request.build_opener(NoRedirect())
-        deadline = time.monotonic() + 45
         total = 0
-        with opener.open(package["url"], timeout=8) as response:
-            while chunk := response.read(CHUNK):
-                total += len(chunk)
-                if total > package["bytes"] or time.monotonic() > deadline:
-                    raise ValueError("package download exceeded its byte/time limit")
-                temporary.write(chunk)
+        previous_handler = signal.signal(signal.SIGALRM, download_timed_out)
+        try:
+            signal.setitimer(signal.ITIMER_REAL, 45)
+            with opener.open(package["url"], timeout=8) as response:
+                while chunk := response.read(CHUNK):
+                    total += len(chunk)
+                    if total > package["bytes"]:
+                        raise ValueError("package download exceeded its byte limit")
+                    temporary.write(chunk)
+        finally:
+            signal.setitimer(signal.ITIMER_REAL, 0)
+            signal.signal(signal.SIGALRM, previous_handler)
         temporary.flush()
         staged = Path(temporary.name)
         verify_file(staged, package)
@@ -192,12 +201,13 @@ def prepare(source, source_hash, output, cache):
     with tempfile.TemporaryDirectory(prefix=".r580-staging-", dir=output) as temporary:
         staging = Path(temporary)
         for package in source["packages"]:
+            needed = [payload for payload in package["payloads"] if not (output / payload["filename"]).exists()]
+            if not needed:
+                continue
             archive, downloaded = package_file(package, cache)
             if downloaded:
                 downloaded_bytes += package["bytes"]
-            needed = [payload for payload in package["payloads"] if not (output / payload["filename"]).exists()]
-            if needed:
-                extract_payloads({**package, "payloads": needed}, archive, staging)
+            extract_payloads({**package, "payloads": needed}, archive, staging)
         # Recheck the entire destination set before publishing any prepared file.
         check_existing(output, payloads, source["links"], manifest_bytes)
         for payload in payloads:
