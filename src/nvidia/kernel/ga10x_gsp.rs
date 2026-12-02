@@ -2,7 +2,7 @@
 //!
 //! Boot order (nouveau `ga102_gsp` / `r535_gsp_oneinit`, checked call by call against NVIDIA's open 580.178.04 kernel
 //! modules on an RTX 3090): the VBIOS is read through the PROM window and FWSEC located in it; the bootloader, the
-//! GSP-RM image (`.fwimage` of `gsp_ga10x.bin` in 2 MiB runs under a radix3 table), the LibOS arguments and the two
+//! GSP-RM image (`.fwimage` of `gsp_ga10x.bin` under a radix3 table), the LibOS arguments and the two
 //! message queues go to system memory; `GSP_SET_SYSTEM_INFO` and `SET_REGISTRY` are queued; FWSEC-FRTS runs on the
 //! GSP falcon and carves WPR2; the GSP core is reset into RISC-V and Booter Load runs on SEC2 with the WPR metadata;
 //! GSP-RM then runs the CPU sequencer through us and sends `GSP_INIT_DONE`. Unload: `UNLOADING_GUEST_DRIVER`,
@@ -95,8 +95,7 @@ const SEC2: u32 = 0x84_0000;
 const RV: u32 = 0x1000;
 const GSP_RM_VERSION: &str = "580.178.04";
 const QUEUE_BYTES: u64 = 0x4_0000;
-const IMAGE_RUN: u64 = 0x20_0000;
-const MAX_IMAGE_RUNS: usize = 48;
+const MAX_IMAGE_BYTES: u64 = 96 * 1024 * 1024;
 const VBIOS_BYTES: usize = 0x10_0000;
 const RPC_TIMEOUT_MS: u64 = 10_000;
 const INIT_DONE_TIMEOUT_MS: u64 = 15_000;
@@ -413,8 +412,7 @@ pub(crate) struct Ga10xGsp {
     boot_manifest: u32,
     sig: DmaBuf,
     sig_len: u64,
-    radix3: DmaBuf,
-    image: [DmaBuf; MAX_IMAGE_RUNS],
+    radix3_dma: u64,
     image_len: u64,
     wpr_meta: DmaBuf,
     libos: DmaBuf,
@@ -998,49 +996,61 @@ impl Ga10xGsp {
         let image = elf.fwimage().ok_or(EINVAL)?;
         let profile = self.boot_id.profile().ok_or(EOPNOTSUPP)?;
         let sig = elf.signature_for(&profile, false).ok_or(EINVAL)?;
-        let r3 = fw::Radix3::new(image.len() as u64).map_err(fw_errno)?;
-        let runs = (image.len() as u64).div_ceil(IMAGE_RUN) as usize;
-        if runs > MAX_IMAGE_RUNS {
+        if image.len() as u64 > MAX_IMAGE_BYTES {
             return Err(E2BIG);
         }
-        self.radix3.alloc_into(&mut self.dma, r3.table_bytes())?;
-        let table_dma = self.radix3.addr();
-        {
-            let elem = unsafe { core::slice::from_raw_parts_mut(self.elem, fw::MAX_ELEMENT_BYTES) };
-            let upper = &mut elem[..2 * GSP_PAGE as usize];
-            fw::zero(upper);
-            r3.write_upper(upper, table_dma).map_err(fw_errno)?;
-            self.radix3.write(&mut self.dma, 0, upper)?;
-        }
-        // the image in 2 MiB runs; each run's pages into level 2 (one table page at a time)
-        let mut page = 0u64;
-        for run in 0..runs {
-            let off = run as u64 * IMAGE_RUN;
-            let len = (image.len() as u64 - off).min(IMAGE_RUN);
-            self.image[run].alloc_into(&mut self.dma, len)?;
-            let chunk = &image[off as usize..(off + len) as usize];
-            self.image[run].write(&mut self.dma, 0, chunk)?;
-            let base = self.image[run].addr();
-            let pages = len.div_ceil(GSP_PAGE);
-            let elem = unsafe { core::slice::from_raw_parts_mut(self.elem, fw::MAX_ELEMENT_BYTES) };
-            let ptes = &mut elem[..(pages * 8) as usize];
-            for i in 0..pages {
-                fw::wr64(ptes, (i * 8) as usize, base + i * GSP_PAGE).map_err(fw_errno)?;
-            }
-            self.radix3.write(&mut self.dma, r3.l2_entry(page), ptes)?;
-            page += pages;
-        }
+        let layout = fw::Radix3::new(image.len() as u64).map_err(fw_errno)?;
+        let data_offset = layout.table_bytes();
+        // 580.178.04 kgspCreateRadix3 uses one non-contiguous descriptor and
+        // falls back to regular pages if its huge-page allocation fails.
+        self.dma
+            .allocate_paged(data_offset + layout.image_pages * GSP_PAGE)
+            .map_err(|e| e.0)?;
+        self.write_radix3(layout)?;
+        // GSP has not started and only the CPU can touch these pages.
+        unsafe { self.dma.write_paged(data_offset, image) }.map_err(|e| e.0)?;
+        self.radix3_dma = self.dma.paged_address(0).map_err(|e| e.0)?;
         self.image_len = image.len() as u64;
         self.sig_len = fw::align_up(sig.len() as u64, 256);
         self.sig.alloc_into(&mut self.dma, self.sig_len)?;
         self.sig.write(&mut self.dma, 0, sig)?;
         self.note(
-            b"gsp_ga10x.bin: .fwimage bytes, pages, runs, signature bytes\0",
+            b"gsp_ga10x.bin: .fwimage bytes, data pages, table pages, signature bytes\0",
             self.image_len,
-            page,
-            runs as u64,
+            layout.image_pages,
+            data_offset / GSP_PAGE,
             sig.len() as u64,
         );
+        Ok(())
+    }
+
+    #[inline(never)]
+    fn write_radix3(&mut self, layout: fw::Radix3) -> Result<(), i32> {
+        let dma = &mut self.dma;
+        let ptes = unsafe { core::slice::from_raw_parts_mut(self.elem, GSP_PAGE as usize) };
+        let level1 = dma.paged_address(GSP_PAGE).map_err(|e| e.0)?;
+        // The allocator zeroed the whole descriptor. Write only populated entries.
+        unsafe { dma.write_paged(0, &level1.to_le_bytes()) }.map_err(|e| e.0)?;
+        for i in 0..layout.l2_pages {
+            let offset = (2 + i) * GSP_PAGE;
+            let address = dma.paged_address(offset).map_err(|e| e.0)?;
+            fw::wr64(ptes, (i * 8) as usize, address).map_err(fw_errno)?;
+        }
+        unsafe { dma.write_paged(GSP_PAGE, &ptes[..(layout.l2_pages * 8) as usize]) }
+            .map_err(|e| e.0)?;
+
+        let mut page = 0;
+        while page < layout.image_pages {
+            let count = (layout.image_pages - page).min(GSP_PAGE / 8);
+            for i in 0..count {
+                let offset = layout.table_bytes() + (page + i) * GSP_PAGE;
+                let address = dma.paged_address(offset).map_err(|e| e.0)?;
+                fw::wr64(ptes, (i * 8) as usize, address).map_err(fw_errno)?;
+            }
+            unsafe { dma.write_paged(layout.l2_entry(page), &ptes[..(count * 8) as usize]) }
+                .map_err(|e| e.0)?;
+            page += count;
+        }
         Ok(())
     }
     #[inline(never)]
@@ -1901,7 +1911,7 @@ impl Ga10xGsp {
             self.layout.elf_addr,
             self.layout.frts_addr,
         );
-        let (radix3, boot, sig) = (self.radix3.addr(), self.boot.addr(), self.sig.addr());
+        let (radix3, boot, sig) = (self.radix3_dma, self.boot.addr(), self.sig.addr());
         let (image_len, sig_len) = (self.image_len, self.sig_len);
         let (code, data, manifest) = (
             u64::from(self.boot_code),
@@ -2214,7 +2224,6 @@ impl Ga10xGsp {
         for b in [
             &mut self.boot,
             &mut self.sig,
-            &mut self.radix3,
             &mut self.wpr_meta,
             &mut self.libos,
             &mut self.rmargs,
@@ -2226,8 +2235,10 @@ impl Ga10xGsp {
         for b in self.logs.iter_mut() {
             b.try_free(dma)?;
         }
-        for b in self.image.iter_mut() {
-            b.try_free(dma)?;
+        if self.dma_open {
+            // Shutdown stopped firmware and disabled bus mastering before retirement.
+            unsafe { dma.release_paged() }.map_err(|e| e.0)?;
+            self.radix3_dma = 0;
         }
         Ok(())
     }
