@@ -1,5 +1,21 @@
 # Rust NVIDIA driver reconstruction: handoff
 
+## AD107 R580 candidate passes CUDA — 2026-12-03 00:55 +08:00
+
+Commit `c10723f` changed GSP-RM staging to match the stock Radix3 allocation
+shape. After a huge-page allocation failure, it can back the page tables and
+the image with regular pages and write their actual DMA addresses into both
+PDEs and PTEs. Partial allocation cleanup and cross-page writes were tested
+against the production C adapter. The full offline and isolated QEMU gate
+passed 39 checks, with 2 optional skips and 1,007 Rust tests passing.
+
+The validated module was loaded on the physical RTX 4060 Laptop with
+`rm_api=580 gsp_abi=580`. `nvidia-smi -L` and `nvidia-smi` enumerated the card.
+The matching 580.178.04 userspace passed context creation, allocation,
+host-to-device and device-to-host copies with a byte match, synchronization,
+free and context destruction. The CUDA capture contained 575 ioctls.
+This acceptance used an explicit module load and the isolated userspace.
+
 ## AD107 R580 physical comparison — 2026-12-03 00:40 +08:00
 
 After the user rebooted into neutral mode, stock 580.178.04 bound the RTX 4060
