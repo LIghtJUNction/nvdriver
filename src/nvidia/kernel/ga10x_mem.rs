@@ -34,9 +34,13 @@ const VF_MMU_INVALIDATE_PDB: u32 = 0xb8_0000 + 0x30a0;
 const VF_MMU_INVALIDATE_UPDB: u32 = 0xb8_0000 + 0x30a4;
 const VF_MMU_INVALIDATE: u32 = 0xb8_0000 + 0x30b0;
 
-/// Kernel-side video memory: 512 MiB at the top of the client heap.
-pub(crate) const INTERNAL_BYTES: u64 = 512 << 20;
-const INTERNAL_PAGES: usize = (INTERNAL_BYTES >> 12) as usize;
+/// Kernel-side video memory at the top of the client heap: a 32nd of the heap, 128 to 512 MiB (an 8 GiB Turing card
+/// keeps room for its CUDA working set; peak use measured there with llama.cpp was 11 MiB).
+pub(crate) const fn internal_bytes(heap: u64) -> u64 {
+    let b = heap / 32;
+    let b = if b < (128 << 20) { 128 << 20 } else if b > (512 << 20) { 512 << 20 } else { b };
+    b & !0x1f_ffff
+}
 
 /// `SPLIT_VAS_SERVER_RM_MANAGED_VA_START` / `_SIZE`: GSP-RM's range in a kernel-managed VA space.
 pub(crate) const SPLIT_VAS_START: u64 = 0x1_0000_0000;
@@ -65,8 +69,14 @@ pub(crate) struct Ga10xMem {
     map: *mut u64,
     pub int_used: u64,
     pub int_peak: u64,
+    int_pages: usize,
     /// VRAM [0, bar1_mapped) is at BAR1 [0, bar1_mapped).
     pub bar1_mapped: u64,
+    /// A TU10x / TU11x GPU: its engines are exposed by NVIDIA's rule for a Turing (`gsp_split_turing`).
+    pub turing: bool,
+    /// Turing: `NV2080_CTRL_CE_UPDATE_CLASS_DB_PARAMS.stubbedCeMask` (bit i: COPYi has no physical engine), with
+    /// the copy engines GSP-RM gave no runlist added.
+    pub ce_stubbed: u32,
 }
 
 impl Ga10xMem {
@@ -83,13 +93,15 @@ impl Ga10xMem {
         self.bar1_phys = bar1_phys;
         self.bar1_size = bar1_size;
         let heap = info.heap_limit - info.heap_base + 1;
-        if heap < 2 * INTERNAL_BYTES {
+        let internal = internal_bytes(heap);
+        if heap < 2 * internal {
             return Err(ENOSPC);
         }
+        self.int_pages = (internal >> 12) as usize;
         self.int_top = (info.heap_limit + 1) & !0x1f_ffff;
-        self.int_floor = self.int_top - INTERNAL_BYTES;
+        self.int_floor = self.int_top - internal;
         self.client_last = self.int_floor - 1;
-        let p = crate::ga10x_gsp::alloc_zeroed(INTERNAL_PAGES / 8).cast::<u64>();
+        let p = crate::ga10x_gsp::alloc_zeroed(self.int_pages / 8).cast::<u64>();
         if p.is_null() {
             return Err(ENOMEM);
         }
@@ -99,6 +111,14 @@ impl Ga10xMem {
 
     pub fn fini(&mut self) {
         if !self.map.is_null() {
+            crate::ga10x_gsp::note(
+                self.regs.0,
+                b"kernel-side video memory: peak, in use at teardown, reserved\0",
+                self.int_peak,
+                self.int_used,
+                (self.int_pages as u64) << 12,
+                0,
+            );
             crate::ga10x_gsp::free(self.map.cast());
             self.map = core::ptr::null_mut();
         }
@@ -183,7 +203,7 @@ impl Ga10xMem {
         let floor_page = (self.int_floor >> 12) as usize;
         let r = (step - floor_page % step) % step;
         let mut i = r;
-        while i + n <= INTERNAL_PAGES {
+        while i + n <= self.int_pages {
             match (i..i + n).find(|&k| self.bit(k)) {
                 None => {
                     self.set_bits(i, n, true);
@@ -471,6 +491,15 @@ impl Ga10xMem {
     /// 0x13, NVENC0 0x1b, SW 0x22, SEC2 0x26, OFA 0x33). NVIDIA's kernel side exposes all but SEC2 and COPY4 (its
     /// GET_ENGINES_V2 and CE_GET_ALL_CAPS answers on this card; CE4 work faults with RC 71 when a client uses it).
     pub fn engine_exposed(&self, t: u32) -> bool {
+        if self.turing {
+            // TU1xx: every engine with a class (no SEC2 class) but the copy engines GSP-RM reports stubbed
+            // (`kceUpdateClassDB_KERNEL`, `gpuUpdateEngineTable_IMPL`); COPY4 is a real engine on a TU116
+            return nv_rs_core::gpu::gsp_split_turing::engine_exposed(
+                &self.info.engine_caps,
+                self.ce_stubbed,
+                t,
+            );
+        }
         if t == 0x26 || t == 0xd || t >= 96 {
             return false;
         }

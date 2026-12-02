@@ -8,6 +8,11 @@
 //! GSP-RM then runs the CPU sequencer through us and sends `GSP_INIT_DONE`. Unload: `UNLOADING_GUEST_DRIVER`,
 //! FWSEC-SB, Booter Unload, then both falcons are reset before any system memory GSP-RM or the falcons used is freed.
 //!
+//! Turing (TU102..TU117) takes the same path with the TU102 HALs of 580.178.04 (`kgspBootstrap_TU102` is shared):
+//! the falcons reset through their ENGINE register (`kflcnReset_TU102`), FWSEC (`FALCON_UCODE_DESC_V2`) runs on the
+//! GSP falcon through the generic bootloader and Booter on SEC2 is written into IMEM / DMEM by the CPU
+//! (`kgspExecuteHsFalcon_TU102`), and GSP-RM gets the LibOS2 heap and logs.
+//!
 //! The parsing and layouts are in `nv_rs_core::gpu::ga10x_gsp`; this file holds the register sequences and the
 //! memory. Every caller after boot holds the RM API node's lock (rmapi_node.c), which serializes the RPCs.
 use core::ffi::c_void;
@@ -16,6 +21,7 @@ use core::ptr::{self, NonNull};
 use crate::dma::LinuxDma;
 use nv_rs_core::dma::{Backend, Backing, DeviceMapping};
 use nv_rs_core::gpu::ga10x_gsp::{self as fw, function, GSP_PAGE};
+use nv_rs_core::gpu::gsp_boot::GspFirmwareChipFamily;
 use nv_rs_core::gpu::gsp_image::GspFirmware;
 use nv_rs_core::gpu::gsp_sequencer::Command;
 
@@ -93,7 +99,6 @@ const GSP: u32 = 0x11_0000;
 const SEC2: u32 = 0x84_0000;
 /// falcon2 / RISC-V registers: falcon base + 0x1000.
 const RV: u32 = 0x1000;
-const GSP_RM_VERSION: &str = "580.178.04";
 const QUEUE_BYTES: u64 = 0x4_0000;
 const MAX_IMAGE_BYTES: u64 = 96 * 1024 * 1024;
 const VBIOS_BYTES: usize = 0x10_0000;
@@ -371,7 +376,7 @@ struct Hs {
 }
 
 use nv_rs_core::gpu::gsp_ucode::{
-    BOOTER_LOAD_GA102 as BOOTER_LOAD, BOOTER_UNLOAD_GA102 as BOOTER_UNLOAD,
+    booters_for, FALCON_BL_CODE_SIZE, FALCON_BL_START_TAG, FALCON_BL_TU102,
 };
 
 const HS_NAMES: [&[u8]; 4] = [
@@ -393,6 +398,11 @@ fn rom_slice(p: *mut u8) -> &'static [u8] {
 pub(crate) struct Ga10xGsp {
     pub pci: *mut c_void,
     pub regs: Regs,
+    /// The GSP-RM release booted: the firmware file, its `.fwversion` and the Booters (all-zero = 580.178.04).
+    release: nv_rs_core::gpu::gsp_image::GspFwRelease,
+    fwsec2: fw::FwsecV2,
+    /// A Turing boot has started FWSEC-FRTS: from here on the falcons may hold our addresses and WPR2 may be ours.
+    frts_started: bool,
     dma: LinuxDma,
     dma_open: bool,
     bus_master: bool,
@@ -560,6 +570,168 @@ impl Ga10xGsp {
         Ok(())
     }
 
+    fn turing(&self) -> bool {
+        fw::is_turing(self.fw_family)
+    }
+
+    // ---- Turing falcons (580.178.04 kernel_falcon_tu102.c, kernel_gsp_falcon_tu102.c, kernel_gsp_booter_tu102.c) ----
+
+    /// `kflcnReset_TU102`: `k{gsp,sec2}ResetHw_TU102` sets and clears `NV_P{GSP,SEC}_FALCON_ENGINE_RESET` with 10 reads
+    /// after each write, `kflcnWaitForResetToFinish_TU102` waits for DMACTL's DMEM / IMEM scrubbing, and
+    /// `FALCON_RM` gets `PMC_BOOT_0`. Turing has no core select: this is also `kflcnResetIntoRiscv_TU102`.
+    #[inline(never)]
+    fn tu_reset(&self, b: u32) -> Result<(), i32> {
+        for v in [1, 0] {
+            self.fmask(b, 0x3c0, 1, v);
+            for _ in 0..10 {
+                let _ = self.frd(b, 0x3c0);
+            }
+        }
+        if !poll_busy(20_000, || self.frd(b, 0x10c) & 6 == 0) {
+            return Err(ETIMEDOUT);
+        }
+        self.fwr(b, 0x084, self.rd(0));
+        Ok(())
+    }
+
+    /// `kflcnReset_HAL` of this GPU.
+    fn reset(&self, b: u32) -> Result<(), i32> {
+        if self.turing() {
+            self.tu_reset(b)
+        } else {
+            self.flcn_reset(b)
+        }
+    }
+
+    /// `kflcnDisableCtxReq_TU102`: `FBIF_CTL.ALLOW_PHYS_NO_CTX`, `DMACTL` 0.
+    fn disable_ctx_req(&self, b: u32) {
+        self.fmask(b, 0x624, 0x80, 0x80);
+        self.fwr(b, 0x10c, 0);
+    }
+
+    /// `s_imemCopyTo_TU102`: `src` into IMEM at `dst` through port 0 (auto-increment), each 256-byte block tagged from
+    /// `tag >> 8` on.
+    fn pio_imem(&self, b: u32, dst: u32, src: &[u8], secure: bool, tag: u32) -> Result<(), i32> {
+        if dst & 0xff != 0 || src.len() & 3 != 0 {
+            return Err(EINVAL);
+        }
+        self.fwr(b, 0x180, (dst & 0xfffc) | 1 << 24 | u32::from(secure) << 28);
+        let mut tag = tag >> 8;
+        for (i, w) in src.chunks_exact(4).enumerate() {
+            if i & 63 == 0 {
+                self.fwr(b, 0x188, tag & 0xffff);
+                tag += 1;
+            }
+            self.fwr(b, 0x184, u32::from_le_bytes([w[0], w[1], w[2], w[3]]));
+        }
+        Ok(())
+    }
+
+    /// `s_dmemCopyTo_TU102`: `src` into DMEM at `dst` through port 0 (auto-increment).
+    fn pio_dmem(&self, b: u32, dst: u32, src: &[u8]) -> Result<(), i32> {
+        if dst & 3 != 0 || src.len() & 3 != 0 {
+            return Err(EINVAL);
+        }
+        self.fwr(b, 0x1c0, (dst & 0xfffc) | 1 << 24);
+        for w in src.chunks_exact(4) {
+            self.fwr(b, 0x1c4, u32::from_le_bytes([w[0], w[1], w[2], w[3]]));
+        }
+        Ok(())
+    }
+
+    /// The end of `kgspExecuteHsFalcon_TU102`: the mailboxes if given, `kflcnStartCpu_TU102`, then wait for HALTED.
+    #[inline(never)]
+    fn tu_start(&self, b: u32, which: u8, mbox: Option<(u32, u32)>) -> Result<(u32, u32), i32> {
+        if let Some((m0, m1)) = mbox {
+            self.fwr(b, 0x040, m0);
+            self.fwr(b, 0x044, m1);
+        }
+        if self.frd(b, 0x100) & 0x40 != 0 {
+            self.fwr(b, 0x130, 2);
+        } else {
+            self.fwr(b, 0x100, 2);
+        }
+        let halted = poll_sleep(2_000_000, || self.frd(b, 0x100) & 0x10 != 0);
+        let (m0, m1) = (self.frd(b, 0x040), self.frd(b, 0x044));
+        self.note(
+            HS_NAMES[usize::from(which.min(3))],
+            u64::from(halted),
+            u64::from(m0),
+            u64::from(m1),
+            u64::from(b),
+        );
+        if !halted {
+            return Err(ETIMEDOUT);
+        }
+        Ok((m0, m1))
+    }
+
+    /// Booter Load (`which` 0) or Unload (1) on SEC2 (`kgspExecuteBooterLoad_TU102`,
+    /// `kgspExecuteBooterUnloadIfNeeded_TU102`): SEC2 reset, the image with its signature in place
+    /// (`s_patchBooterUcodeSignature`; the SEC2 fuse version reads 0 on Turing), then `s_prepareHsFalconDirect`:
+    /// non-secure code at IMEM 0, secure code after it, data at DMEM 0, BOOTVEC 0.
+    #[inline(never)]
+    fn tu_booter(&mut self, which: u8, mbox0: u32, mbox1: u32) -> Result<(u32, u32), i32> {
+        let (load, unload) = booters_for(self.fw_family, self.release).ok_or(EOPNOTSUPP)?;
+        let blob = if which == 1 { unload } else { load };
+        let bt = fw::parse_booter(blob).map_err(fw_errno)?;
+        let u = bt.ucode;
+        let len = u.image_len as usize;
+        if len > fw::MAX_ELEMENT_BYTES {
+            return Err(E2BIG);
+        }
+        let img = unsafe { core::slice::from_raw_parts_mut(self.elem, len) };
+        fw::copy(img, fw::span(blob, bt.data_off as usize, len).map_err(fw_errno)?);
+        let idx = u.signature_index(0).map_err(fw_errno)?;
+        let sig = fw::span(
+            blob,
+            (bt.sigs_off + idx * u.sig_size) as usize,
+            u.sig_size as usize,
+        )
+        .map_err(fw_errno)?;
+        fw::copy(
+            fw::span_mut(img, u.sig_base_img as usize, sig.len()).map_err(fw_errno)?,
+            sig,
+        );
+        let part = |o: u32, n: u32| fw::span(img, o as usize, n as usize).map_err(fw_errno);
+        self.tu_reset(SEC2)?;
+        self.disable_ctx_req(SEC2);
+        self.pio_imem(SEC2, 0, part(bt.ns_off, bt.ns_size)?, false, bt.ns_off)?;
+        let sec_at = fw::align_up(u64::from(bt.ns_size), 256) as u32;
+        let sec = part(u.imem_base_img, u.imem_size)?;
+        self.pio_imem(SEC2, sec_at, sec, true, u.imem_base_img)?;
+        self.pio_dmem(SEC2, 0, part(u.dmem_base_img, u.dmem_size)?)?;
+        self.fwr(SEC2, 0x104, 0);
+        self.tu_start(SEC2, which, Some((mbox0, mbox1)))
+    }
+
+    /// FWSEC (`which` 2 SB, 3 FRTS) on the GSP falcon through the generic bootloader (`kgspExecuteFwsec_TU102`,
+    /// `s_prepareHsFalconWithLoader`): GSP reset, its DMEM descriptor at DMEM 0, FBIF aperture `ctxDma` on coherent
+    /// system memory, the bootloader's code at the top of IMEM, BOOTVEC at its start tag; no mailboxes.
+    #[inline(never)]
+    fn tu_fwsec(&mut self, which: u8) -> Result<(u32, u32), i32> {
+        let f = self.fwsec2;
+        let code = self.hs(which).buf.addr();
+        let mut desc = [0u8; fw::BL_DMEM_DESC_BYTES];
+        fw::write_bl_dmem_desc(&mut desc, code, code + u64::from(f.code_bytes()), &f)
+            .map_err(fw_errno)?;
+        self.tu_reset(GSP)?;
+        self.disable_ctx_req(GSP);
+        // FBIF_TRANSCFG(ctxDma): TARGET COHERENT_SYSMEM, MEM_TYPE PHYSICAL
+        self.fmask(GSP, 0x600 + 4 * fw::BL_CTX_DMA, 0x7, 0x5);
+        self.pio_dmem(GSP, 0, &desc)?;
+        let blocks = self.frd(GSP, 0x108) & 0x1ff;
+        let dst = blocks
+            .checked_sub(FALCON_BL_CODE_SIZE / 256)
+            .ok_or(EINVAL)?
+            << 8;
+        let tag = FALCON_BL_START_TAG << 8;
+        let bl = &FALCON_BL_TU102[..FALCON_BL_CODE_SIZE as usize];
+        self.pio_imem(GSP, dst, bl, false, tag)?;
+        self.fwr(GSP, 0x104, tag);
+        self.tu_start(GSP, which, None)
+    }
+
     /// Picks the signature for this card's fuses and writes it into the image (once).
     #[inline(never)]
     fn hs_patch(&mut self, which: u8) -> Result<(), i32> {
@@ -585,10 +757,11 @@ impl Ga10xGsp {
         })?;
         let size = u.sig_size as usize;
         let at = sigs_off as usize + idx as usize * size;
-        let src: &[u8] = match sig_src {
-            1 => rom_slice(self.vbios),
-            2 => BOOTER_LOAD,
-            3 => BOOTER_UNLOAD,
+        let booters = booters_for(self.fw_family, self.release);
+        let src: &[u8] = match (sig_src, booters) {
+            (1, _) => rom_slice(self.vbios),
+            (2, Some((load, _))) => load,
+            (3, Some((_, unload))) => unload,
             _ => return Err(EINVAL),
         };
         let sig = fw::span(src, at, size).map_err(fw_errno)?;
@@ -690,6 +863,13 @@ impl Ga10xGsp {
         mbox0: u32,
         mbox1: Option<u32>,
     ) -> Result<(u32, u32), i32> {
+        if self.turing() {
+            return if which < 2 {
+                self.tu_booter(which, mbox0, mbox1.unwrap_or(0))
+            } else {
+                self.tu_fwsec(which)
+            };
+        }
         self.hs_patch(which)?;
         self.hs_run(b, which, mbox0, mbox1)
     }
@@ -731,6 +911,26 @@ impl Ga10xGsp {
             );
             fw_errno(e)
         })?;
+        if self.turing() {
+            self.fwsec2 = fw::parse_fwsec_v2(rom, &self.vb).map_err(|e| {
+                self.error(
+                    b"VBIOS: FWSEC V2 descriptor refused (error, desc)\0",
+                    e as u64,
+                    u64::from(self.vb.desc),
+                    0,
+                    0,
+                );
+                fw_errno(e)
+            })?;
+            self.note(
+                b"VBIOS: image0, image 0xe0 at, FWSEC V2 desc, IMEM bytes\0",
+                u64::from(self.vb.image0_size),
+                u64::from(self.vb.imaged_addr),
+                u64::from(self.vb.desc),
+                u64::from(self.fwsec2.imem_size),
+            );
+            return Ok(());
+        }
         self.fwsec = fw::parse_fwsec(rom, &self.vb).map_err(|e| {
             self.error(
                 b"VBIOS: FWSEC descriptor refused (error, desc)\0",
@@ -817,6 +1017,62 @@ impl Ga10xGsp {
         r
     }
 
+    /// Turing FWSEC from the VBIOS in a new system-memory buffer for slot `which` (2 SB, 3 FRTS): the code
+    /// (`codeSizeAligned` bytes, image at `imemNsPa`), then the data (`dataSizeAligned`, image at `dmemPa`) with its DMEM
+    /// mapper patched for `cmd` (`s_vbiosFillFlcnUcodeFromDescV2`, `s_prepareForFwsec_TU102`).
+    #[inline(never)]
+    fn fwsec2_build(&mut self, cmd: u32, which: u8) -> Result<(), i32> {
+        let f = self.fwsec2;
+        let (code_len, data_len) = (f.code_bytes() as usize, f.data_bytes() as usize);
+        if data_len > fw::MAX_ELEMENT_BYTES {
+            return Err(E2BIG);
+        }
+        {
+            let (h, dma) = self.hs_and_dma(which);
+            h.patched = true;
+            h.sig_src = 0;
+            h.buf.alloc_into(dma, (code_len + data_len) as u64)?;
+        }
+        let r = (|| -> Result<(), i32> {
+            let rom = rom_slice(self.vbios);
+            let code = fw::span(rom, f.rom_code as usize, f.imem_size as usize).map_err(fw_errno)?;
+            let data = fw::span(rom, f.rom_data as usize, f.dmem_size as usize).map_err(fw_errno)?;
+            let dbuf = unsafe { core::slice::from_raw_parts_mut(self.elem, data_len) };
+            fw::zero(dbuf);
+            fw::copy(&mut dbuf[f.dmem_pa as usize..], data);
+            let (frts_addr, frts_size) = (self.layout.frts_addr, self.layout.frts_size);
+            let dmem_start = f.dmem_pa as usize;
+            let dmem = &mut dbuf[dmem_start..dmem_start + f.dmem_size as usize];
+            let cmd_off = fw::patch_fwsec_dmem(dmem, f.interface, cmd, frts_addr, frts_size)
+                .map_err(|e| {
+                    self.error(
+                        b"FWSEC: DMEM mapper refused (error, command)\0",
+                        e as u64,
+                        u64::from(cmd),
+                        0,
+                        0,
+                    );
+                    fw_errno(e)
+                })?;
+            let (h, dma) = self.hs_and_dma(which);
+            h.buf.write(dma, u64::from(f.imem_ns_pa), code)?;
+            h.buf.write(dma, code_len as u64, dbuf)?;
+            self.note(
+                b"FWSEC built (command, cmd buffer at DMEM, IMEM, DMEM)\0",
+                u64::from(cmd),
+                u64::from(cmd_off),
+                u64::from(f.imem_size),
+                u64::from(f.dmem_size),
+            );
+            Ok(())
+        })();
+        if r.is_err() {
+            let (h, dma) = self.hs_and_dma(which);
+            h.buf.free(dma);
+        }
+        r
+    }
+
     /// Booter Load (slot 0) or Unload (slot 1) in a new system-memory image.
     /// Uses bundled GA102 images for `Ga10x`, and loads per-family firmware via
     /// `request_firmware` (patching its fuse signature immediately) for Turing, GA100, and Ada.
@@ -824,11 +1080,8 @@ impl Ga10xGsp {
     fn booter_build(&mut self, which: u8) -> Result<(), i32> {
         use nv_rs_core::gpu::gsp_boot::GspFirmwareChipFamily;
         if self.fw_family == GspFirmwareChipFamily::Ga10x {
-            let blob = if which == 1 {
-                BOOTER_UNLOAD
-            } else {
-                BOOTER_LOAD
-            };
+            let (load, unload) = booters_for(self.fw_family, self.release).ok_or(EOPNOTSUPP)?;
+            let blob = if which == 1 { unload } else { load };
             return self.booter_build_from_blob(which, blob, false);
         }
         let (load_name, unload_name) =
@@ -947,21 +1200,13 @@ impl Ga10xGsp {
     }
     #[inline(never)]
     fn gsprm_load(&mut self) -> Result<(), i32> {
-        use nv_rs_core::gpu::gsp_image::{self, GspFwRelease};
-        // `ga10x_gsp.rs` speaks the 580.178.04 XOR-framed RPC protocol (`GspSystemInfo` 0x3a8,
-        // `GspStaticConfigInfo` 0x700), so request the 580.178.04 firmware matching `self.fw_family`
+        use nv_rs_core::gpu::gsp_image;
+        // `ga10x_gsp.rs` speaks the 580 XOR-framed RPC protocol (`GspSystemInfo` 0x3a8, `GspStaticConfigInfo`
+        // 0x700), shared by 580.178.04 and 580.196.07, so request that release's firmware for `self.fw_family`
         // directly (never cross-loading `gsp_ga10x.bin` on Turing/GA100/Hopper/Blackwell or R620).
-        let Some(name) = gsp_image::firmware_filename_cstr_for_release(
-            self.fw_family,
-            GspFwRelease::V580_178_04,
-        ) else {
-            self.error(
-                b"gsp firmware: no 580.178.04 image for family\0",
-                0,
-                0,
-                0,
-                0,
-            );
+        let Some(name) = gsp_image::firmware_filename_cstr_for_release(self.fw_family, self.release)
+        else {
+            self.error(b"gsp firmware: no image of this release for the family\0", 0, 0, 0, 0);
             return Err(EOPNOTSUPP);
         };
         let (mut data, mut size, mut handle) = (ptr::null(), 0usize, ptr::null_mut());
@@ -983,14 +1228,8 @@ impl Ga10xGsp {
     #[inline(never)]
     fn gsprm_copy(&mut self, file: &[u8]) -> Result<(), i32> {
         let elf = GspFirmware::parse(file).map_err(|_| EINVAL)?;
-        if !elf.validate_version(GSP_RM_VERSION) {
-            self.error(
-                b"gsp firmware: unsupported .fwversion (want 580.178.04)\0",
-                0,
-                0,
-                0,
-                0,
-            );
+        if !elf.validate_version(self.release.fw_version()) {
+            self.error(b"gsp firmware: .fwversion is not the release booted\0", 0, 0, 0, 0);
             return Err(EINVAL);
         }
         let image = elf.fwimage().ok_or(EINVAL)?;
@@ -1056,7 +1295,13 @@ impl Ga10xGsp {
     #[inline(never)]
     fn libos_init(&mut self) -> Result<(), i32> {
         self.libos.alloc_into(&mut self.dma, GSP_PAGE)?;
-        let names: [&[u8]; 3] = [b"LOGINIT", b"LOGINTR", b"LOGRM"];
+        // kgspSetupLibosInitArgs: the logs of the LibOS version (`nv_firmware_get_task_log_infos`: LOGINTR is
+        // LibOS3 only), then RMARGS
+        let names: &[&[u8]] = if self.turing() {
+            &[b"LOGINIT", b"LOGRM"]
+        } else {
+            &[b"LOGINIT", b"LOGINTR", b"LOGRM"]
+        };
         let elem = unsafe { core::slice::from_raw_parts_mut(self.elem, fw::MAX_ELEMENT_BYTES) };
         let args = &mut elem[..GSP_PAGE as usize];
         fw::zero(args);
@@ -1081,7 +1326,7 @@ impl Ga10xGsp {
         self.rmargs.alloc_into(&mut self.dma, GSP_PAGE)?;
         fw::write_libos_arg(
             args,
-            3,
+            names.len(),
             fw::libos_id8(b"RMARGS"),
             self.rmargs.addr(),
             GSP_PAGE,
@@ -1516,7 +1761,11 @@ impl Ga10xGsp {
 
     // ---- the CPU sequencer (nouveau r535_gsp_msg_run_cpu_sequencer) ----
 
+    /// `kflcnResetIntoRiscv_HAL`.
     fn reset_riscv(&self) -> Result<(), i32> {
+        if self.turing() {
+            return self.tu_reset(GSP);
+        }
         self.flcn_reset_eng(GSP)?;
         self.fmask(GSP, 0x1668, 0x111, 0x111);
         Ok(())
@@ -1587,7 +1836,7 @@ impl Ga10xGsp {
                     counts[3] += 1;
                 }
                 Command::CoreReset => {
-                    let _ = self.flcn_reset(GSP);
+                    self.reset(GSP)?;
                     self.fmask(GSP, 0x624, 0x80, 0x80);
                     self.fwr(GSP, 0x10c, 0);
                     counts[3] += 1;
@@ -1601,7 +1850,9 @@ impl Ga10xGsp {
                     counts[3] += 1;
                 }
                 Command::CoreWaitForHalt => {
-                    let _ = poll_sleep(2_000_000, || self.frd(GSP, 0x100) & 0x10 != 0);
+                    if !poll_sleep(2_000_000, || self.frd(GSP, 0x100) & 0x10 != 0) {
+                        return Err(ETIMEDOUT);
+                    }
                     counts[3] += 1;
                 }
                 Command::CoreResume => {
@@ -1626,8 +1877,11 @@ impl Ga10xGsp {
                         );
                         return Err(EIO);
                     }
-                    self.fwr(GSP, 0x080, 0);
-                    if self.frd(GSP, RV + 0x388) & 0x80 == 0 {
+                    // FALCON_OS: kgspExecuteSequencerCommand_GA102 only
+                    if !self.turing() {
+                        self.fwr(GSP, 0x080, 0);
+                    }
+                    if !self.riscv_active() {
                         return Err(EIO);
                     }
                     counts[3] += 1;
@@ -1642,6 +1896,16 @@ impl Ga10xGsp {
             counts[3],
         );
         Ok(())
+    }
+
+    /// `kflcnIsRiscvActive_HAL`: `NV_PRISCV_RISCV_CORE_SWITCH_RISCV_STATUS.ACTIVE_STAT` on Turing, `RISCV_CPUCTL` bit 7
+    /// on GA10x.
+    fn riscv_active(&self) -> bool {
+        if self.turing() {
+            self.frd(GSP, RV + 0x240) & 1 != 0
+        } else {
+            self.frd(GSP, RV + 0x388) & 0x80 != 0
+        }
     }
 
     // ---- boot ----
@@ -1661,10 +1925,20 @@ impl Ga10xGsp {
             );
             return Err(EBUSY);
         }
-        self.fwsec_build(fw::FWSEC_CMD_FRTS, 3)?;
+        if self.turing() {
+            self.fwsec2_build(fw::FWSEC_CMD_FRTS, 3)?;
+        } else {
+            self.fwsec_build(fw::FWSEC_CMD_FRTS, 3)?;
+        }
+        if !self.bus_master {
+            unsafe { nv_rs_pci_bus_master(self.pci, true) };
+            self.bus_master = true;
+        }
+        self.frts_started = true;
         let r = (|| -> Result<(), i32> {
             let (m0, m1) = self.run(3, GSP, 0, None)?;
-            if m0 != 0 {
+            // the Turing FWSEC gets and returns no mailbox (kgspExecuteFwsec_TU102)
+            if !self.turing() && m0 != 0 {
                 self.error(
                     b"fwsec-frts: mailbox (mbox0, mbox1)\0",
                     u64::from(m0),
@@ -1676,8 +1950,11 @@ impl Ga10xGsp {
             }
             Ok(())
         })();
-        let (h, dma) = self.hs_and_dma(3);
-        h.buf.free(dma);
+        // a falcon that did not halt may still read the image: on failure it goes in free_all, after the reset
+        if r.is_ok() {
+            let (h, dma) = self.hs_and_dma(3);
+            h.buf.free(dma);
+        }
         let err = self.rd(0x1438) >> 16;
         let wpr2_lo = self.rd(0x1f_a824);
         let wpr2_hi = self.rd(0x1f_a828);
@@ -1689,8 +1966,8 @@ impl Ga10xGsp {
             u64::from(wpr2_hi),
         );
         r?;
-        // Match `_nv041253rm` (`kgspExecuteFwsec`): verify both scratch error == 0 and WPR2 HI != 0.
-        if err != 0 || (wpr2_hi >> 4) == 0 {
+        // kgspExecuteFwsec_TU102 (Turing to Ada): FRTS error code 0, WPR2 up, and WPR2 starting at the FRTS region
+        if err != 0 || (wpr2_hi >> 4) == 0 || u64::from(wpr2_lo >> 4) != self.layout.frts_addr >> 12 {
             return Err(EIO);
         }
         Ok(())
@@ -1705,6 +1982,20 @@ impl Ga10xGsp {
         let boot42 = self.rd(0xa00);
         self.boot_id = BootId::from_pmc_boot(boot0, boot42);
         self.fw_family = GspFirmwareChipFamily::from_boot_id(&self.boot_id);
+        let mut ver = [0u8; 64];
+        let n = nv_rs_core::rmapi::client::copy_driver_version(&mut ver);
+        self.release = nv_rs_core::gpu::gsp_image::GspFwRelease::for_driver_version(&ver[..n]);
+        // only the families whose 580.196.07 Booters are bundled (TU102, TU116, GA102) boot that release
+        if booters_for(self.fw_family, self.release).is_none() {
+            self.release = nv_rs_core::gpu::gsp_image::GspFwRelease::V580_178_04;
+        }
+        self.note(
+            b"GSP-RM release (580.196.07 = 1, else 580.178.04)\0",
+            u64::from(self.release == nv_rs_core::gpu::gsp_image::GspFwRelease::V580_196_07),
+            0,
+            0,
+            0,
+        );
         // Accept all FWSEC-FRTS + SEC2 Booter GSP-RM generations:
         // Turing (TU10x/TU11x), Ampere (GA100/GA10x), and Ada (AD10x).
         if self.fw_family.boot_mode().is_none() {
@@ -1715,6 +2006,12 @@ impl Ga10xGsp {
                 0,
                 0,
             );
+            return Err(EOPNOTSUPP);
+        }
+        // kgspIsDebugModeEnabled_TU102: NV_FUSE_OPT_SECURE_GSP_DEBUG_DIS 0 needs the debug-signed Booter and FWSEC,
+        // and only the production ones are bundled
+        if self.turing() && self.rd(0x2_174c) & 1 == 0 {
+            self.error(b"GSP debug mode fused on: no debug Booter here\0", 0, 0, 0, 0);
             return Err(EOPNOTSUPP);
         }
         self.note(
@@ -1737,7 +2034,10 @@ impl Ga10xGsp {
         // preventing `FWSEC-FRTS` error `0xbf`. Fall back to `read_vram_bytes_for_family` when
         // `0x1183a4` is unpopulated (e.g. Turing).
         let usable_fb_mb = self.rd(0x11_83a4);
-        let raw_fb_mb = if usable_fb_mb != 0 && usable_fb_mb != u32::MAX {
+        // Turing takes kmemsysReadUsableFbSize_GP102: NV_PFB_PRI_MMU_LOCAL_MEMORY_RANGE (0x100ce0)
+        let raw_fb_mb = if self.turing() {
+            fw::local_memory_range_mb(self.rd(0x10_0ce0))
+        } else if usable_fb_mb != 0 && usable_fb_mb != u32::MAX {
             usable_fb_mb
         } else {
             self.boot_id
@@ -1749,14 +2049,37 @@ impl Ga10xGsp {
                 .unwrap_or(0)
         };
         let vram_lim = unsafe { nv_rs_vram_limit_mb() };
-        let fb_mb = (nv_rs_core::mmu::vram::clamp_vram_bytes(u64::from(raw_fb_mb) << 20, vram_lim)
-            >> 20) as u32;
-        let has_frts = !self.is_fmc_boot() && self.fw_family != GspFirmwareChipFamily::Ga100;
-        self.layout =
-            fw::fb_layout_for_family(fb_mb, self.rd(0x62_5f04), has_frts).map_err(|e| {
-                self.error(b"usable FB size register\0", u64::from(fb_mb), 0, 0, 0);
-                fw_errno(e)
-            })?;
+        let fb_mb = (nv_rs_core::mmu::vram::clamp_vram_bytes(
+            u64::from(raw_fb_mb) << 20,
+            vram_lim,
+        ) >> 20) as u32;
+        let has_frts =
+            !self.is_fmc_boot() && self.fw_family != GspFirmwareChipFamily::Ga100;
+        // kgspPopulateWprMeta_TU102 reads the VGA workspace on Turing only when gpuFuseSupportsDisplay_GM107 says
+        // NV_FUSE_STATUS_OPT_DISPLAY (0x21c04) bit 0 is 0; otherwise the last MiB is reserved
+        let vga = if self.turing() && self.rd(0x2_1c04) & 1 != 0 {
+            0
+        } else {
+            self.rd(0x62_5f04)
+        };
+        self.layout = fw::fb_layout_for_family(fb_mb, vga, has_frts).map_err(|e| {
+            self.error(
+                b"FB layout (FB MiB, VGA workspace)\0",
+                u64::from(fb_mb),
+                u64::from(vga),
+                0,
+                0,
+            );
+            fw_errno(e)
+        })?;
+        if self.turing() {
+            // the Booters go into SEC2 from the bundled images at each run: only their layout is checked now
+            let (load, unload) = booters_for(self.fw_family, self.release).ok_or(EOPNOTSUPP)?;
+            fw::parse_booter(load)
+                .and(fw::parse_booter(unload))
+                .map_err(fw_errno)?;
+            return self.fwsec2_build(fw::FWSEC_CMD_SB, 2);
+        }
         if !self.is_fmc_boot() {
             self.booter_build(0)?;
             self.booter_build(1)?;
@@ -1822,14 +2145,29 @@ impl Ga10xGsp {
     }
 
     /// Programs a persistent 4 KiB coherent DMA page into `NV_PFB_NISO_FLUSH_SYSMEM_ADDR(_HI)`
-    /// (`0x100c40`/`0x100c10`, matching `kmemsysProgramSysmemFlushBuffer_GA100`) so `SYS_MEMBAR`
-    /// and GSP boot flushes never trigger strict-IOMMU (`AMD-Vi`/`DMAR`) `IO_PAGE_FAULT`.
+    /// (`0x100c40`/`0x100c10`, matching `kmemsysProgramSysmemFlushBuffer_GA100`; on Turing
+    /// `kmemsysProgramSysmemFlushBuffer_GM107` uses `0x100c10` only and requires a 40-bit DMA
+    /// address) so `SYS_MEMBAR` and GSP boot flushes never trigger strict-IOMMU `IO_PAGE_FAULT`.
     #[inline(never)]
     fn program_sysmem_flush(&mut self) -> Result<(), i32> {
         self.sysmem_flush.alloc_into(&mut self.dma, GSP_PAGE)?;
         let addr = self.sysmem_flush.addr();
-        self.wr(0x10_0c40, (addr >> 40) as u32);
-        self.wr(0x10_0c10, (addr >> 8) as u32);
+        if self.turing() {
+            if (addr >> 40) != 0 {
+                self.error(
+                    b"Turing sysmem flush DMA address exceeds 40 bits (dma)\0",
+                    addr,
+                    0,
+                    0,
+                    0,
+                );
+                return Err(EINVAL);
+            }
+            self.wr(0x10_0c10, (addr >> 8) as u32);
+        } else {
+            self.wr(0x10_0c40, (addr >> 40) as u32);
+            self.wr(0x10_0c10, (addr >> 8) as u32);
+        }
         self.note(
             b"sysmem flush buffer programmed (dma, hi, lo)\0",
             addr,
@@ -1902,7 +2240,7 @@ impl Ga10xGsp {
         self.system_info()?;
         let boot_len = self.boot.backing.bytes;
         self.layout
-            .place_wpr2(boot_len, self.image_len)
+            .place_wpr2(boot_len, self.image_len, self.turing())
             .map_err(fw_errno)?;
         self.note(
             b"WPR2: start, heap, ELF, FRTS\0",
@@ -2080,7 +2418,8 @@ impl Ga10xGsp {
                 return Err(EIO);
             }
             self.fwr(GSP, 0x080, 0); // the bootloader's appVersion
-            if self.frd(GSP, RV + 0x388) & 0x80 == 0 {
+            // kgspBootstrap_TU102: running, or already suspended waiting for us (LIBOS_INTERRUPT_PROCESSOR_SUSPENDED)
+            if !self.riscv_active() && self.frd(GSP, 0x040) != 0x8000_0000 {
                 self.dump(b"RISC-V not active after booter-load\0");
                 return Err(EIO);
             }
@@ -2125,10 +2464,15 @@ impl Ga10xGsp {
     }
     #[inline(never)]
     fn dump(&self, when: &'static [u8]) {
+        let (status, more) = if self.turing() {
+            (0x240, 0x268)
+        } else {
+            (0x388, 0x400)
+        };
         self.error(
             when,
-            u64::from(self.rd(GSP + RV + 0x388)),
-            u64::from(self.rd(GSP + RV + 0x400)),
+            u64::from(self.rd(GSP + RV + status)),
+            u64::from(self.rd(GSP + RV + more)),
             u64::from(self.rd(GSP + 0x040)),
             u64::from(self.rd(SEC2 + 0x040)),
         );
@@ -2154,6 +2498,11 @@ impl Ga10xGsp {
             self.error(b"unload: BAR0 unavailable, stop unconfirmed\0", 0, 0, 0, 0);
             return Err(ENODEV);
         }
+        let turing = self.turing();
+        // A Turing boot that stopped before FWSEC-FRTS gave no falcon a DMA address.
+        if turing && !self.frts_started {
+            return Ok(());
+        }
         if self.is_fmc_boot() {
             if !poll_sleep(500_000, || {
                 self.frd(GSP, RV + 0x388) & 0x80 == 0 || self.frd(GSP, 0x040) == 0x8000_0000
@@ -2165,8 +2514,8 @@ impl Ga10xGsp {
             self.running = false;
             return Ok(());
         }
-        self.flcn_reset(GSP)?;
-        if self.fwsec_sb.buf.mapped {
+        self.reset(GSP)?;
+        if self.fwsec_sb.buf.mapped && (!turing || self.rd(0x1f_a828) >> 4 != 0) {
             let r = self.run(2, GSP, 0, None);
             self.note(
                 b"fwsec-sb: result, status\0",
@@ -2186,7 +2535,7 @@ impl Ga10xGsp {
             }
         }
         if self.rd(0x1f_a828) >> 4 != 0 {
-            if !self.booter_unload.buf.mapped {
+            if !turing && !self.booter_unload.buf.mapped {
                 self.error(b"unload: WPR2 active without Booter Unload\0", 0, 0, 0, 0);
                 return Err(EREMOTEIO);
             }
@@ -2205,8 +2554,8 @@ impl Ga10xGsp {
                 return Err(EREMOTEIO);
             }
         }
-        self.flcn_reset(GSP)?;
-        self.flcn_reset(SEC2)?;
+        self.reset(GSP)?;
+        self.reset(SEC2)?;
         self.running = false;
         Ok(())
     }
@@ -2317,7 +2666,9 @@ impl nv_rs_core::gpu::gsp_shutdown::ShutdownOps for Ga10xGsp {
         }
         if self.sysmem_flush.mapped {
             self.wr(0x10_0c10, 0);
-            self.wr(0x10_0c40, 0);
+            if !self.turing() {
+                self.wr(0x10_0c40, 0);
+            }
         }
         self.free_all()?;
         if self.dma_open {
@@ -2329,7 +2680,7 @@ impl nv_rs_core::gpu::gsp_shutdown::ShutdownOps for Ga10xGsp {
     }
 }
 
-/// Boots GSP-RM on the GA102 at `pci`. On failure everything is undone (as far as the hardware allows).
+/// Boots split-RM GSP firmware and retains any failed boot that still owns DMA.
 pub(crate) fn boot(pci: *mut c_void, retained: &mut *mut Ga10xGsp) -> Result<Heap<Ga10xGsp>, i32> {
     // The unified runtime builds R580 RM allocation payloads (including cid at
     // +0x84). A reported R620 version is not an ABI translation. Reject before
@@ -2349,12 +2700,13 @@ pub(crate) fn boot(pci: *mut c_void, retained: &mut *mut Ga10xGsp) -> Result<Hea
     let mut h = unsafe { Heap::<Ga10xGsp>::zeroed() }.ok_or(ENOMEM)?;
     let g = h.get();
     Ga10xGsp::new_into(g, pci);
-    // master's `gsp_abi` picks the firmware and the framing of gsp_bringup's path; this one boots GSP-RM 580.178.04
-    // (its .fwversion is checked) and speaks that ABI whatever `gsp_abi` says, so userspace must be 580.178.04
+    // master's `gsp_abi` picks the firmware and the framing of gsp_bringup's path; this one boots a 580 GSP-RM
+    // (580.196.07 on TU102 / TU116 / GA102 when driver_version is 580.196.07, else 580.178.04; its .fwversion is
+    // checked) and speaks that ABI whatever `gsp_abi` says, so userspace must match driver_version
     if crate::gsp_bringup::gsp_abi() != nv_rs_core::gpu::gsp_rpc::GspAbiVersion::R580 {
         note(
             pci,
-            b"GSP-RM 580.178.04 (gsp_abi is for gsp_bringup's path, not this one: userspace must be 580.178.04)\0",
+            b"GSP-RM 580 (gsp_abi is for gsp_bringup's path, not this one; driver_version picks 580.178.04 or 580.196.07)\0",
             0,
             0,
             0,
@@ -2386,8 +2738,13 @@ pub(crate) fn boot(pci: *mut c_void, retained: &mut *mut Ga10xGsp) -> Result<Hea
         e.0
     })?;
     g.dma_open = true;
-    unsafe { nv_rs_pci_bus_master(pci, true) };
-    g.bus_master = true;
+    // Turing turns bus mastering on only once FWSEC-FRTS is about to run (`fwsec_frts`), so a refusal before it
+    // leaves the device as it was
+    let boot_id = nv_rs_core::gpu::chip_arch::BootId::from_pmc_boot(g.regs.rd(0), g.regs.rd(0xa00));
+    if !fw::is_turing(GspFirmwareChipFamily::from_boot_id(&boot_id)) {
+        unsafe { nv_rs_pci_bus_master(pci, true) };
+        g.bus_master = true;
+    }
     let r = g.init().and_then(|()| g.boot());
     if let Err(e) = r {
         error(pci, b"boot failed\0", e as u64, 0, 0, 0);
