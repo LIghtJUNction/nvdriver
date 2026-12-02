@@ -334,13 +334,30 @@ pub fn gpu_query_ecc_configuration(ecc_enabled: bool, params: &mut [u8]) -> NvSt
     status::OK
 }
 
-/// 0x2080b400 (`NV2080_CTRL_CMD_ECC_GET_AGGREGATE_ERROR_COUNTS`, 1440 bytes).
+/// 0x2080b400 (`NV2080_CTRL_CMD_ECC_GET_AGGREGATE_ERROR_COUNTS`, 1440 bytes = 36 × 40-byte
+/// `NV2080_CTRL_ECC_COUNTS` entries).
+///
+/// Unit index mapping verified directly from `libnvidia-ml.so.580.178.04` (`0xd8420` jump table
+/// at `0x1be6c0` and `0xd87a0` parser):
+/// - unit 0 (`0x000`): `LRF` (`NVML_MEMORY_LOCATION_REGISTER_FILE`)
+/// - unit 1 (`0x028`): `CBU` (`NVML_MEMORY_LOCATION_CBU`)
+/// - unit 3 (`0x078`): `L1TAG` (`NVML_MEMORY_LOCATION_L1_CACHE`)
+/// - unit 4 (`0x0a0`): `SHM` (`NVML_MEMORY_LOCATION_L1_CACHE`)
+/// - unit 8 (`0x140`): `LTC` (`NVML_MEMORY_LOCATION_L2_CACHE`)
+/// - unit 9 (`0x168`): `DRAM` (`NVML_MEMORY_LOCATION_DEVICE_MEMORY`)
+///
+/// Each 40-byte `NV2080_CTRL_ECC_COUNTS` record layout (`0xd87ef`, `0xd8843`):
+/// - `+0x00`: `flags` (`u32`, bit 0 = `VALID`, bit 1 = `UNIQUE_VALID`)
+/// - `+0x08`: `correctedTotalCounts` (`u64`)
+/// - `+0x10`: `correctedUniqueCounts` (`u64`)
+/// - `+0x18`: `uncorrectedTotalCounts` (`u64`)
+/// - `+0x20`: `uncorrectedUniqueCounts` (`u64`)
 #[inline(never)]
 pub fn ecc_aggregate_error_counts(ecc_enabled: bool, params: &mut [u8]) -> NvStatus {
     ecc_aggregate_error_counts_with_dram(ecc_enabled, 0, 0, params)
 }
 
-/// 0x2080b400 with live BAR0 FBPA DRAM SBE/DBE aggregate counts.
+/// 0x2080b400 with live BAR0 FBPA DRAM SBE/DBE counts at `NV2080_ECC_UNITS_DRAM` (unit 9, `0x168`).
 #[inline(never)]
 pub fn ecc_aggregate_error_counts_with_dram(
     ecc_enabled: bool,
@@ -354,22 +371,21 @@ pub fn ecc_aggregate_error_counts_with_dram(
     zero_slice(params);
     if ecc_enabled {
         const WORDS: [(usize, u32); 6] = [
-            (0x000, 0x3), // DRAM: SBE+DBE valid
-            (0x028, 0x3), // L2: SBE+DBE valid
-            (0x078, 0x3), // L1: SBE+DBE valid
-            (0x0a0, 0x3), // RF: SBE+DBE valid
-            (0x140, 0x1), // CBU: DBE valid
-            (0x168, 0x1),
+            (0x000, 0x3), // unit 0: LRF (Register File): VALID | UNIQUE_VALID
+            (0x028, 0x3), // unit 1: CBU: VALID | UNIQUE_VALID
+            (0x078, 0x3), // unit 3: L1TAG: VALID | UNIQUE_VALID
+            (0x0a0, 0x3), // unit 4: SHM: VALID | UNIQUE_VALID
+            (0x140, 0x1), // unit 8: LTC (L2): VALID
+            (0x168, 0x1), // unit 9: DRAM (Device Memory): VALID
         ];
         apply_words(params, &WORDS);
-        put(params, 0x008, dram_sbe as u32);
-        put(params, 0x00c, (dram_sbe >> 32) as u32);
-        put(params, 0x010, dram_dbe as u32);
-        put(params, 0x014, (dram_dbe >> 32) as u32);
-        put(params, 0x018, dram_sbe as u32);
-        put(params, 0x01c, (dram_sbe >> 32) as u32);
-        put(params, 0x020, dram_dbe as u32);
-        put(params, 0x024, (dram_dbe >> 32) as u32);
+        // Unit 9 (DRAM) starts at 9 * 0x28 = 0x168:
+        //   +0x08 (0x170) = correctedTotalCounts (SBE)
+        //   +0x18 (0x180) = uncorrectedTotalCounts (DBE)
+        put(params, 0x170, dram_sbe as u32);
+        put(params, 0x174, (dram_sbe >> 32) as u32);
+        put(params, 0x180, dram_dbe as u32);
+        put(params, 0x184, (dram_dbe >> 32) as u32);
     }
     status::OK
 }
@@ -381,6 +397,17 @@ pub fn ecc_detailed_error_counts(ecc_enabled: bool, params: &mut [u8]) -> NvStat
 }
 
 /// 0x2080b402 with live per-partition BAR0 FBPA DRAM SBE/DBE counts.
+///
+/// Verified against `libnvidia-ml.so.580.178.04` (`0xd8e1e..0xd8ea7`):
+/// - `+0x00`: `unit` (`9` = `NV2080_ECC_UNITS_DRAM`)
+/// - `+0x04`: `location` (FBPA partition index `0..16`)
+/// - `+0x08`: `sublocation` (subpartition index `0..2`; `per_fbpa_*` already sums both
+///   subpartitions, so report it on `sublocation == 0` to prevent 2x double-counting)
+/// - `+0x10`: `eccCounts.flags` (`0x1` for DRAM/LTC, `0x3` for SRAM units)
+/// - `+0x18`: `eccCounts.correctedTotalCounts` (`u64`, SBE)
+/// - `+0x20`: `eccCounts.correctedUniqueCounts` (`u64`)
+/// - `+0x28`: `eccCounts.uncorrectedTotalCounts` (`u64`, DBE)
+/// - `+0x30`: `eccCounts.uncorrectedUniqueCounts` (`u64`)
 #[inline(never)]
 pub fn ecc_detailed_error_counts_with_dram(
     ecc_enabled: bool,
@@ -399,23 +426,23 @@ pub fn ecc_detailed_error_counts_with_dram(
     put(params, 4, loc);
     put(params, 8, subloc);
     if ecc_enabled {
-        put(params, 0x10, 0x3);
-        if unit == 0 && (loc as usize) < per_fbpa_sbe.len() {
+        let flags = if unit == 8 || unit == 9 { 0x1 } else { 0x3 };
+        put(params, 0x10, flags);
+        if unit == 9 && subloc == 0 && (loc as usize) < per_fbpa_sbe.len() {
             let sbe = u32::from(per_fbpa_sbe[loc as usize]);
             let dbe = u32::from(per_fbpa_dbe[loc as usize]);
             put(params, 0x18, sbe);
-            put(params, 0x20, dbe);
-            put(params, 0x28, sbe);
-            put(params, 0x30, dbe);
+            put(params, 0x28, dbe);
         }
     }
     status::OK
 }
 
 /// 0xc3e10101 `_nv029277rm` (`NVC3E1_CTRL_CMD_FB_GET_ECC_COUNTS`, 1552 = 0x610 bytes).
-/// Exact 580.178.04 layout: zeroes all 1552 bytes, sets header `sliceCount=4`,
-/// `subPartitionCount=2`, `partitionCount=16`, and populates DRAM entries at
-/// `(5 + partition * 6 + subpartition) * 16` (`{ u64 corrected, u64 uncorrected }`).
+/// Exact 580.178.04 layout verified from `libnvidia-ml.so.580.178.04` (`0xd833f..0xd83cf`):
+/// zeroes all 1552 bytes, sets header `sliceCount=4`, `subPartitionCount=2`,
+/// `partitionCount=16`, and populates DRAM entries at
+/// `(5 + partition * 6 + subpartition) * 16` (`{ u64 uncorrected_dbe, u64 corrected_sbe }`).
 #[inline(never)]
 pub fn fb_ecc_get_errors_with_dram(
     ecc_enabled: bool,
@@ -436,8 +463,9 @@ pub fn fb_ecc_get_errors_with_dram(
         while part < 16 {
             let off = (5 + part * 6) * 16;
             if off + 16 <= params.len() {
-                put(params, off, u32::from(per_fbpa_sbe[part]));
-                put(params, off + 8, u32::from(per_fbpa_dbe[part]));
+                // +0x00 = uncorrected (DBE), +0x08 = corrected (SBE).
+                put(params, off, u32::from(per_fbpa_dbe[part]));
+                put(params, off + 8, u32::from(per_fbpa_sbe[part]));
             }
             part += 1;
         }

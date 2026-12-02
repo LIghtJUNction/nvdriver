@@ -1130,6 +1130,7 @@ impl RpcReply {
 /// RPC function and event numbers (`rpc_global_enums.h`, 580.178.04).
 pub mod function {
     pub const FREE: u32 = 10;
+    pub const DUP_OBJECT: u32 = 21;
     pub const UNLOADING_GUEST_DRIVER: u32 = 47;
     pub const GET_GSP_STATIC_INFO: u32 = 65;
     pub const GSP_SET_SYSTEM_INFO: u32 = 72;
@@ -1146,6 +1147,82 @@ pub mod function {
     pub const EVENT_PERF_BRIDGELESS_INFO_UPDATE: u32 = 0x100f;
     pub const EVENT_GSP_LOCKDOWN_NOTICE: u32 = 0x101c;
     pub const EVENT_GSP_POST_NOCAT_RECORD: u32 = 0x1020;
+}
+
+/// Converts a client `NV2080_ENGINE_TYPE_*` value (`cl2080_notification.h`) into GSP-RM's
+/// internal `RM_ENGINE_TYPE_*` enum (`gpu_engine_type.h` / `gpuGetRmEngineType_IMPL`, 580.126.09)
+/// used to index `GspStaticConfigInfo.engineCaps` / `runlist[]`.
+pub const fn nv2080_to_rm_engine_type(nv2080: u32) -> Option<usize> {
+    let rm = match nv2080 {
+        0x00..=0x12 => nv2080,                 // NULL, GR0..7, COPY0..9
+        0x13..=0x1a => nv2080 + 0x0a,          // NVDEC0..7 -> 0x1d..0x24
+        0x1b..=0x1d => nv2080 + 0x0a,          // NVENC0..2 -> 0x25..0x27
+        0x1e..=0x2a => nv2080 + 0x0b,          // VP..FBFLCN -> 0x29..0x35
+        0x2b..=0x32 => nv2080 + 0x0b,          // NVJPEG0..7 -> 0x36..0x3d
+        0x33 => 0x3e,                          // OFA0
+        0x34..=0x3d => nv2080 - 0x21,          // COPY10..19 -> 0x13..0x1c
+        0x3e => 0x3f,                          // OFA1
+        0x3f => 0x28,                          // NVENC3
+        0x40..=0x53 => (nv2080 - 0x40) + 0x09, // COMP_DECOMP_COPY0..19 -> COPY0..19
+        _ => return None,
+    };
+    Some(rm as usize)
+}
+
+/// Maps `NV2080_ENGINE_TYPE_*` for video/media Falcons to `ENGDESCRIPTOR`
+/// (`MKENGDESC(classId(OBJ*), inst)` from `g_eng_desc_nvoc.h`, 580.126.09).
+pub const fn media_eng_desc(nv2080_engine: u32) -> Option<u32> {
+    match nv2080_engine {
+        0x13..=0x1a => Some((0x8f_99e1 << 8) | (nv2080_engine - 0x13)), // ENG_NVDEC(0..7)
+        0x1b..=0x1d => Some((0xe9_7b6c << 8) | (nv2080_engine - 0x1b)), // ENG_NVENC(0..2)
+        0x3f => Some((0xe9_7b6c << 8) | 3),                             // ENG_NVENC(3)
+        0x2b..=0x32 => Some((0x2b_3a54 << 8) | (nv2080_engine - 0x2b)), // ENG_NVJPG(0..7)
+        0x33 => Some(0xdd_7bab << 8),                                   // ENG_OFA(0)
+        0x3e => Some((0xdd_7bab << 8) | 1),                             // ENG_OFA(1)
+        _ => None,
+    }
+}
+
+/// Multi-generation GSP-RM media/video engine classes (Turing through Blackwell):
+/// NVDEC (`*b0`), NVENC (`*b7`), NVJPG (`*d1`), and OFA (`*fa`).
+pub const fn is_gsp_media_class(class: u32) -> bool {
+    matches!(
+        class,
+        // NVDEC
+        0xb8b0
+            | 0xc4b0
+            | 0xc6b0
+            | 0xc7b0
+            | 0xc9b0
+            | 0xcdb0
+            | 0xceb0
+            | 0xcfb0
+            | 0xd1b0
+            // NVENC
+            | 0xb4b7
+            | 0xc4b7
+            | 0xc7b7
+            | 0xc9b7
+            | 0xceb7
+            | 0xcfb7
+            | 0xd0b7
+            | 0xd1b7
+            // NVJPG
+            | 0xb8d1
+            | 0xc4d1
+            | 0xc9d1
+            | 0xcdd1
+            | 0xcfd1
+            // OFA
+            | 0xb8fa
+            | 0xc6fa
+            | 0xc7fa
+            | 0xc9fa
+            | 0xcdfa
+            | 0xcefa
+            | 0xcffa
+            | 0xd1fa
+    )
 }
 
 // ---- boot RPC payloads ----
@@ -1853,6 +1930,39 @@ mod tests {
         assert_eq!(main_ctx_buffer_size(0x15_6000, 64, true), 0x19_6000);
         // Without per-subcontext header support, keep the raw base size.
         assert_eq!(main_ctx_buffer_size(0x9_d800, 64, false), 0x9_d800);
+    }
+
+    #[test]
+    fn nv2080_to_rm_engine_type_and_media_eng_desc_match_580() {
+        assert_eq!(nv2080_to_rm_engine_type(0x01), Some(0x01)); // GR0
+        assert_eq!(nv2080_to_rm_engine_type(0x0b), Some(0x0b)); // COPY2
+        assert_eq!(nv2080_to_rm_engine_type(0x34), Some(0x13)); // COPY10
+        assert_eq!(nv2080_to_rm_engine_type(0x13), Some(0x1d)); // NVDEC0
+        assert_eq!(nv2080_to_rm_engine_type(0x1a), Some(0x24)); // NVDEC7
+        assert_eq!(nv2080_to_rm_engine_type(0x1b), Some(0x25)); // NVENC0
+        assert_eq!(nv2080_to_rm_engine_type(0x1d), Some(0x27)); // NVENC2
+        assert_eq!(nv2080_to_rm_engine_type(0x3f), Some(0x28)); // NVENC3
+        assert_eq!(nv2080_to_rm_engine_type(0x1e), Some(0x29)); // VP
+        assert_eq!(nv2080_to_rm_engine_type(0x22), Some(0x2d)); // SW
+        assert_eq!(nv2080_to_rm_engine_type(0x26), Some(0x31)); // SEC2
+        assert_eq!(nv2080_to_rm_engine_type(0x2b), Some(0x36)); // NVJPEG0
+        assert_eq!(nv2080_to_rm_engine_type(0x33), Some(0x3e)); // OFA0
+        assert_eq!(nv2080_to_rm_engine_type(0x3e), Some(0x3f)); // OFA1
+        assert_eq!(nv2080_to_rm_engine_type(0xff), None);
+
+        assert_eq!(media_eng_desc(0x13), Some(0x8f99_e100)); // ENG_NVDEC(0)
+        assert_eq!(media_eng_desc(0x1b), Some(0xe97b_6c00)); // ENG_NVENC(0)
+        assert_eq!(media_eng_desc(0x3f), Some(0xe97b_6c03)); // ENG_NVENC(3)
+        assert_eq!(media_eng_desc(0x2b), Some(0x2b3a_5400)); // ENG_NVJPG(0)
+        assert_eq!(media_eng_desc(0x33), Some(0xdd7b_ab00)); // ENG_OFA(0)
+        assert_eq!(media_eng_desc(0x3e), Some(0xdd7b_ab01)); // ENG_OFA(1)
+        assert_eq!(media_eng_desc(0x01), None);
+
+        assert!(is_gsp_media_class(0xc7b7)); // Ampere/Ada NVENC
+        assert!(is_gsp_media_class(0xc7b0)); // Ampere/Ada NVDEC
+        assert!(is_gsp_media_class(0xc4d1)); // Ampere NVJPG
+        assert!(is_gsp_media_class(0xc6fa)); // Ampere OFA
+        assert!(!is_gsp_media_class(0xc7c0)); // Compute, not media
     }
 
     #[test]

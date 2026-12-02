@@ -259,7 +259,7 @@ pub fn control_size_matches(cmd: u32, size: u32) -> bool {
 /// Static synthetic descriptors for controls handled outside the 580 class export table
 /// (`0x3d0f` OS-Unix 620 control, `0x20800802` BIOS info v1, `0x20801802` bus info v1).
 const SYNTH_CMD_3D0F: ControlMethod = ControlMethod {
-    class: 0,
+    class: CLIENT_CLASS_ID,
     id: 0x0000_3d0f,
     flags: 0x48,
     access_right: 0,
@@ -1250,6 +1250,11 @@ impl<const C: usize, const R: usize, A: RmAlloc> Server<C, R, A> {
         let synth;
         let method = if let Some(method) = object_method(object.internal_class, request.cmd) {
             method
+        } else if request.cmd == 0x0000_3d0f
+            && object.internal_class == CLIENT_CLASS_ID
+            && request.params_size == 4
+        {
+            &SYNTH_CMD_3D0F
         } else if ((request.cmd == crate::rmapi::gpu::CMD_BUS_INFO
             || request.cmd == crate::rmapi::gpu::CMD_BIOS_INFO)
             && object.class == crate::rmapi::gpu::CLASS_SUBDEVICE
@@ -1312,6 +1317,15 @@ impl<const C: usize, const R: usize, A: RmAlloc> Server<C, R, A> {
                         || left.iter().flatten().any(|c| c.handle == handle)
                         || right.iter().flatten().any(|c| c.handle == handle)
                 })
+            }
+            // R620 OS-Unix client control `NV0000_CTRL_CMD_OS_UNIX_MEMACCT_GET_IMPL` (4 bytes):
+            // explicitly report `NV0000_CTRL_OS_UNIX_MEMACCT_IMPL_NONE` (0).
+            0x0000_3d0f => {
+                if params.len() < 4 {
+                    return status::INVALID_PARAM_STRUCT;
+                }
+                params[0..4].copy_from_slice(&0u32.to_le_bytes());
+                status::OK
             }
             // The other RmClientResource commands have no body yet, unless the class
             // table answers them from its objects.

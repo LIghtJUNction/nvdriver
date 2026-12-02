@@ -22,6 +22,8 @@ int nv_rs_pci_bar0_info(struct nv_rs_pci *,u64 *mapped,u64 *physical,u64 *bytes)
 void nv_rs_pci_mark_removed(struct nv_rs_pci *pci);
 int nv_rs_pci_power_get(struct nv_rs_pci *pci);
 void nv_rs_pci_power_put(struct nv_rs_pci *pci);
+void nv_rs_pci_pm_resume_enter(struct nv_rs_pci *pci);
+void nv_rs_pci_pm_resume_leave(struct nv_rs_pci *pci);
 int nv_rs_pci_negotiate_dma(struct nv_rs_pci *pci, unsigned int bits);
 int nv_rs_pci_dma_acquire(struct nv_rs_pci *pci, unsigned int bits);
 int nv_rs_pci_widen_dma(struct nv_rs_pci *pci, unsigned int bits);

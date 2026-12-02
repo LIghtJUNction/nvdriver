@@ -502,6 +502,22 @@ pub(crate) unsafe fn gpu_id_of_minor(minor: u8) -> Option<u32> {
     }
 }
 
+/// Returns the allocation page size (in bytes) of a `0x40` video memory object.
+#[cfg(not(nv_rs_edu_guest))]
+pub(crate) unsafe fn lookup_video_page_size(client: u32, handle: u32) -> Option<u64> {
+    unsafe {
+        let ptr = RMAPI_NODE_PTR;
+        if ptr.is_null() {
+            return None;
+        }
+        let obj = (&*ptr).classes.memory.find(client, handle)?;
+        match obj.backing {
+            nv_rs_core::rmapi::memory::Backing::Video { page, .. } => Some(page),
+            _ => None,
+        }
+    }
+}
+
 /// Whether the process calling into `/dev/nvidia-rs-uvm` may use the RM object
 /// `(client, handle)` it names in a `uvm_rm_user_object_t` (`rmCtrlFd`, `hClient`, `hObject`).
 /// The original dups that object through RM, so the RM dup share policy applies
@@ -564,6 +580,49 @@ pub(crate) unsafe fn lookup_memory(client: u32, handle: u32) -> Option<(bool, u3
             } => Some((true, obj.gpu, offset, obj.size, pte_kind)),
             _ => None,
         }
+    }
+}
+
+/// Returns `true` when `(client, handle)` is a physically contiguous `0x40` video allocation.
+#[cfg(not(nv_rs_edu_guest))]
+pub(crate) unsafe fn is_video_memory_contiguous(client: u32, handle: u32) -> bool {
+    unsafe {
+        let ptr = RMAPI_NODE_PTR;
+        if ptr.is_null() {
+            return false;
+        }
+        matches!(
+            (&*ptr)
+                .classes
+                .memory
+                .find(client, handle)
+                .map(|o| o.backing),
+            Some(nv_rs_core::rmapi::memory::Backing::Video { scatter_id: 0, .. })
+        )
+    }
+}
+
+/// Visits every physical sub-range of a `0x40` video memory object overlapping
+/// `[start_off, start_off + length)` in a single O(S) pass over the scatter chain,
+/// passing `(delta_from_start, phys_addr, chunk_len)` to `visit`.
+#[cfg(not(nv_rs_edu_guest))]
+pub(crate) unsafe fn visit_video_range(
+    client: u32,
+    handle: u32,
+    start_off: u64,
+    length: u64,
+    visit: impl FnMut(u64, u64, u64) -> Result<(), nv_rs_abi::NvStatus>,
+) -> Result<(), nv_rs_abi::NvStatus> {
+    unsafe {
+        let ptr = RMAPI_NODE_PTR;
+        if ptr.is_null() {
+            return Err(nv_rs_core::rmapi::status::INVALID_STATE);
+        }
+        let table = &(&*ptr).classes.memory;
+        let Some(obj) = table.find(client, handle) else {
+            return Err(nv_rs_core::rmapi::status::INVALID_ARGUMENT);
+        };
+        table.visit_video_range(&obj, start_off, length, visit)
     }
 }
 
@@ -1101,6 +1160,13 @@ pub(crate) unsafe fn deactivate_runtime(pci: *mut core::ffi::c_void) {
 #[cfg(not(nv_rs_edu_guest))]
 pub(crate) unsafe fn flush_gpu_tlb(gpu_id: u32, pdb_phys: u64) {
     unsafe {
+        if gpu_id == 0 {
+            // Broadcast flush: invalidate both GSP-RM and Pre-GSP GPUs so mixed
+            // Pre-GSP (GV100) + GSP-RM (Turing–Blackwell) hosts never skip either side (#127).
+            crate::gsp_route::ga10x_flush_all();
+            (&mut *ptr::addr_of_mut!(LIVE_ENGINES)).flush_gpu_tlb(0, pdb_phys);
+            return;
+        }
         if crate::gsp_route::ga10x_flush(gpu_id).is_some() {
             return;
         }
@@ -1379,24 +1445,18 @@ pub(crate) unsafe fn update_live_ecc(
             return;
         }
         if let Some(f) = (&mut *node_ptr).gpus.facts_mut(gpu_id) {
-            f.live_ecc_dram_sbe = snap.total_sbe;
-            f.live_ecc_dram_dbe = snap.total_dbe;
-            let mut i = 0usize;
-            while i < 16 {
-                f.live_ecc_per_fbpa_sbe[i] = snap.per_fbpa_sbe[i];
-                f.live_ecc_per_fbpa_dbe[i] = snap.per_fbpa_dbe[i];
-                i += 1;
-            }
+            f.update_live_ecc_snapshot(&snap.per_fbpa_sbe, &snap.per_fbpa_dbe);
         }
     }
 }
 
-/// Per-GPU monotonic instability counters incremented on GPU instability events (CE scrub timeout,
-/// ECC poison, or RC fault) so GV100's adaptive HBM2 auto-backoff steps down only the affected GPU
-/// instead of cascading across all GPUs on a multi-GPU host (#160).
+/// Per-GPU monotonic instability counters incremented on genuine memory-subsystem instability
+/// events (FBPA DRAM ECC SBE/DBE, ECC poison Xids, or CE scrub timeout) so GV100's adaptive
+/// HBM2 auto-backoff steps down only the affected GPU and logs the exact trigger reason (#160, #260).
 struct HbmInstabilitySlot {
     gpu_id: AtomicU32,
     epoch: AtomicU32,
+    reason_mask: AtomicU32,
 }
 
 impl HbmInstabilitySlot {
@@ -1404,6 +1464,7 @@ impl HbmInstabilitySlot {
         Self {
             gpu_id: AtomicU32::new(0),
             epoch: AtomicU32::new(0),
+            reason_mask: AtomicU32::new(0),
         }
     }
 }
@@ -1436,8 +1497,12 @@ fn hbm_instability_slot(gpu_id: u32, allocate: bool) -> Option<&'static HbmInsta
 }
 
 #[inline]
-pub(crate) fn signal_hbm_instability(gpu_id: u32) {
+pub(crate) fn signal_hbm_instability(
+    gpu_id: u32,
+    reason: nv_rs_core::gpu::hbm_clock::HbmBackoffReason,
+) {
     if let Some(slot) = hbm_instability_slot(gpu_id, true) {
+        slot.reason_mask.fetch_or(reason.bit(), Ordering::AcqRel);
         slot.epoch.fetch_add(1, Ordering::Release);
     }
 }
@@ -1446,6 +1511,13 @@ pub(crate) fn signal_hbm_instability(gpu_id: u32) {
 pub(crate) fn hbm_instability_epoch(gpu_id: u32) -> u32 {
     hbm_instability_slot(gpu_id, false)
         .map(|slot| slot.epoch.load(Ordering::Acquire))
+        .unwrap_or(0)
+}
+
+#[inline]
+pub(crate) fn take_hbm_instability_reasons(gpu_id: u32) -> u32 {
+    hbm_instability_slot(gpu_id, false)
+        .map(|slot| slot.reason_mask.swap(0, Ordering::AcqRel))
         .unwrap_or(0)
 }
 
@@ -1541,8 +1613,14 @@ pub unsafe extern "C" fn nv_rs_rmapi_rc_recover_fault(
             gpu.props.last_mmu_fault_info = 0x8012_0080;
         }
         let mut os = KernelOs;
-        // Signal adaptive HBM2 stability backoff on this GPU only on any live RC / ECC poison fault.
-        signal_hbm_instability(gpu_id);
+        // Signal adaptive HBM2 stability backoff only on genuine DRAM/ECC Xids (48/63/64/94/95),
+        // not on generic RM/UVM/MMU page faults like Xid 31 (#260).
+        if nv_rs_core::gpu::hbm_clock::is_hbm_ecc_xid(xid_code) {
+            signal_hbm_instability(
+                gpu_id,
+                nv_rs_core::gpu::hbm_clock::HbmBackoffReason::EccPoisonXid,
+            );
+        }
         // Classify ECC poison faults (Xid 94 contained vs Xid 95 uncontained) via EccPoisonController.
         if xid_code == 94 || xid_code == 95 {
             static mut POISON_CTRL: nv_rs_core::gpu::ecc_poison::EccPoisonController =
@@ -2075,15 +2153,23 @@ pub unsafe extern "C" fn nv_rs_rmapi_execute(
                 let cmd = u32::from_le_bytes([top[8], top[9], top[10], top[11]]);
                 if cmd == 0x2080_1702 {
                     (&mut *ptr::addr_of_mut!(LIVE_ENGINES)).service_all_interrupts();
-                } else if let Some(st) = (&mut *ptr::addr_of_mut!(LIVE_ENGINES))
-                    .handle_pmu_mig_control(0, cmd, params_slice)
+                } else if let Some(target_gpu) =
+                    (&*node).escape_target_gpu_id(escape, top, params_slice)
                 {
-                    let b = st.0.to_le_bytes();
-                    top[28] = b[0];
-                    top[29] = b[1];
-                    top[30] = b[2];
-                    top[31] = b[3];
-                    return 0;
+                    if !crate::ga10x::is_ga10x(target_gpu)
+                        && !crate::gsp_bringup::has_session_for(target_gpu)
+                    {
+                        if let Some(st) = (&mut *ptr::addr_of_mut!(LIVE_ENGINES))
+                            .handle_pmu_mig_control(target_gpu, cmd, params_slice)
+                        {
+                            let b = st.0.to_le_bytes();
+                            top[28] = b[0];
+                            top[29] = b[1];
+                            top[30] = b[2];
+                            top[31] = b[3];
+                            return 0;
+                        }
+                    }
                 }
             }
         }

@@ -14,6 +14,7 @@
 #include <linux/mutex.h>
 #include <linux/spinlock.h>
 #include <linux/kref.h>
+#include <linux/atomic.h>
 #include <linux/dma-mapping.h>
 #include <linux/pm_runtime.h>
 #endif
@@ -42,6 +43,9 @@ struct nv_rs_pci {
     unsigned int dma_bits;
     unsigned int dma_users;
     bool dma_widen_warned;
+#ifndef NV_RS_PCI_HOST_FIXTURE
+    atomic_t pm_resuming;
+#endif
 };
 static void nv_rs_pci_release(struct kref *ref)
 {
@@ -85,9 +89,24 @@ int nv_rs_pci_bar0_info(struct nv_rs_pci *p,u64 *mapped,u64 *physical,u64 *bytes
     return 0;
 }
 #ifndef NV_RS_PCI_HOST_FIXTURE
+void nv_rs_pci_pm_resume_enter(struct nv_rs_pci *p)
+{
+    if (p)
+        atomic_inc(&p->pm_resuming);
+}
+
+void nv_rs_pci_pm_resume_leave(struct nv_rs_pci *p)
+{
+    if (p)
+        atomic_dec(&p->pm_resuming);
+}
+
 /* Temporary access reference for a sleepable adapter operation. The caller
  * pins this PCI owner and drains its operation before removal. A PCI resume
- * may sleep, so it runs outside the BAR-access mutex. */
+ * may sleep, so it runs outside the BAR-access mutex. When called from the
+ * runtime kthread spawned synchronously inside a PM/RTD3 resume callback
+ * (`pm_resuming > 0`), take a non-blocking refcount so `pm_runtime_resume_and_get`
+ * cannot deadlock waiting for the in-progress `RPM_RESUMING` callback. */
 int nv_rs_pci_power_get(struct nv_rs_pci *p)
 {
     struct device *dev;
@@ -96,7 +115,7 @@ int nv_rs_pci_power_get(struct nv_rs_pci *p)
     if (nv_rs_pci_is_removed(p))
         return -ENODEV;
     dev = &p->pdev->dev;
-    if (pm_runtime_enabled(dev)) {
+    if (pm_runtime_enabled(dev) && atomic_read(&p->pm_resuming) == 0) {
         error = pm_runtime_resume_and_get(dev);
         if (error)
             return error;

@@ -22,7 +22,7 @@ from test_ga10x_dma_retirement import mask_rust, matching_brace, unique_block
 
 
 ROOT = Path(__file__).resolve().parents[1]
-VISIBILITY = r"(?:pub(?:\([^\n)]*\))?\s+)?"
+VISIBILITY = r"(?:pub(?:\([^\n)]*\))?\s+)?(?:const\s+)?"
 
 
 def function(source: str, name: str) -> str:
@@ -98,6 +98,16 @@ struct Memory {
     regs: Registers,
 }
 
+impl Memory {
+    fn wr32(&self, _: u64, _: u32) {
+        panic!("unexpected VRAM notifier write in system-memory fixture");
+    }
+
+    fn wr64(&self, _: u64, _: u64) {
+        panic!("unexpected VRAM notifier write in system-memory fixture");
+    }
+}
+
 #[derive(Clone, Copy)]
 struct Channel {
     client: u32,
@@ -105,6 +115,11 @@ struct Channel {
     tsg: u32,
     chid: u32,
     err: u64,
+    err_pa: u64,
+    err_size: u64,
+    err_vram: bool,
+    notif_index: u32,
+    engine: u32,
 }
 
 struct Group {
@@ -157,6 +172,7 @@ impl Fixture {
                 chan: vec![Channel {
                     client: CLIENT, object: CHANNEL, tsg: GROUP,
                     chid: 0xabc, err: pointer as usize as u64,
+                    err_pa: 0, err_size: 4096, err_vram: false, notif_index: 1, engine: 0,
                 }],
                 tsg: vec![Group { client: CLIENT, object: GROUP, engine: 1 }],
             },
@@ -268,6 +284,20 @@ mod tests {
         let mut fixture = Fixture::new();
         assert_eq!(fixture.token(), Some((TOKEN, 0)));
         assert_io(&fixture, None);
+    }
+
+    #[test]
+    fn configured_notifier_slot_preserves_exact_system_memory_writes() {
+        let mut fixture = Fixture::new();
+        fixture.gpu.objs.chan[0].notif_index = 3;
+        assert_eq!(fixture.token(), Some((TOKEN, 0)));
+        let expected: Vec<_> = writes(TOKEN, TIME_HIGH, TIME_LOW)
+            .into_iter().map(|(offset, data)| (offset + 32, data)).collect();
+        let mut events = expected_reads();
+        events.extend(expected.iter().map(|(offset, data)| Event::Write(*offset, data.clone(), 0)));
+        let io = fixture.io.borrow();
+        assert_eq!(io.events, events);
+        assert_eq!(io.notifier, expected_image(&expected, 5));
     }
 
     #[test]
@@ -413,7 +443,7 @@ mod tests {
 '''
 
 
-def make_harness(objects: str, route: str, channel_image: str) -> str:
+def make_harness(objects: str, route: str, channel_image: str, gsp: str) -> str:
     return (
         "// Generated from production work-submit, PTIMER, notification and control sources.\n"
         + FIXTURE
@@ -421,6 +451,7 @@ def make_harness(objects: str, route: str, channel_image: str) -> str:
         + "pub mod status { pub struct Status(pub u32); pub const INVALID_STATE: Status = Status(0x40); }\n"
         + "pub mod channel_image {\n" + function(channel_image, "notification") + "\n}\n}}\n"
         + "mod objs { use super::*;\n" + function(objects, "ptimer") + "\n"
+        + function(gsp, "nv2080_to_rm_engine_type") + "\n"
         + function(objects, "work_submit_token") + "\n}\n"
         + "fn control(g: &mut Ga10xGpu, client: u32, object: u32, class: u32, cmd: u32, "
         + "top: &mut [u8], params: &mut [u8]) -> Option<i32> {\n"
@@ -440,6 +471,7 @@ def main() -> int:
             (args.repo_root / "src/nvidia/kernel/ga10x_objects.rs").read_text(),
             (args.repo_root / "src/nvidia/kernel/gsp_route.rs").read_text(),
             (args.repo_root / "src/nvidia/src/rmapi/channel_image.rs").read_text(),
+            (args.repo_root / "src/nvidia/src/gpu/ga10x_gsp.rs").read_text(),
         )
         if args.emit_only is not None:
             args.emit_only.write_text(harness)

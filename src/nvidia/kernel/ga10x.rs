@@ -240,6 +240,37 @@ impl Ga10xGpu {
         Ok(st)
     }
 
+    /// `DUP_OBJECT` (`rpc_dup_object_v03_00` / `NVOS55_PARAMETERS`, 28 bytes): the RM status.
+    #[inline(never)]
+    pub fn rm_dup_object(
+        &mut self,
+        client: u32,
+        parent: u32,
+        object: u32,
+        src_client: u32,
+        src_object: u32,
+        flags: u32,
+    ) -> Result<u32, i32> {
+        let b = self.scratch(28)?;
+        for (o, v) in [
+            (0usize, client),
+            (4, parent),
+            (8, object),
+            (12, src_client),
+            (16, src_object),
+            (20, flags),
+        ] {
+            fw::wr32(b, o, v).map_err(|_| EINVAL)?;
+        }
+        let (res, _) = self.rpc_scratch(function::DUP_OBJECT, 28)?;
+        let b = unsafe { core::slice::from_raw_parts(self.scratch, SCRATCH_BYTES) };
+        Ok(if res != 0 {
+            res
+        } else {
+            fw::rd32(b, 24).unwrap_or(0x40)
+        })
+    }
+
     /// `FREE` (`rpc_free_v03_00`): the RM status.
     #[inline(never)]
     pub fn rm_free(&mut self, client: u32, parent: u32, object: u32) -> Result<u32, i32> {
@@ -400,11 +431,19 @@ impl Ga10xGpu {
         }
         ga10x_gsp::note(
             self.pci,
-            b"runlists: GR0, CE2, CE3\0",
+            b"runlists: GR0, CE2, NVDEC0, NVENC0\0",
             u64::from(self.runlist[1]),
             u64::from(self.runlist[0xb]),
-            u64::from(self.runlist[0xc]),
-            0,
+            if self.runlist_valid[0x1d] {
+                u64::from(self.runlist[0x1d])
+            } else {
+                u64::MAX
+            },
+            if self.runlist_valid[0x25] {
+                u64::from(self.runlist[0x25])
+            } else {
+                u64::MAX
+            },
         );
         Ok(())
     }
@@ -437,8 +476,8 @@ impl Ga10xGpu {
             return Err(ENODEV);
         }
         self.mem.init(self.pci, info, pci.bar[1], pci.bar_len[1])?;
-        self.mem.turing = self.boot_id().arch_family()
-            == Some(nv_rs_core::gpu::chip_arch::ArchFamily::Turing);
+        self.mem.turing =
+            self.boot_id().arch_family() == Some(nv_rs_core::gpu::chip_arch::ArchFamily::Turing);
         ga10x_gsp::note(
             self.pci,
             b"heap split: user video memory to, kernel-side from, to\0",
@@ -736,7 +775,7 @@ pub(crate) fn is_ga10x(gpu_id: u32) -> bool {
 }
 #[inline(never)]
 fn boot(pci: *mut c_void, gpu_id: u32) -> Result<(), i32> {
-    // reserve a slot first: a second boot cannot take it, and readers do not see it until it is complete
+    // Reserve a slot first: a second boot cannot take it, and readers do not see it until it is complete
     let slot = SLOTS
         .iter()
         .find(|s| {
@@ -746,7 +785,8 @@ fn boot(pci: *mut c_void, gpu_id: u32) -> Result<(), i32> {
         })
         .ok_or(-28)?;
     // first opens are serialized per GPU; if two ever race anyway, at least one sees the other here and backs off
-    // instead of booting GSP-RM twice (SeqCst: each store is ordered before the other side's loads)
+    // instead of booting GSP-RM twice (SeqCst: each store is ordered before the other side's loads).
+    // ENDING also reserves the slot while the existing owner retires.
     slot.gpu_id.store(gpu_id, Ordering::SeqCst);
     let twin = SLOTS.iter().any(|o| {
         !ptr::eq(o, slot)
@@ -837,7 +877,9 @@ pub extern "C" fn nv_rs_ga10x_hwmon_poll(gpu_id: u32) {
 }
 
 /// The first runtime open of a GA10x GPU (`boot_gsp_rm`): GSP-RM up (or already up), the facts published, then the
-/// runtime thread parks like nvdriver's GV100 one; GSP-RM stays up until the GPU is removed.
+/// runtime thread parks like nvdriver's GV100 one. When `nv_rs_gpu_owner_runtime_stop` wakes it (S3/s2idle/hibernate
+/// suspend, RTD3 runtime suspend, PCI shutdown, PCIe AER, or device removal), it attempts to unload
+/// GSP-RM. The slot and route state are cleared only after shutdown succeeds.
 #[inline(never)]
 pub(crate) fn open(pci: *mut c_void, level: u32) -> Result<(), i32> {
     let gpu_id = unsafe { nv_rs_pci_gpu_id(pci) };
@@ -850,6 +892,19 @@ pub(crate) fn open(pci: *mut c_void, level: u32) -> Result<(), i32> {
             nv_rs_rm_api_lock();
             nv_rs_runtime_park(pci);
             nv_rs_rm_api_unlock();
+        }
+        // Idempotent if `nv_rs_rmapi_node_gpu_remove` already ended `gpu_id`.
+        // Must run outside `nv_rs_rm_api_lock` and under `nv_rs_rmapi_node_lock`
+        // to match `nv_rs_rmapi_gpu_remove` and serialize against concurrent RM ioctls.
+        unsafe { nv_rs_rmapi_node_lock() };
+        let shutdown = end(gpu_id);
+        if shutdown.is_ok() {
+            crate::gsp_route::forget_gpu(gpu_id);
+        }
+        unsafe { nv_rs_rmapi_node_unlock() };
+        if let Err(e) = shutdown {
+            ga10x_gsp::error(pci, b"GSP-RM runtime shutdown failed\0", e as u64, 0, 0, 0);
+            return Err(e);
         }
     }
     Ok(())
