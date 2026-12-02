@@ -1603,6 +1603,41 @@ impl<A: RmAlloc> Table<A> {
             }
         }
     }
+    /// Per-process VRAM accounting for a non-partitioned GPU. Like the stock
+    /// `_gpuCollectMemInfo`, classify each live memory handle by its backing's
+    /// duplicate count and whether the handle owns that backing.
+    pub fn process_video_usage(
+        &self,
+        gpu: u32,
+        mut matches_client: impl FnMut(u32) -> bool,
+    ) -> [u64; 3] {
+        let mut private = 0u64;
+        let mut shared_owned = 0u64;
+        let mut shared_duped = 0u64;
+        for object in self.objects.iter().flatten() {
+            if object.gpu != gpu
+                || object.handle == 0
+                || !matches!(object.backing, Backing::Video { .. })
+                || !matches_client(object.client)
+            {
+                continue;
+            }
+            let shared = self.objects.iter().flatten().any(|other| {
+                other.handle != 0
+                    && !core::ptr::eq(other, object)
+                    && backing_shares_resource(gpu, object.backing, other.gpu, other.backing)
+            });
+            if !shared {
+                private = private.saturating_add(object.size);
+            } else if object.duped {
+                shared_duped = shared_duped.saturating_add(object.size);
+            } else {
+                shared_owned = shared_owned.saturating_add(object.size);
+            }
+        }
+        [private, shared_owned, shared_duped]
+    }
+
     /// Total distinct bytes of video memory currently allocated on `gpu` in O(N log N)
     /// using `self.scratch` (merging duplicate/overlapping physical ranges so duped or
     /// IPC-aliased handles are counted once).
@@ -2050,6 +2085,15 @@ mod tests {
                 duped: true,
             })
             .unwrap();
+        assert_eq!(
+            table.process_video_usage(7, |client| client == 1),
+            [0, 0x1000_0000, 0]
+        );
+        assert_eq!(
+            table.process_video_usage(7, |client| client == 2),
+            [0, 0, 0x1000_0000]
+        );
+        assert_eq!(table.process_video_usage(9, |_| true), [0; 3]);
         assert_eq!(table.video_allocated_bytes(7), Ok(0x1000_0000));
         assert_eq!(
             table.video_heap_stats(7, region),

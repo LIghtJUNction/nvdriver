@@ -13,7 +13,9 @@
 use crate::ga10x::{self, Ga10xGpu};
 use crate::ga10x_objects as objs;
 use crate::rmapi_node::Node;
+use nv_rs_core::gpu::chip_arch::ArchFamily;
 use nv_rs_core::gpu::ga10x_gsp as fw;
+use nv_rs_core::rmapi::nvml_ctrl;
 
 unsafe extern "C" {
     fn nv_rs_ga10x_note(
@@ -26,6 +28,7 @@ unsafe extern "C" {
     );
     fn nv_rs_ga10x_route_trace() -> bool;
     fn nv_rs_os_capable_admin() -> bool;
+    fn nv_rs_os_pid_in_namespace(tgid: u32, start: u64) -> u32;
     fn nv_rs_rmapi_os_page_dma(gpu_id: u32, token: u64, page_index: u64, dma: *mut u64) -> u32;
     fn nv_rs_rmapi_file_post(owner: u64);
 }
@@ -314,6 +317,43 @@ fn validate(cmd: u32, params_len: usize) -> Result<(), u32> {
     Ok(())
 }
 
+fn visible_pid(node: &Node, client: u32) -> u32 {
+    node.server
+        .client_process(client)
+        .map_or(0, |(tgid, start)| unsafe {
+            nv_rs_os_pid_in_namespace(tgid, start)
+        })
+}
+
+/// The R580 GPU process queries run in kernel RM on Ada. GSP mirrors have
+/// synthetic PIDs and cannot see the host's client VRAM allocator.
+#[inline(never)]
+fn ada_process_control(node: &Node, gpu: u32, cmd: u32, params: &mut [u8]) -> Option<u32> {
+    match cmd {
+        nvml_ctrl::CMD_GPU_GET_PIDS if rd(params, 0) != 1 => {
+            let class = rd(params, 4);
+            let reportable = class == 0x2080 || is_gsp_gr_class(class) || is_gsp_copy_class(class);
+            if rd(params, 0) == 0 && !reportable {
+                return None;
+            }
+            let pids = table()
+                .iter()
+                .filter(|mirror| mirror.used && mirror.gpu == gpu && mirror.class == class)
+                .map(|mirror| visible_pid(node, mirror.client));
+            Some(nvml_ctrl::gpu_get_class_pids(params, pids).0)
+        }
+        nvml_ctrl::CMD_GPU_GET_PID_INFO => Some(
+            nvml_ctrl::gpu_get_pid_info(params, |pid| {
+                node.classes
+                    .memory
+                    .process_video_usage(gpu, |client| visible_pid(node, client) == pid)
+            })
+            .0,
+        ),
+        _ => None,
+    }
+}
+
 /// Before native execution: a control aimed at a mirrored object goes to GSP-RM, or is answered here when it is the
 /// kernel side's own. `Some(ioctl result)` when handled.
 #[inline(never)]
@@ -373,6 +413,18 @@ pub(crate) fn pre(
             0,
         );
         return Some(0);
+    }
+    if m.class == 0x2080
+        && matches!(
+            cmd,
+            nvml_ctrl::CMD_GPU_GET_PIDS | nvml_ctrl::CMD_GPU_GET_PID_INFO
+        )
+        && g.boot_id().arch_family() == Some(ArchFamily::Ada)
+    {
+        if let Some(st) = ada_process_control(node, m.gpu, cmd, params) {
+            wr(top, 28, st);
+            return Some(0);
+        }
     }
     match cmd {
         // NVC36F_CTRL_CMD_GPFIFO_GET_WORK_SUBMIT_TOKEN

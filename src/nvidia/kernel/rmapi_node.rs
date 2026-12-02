@@ -1985,6 +1985,25 @@ pub unsafe extern "C" fn nv_rs_rmapi_execute(
             &mut pending,
         );
         #[cfg(not(nv_rs_edu_guest))]
+        if value == 0 && escape == nv_rs_core::rmapi::escape::RM_ALLOC {
+            let word = |offset| nv_rs_core::gpu::ga10x_gsp::rd32(top, offset).unwrap_or(0);
+            let status_offset = match top.len() {
+                0x20 => Some(28),
+                0x30 => Some(40),
+                _ => None,
+            };
+            if status_offset.is_some_and(|offset| word(offset) == 0)
+                && nv_rs_core::rmapi::escape::is_client_class(word(12))
+            {
+                unsafe extern "C" {
+                    fn nv_rs_os_process_start() -> u64;
+                }
+                (&mut *node)
+                    .server
+                    .record_client_process_start(word(8), nv_rs_os_process_start());
+            }
+        }
+        #[cfg(not(nv_rs_edu_guest))]
         if crate::ga10x::any_active() {
             crate::gsp_route::post(
                 &mut *node,
