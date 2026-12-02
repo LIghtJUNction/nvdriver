@@ -1002,6 +1002,8 @@ const RM_REQ_BIND_CHANNEL: u32 = 6;
 #[cfg(not(nv_rs_edu_guest))]
 const RM_REQ_BAR1_INIT: u32 = 7;
 #[cfg(not(nv_rs_edu_guest))]
+const RM_REQ_STOP_CHANNEL: u32 = 8;
+#[cfg(not(nv_rs_edu_guest))]
 const NOTE_RM_FWD_CONTROL: u32 = 0x4753_0030;
 #[cfg(not(nv_rs_edu_guest))]
 const NOTE_RM_FWD_ALLOC: u32 = 0x4753_0031;
@@ -1016,6 +1018,7 @@ struct RmMirrorEntry {
     object: u32,
     class: u32,
     len: usize,
+    subctx_mask: u64,
     params: [u8; RM_MIRROR_PARAMS],
 }
 
@@ -1096,6 +1099,8 @@ struct R620Channel {
     chid: u32,
     engine_type: u32,
     err_token: u64,
+    userd_base: u64,
+    userd_is_fb: bool,
 }
 
 /// The fault method buffers CPU-RM keeps for a channel group it forwarded to GSP-RM.
@@ -1135,6 +1140,7 @@ static mut RM_FORWARD: RmForward = RmForward {
             object: 0,
             class: 0,
             len: 0,
+            subctx_mask: 0,
             params: [0; RM_MIRROR_PARAMS],
         }
     }; RM_MIRROR_MAX],
@@ -1178,6 +1184,8 @@ static mut RM_FORWARD: RmForward = RmForward {
             chid: 0,
             engine_type: 0,
             err_token: 0,
+            userd_base: 0,
+            userd_is_fb: false,
         }
     }; RM_CHAN_MAX],
     runlist: [0; 64],
@@ -1240,6 +1248,7 @@ impl RmForward {
         entry.object = object;
         entry.class = class;
         entry.len = params.len().min(RM_MIRROR_PARAMS);
+        entry.subctx_mask = 0;
         copy_bytes_novec(&mut entry.params[..entry.len], params);
     }
 
@@ -1250,6 +1259,11 @@ impl RmForward {
             if entry.object == object || object == client {
                 mirrored |= entry.mirrored && (entry.object == object || object == client);
                 entry.used = false;
+            }
+        }
+        for ch in self.channels.iter_mut().filter(|c| c.used && c.client == client) {
+            if ch.object == object || object == client {
+                ch.used = false;
             }
         }
         mirrored
@@ -1573,6 +1587,7 @@ pub fn r620_post_execute(escape: u32, top: &mut [u8], params: &mut [u8]) {
                     | 0x2080_122a
                     | 0x2080_122b
                     | 0x2080_1701
+                    | 0x2080_1702
                     | 0x2080_1801
                     | 0x2080_1803
                     | 0x2080_1823
@@ -1641,7 +1656,9 @@ pub fn r620_post_execute(escape: u32, top: &mut [u8], params: &mut [u8]) {
                     }
                     wr_u32_le(params, 0, token);
                     if ch.err_token != 0 {
+                        let ns = LinuxClock.monotonic_ns();
                         let mut rec = [0u8; 12];
+                        wr_u64_le(&mut rec, 0, ns);
                         wr_u32_le(&mut rec, 8, token);
                         let tail = 0xffff_0000u32.to_le_bytes();
                         unsafe {
@@ -2087,7 +2104,7 @@ fn rm_fb_zero(io: &mut LockedGpuRegisters, address: u64, bytes: u64) -> bool {
 
 #[cfg(not(nv_rs_edu_guest))]
 unsafe extern "C" {
-    fn nv_rs_rmapi_os_page_phys(token: u64, page_index: u64, phys: *mut u64) -> u32;
+    fn nv_rs_rmapi_os_page_dma(gpu_id: u32, token: u64, page_index: u64, dma_out: *mut u64) -> u32;
     fn nv_rs_pci_bar1_bytes(pci: *mut c_void, bytes: *mut u64) -> i32;
     fn nv_rs_pci_bar1_map(pci: *mut c_void, offset: u64, bytes: u64) -> i32;
     fn nv_rs_pci_bar1_unmap(pci: *mut c_void);
@@ -2235,13 +2252,13 @@ fn rm_setup_bar1_identity(
 /// `memdescGetPhysAddr` for a client memory object: its aperture, base and size.
 #[cfg(not(nv_rs_edu_guest))]
 fn rm_client_memory_at(client: u32, handle: u32, offset: u64) -> Option<MemDescParams> {
-    let (video, _gpu, token, size, _kind) = unsafe { crate::rmapi_node::lookup_memory(client, handle)? };
+    let (video, gpu, token, size, _kind) = unsafe { crate::rmapi_node::lookup_memory(client, handle)? };
     if video {
         return Some(MemDescParams { base: token.wrapping_add(offset), size, address_space: ADDR_FBMEM, cache_attrib: 1 });
     }
     let page = offset >> 12;
     let mut phys = 0u64;
-    if unsafe { nv_rs_rmapi_os_page_phys(token, page, &mut phys) } != 0 {
+    if unsafe { nv_rs_rmapi_os_page_dma(gpu, token, page, &mut phys) } != 0 {
         return None;
     }
     Some(MemDescParams { base: phys + (offset & 0xfff), size, address_space: ADDR_SYSMEM, cache_attrib: 0 })
@@ -2398,6 +2415,9 @@ fn rm_channel_alloc(
     }
     state.next_chid = inputs.chid;
     if status == 0 {
+        if params.len() >= 144 {
+            wr_u32_le(params, 140, alloc_chid);
+        }
         if !state.runlist_loaded {
             rm_load_runlists(owner, io, frame, state, client, subdevice);
         }
@@ -2437,6 +2457,8 @@ fn rm_channel_alloc(
                 chid: alloc_chid,
                 engine_type,
                 err_token,
+                userd_base: userd.base,
+                userd_is_fb: userd.address_space == ADDR_FBMEM,
             };
         }
     }
@@ -3102,6 +3124,37 @@ pub(crate) fn r620_bind_channel(client: u32, handle: u32, resources: &[(u32, u64
     }
 }
 
+/// Stops an R620 GSP-RM channel (`NVA06F_CTRL_CMD_STOP_CHANNEL`) and evicts GR0 context before unmap.
+#[cfg(not(nv_rs_edu_guest))]
+pub(crate) fn r620_stop_channel(client: u32, handle: u32) -> Option<u32> {
+    let state = rm_forward();
+    if !state
+        .channels
+        .iter()
+        .any(|c| c.used && c.client == client && c.object == handle)
+    {
+        return None;
+    }
+    if state.pci.is_null() {
+        return Some(0);
+    }
+    state.request = RmRequest {
+        kind: RM_REQ_STOP_CHANNEL,
+        client,
+        parent: 0,
+        object: handle,
+        class_or_cmd: 0,
+        params: ptr::null_mut(),
+        params_len: 0,
+        status: 0,
+    };
+    if unsafe { nv_rs_runtime_request_rm(state.pci) } != 0 {
+        Some(0x0f)
+    } else {
+        Some(state.request.status)
+    }
+}
+
 #[cfg(not(nv_rs_edu_guest))]
 fn service_r620_rm(lease: &GpuLease, frame: &mut [u8], pci: *mut c_void) -> i32 {
     let Ok(mut guard) = (unsafe { lease.lock_register_io() }) else {
@@ -3130,8 +3183,68 @@ fn service_r620_rm(lease: &GpuLease, frame: &mut [u8], pci: *mut c_void) -> i32 
     let mirror = if kind == RM_REQ_FREE { 0 } else { rm_mirror_client(owner, &mut guard, frame, state, client) };
     let status = if mirror != 0 {
         mirror
+    } else if kind == RM_REQ_CONTROL && class_or_cmd == 0x2080_1702 {
+        for ch in state.channels.iter() {
+            if !ch.used || !ch.userd_is_fb {
+                continue;
+            }
+            let base = ch.userd_base;
+            let _ = guard.write32(0x1700, ((base >> 16) & 0x00ff_ffff) as u32);
+            let off = (base & 0xffff) as u32;
+            let gp_get = guard.read32(0x70_0000 + off + 0x88).unwrap_or(0xdead_beef);
+            let gp_put = guard.read32(0x70_0000 + off + 0x8c).unwrap_or(0xdead_beef);
+            if gp_get != 0 || gp_put != 0 {
+                unsafe {
+                    nv_rs_bringup_note(
+                        pci,
+                        NOTE_RM_FWD_CONTROL,
+                        0x75d0_0000 | ((ch.engine_type & 0xff) << 8) | (ch.chid & 0xff),
+                    );
+                    nv_rs_bringup_note(
+                        pci,
+                        NOTE_RM_FWD_CONTROL,
+                        ((gp_get & 0xffff) << 16) | (gp_put & 0xffff),
+                    );
+                }
+            }
+        }
+        0
     } else if kind == RM_REQ_CONTROL {
         rm_send_control(owner, &mut guard, frame, state, (client, object, class_or_cmd), params)
+    } else if kind == RM_REQ_ALLOC && class_or_cmd == 0x9067 {
+        if params.len() < 12 {
+            NvStatus::INVALID_ARGUMENT.0
+        } else {
+            let flags = rd_u32_le(params, 4) & 3;
+            let tsg_idx = state
+                .entries
+                .iter()
+                .position(|e| e.used && e.client == client && e.object == parent && e.class == 0xa06c);
+            let chosen = if let Some(idx) = tsg_idx {
+                let used = state.entries[idx].subctx_mask;
+                match flags {
+                    1 => (0..64u32).rev().find(|&i| used & (1u64 << i) == 0),
+                    2 => Some(rd_u32_le(params, 8)),
+                    _ => (0..64u32).find(|&i| used & (1u64 << i) == 0),
+                }
+            } else {
+                Some(rd_u32_le(params, 8))
+            };
+            if let Some(id) = chosen {
+                wr_u32_le(params, 8, id);
+                let st = rm_send_alloc(owner, &mut guard, frame, state, (client, parent, object, class_or_cmd), params);
+                if st == 0 {
+                    if let Some(idx) = tsg_idx {
+                        if id < 64 {
+                            state.entries[idx].subctx_mask |= 1u64 << id;
+                        }
+                    }
+                }
+                st
+            } else {
+                NvStatus::INSUFFICIENT_RESOURCES.0
+            }
+        }
     } else if kind == RM_REQ_ALLOC && class_or_cmd == 0xc56f {
         rm_channel_alloc(owner, &mut guard, frame, state, (client, parent, object), params)
     } else if kind == RM_REQ_ALLOC && class_or_cmd == 0xc9c0 {
@@ -3162,6 +3275,37 @@ fn service_r620_rm(lease: &GpuLease, frame: &mut [u8], pci: *mut c_void) -> i32 
         rm_tlb_invalidate_locked(&mut guard)
     } else if kind == RM_REQ_BAR1_INIT {
         rm_setup_bar1_identity(owner, &mut guard, state)
+    } else if kind == RM_REQ_STOP_CHANNEL {
+        let mut st = 0u32;
+        if let Some(ch) = state
+            .channels
+            .iter()
+            .find(|c| c.used && c.client == client && c.object == object)
+            .copied()
+        {
+            let mut stop_p = [0u8; 4];
+            stop_p[0] = 1; // bImmediate = 1
+            st = rm_send_control(owner, &mut guard, frame, state, (client, object, 0xa06f_0112), &mut stop_p);
+            if ch.engine_type == 1 {
+                if let Some(subdevice) = state
+                    .entries
+                    .iter()
+                    .find(|e| e.used && e.mirrored && e.client == client && e.class == 0x2080)
+                    .map(|e| e.object)
+                {
+                    let mut evict_p = [0u8; 20];
+                    wr_u32_le(&mut evict_p, 0, 1); // GR0
+                    wr_u32_le(&mut evict_p, 4, client);
+                    wr_u32_le(&mut evict_p, 12, client);
+                    wr_u32_le(&mut evict_p, 16, object);
+                    let st2 = rm_send_control(owner, &mut guard, frame, state, (client, subdevice, 0x2080_012c), &mut evict_p);
+                    if st == 0 {
+                        st = st2;
+                    }
+                }
+            }
+        }
+        st
     } else {
         let sequence = rm_next_sequence(state);
         let scratch = &mut state.scratch;

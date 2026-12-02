@@ -730,8 +730,10 @@ pub(crate) unsafe fn bind_channel_context(
 #[cfg(not(nv_rs_edu_guest))]
 pub(crate) unsafe fn stop_channel_context(client: u32, handle: u32) {
     unsafe {
-        // a GA10x channel lives in GSP-RM; it is stopped and its context evicted there
-        if crate::gsp_route::ga10x_stop_channel(client, handle).is_some() {
+        // a GA10x or R620 Ada channel lives in GSP-RM; it is stopped and its context evicted there
+        if crate::gsp_route::ga10x_stop_channel(client, handle).is_some()
+            || crate::gsp_bringup::r620_stop_channel(client, handle).is_some()
+        {
             return;
         }
         let ptr = RMAPI_NODE_PTR;
