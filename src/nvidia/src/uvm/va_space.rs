@@ -603,10 +603,10 @@ impl<const R: usize, const C: usize> VaSpace<R, C> {
                 self.range_groups[idx] = 0;
                 self.range_group_prevent_migration[idx] = false;
                 for range in self.ranges.iter_mut().flatten() {
-                    if let RangeKind::Managed { policy, .. } = &mut range.kind
-                        && policy.range_group_id == id
-                    {
-                        policy.range_group_id = 0;
+                    if let RangeKind::Managed { policy, .. } = &mut range.kind {
+                        if policy.range_group_id == id {
+                            policy.range_group_id = 0;
+                        }
                     }
                 }
                 status::OK
@@ -658,11 +658,10 @@ impl<const R: usize, const C: usize> VaSpace<R, C> {
             return st;
         }
         for range in self.ranges.iter_mut().flatten() {
-            if range.start >= base
-                && range.end <= end
-                && let RangeKind::Managed { policy, .. } = &mut range.kind
-            {
-                policy.range_group_id = group_id;
+            if range.start >= base && range.end <= end {
+                if let RangeKind::Managed { policy, .. } = &mut range.kind {
+                    policy.range_group_id = group_id;
+                }
             }
         }
         status::OK
@@ -1035,21 +1034,12 @@ impl<const R: usize, const C: usize> VaSpace<R, C> {
                 result = status::OUT_OF_RANGE;
                 break;
             }
-            // uvm_unmap_external_in_range: existing mappings of this GPU in the interval.
-            for entry in self.maps.iter_mut() {
-                let Some(map) =
-                    entry.filter(|map| map.gpu == gpu.id && map.start <= end && base <= map.end)
-                else {
-                    continue;
-                };
-                if map.start < base || map.end > end {
-                    return Err(Unavailable(
-                        "the request overlaps part of an existing external mapping: \
-                         uvm_ext_gpu_map_split is not implemented",
-                    ));
-                }
-                backend.unmap_external(token, map.start, map.end - map.start + 1)?;
-                *entry = None;
+            // uvm_unmap_external_in_range: unmap or split any existing mappings of this GPU
+            // overlapping [base, end] (matches `uvm_ext_gpu_map_split` in `uvm_map_external.c`).
+            let split_status = self.unmap_external_in_range(backend, gpu.id, token, base, end)?;
+            if split_status != status::OK {
+                result = split_status;
+                break;
             }
             let Some(slot) = self.maps.iter().position(Option::is_none) else {
                 result = status::NO_MEMORY;
@@ -1130,6 +1120,67 @@ impl<const R: usize, const C: usize> VaSpace<R, C> {
         Ok(status::OK)
     }
 
+    /// `uvm_unmap_external_in_range` + `uvm_ext_gpu_map_split` (`uvm_map_external.c`):
+    /// unmaps `[base, end]` (inclusive) for `gpu_id`, trimming or splitting any existing
+    /// external mapping that partially overlaps `[base, end]`.
+    fn unmap_external_in_range(
+        &mut self,
+        backend: &mut impl Backend,
+        gpu_id: u8,
+        token: u64,
+        base: u64,
+        end: u64,
+    ) -> Result<NvStatus, Unavailable> {
+        for slot in 0..R {
+            let Some(map) = self.maps[slot]
+                .filter(|map| map.gpu == gpu_id && map.start <= end && base <= map.end)
+            else {
+                continue;
+            };
+            let unmap_start = map.start.max(base);
+            let unmap_end = map.end.min(end);
+            let unmap_len = unmap_end - unmap_start + 1;
+            if map.start < base && map.end > end {
+                // Hole punched in the middle: keep [map.start, base - 1] and [end + 1, map.end].
+                let Some(free_slot) = self.maps.iter().position(Option::is_none) else {
+                    return Ok(status::NO_MEMORY);
+                };
+                backend.unmap_external(token, unmap_start, unmap_len)?;
+                self.maps[slot] = Some(ExternalMap {
+                    gpu: gpu_id,
+                    start: map.start,
+                    end: base - 1,
+                });
+                self.maps[free_slot] = Some(ExternalMap {
+                    gpu: gpu_id,
+                    start: end + 1,
+                    end: map.end,
+                });
+            } else if map.start < base {
+                // Trim right tail: keep [map.start, base - 1].
+                backend.unmap_external(token, unmap_start, unmap_len)?;
+                self.maps[slot] = Some(ExternalMap {
+                    gpu: gpu_id,
+                    start: map.start,
+                    end: base - 1,
+                });
+            } else if map.end > end {
+                // Trim left head: keep [end + 1, map.end].
+                backend.unmap_external(token, unmap_start, unmap_len)?;
+                self.maps[slot] = Some(ExternalMap {
+                    gpu: gpu_id,
+                    start: end + 1,
+                    end: map.end,
+                });
+            } else {
+                // Fully covered by [base, end].
+                backend.unmap_external(token, map.start, map.end - map.start + 1)?;
+                self.maps[slot] = None;
+            }
+        }
+        Ok(status::OK)
+    }
+
     /// `uvm_api_unmap_external` -> `uvm_unmap_external`.
     fn unmap_external(
         &mut self,
@@ -1153,16 +1204,7 @@ impl<const R: usize, const C: usize> VaSpace<R, C> {
         let Some((gpu, token)) = self.gpu_with_va_space(&uuid(block, 0x10)) else {
             return Ok(status::INVALID_DEVICE);
         };
-        for entry in &mut self.maps {
-            let Some(map) =
-                entry.filter(|map| map.gpu == gpu.id && map.start >= base && map.end <= end)
-            else {
-                continue;
-            };
-            backend.unmap_external(token, map.start, map.end - map.start + 1)?;
-            *entry = None;
-        }
-        Ok(status::OK)
+        self.unmap_external_in_range(backend, gpu.id, token, base, end)
     }
 
     /// `uvm_api_validate_va_range`.
@@ -1290,11 +1332,11 @@ impl<const R: usize, const C: usize> VaSpace<R, C> {
         for slot in 0..MAX_GPUS {
             let Some(gpu) = self.gpus[slot] else { continue };
             result = backend.semaphore_pool_map_kernel(base, gpu.properties.id)?;
-            if result == status::OK
-                && let Some(token) = gpu.va_space
-            {
-                result =
-                    self.map_pool_user(environment, backend, &range, &gpu.properties, token)?;
+            if result == status::OK {
+                if let Some(token) = gpu.va_space {
+                    result =
+                        self.map_pool_user(environment, backend, &range, &gpu.properties, token)?;
+                }
             }
             if result != status::OK {
                 break;
@@ -1488,13 +1530,15 @@ impl<const R: usize, const C: usize> VaSpace<R, C> {
                     tsg,
                     descriptor,
                 } = &mut range.kind
-                    && *owner == gpu
-                    && *tsg == info.tsg
-                    && *runlist_id == info.runlist_id
-                    && *descriptor == resource.descriptor
                 {
-                    *ref_count += 1;
-                    return Ok((range.start, false));
+                    if *owner == gpu
+                        && *tsg == info.tsg
+                        && *runlist_id == info.runlist_id
+                        && *descriptor == resource.descriptor
+                    {
+                        *ref_count += 1;
+                        return Ok((range.start, false));
+                    }
                 }
             }
         }
@@ -1670,52 +1714,54 @@ impl<const R: usize, const C: usize> VaSpace<R, C> {
         F: Fn(&ManagedPolicy) -> bool,
     {
         // Split left boundary if a managed range starts before `base`.
-        if let Some(idx) = self.find(base)
-            && let Some(Range {
+        if let Some(idx) = self.find(base) {
+            if let Some(Range {
                 start,
                 end: r_end,
                 kind: RangeKind::Managed { vma_base, policy },
             }) = self.ranges[idx]
-            && start < base
-            && needs_split(&policy)
-        {
-            let Some(slot) = self.ranges.iter().position(Option::is_none) else {
-                return Err(status::NO_MEMORY);
-            };
-            self.ranges[idx] = Some(Range {
-                start,
-                end: base - 1,
-                kind: RangeKind::Managed { vma_base, policy },
-            });
-            self.ranges[slot] = Some(Range {
-                start: base,
-                end: r_end,
-                kind: RangeKind::Managed { vma_base, policy },
-            });
+            {
+                if start < base && needs_split(&policy) {
+                    let Some(slot) = self.ranges.iter().position(Option::is_none) else {
+                        return Err(status::NO_MEMORY);
+                    };
+                    self.ranges[idx] = Some(Range {
+                        start,
+                        end: base - 1,
+                        kind: RangeKind::Managed { vma_base, policy },
+                    });
+                    self.ranges[slot] = Some(Range {
+                        start: base,
+                        end: r_end,
+                        kind: RangeKind::Managed { vma_base, policy },
+                    });
+                }
+            }
         }
         // Split right boundary if a managed range extends past `end`.
-        if let Some(idx) = self.find(end)
-            && let Some(Range {
+        if let Some(idx) = self.find(end) {
+            if let Some(Range {
                 start,
                 end: r_end,
                 kind: RangeKind::Managed { vma_base, policy },
             }) = self.ranges[idx]
-            && r_end > end
-            && needs_split(&policy)
-        {
-            let Some(slot) = self.ranges.iter().position(Option::is_none) else {
-                return Err(status::NO_MEMORY);
-            };
-            self.ranges[idx] = Some(Range {
-                start,
-                end,
-                kind: RangeKind::Managed { vma_base, policy },
-            });
-            self.ranges[slot] = Some(Range {
-                start: end + 1,
-                end: r_end,
-                kind: RangeKind::Managed { vma_base, policy },
-            });
+            {
+                if r_end > end && needs_split(&policy) {
+                    let Some(slot) = self.ranges.iter().position(Option::is_none) else {
+                        return Err(status::NO_MEMORY);
+                    };
+                    self.ranges[idx] = Some(Range {
+                        start,
+                        end,
+                        kind: RangeKind::Managed { vma_base, policy },
+                    });
+                    self.ranges[slot] = Some(Range {
+                        start: end + 1,
+                        end: r_end,
+                        kind: RangeKind::Managed { vma_base, policy },
+                    });
+                }
+            }
         }
         Ok(())
     }
@@ -1751,12 +1797,11 @@ impl<const R: usize, const C: usize> VaSpace<R, C> {
             return st;
         }
         for range in self.ranges.iter_mut().flatten() {
-            if range.start >= base
-                && range.end <= end
-                && let RangeKind::Managed { policy, .. } = &mut range.kind
-            {
-                policy.preferred_location = Some(loc);
-                policy.preferred_nid = pref_nid;
+            if range.start >= base && range.end <= end {
+                if let RangeKind::Managed { policy, .. } = &mut range.kind {
+                    policy.preferred_location = Some(loc);
+                    policy.preferred_nid = pref_nid;
+                }
             }
         }
         status::OK
@@ -1775,12 +1820,11 @@ impl<const R: usize, const C: usize> VaSpace<R, C> {
             return st;
         }
         for range in self.ranges.iter_mut().flatten() {
-            if range.start >= base
-                && range.end <= end
-                && let RangeKind::Managed { policy, .. } = &mut range.kind
-            {
-                policy.preferred_location = None;
-                policy.preferred_nid = -1;
+            if range.start >= base && range.end <= end {
+                if let RangeKind::Managed { policy, .. } = &mut range.kind {
+                    policy.preferred_location = None;
+                    policy.preferred_nid = -1;
+                }
             }
         }
         status::OK
@@ -1804,11 +1848,10 @@ impl<const R: usize, const C: usize> VaSpace<R, C> {
             return st;
         }
         for range in self.ranges.iter_mut().flatten() {
-            if range.start >= base
-                && range.end <= end
-                && let RangeKind::Managed { policy, .. } = &mut range.kind
-            {
-                policy.read_duplication = new_policy;
+            if range.start >= base && range.end <= end {
+                if let RangeKind::Managed { policy, .. } = &mut range.kind {
+                    policy.read_duplication = new_policy;
+                }
             }
         }
         status::OK
@@ -1855,17 +1898,16 @@ impl<const R: usize, const C: usize> VaSpace<R, C> {
             policy.set_accessed_by(target, set_bit);
             let read_dup = policy.read_duplication == ReadDuplicationPolicy::Enabled;
             // uvm_va_block_set_accessed_by: read duplication takes precedence over SetAccessedBy.
-            if set_bit
-                && !read_dup
-                && let Some(token) = gpu_va_token
-            {
-                let st = backend.managed_prefetch_gpu(
-                    token,
-                    range.start,
-                    range.end - range.start + 1,
-                )?;
-                if st != status::OK {
-                    return Ok(st);
+            if set_bit && !read_dup {
+                if let Some(token) = gpu_va_token {
+                    let st = backend.managed_prefetch_gpu(
+                        token,
+                        range.start,
+                        range.end - range.start + 1,
+                    )?;
+                    if st != status::OK {
+                        return Ok(st);
+                    }
                 }
             }
         }
@@ -1943,11 +1985,10 @@ impl<const R: usize, const C: usize> VaSpace<R, C> {
                 }
             }
             for range in self.ranges.iter_mut().flatten() {
-                if range.start <= end
-                    && base <= range.end
-                    && let RangeKind::Managed { policy, .. } = &mut range.kind
-                {
-                    policy.last_prefetch = Some(dest_proc);
+                if range.start <= end && base <= range.end {
+                    if let RangeKind::Managed { policy, .. } = &mut range.kind {
+                        policy.last_prefetch = Some(dest_proc);
+                    }
                 }
             }
         }

@@ -730,9 +730,7 @@ impl LinuxPci {
     /// Same lifetime/serialization requirements as read_in_irq, plus the HAL
     /// must establish that this register write is valid for its IRQ state.
     pub unsafe fn write_in_irq(&self, offset: u64, value: u32) -> Result<(), i32> {
-        unsafe {
-            status(nv_rs_pci_write32_irq(self.raw.as_ptr(), offset, value))
-        }
+        unsafe { status(nv_rs_pci_write32_irq(self.raw.as_ptr(), offset, value)) }
     }
     pub fn try_lease(&self) -> Result<Self, i32> {
         if unsafe { nv_rs_pci_get(self.raw.as_ptr()) } {
@@ -813,17 +811,13 @@ impl LinuxPci {
     /// Engine/IRQ ownership, DMA mappings and shutdown ordering must be valid
     /// before enabling bus mastering or disabling a device with pending work.
     pub unsafe fn bus_master(&mut self, enabled: bool) -> Result<(), i32> {
-        unsafe {
-            status(nv_rs_pci_bus_master(self.raw.as_ptr(), enabled))
-        }
+        unsafe { status(nv_rs_pci_bus_master(self.raw.as_ptr(), enabled)) }
     }
     /// # Safety
     /// Caller has quiesced all hardware work and interrupts. Existing DMA leases
     /// may perform cleanup, but subsequent MMIO/new DMA operations must fail.
     pub unsafe fn mark_removed(&mut self) {
-        unsafe {
-            nv_rs_pci_mark_removed(self.raw.as_ptr())
-        }
+        unsafe { nv_rs_pci_mark_removed(self.raw.as_ptr()) }
     }
     pub fn lease_pointer(&self) -> *mut c_void {
         self.raw.as_ptr()

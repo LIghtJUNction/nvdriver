@@ -1,6 +1,3 @@
-#[path = "../../src/nvidia/kernel/clock.rs"]
-#[allow(dead_code)]
-mod clock;
 #[path = "../../src/nvidia/kernel/dma.rs"]
 #[allow(dead_code)]
 mod dma;
@@ -44,9 +41,6 @@ mod native_program;
 #[path = "../../src/nvidia/kernel/page_tables.rs"]
 #[allow(dead_code)]
 mod page_tables;
-#[path = "../../src/nvidia/kernel/pci.rs"]
-#[allow(dead_code)]
-mod pci;
 #[path = "../../src/nvidia/kernel/rm_device_controls.rs"]
 #[allow(dead_code)]
 mod rm_device_controls;
@@ -67,9 +61,6 @@ mod rom_source;
 #[path = "../../src/nvidia/kernel/small_vm.rs"]
 #[allow(dead_code)]
 mod small_vm;
-#[path = "../../src/nvidia/kernel/timer.rs"]
-#[allow(dead_code)]
-mod timer;
 struct RegistryCalls {
     calls: usize,
     expected_bytes: usize,
@@ -184,14 +175,18 @@ unsafe extern "C" fn destroy(raw: *mut c_void) {
     }
 }
 unsafe extern "C" fn retry(_: *mut c_void) {
-    panic!("unexpected cleanup retry")
+    unsafe { panic!("unexpected cleanup retry") }
 }
 unsafe extern "C" fn lock(_: *mut c_void) -> i32 {
-    assert_eq!(LOCKED.swap(1, Ordering::AcqRel), 0);
-    0
+    unsafe {
+        assert_eq!(LOCKED.swap(1, Ordering::AcqRel), 0);
+        0
+    }
 }
 unsafe extern "C" fn unlock(_: *mut c_void) {
-    assert_eq!(LOCKED.swap(0, Ordering::AcqRel), 1);
+    unsafe {
+        assert_eq!(LOCKED.swap(0, Ordering::AcqRel), 1);
+    }
 }
 unsafe fn prepare() -> (*mut c_void, *mut gpu::KernelGpu, gpu::GpuLease) {
     unsafe {
@@ -231,7 +226,8 @@ unsafe fn pipeline(lease: &gpu::GpuLease, pci: *mut c_void) -> rom_fw::Pipeline 
         fixture_rom_reset(0, 0);
         fixture_rom_valid_image();
         let snapshot =
-            rom::PromSnapshot::capture_selected_prom(lease, RuntimeVariant::PfMonolithic, 512).unwrap();
+            rom::PromSnapshot::capture_selected_prom(lease, RuntimeVariant::PfMonolithic, 512)
+                .unwrap();
         match rom_fw::Pipeline::prepare(snapshot, pci, 32, 4096) {
             Ok(owner) => owner,
             Err(failure) => panic!("prepare failed {}", failure.error),

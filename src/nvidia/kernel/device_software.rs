@@ -191,7 +191,8 @@ impl Stored {
                     let reference = manager.system_os.reference()?;
                     parent.attach_system_os(reference.logical_base())?;
                     let context_logical =
-                        NonZeroU64::new(logical.get().checked_add(0x30000).ok_or(-75)?).ok_or(-75)?;
+                        NonZeroU64::new(logical.get().checked_add(0x30000).ok_or(-75)?)
+                            .ok_or(-75)?;
                     let opened = LinuxRegistry::open(parent, reference);
                     let (registry, error) = match opened {
                         Ok(registry) => (registry, None),
@@ -293,9 +294,7 @@ unsafe fn finish(allocation: NonNull<c_void>) -> Result<(), i32> {
 /// Actual same-owner operation/HAL admission is held; this is not PCI probe.
 /// Current physical profile/BOOT values and mapping belong to this GPU.
 pub unsafe fn prepare(gpu: &GpuLease, guard: &mut LockedGpuRegisters) -> Result<(), Error> {
-    unsafe {
-        prepare_with_boot(gpu, guard, read_live_boot)
-    }
+    unsafe { prepare_with_boot(gpu, guard, read_live_boot) }
 }
 
 fn read_live_boot(guard: &mut LockedGpuRegisters) -> Result<BootRegisters, i32> {
@@ -310,9 +309,7 @@ fn read_live_boot(guard: &mut LockedGpuRegisters) -> Result<BootRegisters, i32> 
 // guest exercise while keeping the real constructor and ownership path.
 #[cfg(nv_rs_edu_guest)]
 pub unsafe fn prepare_edu(gpu: &GpuLease, guard: &mut LockedGpuRegisters) -> Result<(), Error> {
-    unsafe {
-        prepare_with_boot(gpu, guard, |_| gpu.boot())
-    }
+    unsafe { prepare_with_boot(gpu, guard, |_| gpu.boot()) }
 }
 
 fn select_profile(

@@ -45,9 +45,7 @@ unsafe extern "C" {
     ) -> i32;
 }
 unsafe extern "C" fn close(raw: *mut c_void) -> i32 {
-    unsafe {
-        (&mut *raw.cast::<Timer>()).close().err().unwrap_or(0)
-    }
+    unsafe { (&mut *raw.cast::<Timer>()).close().err().unwrap_or(0) }
 }
 unsafe extern "C" fn start_irqoff(raw: *mut c_void) -> i32 {
     unsafe {

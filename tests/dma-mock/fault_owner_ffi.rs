@@ -160,14 +160,10 @@ unsafe extern "C" {
     fn fixture_fault_size_disable();
 }
 unsafe extern "C" fn size_lock(_: *mut c_void) -> i32 {
-    unsafe {
-        fixture_fault_size_lock()
-    }
+    unsafe { fixture_fault_size_lock() }
 }
 unsafe extern "C" fn size_unlock(_: *mut c_void) {
-    unsafe {
-        fixture_fault_size_unlock()
-    }
+    unsafe { fixture_fault_size_unlock() }
 }
 pub(super) unsafe fn prepare_size_gpu(
     destroyed: &AtomicU32,

@@ -1,33 +1,9 @@
 # Diagnostic module only. Deliberately does not produce NVIDIA driver names.
-# exclude_bars arrived in 6.19 and was backported earlier (6.18 stable). Key off
-# the declaration, the same way PCI_IRQ_INTX is keyed off the macro.
-NV_RS_PCI_H := $(srctree)/include/linux/pci.h
-ifeq ($(shell grep -A2 -E 'pci_resize_resource' $(NV_RS_PCI_H) 2>/dev/null | grep -q exclude_bars && echo y),y)
-ccflags-y += -DNV_RS_PCI_RESIZE_EXCLUDE_BARS
-endif
-NV_RS_TIMER_H := $(srctree)/include/linux/timer.h
-ifeq ($(shell grep -q 'timer_delete_sync' $(NV_RS_TIMER_H) 2>/dev/null && echo y),y)
-ccflags-y += -DNV_RS_HAVE_TIMER_DELETE_SYNC
-endif
-NV_RS_MM_H := $(srctree)/include/linux/mm.h
-ifeq ($(shell grep -q 'vm_flags_set' $(NV_RS_MM_H) 2>/dev/null && echo y),y)
-ccflags-y += -DNV_RS_HAVE_VM_FLAGS_SET
-endif
-ifeq ($(shell grep -q 'vma_flags_set_word' $(NV_RS_MM_H) 2>/dev/null && echo y),y)
-ccflags-y += -DNV_RS_HAVE_VMA_FLAGS_SET_WORD
-endif
+include $(src)/compat_probes.mk
 obj-m += nvidia_rs.o nvidia_rs_modeset.o nvidia_rs_peermem.o
-# The sysfs presence markers are named nvidia.ko and nvidia_uvm.ko, which collide with the stock
-# modules on a dual-GPU host. They are built only on request (NV_RS_BUILD_MARKER_SHIMS=1, set by
-# `make marker-shims` and by DKMS/package builds).
-ifneq ($(NV_RS_BUILD_MARKER_SHIMS),)
-obj-m += nvidia.o nvidia_uvm.o
-endif
 ifneq ($(CONFIG_DRM),)
 obj-m += nvidia_rs_drm.o
 endif
-nvidia-y := nvidia_shim/nvidia_shim.o
-nvidia_uvm-y := nvidia_shim/nvidia_uvm_shim.o
 nvidia_rs_modeset-y := nvidia-modeset/nvidia_rs_modeset.o
 nvidia_rs_drm-y := nvidia-drm/nvidia_rs_drm.o
 nvidia_rs_peermem-y := nvidia-peermem/nvidia_rs_peermem.o

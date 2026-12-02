@@ -134,7 +134,8 @@ impl<M: Bar2Mapper> MethodBuffers<M> {
     unsafe fn prepare(&mut self, pci: *mut c_void, bits: u8) -> Result<(), Error> {
         unsafe {
             let gpu = self.gpu.as_ref().ok_or(Error::State)?;
-            if !gpu.matches_pci(pci) || !self.mapper.as_ref().ok_or(Error::State)?.matches_gpu(gpu) {
+            if !gpu.matches_pci(pci) || !self.mapper.as_ref().ok_or(Error::State)?.matches_gpu(gpu)
+            {
                 return Err(Error::Gpu(-22));
             }
             if gpu.identity().map_err(Error::Gpu)? != (0x14, 0) || !(32..=40).contains(&bits) {

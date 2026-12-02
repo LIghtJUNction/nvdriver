@@ -244,7 +244,8 @@ impl<R> FaultOwner<R> {
         unsafe {
             self.validate_device(pci)?;
             self.unpublished_extent()?;
-            LinuxDma::from_owned_pci(pci, bits).map_err(|e| Error::Backing(fault_ring::Error::Dma(e)))
+            LinuxDma::from_owned_pci(pci, bits)
+                .map_err(|e| Error::Backing(fault_ring::Error::Dma(e)))
         }
     }
     pub fn dma_address(&self) -> Result<u64, Error> {

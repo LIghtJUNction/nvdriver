@@ -206,7 +206,8 @@ impl<R, const N: usize> FaultBar2<R, N> {
             }
             self.extent = Some(extent);
             self.space = Some(
-                VaSpace::new(self.range.start, self.range.end_exclusive, 4096).map_err(Error::Range)?,
+                VaSpace::new(self.range.start, self.range.end_exclusive, 4096)
+                    .map_err(Error::Range)?,
             );
             let reservation = self
                 .space

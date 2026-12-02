@@ -81,9 +81,7 @@ impl DiscoveredCapacity {
     /// must close this self-pinning child before releasing its driver base ref.
     /// Caller must release the borrowed discovery operation guard first.
     pub unsafe fn into_namespace(self) -> Result<FifoNamespace, fifo_ids::CreationFailure> {
-        unsafe {
-            FifoNamespace::attach_gv100(self.gpu, self.capacity.groups as u16)
-        }
+        unsafe { FifoNamespace::attach_gv100(self.gpu, self.capacity.groups as u16) }
     }
 }
 fn validate(gpu: &GpuLease, operation: &LockedGpuRegisters) -> Result<(), Error> {

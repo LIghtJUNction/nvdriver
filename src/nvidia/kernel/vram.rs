@@ -108,19 +108,20 @@ impl VramOwner {
                     gpu: Some(gpu),
                 });
             }
-            let id = match NEXT.try_update(Ordering::Relaxed, Ordering::Relaxed, |v| v.checked_add(1)) {
-                Ok(v) => v,
-                Err(_) => {
-                    return Err(PrepareFailure {
-                        error: Error::State,
-                        owner: None,
-                        gpu: Some(gpu),
-                    })
-                }
-            };
-            let Some(pointer) =
-                NonNull::new(nv_rs_clock_store_alloc(mem::size_of::<Workspace>()).cast::<Workspace>())
-            else {
+            let id =
+                match NEXT.try_update(Ordering::Relaxed, Ordering::Relaxed, |v| v.checked_add(1)) {
+                    Ok(v) => v,
+                    Err(_) => {
+                        return Err(PrepareFailure {
+                            error: Error::State,
+                            owner: None,
+                            gpu: Some(gpu),
+                        })
+                    }
+                };
+            let Some(pointer) = NonNull::new(
+                nv_rs_clock_store_alloc(mem::size_of::<Workspace>()).cast::<Workspace>(),
+            ) else {
                 return Err(PrepareFailure {
                     error: Error::Kernel(-12),
                     owner: None,

@@ -1,14 +1,20 @@
 //! Guest-only actual Linux DMA + Rust MMU construction test. No GPU root install.
 #![no_std]
 #![allow(dead_code)]
+#[path = "../../src/nvidia/kernel/acr_bringup.rs"]
+mod acr_bringup;
 #[path = "../../src/nvidia/kernel/adapter_start.rs"]
 mod adapter_start;
+#[path = "../../src/nvidia/kernel/bar1_bringup.rs"]
+mod bar1_bringup;
 #[path = "../../src/nvidia/kernel/clock.rs"]
 mod clock;
 #[path = "../../src/nvidia/kernel/device_software.rs"]
 mod device_software;
 #[path = "../../src/nvidia/kernel/dma.rs"]
 mod dma;
+#[path = "../../src/nvidia/kernel/fifo_bringup.rs"]
+mod fifo_bringup;
 #[path = "../../src/nvidia/kernel/firmware_pack.rs"]
 mod firmware_pack;
 #[path = "../../src/nvidia/kernel/gpu.rs"]
@@ -17,38 +23,34 @@ mod gpu;
 mod gpu_registry;
 #[path = "gpu_registry.rs"]
 mod gpu_registry_test;
+#[path = "../../src/nvidia/kernel/gr_bringup.rs"]
+mod gr_bringup;
+#[path = "../../src/nvidia/kernel/gsp_bringup.rs"]
+mod gsp_bringup;
 #[path = "../../src/nvidia/kernel/hypervisor.rs"]
 mod hypervisor;
 #[path = "../../src/nvidia/kernel/instance.rs"]
 mod instance;
 #[path = "../../src/nvidia/kernel/irq.rs"]
 mod irq;
+#[path = "../../src/nvidia/kernel/kernel_vec.rs"]
+mod kernel_vec;
 #[path = "../../src/nvidia/kernel/nano_timer.rs"]
 mod nano_timer;
 #[path = "nano_timer.rs"]
 mod nano_timer_test;
 #[path = "../../src/nvidia/kernel/native_program.rs"]
 mod native_program;
-#[path = "../../src/nvidia/kernel/acr_bringup.rs"]
-mod acr_bringup;
-#[path = "../../src/nvidia/kernel/bar1_bringup.rs"]
-mod bar1_bringup;
-#[path = "../../src/nvidia/kernel/fifo_bringup.rs"]
-mod fifo_bringup;
-#[path = "../../src/nvidia/kernel/gr_bringup.rs"]
-mod gr_bringup;
-#[path = "../../src/nvidia/kernel/gsp_bringup.rs"]
-mod gsp_bringup;
 #[path = "../../src/nvidia/kernel/nvdec_bringup.rs"]
 mod nvdec_bringup;
-#[path = "../../src/nvidia/kernel/pmu_bringup.rs"]
-mod pmu_bringup;
 #[path = "../../src/nvidia/kernel/page_tables.rs"]
 mod page_tables;
 #[path = "../../src/nvidia/kernel/pci.rs"]
 mod pci;
 #[path = "../../src/nvidia/kernel/pf_software.rs"]
 mod pf_software;
+#[path = "../../src/nvidia/kernel/pmu_bringup.rs"]
+mod pmu_bringup;
 #[path = "../../src/nvidia/kernel/protocol.rs"]
 mod protocol;
 #[path = "../../src/nvidia/kernel/registry.rs"]
@@ -96,22 +98,8 @@ use nv_rs_core::{
 use page_tables::UnpublishedRoot;
 type Root = UnpublishedRoot<8>;
 #[unsafe(no_mangle)]
-pub unsafe extern "C" fn vm_r620_queue_dma(lease: *const gpu::GpuLease) -> i32 {
-    unsafe {
-        gsp_bringup::test_r620_queue_dma(&*lease).err().unwrap_or(0)
-    }
-}
-
-#[unsafe(no_mangle)]
-pub unsafe extern "C" fn vm_r620_publish_identity(pci: *mut c_void) -> i32 {
-    unsafe { gsp_bringup::test_r620_publish_identity(pci) }.err().unwrap_or(0)
-}
-
-#[unsafe(no_mangle)]
 pub unsafe extern "C" fn vm_native_memory(lease: *const gpu::GpuLease, pci: *mut c_void) -> i32 {
-    unsafe {
-        small_vm_test::run(&*lease, pci)
-    }
+    unsafe { small_vm_test::run(&*lease, pci) }
 }
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn vm_gpu_registry_probe(
@@ -124,27 +112,19 @@ pub unsafe extern "C" fn vm_gpu_registry_probe(
     physical: u64,
     bytes: u64,
 ) -> i32 {
-    unsafe {
-        gpu_registry_test::probe(&*lease, out, domain, bus, slot, function, physical, bytes)
-    }
+    unsafe { gpu_registry_test::probe(&*lease, out, domain, bus, slot, function, physical, bytes) }
 }
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn vm_gpu_registry_removed(key: *const gpu_registry::Key) -> i32 {
-    unsafe {
-        gpu_registry_test::removed(ptr::read(key))
-    }
+    unsafe { gpu_registry_test::removed(ptr::read(key)) }
 }
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn vm_os_event(lease: *const gpu::GpuLease) -> i32 {
-    unsafe {
-        timer_event_test::run(&*lease)
-    }
+    unsafe { timer_event_test::run(&*lease) }
 }
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn vm_nano_timer(lease: *const gpu::GpuLease) -> i32 {
-    unsafe {
-        nano_timer_test::run(&*lease)
-    }
+    unsafe { nano_timer_test::run(&*lease) }
 }
 #[unsafe(no_mangle)]
 pub extern "C" fn vm_nano_size() -> usize {
@@ -155,15 +135,11 @@ pub unsafe extern "C" fn vm_nano_hold(
     lease: *const gpu::GpuLease,
     storage: *mut nano_timer_test::Timer,
 ) -> i32 {
-    unsafe {
-        nano_timer_test::hold(&*lease, storage)
-    }
+    unsafe { nano_timer_test::hold(&*lease, storage) }
 }
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn vm_nano_removed(storage: *mut nano_timer_test::Timer) -> i32 {
-    unsafe {
-        nano_timer_test::removed(storage)
-    }
+    unsafe { nano_timer_test::removed(storage) }
 }
 #[unsafe(no_mangle)]
 pub extern "C" fn vm_gpu_lease_size() -> usize {
@@ -175,7 +151,8 @@ pub unsafe extern "C" fn vm_gpu_lease_acquire(
     storage: *mut gpu::GpuLease,
 ) -> i32 {
     unsafe {
-        if storage.is_null() || !(storage as usize).is_multiple_of(mem::align_of::<gpu::GpuLease>()) {
+        if storage.is_null() || !(storage as usize).is_multiple_of(mem::align_of::<gpu::GpuLease>())
+        {
             return -22;
         }
         match gpu::GpuLease::acquire_pinned(state) {
@@ -189,9 +166,7 @@ pub unsafe extern "C" fn vm_gpu_lease_acquire(
 }
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn vm_gpu_lease_ready(storage: *const gpu::GpuLease) -> bool {
-    unsafe {
-        (&*storage).hardware_ready()
-    }
+    unsafe { (&*storage).hardware_ready() }
 }
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn vm_gpu_lease_drop(storage: *mut gpu::GpuLease) {
@@ -209,7 +184,8 @@ pub unsafe extern "C" fn vm_gpu_registers_acquire(
     storage: *mut gpu::GpuRegisters,
 ) -> i32 {
     unsafe {
-        if storage.is_null() || !(storage as usize).is_multiple_of(mem::align_of::<gpu::GpuRegisters>())
+        if storage.is_null()
+            || !(storage as usize).is_multiple_of(mem::align_of::<gpu::GpuRegisters>())
         {
             return -22;
         }
@@ -245,9 +221,7 @@ pub unsafe extern "C" fn vm_gpu_registers_write(
     offset: u32,
     value: u32,
 ) -> i32 {
-    unsafe {
-        (&mut *storage).write(offset, value).err().unwrap_or(0)
-    }
+    unsafe { (&mut *storage).write(offset, value).err().unwrap_or(0) }
 }
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn vm_gpu_registers_drop(storage: *mut gpu::GpuRegisters) {
@@ -316,9 +290,7 @@ pub unsafe extern "C" fn vm_gpu_locked_write(
     offset: u32,
     value: u32,
 ) -> i32 {
-    unsafe {
-        (&mut *storage).write(offset, value).err().unwrap_or(0)
-    }
+    unsafe { (&mut *storage).write(offset, value).err().unwrap_or(0) }
 }
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn vm_gpu_locked_drop(storage: *mut gpu::LockedGpuRegisters) {
@@ -781,7 +753,8 @@ pub unsafe extern "C" fn vm_rust_backing(pci: *mut c_void, storage: *mut u8, byt
             Err(_) => return -5,
         };
         for (i, &address) in addresses.iter().enumerate() {
-            if address & 4095 != 0 || address > u32::MAX as u64 || addresses[..i].contains(&address) {
+            if address & 4095 != 0 || address > u32::MAX as u64 || addresses[..i].contains(&address)
+            {
                 return -5;
             }
             checks += 1;
@@ -804,7 +777,10 @@ pub unsafe extern "C" fn vm_rust_backing(pci: *mut c_void, storage: *mut u8, byt
             Ok(a) => a,
             Err(_) => return -5,
         };
-        if root_address != addresses[0] || root_address & 4095 != 0 || root_address > u32::MAX as u64 {
+        if root_address != addresses[0]
+            || root_address & 4095 != 0
+            || root_address > u32::MAX as u64
+        {
             return -5;
         }
         checks += 1;
@@ -852,7 +828,8 @@ pub extern "C" fn vm_software_manager_init() -> i32 {
     hypervisor::BuildProduct::current()
         .map_err(|_| -95)
         .and_then(|product| {
-            let hypervisor_type = nv_rs_core::hypervisor::detect_current_x86(product.is_vgx_hyper());
+            let hypervisor_type =
+                nv_rs_core::hypervisor::detect_current_x86(product.is_vgx_hyper());
             software_manager::initialize(hypervisor_type)
         })
         .and_then(|()| runtime_threads::initialize())
@@ -921,8 +898,8 @@ pub unsafe extern "C" fn vm_first_open_cpu_state(raw: *const gpu::GpuLease) -> i
 
 unsafe fn device_software_check(lease: &gpu::GpuLease, guard: &mut gpu::LockedGpuRegisters) -> i32 {
     unsafe {
-        let checks =
-            runtime_threads::with(|registry| device_software_run(lease, guard, registry)).unwrap_or(-5);
+        let checks = runtime_threads::with(|registry| device_software_run(lease, guard, registry))
+            .unwrap_or(-5);
         if checks < 0 {
             return checks;
         }

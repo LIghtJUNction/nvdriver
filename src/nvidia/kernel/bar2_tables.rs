@@ -144,9 +144,9 @@ impl LinuxArena {
                     owner: None,
                 });
             }
-            let Some(pointer) =
-                NonNull::new(nv_rs_clock_store_alloc(mem::size_of::<Workspace>()).cast::<Workspace>())
-            else {
+            let Some(pointer) = NonNull::new(
+                nv_rs_clock_store_alloc(mem::size_of::<Workspace>()).cast::<Workspace>(),
+            ) else {
                 return Err(Failure {
                     error: Error::Memory(-12),
                     owner: None,

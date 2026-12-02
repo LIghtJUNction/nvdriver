@@ -1,17 +1,13 @@
 ROOT := $(abspath $(dir $(lastword $(MAKEFILE_LIST))))
 include $(ROOT)/version.mk
 include $(ROOT)/utils.mk
-.PHONY: all modules marker-shims uvm-bridge modeset-bridge modules_install clean help
+.PHONY: all modules uvm-bridge modeset-bridge modules_install clean help
 all: modules
-# Opt in to the nvidia.ko/nvidia_uvm.ko sysfs presence markers (they collide with stock modules).
-NV_RS_BUILD_MARKER_SHIMS ?=
 modules:
 	@test "$(NV_KERNEL_MODULES)" = "" -o "$(NV_KERNEL_MODULES)" = "nvidia_rs" || { echo "modules builds nvidia_rs only; use uvm-bridge or modeset-bridge for those bridges"; exit 2; }
 	$(MAKE) -C $(ROOT)/src/nvidia all
-	$(MAKE) -C $(KERNEL_OUTPUT) M=$(ROOT)/kernel-open NV_RS_BUILD_MARKER_SHIMS=$(NV_RS_BUILD_MARKER_SHIMS) modules
+	$(MAKE) -C $(KERNEL_OUTPUT) M=$(ROOT)/kernel-open modules
 	cd $(ROOT) && python3 tools/check_kernel_module.py
-marker-shims:
-	$(MAKE) NV_RS_BUILD_MARKER_SHIMS=1 modules
 uvm-bridge: modules
 	$(MAKE) -C $(KERNEL_OUTPUT) M=$(ROOT)/kernel-open/uvm_bridge KBUILD_EXTRA_SYMBOLS=$(ROOT)/kernel-open/Module.symvers modules
 	cd $(ROOT) && python3 tools/check_uvm_symbol_conformance.py
@@ -23,15 +19,14 @@ modules_install: modules
 	@stage=$(call nv_rs_shell_quote,$(INSTALL_MOD_PATH)); \
 	resolved=$$(python3 -c 'import os, sys; print(os.path.realpath(os.path.abspath(sys.argv[1])))' "$$stage") && \
 	test -n "$$stage" && test "$$resolved" != / || { echo "Set INSTALL_MOD_PATH to a staging directory" >&2; exit 2; }; \
-	$(MAKE) -C $(KERNEL_OUTPUT) M=$(ROOT)/kernel-open NV_RS_BUILD_MARKER_SHIMS=$(NV_RS_BUILD_MARKER_SHIMS) INSTALL_MOD_PATH="$$resolved" DEPMOD=true modules_install
+	$(MAKE) -C $(KERNEL_OUTPUT) M=$(ROOT)/kernel-open INSTALL_MOD_PATH="$$resolved" DEPMOD=true modules_install
 clean:
 	$(MAKE) -C $(KERNEL_OUTPUT) M=$(ROOT)/kernel-open/modeset_bridge clean
 	$(MAKE) -C $(KERNEL_OUTPUT) M=$(ROOT)/kernel-open/uvm_bridge clean
-	$(MAKE) -C $(KERNEL_OUTPUT) M=$(ROOT)/kernel-open NV_RS_BUILD_MARKER_SHIMS=1 clean
+	$(MAKE) -C $(KERNEL_OUTPUT) M=$(ROOT)/kernel-open clean
 	$(MAKE) -C $(ROOT)/src/nvidia clean
 help:
-	@echo "make modules: build the nvidia_rs kernel modules (no nvidia.ko/nvidia_uvm.ko)"
-	@echo "make marker-shims (or NV_RS_BUILD_MARKER_SHIMS=1 make modules): also build the nvidia.ko/nvidia_uvm.ko presence markers"
+	@echo "make modules: build the nvidia_rs kernel module"
 	@echo "make uvm-bridge: build nvidia_rs and the nvidia_rs_uvm_bridge module"
 	@echo "make modeset-bridge: build nvidia_rs and the nvidia_rs_modeset_bridge module"
 	@echo "make test: run the Rust workspace tests on the host"
@@ -40,11 +35,12 @@ help:
 
 # Honor the active toolchain on PATH and retain the rustup fallback.
 CARGO ?= $(or $(shell command -v cargo),$(wildcard $(HOME)/.cargo/bin/cargo),cargo)
-REA_PYTHON ?= $(HOME)/.local/opt/rea-python/bin/python
+REA_PYTHON ?= $(or $(wildcard $(HOME)/.local/opt/rea-python/bin/python),python3)
+NV_RS_ANALYSIS_ROOT ?= $(HOME)/nvidia-driver/analysis-580.178.04
 # Captured ioctl payloads of the original driver for the RM API replay test.
-RMAPI_CAPTURE_DIR ?= $(HOME)/nvidia-driver/analysis-580.178.04/reports
+RMAPI_CAPTURE_DIR ?= $(NV_RS_ANALYSIS_ROOT)/reports
 RMAPI_CAPTURES ?= $(RMAPI_CAPTURE_DIR)/cuda-compute-exact-allocation-ioctl-payloads.jsonl:$(RMAPI_CAPTURE_DIR)/cuda-compute-allocation-ioctl-payloads.jsonl:$(RMAPI_CAPTURE_DIR)/cuda-compute-ioctl-payloads.jsonl
-.PHONY: test check
+.PHONY: test check check-maintainer
 # Run from repository root so rustup selects the pinned toolchain.
 test:
 	cd $(ROOT) && $(CARGO) test --workspace
@@ -59,10 +55,20 @@ $(ROOT)/target/hardware-hello/native_hello.sm70.cubin: $(ROOT)/tests/hardware/na
 test-native-hello: native-hello
 	@test -n "$(PCI_BDF)" -a -n "$(EXPECT_PCI_DRIVER)" -a -n "$(EVIDENCE_LABEL)" || { echo "Set PCI_BDF, EXPECT_PCI_DRIVER and EVIDENCE_LABEL"; exit 2; }
 	cd $(ROOT) && python3 tools/run_native_hello.py --pci "$(PCI_BDF)" --expect-pci-driver "$(EXPECT_PCI_DRIVER)" --label "$(EVIDENCE_LABEL)"
+# Portable verification gate: works on any contributor host without proprietary analysis artifacts (#161).
+# Runs maintainer binary/header oracles automatically when NV_RS_ANALYSIS_ROOT/extracted/kernel is present.
 check:
 	cd $(ROOT) && $(CARGO) fmt --all -- --check
 	cd $(ROOT) && $(CARGO) clippy --workspace --all-targets -- -D warnings
+	cd $(ROOT) && $(CARGO) test --workspace --lib
 	cd $(ROOT) && python3 tools/generate_hardware.py --check
+	cd $(ROOT) && python3 tests/kernel-module-gate/test_gate_cases.py
+	@if [ -d "$(NV_RS_ANALYSIS_ROOT)/extracted/kernel" ]; then \
+		$(MAKE) check-maintainer; \
+	else \
+		echo "NOTE: skipping maintainer binary/header oracles (set NV_RS_ANALYSIS_ROOT to run 'make check-maintainer')"; \
+	fi
+check-maintainer:
 	cd $(ROOT) && python3 tools/generate_gpfifo_oracle.py --check
 	cd $(ROOT) && python3 tools/generate_native_gpfifo_oracle.py --check
 	cd $(ROOT) && $(REA_PYTHON) tools/generate_native_method_size_oracle.py --check
