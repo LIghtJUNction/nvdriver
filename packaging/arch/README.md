@@ -1,5 +1,10 @@
 # Arch Linux packaging
 
+For the `nvdriver-git` AUR install, its R580 userspace dependency, and the
+post-reboot CUDA checks on AD107, see the [Arch CUDA milestone](../../docs/AD107_R580_MILESTONE.md).
+
+## GitHub release assets
+
 A published upstream GitHub Release builds and uploads
 `nvdriver-<tag>-arch-linux-x86_64.tar.zst` and its SHA-256 checksum. Create
 the tag from a commit containing the packaging workflow and script. If another
@@ -31,5 +36,5 @@ When replacing the stock kernel driver, the Arch packages install a mkinitcpio
 drop-in. It checks each stock NVIDIA module listed in `MODULES` against the
 kernel being built and skips missing entries. Existing modules and unrelated
 entries are retained. With mkinitcpio `-c` or a preset that disables drop-ins,
-remove stale NVIDIA names from the custom configuration. The package leaves
-GPU binding and CUDA userspace setup to the administrator.
+remove stale NVIDIA names from the custom configuration. The standalone GitHub
+release archive requires separate GPU binding and CUDA userspace setup.

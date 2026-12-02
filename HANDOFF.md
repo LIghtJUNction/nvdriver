@@ -1,5 +1,16 @@
 # Rust NVIDIA driver reconstruction: handoff
 
+## AD107 Arch package passes CUDA after reboot — 2026-12-03 01:11 +08:00
+
+The Arch `nvdriver-git` package `0.1.3.ad107.r267.gad6e09f9e6-1` loaded
+automatically on kernel `7.3.6-arch1-1`. The running build ID
+`48d4b6c0b8a02fcba3faffd3999738afcaef5b95` matched the installed package
+module. With the system `580.196.07` libraries, a regular user passed NVML,
+CUDA context and memory-copy tests, and a PTX kernel launch with result
+`0x51a7cafe`. Both nvdriver and NVIDIA persistence services were active.
+See the [Arch CUDA milestone](docs/AD107_R580_MILESTONE.md) for installation
+and reproduction commands.
+
 ## AD107 R580 candidate passes CUDA — 2026-12-03 00:55 +08:00
 
 Commit `c10723f` changed GSP-RM staging to match the stock Radix3 allocation

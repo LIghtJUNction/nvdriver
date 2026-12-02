@@ -88,6 +88,11 @@ make modeset-bridge && python3 tools/check_modeset_symbol_conformance.py
 Arch Linux x86_64 release builds and kernel compatibility are documented in
 [Arch Linux packaging](packaging/arch/README.md).
 
+**Arch Linux milestone:** `nvdriver-git` with NVIDIA userspace `580.196.07`
+passed NVML, CUDA memory transfers, and CUDA kernel execution on an RTX 4060
+Laptop GPU after reboot. See the [installation and validation guide](docs/AD107_R580_MILESTONE.md).
+R620 compatibility remains in development.
+
 ### Install & Useful Module Options
 Use `./install.sh` (zero-friction defaults: `runtime_engines=1`, `pci_target=*`, `BIND_DEV_NODES=1`, auto-extracts pre-GSP firmware packs + copies GSP blobs, writes `/etc/modprobe.d/nvdriver.conf` and udev rules, supports Secure Boot MOK signing, and on Volta `GV100` / Tesla V100 installs pinned [`volta-forever`](https://github.com/nbald/volta-forever) for CUDA 13 compatibility — pass `SKIP_VOLTA_FOREVER=1` to opt out). Or override defaults in `/etc/modprobe.d/nvdriver.conf`:
 
