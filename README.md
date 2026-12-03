@@ -228,7 +228,15 @@ selects the alternate GSP bring-up path with 620.73.04 userspace. Its GSP
 loader accepts firmware 620.70.06 and 620.73.04. The profiles describe
 interfaces, with physical validation tracked in [the handoff](HANDOFF.md).
 
-`dev on` installs the root-only device rule for the next device creation.
+`dev on` creates `/etc/nvdriver/dev-mode`. The packaged udev rule gives newly
+created nvdriver device nodes root-only access while that file exists.
+`dev off` removes the marker, and `dev status` shows the configured mode and
+the current node permissions. Open file descriptors retain access until their
+owners close them. If nvdriver loads from the initramfs, rebuild that image
+after changing the marker so early device creation sees the new setting.
+`dev migrate` converts the old rule installed by nvdriver into the marker.
+Other rules in `/etc/udev/rules.d` remain under the administrator's control.
+
 `dev reload` and `dev unload --bdf BDF` use the existing single-GPU reload
 script and health checks. Reload uses `insmod`, so pass `--profile` to apply
 one of the version profiles to that invocation. The paired userspace selected

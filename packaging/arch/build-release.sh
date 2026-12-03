@@ -62,7 +62,8 @@ install -Dm755 tools/nvdriverctl "$stage/usr/bin/nvdriverctl"
 for script in dev_mode.sh dev_health.sh dev_reload.sh bind_dev_nodes.sh; do
     install -Dm755 "tools/$script" "$stage/usr/share/nvdriver/tools/$script"
 done
-install -Dm644 packaging/arch/62-nvdriver-dev.rules "$stage/usr/share/nvdriver/packaging/arch/62-nvdriver-dev.rules"
+install -Dm644 packaging/arch/62-nvdriver-dev.rules "$stage/usr/lib/udev/rules.d/62-nvdriver-dev.rules"
+install -Dm755 tools/dev_mode.sh "$stage/usr/lib/nvdriver/dev_mode.sh"
 asset="nvdriver-$tag-arch-linux-x86_64.tar.zst"
 tar --zstd -cf "$output/$asset" -C "$stage" kernel-release.txt NOTICE.txt supported-gpus.txt usr etc
 (cd "$output" && sha256sum "$asset" > "$asset.sha256")

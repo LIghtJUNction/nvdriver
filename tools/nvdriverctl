@@ -13,7 +13,7 @@ import tempfile
 
 
 CONFIG = Path("/etc/modprobe.d/99-nvdriverctl.conf")
-DEV_RULE = Path("/etc/udev/rules.d/62-nvdriver-dev.rules")
+DEV_MODE = Path("/etc/nvdriver/dev-mode")
 MODULE = Path("/sys/module/nvidia_rs")
 CONFIG_HEADER = "# Managed by nvdriverctl\n"
 PROFILES = {
@@ -116,7 +116,7 @@ def show_status():
         except FileNotFoundError:
             continue
         print(f"  {name}={value if value not in {'', '(null)'} else '(module default)'}")
-    print(f"Development mode: {'on' if DEV_RULE.exists() else 'off'}")
+    print(f"Development mode: {'on' if DEV_MODE.exists() else 'off'}")
     options = configured_options()
     print("Configured version options: " + (
         ", ".join(f"{key}={value}" for key, value in options) or "(module defaults)"
@@ -135,7 +135,7 @@ def run_dev(args):
     # In a checkout the tool lives in tools/. An installed CLI lives in bin/.
     if not (prefix / "tools" / "dev_mode.sh").is_file():
         prefix = prefix / "share" / "nvdriver"
-    if args.action in {"on", "off", "status"}:
+    if args.action in {"on", "off", "status", "migrate"}:
         script, command = "dev_mode.sh", [args.action]
     elif args.action == "health":
         script, command = "dev_health.sh", [args.phase]
@@ -181,9 +181,10 @@ def main():
     version.add_argument("profile", choices=PROFILES)
     dev = commands.add_parser("dev", help="run development-mode tools")
     actions = dev.add_subparsers(dest="action", required=True)
-    actions.add_parser("on", help="enable the root-only development device rule")
-    actions.add_parser("off", help="disable the development device rule")
-    actions.add_parser("status", help="show the rule and device permissions")
+    actions.add_parser("on", help="enable root-only access for newly created device nodes")
+    actions.add_parser("off", help="restore normal access for newly created device nodes")
+    actions.add_parser("status", help="show the configured mode and current device permissions")
+    actions.add_parser("migrate", help="migrate the old development-mode rule if present")
     health = actions.add_parser("health", help="run the existing health gate")
     health.add_argument("phase", choices=("pre", "post"), default="pre", nargs="?")
     health.add_argument("--libdir", type=Path, help="directory containing matched NVIDIA userspace")

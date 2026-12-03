@@ -4,6 +4,7 @@
 import os
 from pathlib import Path
 import runpy
+import shlex
 import shutil
 import subprocess
 import tempfile
@@ -58,6 +59,105 @@ class ProfileTests(unittest.TestCase):
     def test_modprobe_output_handles_comments_and_unrelated_modules(self):
         config = '# heading\n\noptions nvidia-rs gsp_abi="620"\noptions nvidia rm_api=580\n'
         self.assertEqual(list(self.cli["module_options"](config)), [("gsp_abi", "620")])
+
+
+class DevModeTests(unittest.TestCase):
+    legacy_rule = (
+        '# Development mode (tools/dev_mode.sh): root-only nvdriver nodes, so no desktop process\n'
+        '# keeps nvidia_rs pinned and tools/dev_reload.sh can replace the module without a reboot.\n'
+        'SUBSYSTEM=="misc", KERNEL=="nvidia-rs-rmapi-ctl|nvidia-rs-rmapi-gpu[0-9]*|nvidia-rs-uvm", '
+        'GROUP:="root", MODE:="0600", TAG-="uaccess"\n'
+    )
+
+    def setUp(self):
+        self.root = Path(self.enterContext(tempfile.TemporaryDirectory()))
+        self.marker = self.root / "etc/nvdriver/dev-mode"
+        self.legacy = self.root / "etc/udev/rules.d/62-nvdriver-dev.rules"
+        self.devices = self.root / "dev"
+        self.devices.mkdir()
+        self.legacy.parent.mkdir(parents=True)
+        self.script = self.root / "dev_mode.sh"
+        script = SOURCE.with_name("dev_mode.sh").read_text()
+        for original, replacement in (
+            ("MARKER=/etc/nvdriver/dev-mode", f"MARKER={shlex.quote(str(self.marker))}"),
+            ("LEGACY_RULE=/etc/udev/rules.d/62-nvdriver-dev.rules", f"LEGACY_RULE={shlex.quote(str(self.legacy))}"),
+            ("DEVICE_DIR=/dev", f"DEVICE_DIR={shlex.quote(str(self.devices))}"),
+        ):
+            self.assertIn(original, script)
+            script = script.replace(original, replacement)
+        self.script.write_text(script)
+        mock_id = self.root / "id"
+        mock_id.write_text("#!/bin/sh\nprintf '0\\n'\n")
+        mock_id.chmod(0o755)
+        self.env = dict(os.environ, PATH=f"{self.root}:{os.environ['PATH']}")
+
+    def run_mode(self, action, *, check=True):
+        return subprocess.run(
+            ["sh", self.script, action], env=self.env, capture_output=True, text=True, check=check,
+        )
+
+    def test_switch_changes_marker_and_leaves_current_device_mode(self):
+        node = self.devices / "nvidia-rs-rmapi-ctl"
+        node.touch(mode=0o660)
+        node.chmod(0o660)
+        self.assertIn("development mode: off", self.run_mode("status").stdout)
+        self.run_mode("on")
+        self.run_mode("on")
+        self.assertEqual(self.marker.read_bytes(), b"")
+        self.assertEqual(self.marker.parent.stat().st_mode & 0o777, 0o755)
+        status = self.run_mode("status").stdout
+        self.assertIn("development mode: on", status)
+        self.assertIn("nvidia-rs-rmapi-ctl", status)
+        self.run_mode("off")
+        self.run_mode("off")
+        self.assertFalse(self.marker.exists())
+        self.assertEqual(node.stat().st_mode & 0o777, 0o660)
+
+    def test_migration_preserves_enabled_mode(self):
+        self.legacy.write_text(self.legacy_rule)
+        self.run_mode("migrate")
+        self.assertTrue(self.marker.exists())
+        self.assertFalse(self.legacy.exists())
+        self.run_mode("migrate")
+
+    def test_off_removes_a_managed_legacy_rule(self):
+        self.legacy.write_text(self.legacy_rule)
+        self.run_mode("off")
+        self.assertFalse(self.legacy.exists())
+        self.assertFalse(self.marker.exists())
+
+    def test_custom_legacy_rule_is_preserved(self):
+        custom = 'KERNEL=="nvidia*", MODE="0640"\n'
+        self.legacy.write_text(custom)
+        for action in ("on", "off", "migrate"):
+            result = self.run_mode(action, check=False)
+            self.assertNotEqual(result.returncode, 0)
+            self.assertIn("preserving local udev override", result.stderr)
+            self.assertEqual(self.legacy.read_text(), custom)
+            self.assertFalse(self.marker.exists())
+
+    def test_initramfs_carries_rule_and_marker_when_enabled(self):
+        source = SOURCE.parents[1] / "packaging/arch/50-nvdriver.conf"
+        dropin = self.root / "50-nvdriver.conf"
+        rule = self.root / "usr/lib/udev/rules.d/62-nvdriver-dev.rules"
+        local_rule = self.root / "usr/local/lib/udev/rules.d/62-nvdriver-dev.rules"
+        for original in (rule, local_rule):
+            original.parent.mkdir(parents=True)
+        rule.touch()
+        dropin.write_text(source.read_text().replace(" in /usr/lib/", f" in {self.root}/usr/lib/")
+            .replace("    /usr/local/", f"    {self.root}/usr/local/")
+            .replace("    /etc/", f"    {self.root}/etc/")
+            .replace(" /etc/nvdriver/dev-mode;", f" {self.marker};"))
+
+        def configured_files():
+            return subprocess.check_output(
+                ["bash", "-c", 'FILES=(/unrelated); source "$1"; printf "%s\\n" "${FILES[@]}"', "bash", dropin],
+                env=self.env, text=True,
+            ).splitlines()
+
+        self.assertEqual(configured_files(), ["/unrelated", str(rule)])
+        self.run_mode("on")
+        self.assertEqual(configured_files(), ["/unrelated", str(rule), str(self.marker)])
 
 
 class InstalledCliTests(unittest.TestCase):

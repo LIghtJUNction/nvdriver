@@ -168,7 +168,8 @@ for script in dev_mode.sh dev_health.sh dev_reload.sh bind_dev_nodes.sh; do
   sudo install -Dm0755 "tools/$script" "/usr/local/share/nvdriver/tools/$script"
 done
 sudo install -Dm0644 packaging/arch/62-nvdriver-dev.rules \
-  /usr/local/share/nvdriver/packaging/arch/62-nvdriver-dev.rules
+  /usr/local/lib/udev/rules.d/62-nvdriver-dev.rules
+sudo sh tools/dev_mode.sh migrate || echo "WARNING: review the local development-mode override before switching modes." >&2
 echo "== unload =="
 PERSISTENCED_WAS_ACTIVE=0
 if systemctl is-active --quiet nvidia-persistenced 2>/dev/null; then
