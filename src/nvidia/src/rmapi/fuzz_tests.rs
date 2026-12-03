@@ -10,7 +10,7 @@ use super::control_table::METHODS;
 use super::escape;
 use super::gpu::*;
 use super::node::{Call, ControlNode, Step, MAX_PARAMS};
-use super::server::{Caller, Control};
+use super::server::Caller;
 use super::status;
 use super::system::Gpu;
 use nv_rs_abi::{CardInfo, PciInfo};
@@ -129,19 +129,28 @@ fn setup() -> (Box<Node>, [u32; 4]) {
 }
 
 /// One RM_CONTROL escape. Returns (escape result, status, params after).
-fn control(node: &mut Node, request: Control, payload: &[u8]) -> (i32, u32, Vec<u8>) {
+#[allow(clippy::too_many_arguments)]
+fn control(
+    node: &mut Node,
+    client: u32,
+    object: u32,
+    cmd: u32,
+    flags: u32,
+    size: u32,
+    nonnull: bool,
+    payload: &[u8],
+) -> (i32, u32, Vec<u8>) {
     let mut top = [0u8; 0x20];
-    top[0..4].copy_from_slice(&request.client.to_le_bytes());
-    top[4..8].copy_from_slice(&request.object.to_le_bytes());
-    top[8..12].copy_from_slice(&request.cmd.to_le_bytes());
-    top[12..16].copy_from_slice(&request.flags.to_le_bytes());
-    let pointer = if request.pointer_nonnull {
-        0x7000_0000_1000u64
-    } else {
-        0
-    };
-    top[16..24].copy_from_slice(&pointer.to_le_bytes());
-    top[24..28].copy_from_slice(&request.params_size.to_le_bytes());
+    top[0..4].copy_from_slice(&client.to_le_bytes());
+    top[4..8].copy_from_slice(&object.to_le_bytes());
+    top[8..12].copy_from_slice(&cmd.to_le_bytes());
+    top[12..16].copy_from_slice(&flags.to_le_bytes());
+    top[16..24].copy_from_slice(
+        &u64::from(nonnull)
+            .wrapping_mul(0x7000_0000_1000)
+            .to_le_bytes(),
+    );
+    top[24..28].copy_from_slice(&size.to_le_bytes());
     let call = Call {
         caller: who(),
         escape: escape::RM_CONTROL,
@@ -196,7 +205,8 @@ fn sweep(seed: u64, iterations: usize) -> (u64, Vec<String>) {
             sizes.push(MAX_PARAMS + 1);
             sizes.dedup();
             for size in sizes {
-                for round in 0..=iterations {
+                // Rounds 0 and 1 are the zero and 0xff payloads, then `iterations` random ones.
+                for round in 0..iterations.saturating_add(2) {
                     let mut payload = vec![0u8; size.min(MAX_PARAMS)];
                     match round {
                         0 => {}
@@ -212,14 +222,12 @@ fn sweep(seed: u64, iterations: usize) -> (u64, Vec<String>) {
                     let outcome = catch_unwind(AssertUnwindSafe(|| {
                         control(
                             &mut node,
-                            Control {
-                                client: objects[0],
-                                object,
-                                cmd,
-                                flags,
-                                params_size: size as u32,
-                                pointer_nonnull: nonnull,
-                            },
+                            objects[0],
+                            object,
+                            cmd,
+                            flags,
+                            size as u32,
+                            nonnull,
                             &payload,
                         )
                     }));
@@ -245,6 +253,8 @@ fn sweep(seed: u64, iterations: usize) -> (u64, Vec<String>) {
     (hash, failures)
 }
 
+/// A panic is caught and reported as a failure; the process-wide panic hook is left alone, so
+/// tests running in parallel keep their messages.
 #[test]
 fn fuzz_control_never_panics_and_is_deterministic() {
     let first = sweep(0x9e37_79b9_7f4a_7c15, iters());
@@ -260,8 +270,9 @@ fn fuzz_control_never_panics_and_is_deterministic() {
 
 #[test]
 fn fuzz_wrong_buffer_length_is_rejected() {
-    // The adapter always copies what `prepare` asked for; a block of another length must
-    // return the method's length error, never an out-of-range slice.
+    // The adapter always copies what `prepare` asked for, so a block whose length differs from
+    // the declared size is an internal case with no stock counterpart. Check the method's
+    // length error and that the adapter never reads an out-of-range slice.
     let (mut node, objects) = setup();
     let call = Call {
         caller: who(),
@@ -279,6 +290,9 @@ fn fuzz_wrong_buffer_length_is_rejected() {
             m.param_size as usize - 1,
             m.param_size as usize + 1,
         ] {
+            if len == m.param_size as usize {
+                continue; // a 1-byte method: length 1 is the right one
+            }
             let mut top = [0u8; 0x20];
             top[0..4].copy_from_slice(&objects[0].to_le_bytes());
             top[4..8].copy_from_slice(&objects[2].to_le_bytes());
@@ -291,21 +305,21 @@ fn fuzz_wrong_buffer_length_is_rejected() {
                 node.execute(&call, &mut top, &mut params, &mut UserWrites::default())
             }));
             assert!(r.is_ok(), "{:#x} len {len} panicked", m.id);
+            let st = word(&top, 28);
             let pid_control = matches!(
                 m.id,
                 super::pid_info::CMD_GET_PIDS | super::pid_info::CMD_GET_PID_INFO
             );
-            let expected_len = m.param_size as usize;
             // PID controls consume a fixed prefix and ignore trailing bytes.
-            if len < expected_len || (len > expected_len && !pid_control) {
-                let length_error = if pid_control {
+            if pid_control && len > m.param_size as usize {
+                assert!(defined(st), "{:#x} len {len}: {st:#x}", m.id);
+            } else {
+                let expected = if pid_control {
                     status::INVALID_PARAM_STRUCT
                 } else {
                     status::INVALID_ARGUMENT
                 };
-                assert_eq!(word(&top, 28), length_error.0, "{:#x} len {len}", m.id);
-            } else {
-                assert!(defined(word(&top, 28)), "{:#x} len {len}", m.id);
+                assert_eq!(st, expected.0, "{:#x} len {len}", m.id);
             }
         }
     }
@@ -326,27 +340,43 @@ fn fuzz_repeated_calls_are_stable() {
         for _ in 0..3 {
             seen.push(control(
                 &mut node,
-                Control {
-                    client: objects[0],
-                    object: objects[2],
-                    cmd: m.id,
-                    flags: 0,
-                    params_size: m.param_size,
-                    pointer_nonnull: m.param_size != 0,
-                },
+                objects[0],
+                objects[2],
+                m.id,
+                0,
+                m.param_size,
+                m.param_size != 0,
                 &payload,
             ));
         }
-        // Statuses never flip between repeats of a read-only query (state-changing
-        // commands may legitimately move from OK to a refusal, but not back).
-        for pair in seen.windows(2) {
-            assert!(
-                pair[0].1 == 0 || pair[1].1 != 0,
-                "{:#x}: status regained OK after refusal",
-                m.id
-            );
-        }
+        let statuses = [seen[0].1, seen[1].1, seen[2].1];
+        assert!(
+            ok_after_refusal(&statuses).is_none(),
+            "{:#x}: status regained OK after refusal: {statuses:#x?}",
+            m.id
+        );
     }
+}
+
+/// Index of the first call that answered OK after an earlier call of the same case was
+/// refused. A refusal is final: state-changing commands may legitimately move from OK to a
+/// refusal on a repeat, but never back.
+fn ok_after_refusal(statuses: &[u32]) -> Option<usize> {
+    let refused = statuses.iter().position(|&s| s != 0)?;
+    statuses[refused..]
+        .iter()
+        .position(|&s| s == 0)
+        .map(|i| refused + i)
+}
+
+#[test]
+fn ok_after_refusal_checks_every_repeat() {
+    let refused = status::INVALID_ARGUMENT.0;
+    assert_eq!(ok_after_refusal(&[refused, 0, 0]), Some(1));
+    assert_eq!(ok_after_refusal(&[refused, 0, refused]), Some(1));
+    assert_eq!(ok_after_refusal(&[0, refused, refused]), None);
+    assert_eq!(ok_after_refusal(&[0, 0, 0]), None);
+    assert_eq!(ok_after_refusal(&[0, refused, 0]), Some(2));
 }
 
 #[test]
@@ -360,14 +390,12 @@ fn fuzz_oversized_plan_is_capped() {
     ] {
         let (_, st, params) = control(
             &mut node,
-            Control {
-                client: objects[0],
-                object: objects[2],
-                cmd: 0xdead_beef,
-                flags: 0,
-                params_size: size,
-                pointer_nonnull: true,
-            },
+            objects[0],
+            objects[2],
+            0xdead_beef,
+            0,
+            size,
+            true,
             &[],
         );
         assert!(defined(st));
@@ -586,13 +614,26 @@ mod codec {
     }
 
     #[test]
-    fn fuzz_crashcat_decoder_never_panics() {
-        use crate::gpu::crashcat;
+    fn fuzz_firmware_and_nvml_decoders_never_panic() {
+        use crate::gpu::{crashcat, ga10x_gsp, gmcapi};
         let mut rng = Rng(2024);
+        let mut name = [0u8; 64];
         for _ in 0..rounds() {
             let mut junk = vec![0u8; (rng.next() % 600) as usize];
             rng.fill(&mut junk);
             let _ = crashcat::decode_crashcat_packet(&junk);
+            let words: Vec<u64> = junk
+                .as_chunks::<8>()
+                .0
+                .iter()
+                .map(|c| u64::from_le_bytes(*c))
+                .collect();
+            let _ = gmcapi::decode(&words, |_, _, _| {});
+            let _ = gmcapi::decode_static_info(&words, &mut name);
+            let mut info = vec![0u8; ga10x_gsp::static_info::BYTES];
+            rng.fill(&mut info);
+            let _ = ga10x_gsp::parse_static_info(&info);
+            let _ = ga10x_gsp::parse_static_info(&junk);
         }
     }
 }

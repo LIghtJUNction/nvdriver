@@ -1259,10 +1259,11 @@ pub unsafe extern "C" fn nv_rs_uvm_iface_stop_channel(
         if let Some((_va_space, user_client, user_channel)) =
             iface.retained_channel_info(retained_channel)
         {
-            let result =
-                crate::rmapi_node::stop_channel_context(user_client, user_channel, immediate);
-            if result.0 != 0 {
-                return result.0;
+            use nv_rs_core::uvm::channel_stop::ChannelStop;
+            match crate::rmapi_node::stop_channel_context(user_client, user_channel, immediate) {
+                Ok(ChannelStop::Stopped) => {}
+                Ok(ChannelStop::Unconfirmed) => return nv_rs_core::rmapi::status::INVALID_STATE.0,
+                Err(status) => return status.0,
             }
         }
         iface.stop_channel(retained_channel, immediate).0

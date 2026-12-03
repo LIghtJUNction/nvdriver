@@ -54,6 +54,8 @@ pub mod engine_construct;
 mod engine_live_support;
 pub mod engine_set;
 pub mod engine_set_tables;
+#[cfg(test)]
+mod fake_gsp;
 pub mod falcon_boot;
 pub mod falcon_imem;
 pub mod falcon_ls_start;
@@ -89,6 +91,7 @@ pub mod gr_zbc;
 pub mod gsp_boot;
 pub mod gsp_image;
 pub mod gsp_live;
+pub mod gsp_pointer_controls;
 pub mod gsp_rpc;
 pub mod gsp_sequencer;
 pub mod gsp_shutdown;

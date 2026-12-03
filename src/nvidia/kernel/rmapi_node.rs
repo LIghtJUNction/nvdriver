@@ -1349,7 +1349,7 @@ pub(crate) fn drain_gpu_nice_sync_node(node: &mut Node) {
         }
         let (sched_outcome, preempt_outcome, channels_ok, timed_out) =
             if crate::ga10x::is_ga10x(action.gpu_id) {
-                crate::gsp_route::apply_gpu_nice_sync(&mut node.gpu_nice, &action)
+                crate::gsp_route::apply_gpu_nice_sync(&action)
             } else if crate::gsp_bringup::has_session_for(action.gpu_id) {
                 crate::gsp_bringup::apply_gpu_nice_sync(&mut node.gpu_nice, &action)
             } else {
@@ -1639,21 +1639,25 @@ pub(crate) unsafe fn bind_channel_context(
     }
 }
 
-/// Clears `bIsContextBound` and evicts the channel context on `UVM_UNREGISTER_CHANNEL`.
+/// Clears `bIsContextBound` and evicts the channel context on `UVM_UNREGISTER_CHANNEL`. `immediate` is UVM's
+/// `bImmediate` for STOP_CHANNEL (`nvUvmInterfaceStopChannel`), sent only for a channel in GSP-RM. `Unconfirmed`
+/// only for a GSP-RM channel whose STOP_CHANNEL and EVICT_CTX both went unanswered (`ga10x_objects::stop_channel`);
+/// the GV100 path below evicts synchronously and is `Stopped`, as before.
 #[cfg(not(nv_rs_edu_guest))]
 pub(crate) unsafe fn stop_channel_context(
     client: u32,
     handle: u32,
     immediate: bool,
-) -> nv_rs_abi::NvStatus {
+) -> Result<nv_rs_core::uvm::channel_stop::ChannelStop, nv_rs_abi::NvStatus> {
+    use nv_rs_core::uvm::channel_stop::ChannelStop;
     unsafe {
         // a GA10x channel lives in GSP-RM; it is stopped and its context evicted there
-        if let Some(status) = crate::gsp_route::ga10x_stop_channel(client, handle, immediate) {
-            return nv_rs_abi::NvStatus(status);
+        if let Some(stop) = crate::gsp_route::ga10x_stop_channel(client, handle, immediate) {
+            return stop;
         }
         let ptr = RMAPI_NODE_PTR;
         if ptr.is_null() {
-            return nv_rs_core::rmapi::status::OK;
+            return Ok(ChannelStop::Stopped);
         }
         let node = &mut *ptr;
         if let Some(info) = node.classes.channels.channel_info(client, handle) {
@@ -1668,8 +1672,8 @@ pub(crate) unsafe fn stop_channel_context(
                 }
             }
         }
+        Ok(ChannelStop::Stopped)
     }
-    nv_rs_core::rmapi::status::OK
 }
 
 /// Activates the live GV100 engine and exposes the usable VRAM heap (`usable - 512 MiB`) when
