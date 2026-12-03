@@ -928,7 +928,7 @@ impl<const C: usize, const R: usize, A: RmAlloc> ControlNode<C, R, A> {
     /// `rm_create_mmap_context` `_nv054155rm`. The reply holds the address and the flags.
     fn map_memory(&mut self, os: &mut dyn OsMemory, caller: &Caller, top: &mut [u8]) -> NvStatus {
         let (client, device, handle) = (word(top, 0), word(top, 4), word(top, 8));
-        let (offset, length) = (quad(top, 16), quad(top, 24));
+        let (mut offset, mut length) = (quad(top, 16), quad(top, 24));
         let descriptor = word(top, 48) as i32;
         let sent = word(top, 44);
         // The dispatcher forces the caching type to the default before the call.
@@ -969,7 +969,7 @@ impl<const C: usize, const R: usize, A: RmAlloc> ControlNode<C, R, A> {
                     crate::fifo::USERD_BYTES as u64
                 } else {
                     if channel.userd_aperture != Aperture::Video
-                        || channel.userd == 0
+                        || (!channel.internal_userd && channel.userd == 0)
                         || self
                             .gpus
                             .facts(channel.gpu)
@@ -978,7 +978,11 @@ impl<const C: usize, const R: usize, A: RmAlloc> ControlNode<C, R, A> {
                         // Only the driver-owned Pascal pool has an established BAR1 route.
                         return status::NOT_SUPPORTED;
                     }
-                    0x1000
+                    if channel.internal_userd {
+                        crate::fifo::USERD_BYTES as u64
+                    } else {
+                        0x1000
+                    }
                 };
                 memory::Object {
                     client,
@@ -1010,6 +1014,10 @@ impl<const C: usize, const R: usize, A: RmAlloc> ControlNode<C, R, A> {
             Ok(flags) => flags,
             Err(status) => return status,
         };
+        if target.kind == Kind::Channel && (flags & (1 << 17)) != 0 {
+            offset = 0;
+            length = object.size;
+        }
         if let Err(status) = memory::map_range(object.size, offset, length) {
             return status;
         }
@@ -1085,9 +1093,13 @@ impl<const C: usize, const R: usize, A: RmAlloc> ControlNode<C, R, A> {
                     Err(status) => return status,
                 };
                 top[32..40].copy_from_slice(&address.to_le_bytes());
-                // A BAR1 mapping is reflected and write-combined (observed on the original:
-                // the workload's request 0xc0000 comes back as 0x010d0000).
-                set_word(top, 44, flags & !(7 << 23) & !(3 << 15) | 2 << 23 | 2 << 15);
+                if target.kind == Kind::Channel {
+                    set_word(top, 44, flags);
+                } else {
+                    // A BAR1 mapping is reflected and write-combined (observed on the original:
+                    // the workload's request 0xc0000 comes back as 0x010d0000).
+                    set_word(top, 44, flags & !(7 << 23) & !(3 << 15) | 2 << 23 | 2 << 15);
+                }
                 if let Err(error) = self.classes.memory.add_mapping(memory::Mapping {
                     client,
                     memory: handle,

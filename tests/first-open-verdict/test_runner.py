@@ -18,7 +18,8 @@ sys.path.insert(0, str(ROOT / 'tools'))
 
 
 class FirstOpenVerdict(unittest.TestCase):
-    def exercise(self, runtime=False, bringup=0, open_errno=None, restore_error=False, inventory=True):
+    def exercise(self, runtime=False, bringup=0, open_errno=None, restore_error=False, inventory=True,
+                 stock_driver=True):
         # No real child process, device open, sysfs access or file write is allowed.
         state = {'loaded': False, 'logs': 0, 'calls': [], 'report': None}
         node = Path('/dev/nvidia-rs-0000:ee:00.0')
@@ -30,6 +31,8 @@ class FirstOpenVerdict(unittest.TestCase):
             return resolve(path, *args, **kwargs)
         def read_text(path, *args, **kwargs):
             if str(path) == '/proc/driver/nvidia/version':
+                if not stock_driver:
+                    raise FileNotFoundError(2, 'No such file or directory', str(path))
                 return 'fixture stock version'
             if str(path) == '/sys/module/nvidia_rs/parameters/runtime_engines':
                 return 'Y\n' if runtime else 'N\n'
@@ -103,6 +106,13 @@ class FirstOpenVerdict(unittest.TestCase):
 
     def test_runtime_success_is_not_a_failure(self):
         self.assertTrue(self.exercise(runtime=True)['passed'])
+
+    def test_clean_testbench_without_the_stock_driver_still_runs(self):
+        # The gate must report what is missing, not abort on import because
+        # /proc/driver/nvidia/version does not exist there.
+        report = self.exercise(runtime=True, stock_driver=False)
+        self.assertIsNone(report['original_version'])
+        self.assertTrue(report['passed'])
 
     def test_runtime_refusal_is_not_success(self):
         self.assertFalse(self.exercise(runtime=True, open_errno=errno.EOPNOTSUPP)['passed'])

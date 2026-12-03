@@ -436,8 +436,8 @@ impl OsMemory for TestOs {
         status::OK
     }
     fn flush_gpu_cache(&mut self, _: u32) {}
-    fn map_video(&mut self, _: u32, _: u64, _: u64, _: i32) -> Result<u64, NvStatus> {
-        Err(status::NO_MEMORY)
+    fn map_video(&mut self, _: u32, offset: u64, _: u64, _: i32) -> Result<u64, NvStatus> {
+        Ok(0xd000_0000 + offset)
     }
     fn map_pascal_userd(
         &mut self,
@@ -4351,6 +4351,97 @@ fn pascal_userd_map_requires_owned_backing_and_revokes_the_mapping_cookie() {
         }
         assert_eq!(&world.os.userd_calls[release_start..], ["revoke 1"; 8]);
     }
+}
+
+#[test]
+fn gp102_channel_zero_maps_userd_with_default_flags() {
+    let mut world = World::bare();
+    let mut facts = GpuFacts::new(0x1320_00a1, 0x1b06_10de, 0x0000_10de, 0xa1);
+    facts.video = v100().facts.unwrap().video;
+    world.node.gpus.set_facts(GPU, facts).unwrap();
+    let client = world.client;
+    let who = world.who;
+    world.populate(client);
+    world.compute_group(TSG, SHARE);
+
+    let mut params = ChannelParams::workload(0, NOTIFIER, SHARE);
+    params.userd = 0;
+    params.userd_offset = 0;
+    assert_eq!(
+        world
+            .alloc(TSG, CH0, channel::CLASS_CHANNEL_PASCAL, &params.bytes())
+            .0,
+        0
+    );
+    let ch0 = world.node.classes.channels.channel(client, CH0).unwrap();
+    assert_eq!((ch0.id, ch0.userd, ch0.pascal_bar1_userd), (0, 0, false));
+
+    let mut info = [0u8; 12];
+    put(&mut info, 0, CH0);
+    let (rc, reply) = world.control(client, memory::CMD_ADDR_SPACE_TYPE, &info);
+    assert_eq!((rc, word(&reply, 8)), (0, memory::ADDR_SPACE_FBMEM));
+
+    let mut map = [0u8; 0x38];
+    put(&mut map, 0, client);
+    put(&mut map, 4, DEVICE);
+    put(&mut map, 8, CH0);
+    put(&mut map, 24, fifo::USERD_BYTES as u32);
+    put(&mut map, 48, 17);
+    let (rc, reply, _) = world.call(&who, escape::RM_MAP_MEMORY, true, &map, &[], &mut []);
+    assert_eq!(
+        (rc, word(&reply, 40), word(&reply, 44)),
+        (0, 0, 0x0300_0000)
+    );
+    let mapped = u64::from_le_bytes(reply[32..40].try_into().unwrap());
+    assert_eq!(mapped, 0xd000_0000);
+
+    let mut oversize = map;
+    put(&mut oversize, 24, fifo::USERD_BYTES as u32 + 1);
+    let (rc, reply, _) = world.call(&who, escape::RM_MAP_MEMORY, true, &oversize, &[], &mut []);
+    assert_eq!((rc, word(&reply, 40)), (0, status::INVALID_LIMIT.0));
+
+    let mut update = [0u8; 0x28];
+    put(&mut update, 0, client);
+    put(&mut update, 4, DEVICE);
+    put(&mut update, 8, CH0);
+    update[16..24].copy_from_slice(&mapped.to_le_bytes());
+    let moved = 0x7f00_0000_1000u64;
+    update[24..32].copy_from_slice(&moved.to_le_bytes());
+    let (rc, reply, _) = world.call(
+        &who,
+        escape::RM_UPDATE_DEVICE_MAPPING_INFO,
+        true,
+        &update,
+        &[],
+        &mut [],
+    );
+    assert_eq!((rc, word(&reply, 32)), (0, 0));
+
+    let mut unmap = [0u8; 0x20];
+    put(&mut unmap, 0, client);
+    put(&mut unmap, 4, DEVICE);
+    put(&mut unmap, 8, CH0);
+    unmap[16..24].copy_from_slice(&moved.to_le_bytes());
+    let (rc, reply, _) = world.call(&who, escape::RM_UNMAP_MEMORY, true, &unmap, &[], &mut []);
+    assert_eq!((rc, word(&reply, 24)), (0, 0));
+
+    let mut fifo_map = [0u8; 0x38];
+    put(&mut fifo_map, 0, client);
+    put(&mut fifo_map, 4, DEVICE);
+    put(&mut fifo_map, 8, CH0);
+    put(&mut fifo_map, 44, 1 << 17);
+    put(&mut fifo_map, 48, 17);
+    let (rc, reply, _) = world.call(&who, escape::RM_MAP_MEMORY, true, &fifo_map, &[], &mut []);
+    assert_eq!(
+        (rc, word(&reply, 40), word(&reply, 44)),
+        (0, 0, 0x0302_0000)
+    );
+    let fifo_mapped = u64::from_le_bytes(reply[32..40].try_into().unwrap());
+    assert_eq!(fifo_mapped, 0xd000_0000);
+
+    unmap[16..24].copy_from_slice(&fifo_mapped.to_le_bytes());
+    let (rc, reply, _) = world.call(&who, escape::RM_UNMAP_MEMORY, true, &unmap, &[], &mut []);
+    assert_eq!((rc, word(&reply, 24)), (0, 0));
 }
 
 #[test]

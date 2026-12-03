@@ -134,13 +134,26 @@ def kernel_log():
     return result.returncode, result.stderr.strip(), result.stdout.splitlines()
 
 
+def proc_text(path):
+    """Read a /proc file, returning None where the stock driver is not installed.
+
+    A clean testbench (and any VM built for this gate) has no
+    /proc/driver/nvidia/version, so an unguarded read here aborts the script at
+    import time, before it can even say what is missing.
+    """
+    try:
+        return Path(path).read_text()
+    except OSError:
+        return None
+
+
 report = {
     "label": arguments.label, "pci": bdf, "kernel": os.uname().release,
     "evidence_category": "replacement hardware execution",
     "scope": "First open of nvidia_rs on one physical GPU with the read-only inventory and "
              "the selected direct bring-up level. No CUDA work runs.",
     "module_sha256": hashlib.sha256(MODULE.read_bytes()).hexdigest(),
-    "original_version": Path("/proc/driver/nvidia/version").read_text(),
+    "original_version": proc_text("/proc/driver/nvidia/version"),
     "steps": [], "passed": False,
 }
 report["module_parameters"] = extra

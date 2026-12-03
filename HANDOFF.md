@@ -732,6 +732,9 @@ which `install.sh` copies into `/lib/firmware`.
   `nvidia_rs` (the `distinct_diagnostic_module_name` gate forbids renaming it) and stock `nvidia.ko`
   cannot be loaded alongside (its `nvUvmInterface*` / `nvidia_get_rm_ops` exports collide with our
   bridges: *Exec format error*). The helper exits 1 before it ever reaches its capability path.
+  The gate is helper-version dependent: 10.1.1.122 (userspace 580.178.04, its own
+  `nvidia-modprobe`) initialises NVML with no wrapper at all, while 10.1.1.200 needed one for
+  615.71.09 / 620.70.10.
 - **Capability parity implemented in `kernel-open/nvidia/rmapi_node.c`** (stock `nv-caps.c` read
   from `nvidia-kernel-source-580.178.04` plus observation on a live 580.178.04 host): a chrdev
   region named `nvidia-caps` (8192 minors, open/release only) so `/proc/devices` lists the name the
@@ -790,6 +793,16 @@ the 10.1.1.200 run above.
   checkers now read the section themselves (compact and classic) and pass: **76/76 UVM CRCs and 1/1
   modeset CRC match stock 580.178.04 exactly** — the strict path, because this host's userspace is
   the reference version.
+
+- **PR #373 merged 2026-12-03 as `a995d8489` (by `morebrackets`)**, so both hosts now run plain
+  upstream: the capability `DeviceFileMode` line and per-GPU `capabilities/gpu<idx>/mig`, the
+  self-parsing `__versions` reader, and the five review fixes (`dafa67e`: `caps_dir` taken under
+  `nv_rs_rmapi_lock` instead of read back after unlock; capability tree created independently of
+  `gpus/`; readelf rows matched by regex so a padded `[ 5]` index parses; an empty fallback parse
+  keeps raising the original modprobe error; classic records are `MODULE_NAME_LEN` = 64 bytes —
+  `unsigned long` CRC plus the name padded to the rest — verified to reproduce
+  `modprobe --dump-modversions` 287/287 on kernel 7.0.0-44). 10.1.1.200 and 10.1.1.122 were reset
+  to upstream `afd40e8` with no local overrides and rebuilt from it.
 
 ## 4. State of the working tree (important)
 
