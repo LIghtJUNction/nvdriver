@@ -60,6 +60,7 @@ const CHANNEL: u32 = 0x22;
 const GROUP: u32 = 0x33;
 const CLASS: u32 = 0xc36f;
 const COMMAND: u32 = 0xc36f_0108;
+const ENGINE_GR0: u32 = 1;
 const BASE: usize = 16;
 const INITIAL: u8 = 0xa5;
 const TIME_HIGH: u32 = 0x1234_5678;
@@ -109,7 +110,7 @@ impl Memory {
 }
 
 #[derive(Clone, Copy)]
-struct Channel {
+struct Chan {
     client: u32,
     object: u32,
     tsg: u32,
@@ -130,7 +131,7 @@ struct Group {
 }
 
 struct Objects {
-    chan: Vec<Channel>,
+    chan: Vec<Chan>,
     tsg: Vec<Group>,
 }
 
@@ -170,7 +171,7 @@ impl Fixture {
         let gpu = Ga10xGpu {
             mem: Memory { regs: Registers(pointer) },
             objs: Objects {
-                chan: vec![Channel {
+                chan: vec![Chan {
                     client: CLIENT, object: CHANNEL, tsg: GROUP,
                     chid: 0xabc, err: pointer as usize as u64,
                     err_pa: 0, err_off: 0, err_size: 4096, err_vram: false, notif_index: 1, engine: 0,
@@ -372,13 +373,21 @@ mod tests {
     }
 
     #[test]
-    fn zero_engine_defaults_to_one_and_nonzero_engine_selects_its_runlist() {
-        for (engine, token) in [(0, TOKEN), (2, 0x0026_0abc)] {
-            let mut fixture = Fixture::new();
-            fixture.gpu.objs.chan[0].err = 0;
-            fixture.gpu.objs.tsg[0].engine = engine;
-            assert_eq!(fixture.token(), Some((token, 0)));
-            assert_no_io(&fixture);
+    fn grouped_and_standalone_channels_select_their_runlist() {
+        for grouped in [true, false] {
+            for (engine, token) in [(0, TOKEN), (2, 0x0026_0abc)] {
+                let mut fixture = Fixture::new();
+                let channel = &mut fixture.gpu.objs.chan[0];
+                channel.err = 0;
+                if grouped {
+                    fixture.gpu.objs.tsg[0].engine = engine;
+                } else {
+                    channel.tsg = 0;
+                    channel.engine = engine;
+                }
+                assert_eq!(fixture.token(), Some((token, 0)), "grouped={grouped}, engine={engine}");
+                assert_no_io(&fixture);
+            }
         }
     }
 
@@ -445,9 +454,12 @@ mod tests {
 
 
 def make_harness(objects: str, route: str, channel_image: str, gsp: str) -> str:
+    _, opening, end = unique_block(objects, mask_rust(objects), r"^[ \t]*impl\s+Objects\b", "impl Objects")
+    channel_engine = function(objects[opening + 1:end - 1], "channel_engine")
     return (
         "// Generated from production work-submit, PTIMER, notification and control sources.\n"
         + FIXTURE
+        + "\nimpl Objects {\n" + channel_engine + "\n}\n"
         + "\nmod nv_rs_core { pub mod rmapi {\n"
         + "pub mod status { pub struct Status(pub u32); pub const INVALID_STATE: Status = Status(0x40); }\n"
         + "pub mod channel_image {\n" + function(channel_image, "notification") + "\n}\n}}\n"

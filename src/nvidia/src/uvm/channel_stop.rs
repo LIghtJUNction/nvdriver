@@ -77,24 +77,17 @@ pub struct GspStop {
 }
 
 impl GspStop {
-    /// GSP-RM answers in order (620.73.04 `kernel_gsp.c:3957-3961`), so an answer to
-    /// STOP_CHANNEL, or to the EVICT_CTX sent after it, means GSP-RM is done with the stop. A
-    /// stop it carries out takes the channel off its runlist, or RCs the channel when that
-    /// fails (580.178.04 `ctrla06fgpfifo.h:221-223`). An explicit RM refusal is propagated
-    /// to keep the channel attached. With neither answered, UVM retains the GPU VA space.
+    /// An explicit RM refusal keeps the channel attached. With no refusal, a successful
+    /// EVICT_CTX can confirm a stop whose reply timed out because GSP-RM answers in order
+    /// (620.73.04 `kernel_gsp.c:3957-3961`). With neither reply, UVM retains the GPU VA space.
     pub fn outcome(&self) -> Result<ChannelStop, NvStatus> {
-        for status in [self.stop.ok(), self.evict.and_then(Result::ok)]
-            .into_iter()
-            .flatten()
-        {
-            if status != 0 {
-                return Err(NvStatus(status));
-            }
-        }
-        if self.stop.is_ok() || matches!(self.evict, Some(Ok(_))) {
-            Ok(ChannelStop::Stopped)
-        } else {
-            Ok(ChannelStop::Unconfirmed)
+        let stop_status = self.stop.ok();
+        let evict_status = self.evict.and_then(Result::ok);
+        match (stop_status, evict_status) {
+            (Some(status), _) if status != 0 => Err(NvStatus(status)),
+            (_, Some(status)) if status != 0 => Err(NvStatus(status)),
+            (Some(_), _) | (_, Some(_)) => Ok(ChannelStop::Stopped),
+            (None, None) => Ok(ChannelStop::Unconfirmed),
         }
     }
 }
@@ -201,6 +194,8 @@ mod tests {
         let (result, _) = run([Ok(0x1f), TIMEOUT], 0x2080, true, false);
         assert_eq!(result.outcome(), Err(NvStatus(0x1f)));
         let (result, _) = run([Ok(0x1f), Ok(0)], 0x2080, true, false);
+        assert_eq!(result.outcome(), Err(NvStatus(0x1f)));
+        let (result, _) = run([Ok(0x1f), Ok(0x40)], 0x2080, true, false);
         assert_eq!(result.outcome(), Err(NvStatus(0x1f)));
         let (result, sent) = run([Ok(0), Ok(0)], 0x2080, true, true);
         assert_eq!(result.outcome(), Ok(ChannelStop::Stopped));

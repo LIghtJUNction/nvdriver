@@ -1,19 +1,31 @@
 #!/usr/bin/env python3
 """Test only the isolated Rust control node; never opens a GPU device."""
-import ctypes,os,struct,errno,json,hashlib,pathlib
-_LIBC=ctypes.CDLL(None,use_errno=True)
-_LIBC.ioctl.argtypes=[ctypes.c_int,ctypes.c_ulong,ctypes.c_void_p]
-_LIBC.ioctl.restype=ctypes.c_int
-R=pathlib.Path(__file__).resolve().parent.parent
-def req(n,size):return 0xc0004600|(size<<16)|n
-def call(fd,n,buf):
- arr=(ctypes.c_char*len(buf)).from_buffer(buf) if len(buf) else None
- ptr=ctypes.addressof(arr) if arr is not None else 0
- ctypes.set_errno(0)
- if _LIBC.ioctl(fd,req(n,len(buf)),ptr)<0:
-  err=ctypes.get_errno()
-  raise OSError(err,os.strerror(err))
- return buf
+import ctypes
+import errno
+import hashlib
+import json
+import os
+import pathlib
+import struct
+
+_LIBC = ctypes.CDLL(None, use_errno=True)
+_LIBC.ioctl.argtypes = [ctypes.c_int, ctypes.c_ulong, ctypes.c_void_p]
+_LIBC.ioctl.restype = ctypes.c_int
+R = pathlib.Path(__file__).resolve().parent.parent
+CHECK_VERSION_STR = 0xD2
+VERSION_STRING_OFFSET = 8
+
+
+def call(fd, number, buf):
+    storage = (ctypes.c_char * len(buf)).from_buffer(buf) if buf else None
+    ptr = ctypes.addressof(storage) if storage is not None else 0
+    request = 0xC0004600 | (len(buf) << 16) | number
+    ctypes.set_errno(0)
+    if _LIBC.ioctl(fd, request, ptr) < 0:
+        error = ctypes.get_errno()
+        raise OSError(error, os.strerror(error))
+    return buf
+
 
 def check(checks, name, value):
     passed = bool(value)
@@ -27,6 +39,7 @@ def root(checks, fd):
     call(fd, 0x2b, b)
     check(checks, 'root allocation NV_OK', struct.unpack_from('<I', b, 40)[0] == 0)
     return struct.unpack_from('<I', b, 8)[0]
+
 
 def expect_errno(checks, name, fn, value):
     try:
@@ -58,6 +71,23 @@ def is_strict_mode():
     return _read_optional_text(p, '').lower() in ('y', '1', 'true')
 
 
+def version_request(version=None):
+    request = bytearray(72)
+    if version is None:
+        struct.pack_into('<I', request, 0, ord('2'))
+    else:
+        end = VERSION_STRING_OFFSET + len(version)
+        request[VERSION_STRING_OFFSET:end] = version
+    return request
+
+
+def check_version(checks, name, fd, expected, *, query=False):
+    request = version_request(None if query else expected)
+    call(fd, CHECK_VERSION_STR, request)
+    version = request[VERSION_STRING_OFFSET:].split(b'\0', 1)[0]
+    check(checks, name, version == expected)
+
+
 def main():
     checks = []
     exp_ver, auto_version = version_settings()
@@ -66,42 +96,29 @@ def main():
     try:
         fd = os.open('/dev/nvidia-rsctl', os.O_RDWR)
         other = os.open('/dev/nvidia-rsctl', os.O_RDWR)
-        b = bytearray(72)
-        struct.pack_into('<I', b, 0, ord('2'))
-        call(fd, 210, b)
-        check(checks, 'version query', bytes(b[8:]).split(b'\0')[0] == exp_ver)
-        bad = bytearray(72)
-        bad[8:12] = b'bad\0'
-        expect_errno(checks, 'mismatched version EINVAL', lambda: call(fd, 210, bad), errno.EINVAL)
-        check(checks, 'mismatch still copies correct version', bytes(bad[8:]).split(b'\0')[0] == exp_ver)
+        check_version(checks, 'version query', fd, exp_ver, query=True)
+        bad = version_request(b'bad')
+        expect_errno(
+            checks, 'mismatched version EINVAL',
+            lambda: call(fd, CHECK_VERSION_STR, bad), errno.EINVAL,
+        )
+        corrected_version = bad[VERSION_STRING_OFFSET:].split(b'\0', 1)[0]
+        check(checks, 'mismatch still copies correct version', corrected_version == exp_ver)
         r580 = exp_ver.startswith(b'580.')
         same_abi = b'580.196.07' if r580 else b'620.70.06'
         other_abi = b'620.73.04' if r580 else b'580.178.04'
-        bad_abi = bytearray(72)
-        bad_abi[8:8 + len(other_abi)] = other_abi
-        expect_errno(checks, 'different UVM ABI EINVAL', lambda: call(fd, 210, bad_abi), errno.EINVAL)
+        bad_abi = version_request(other_abi)
+        expect_errno(
+            checks, 'different UVM ABI EINVAL',
+            lambda: call(fd, CHECK_VERSION_STR, bad_abi), errno.EINVAL,
+        )
         if auto_version and not is_strict_mode():
-            n1 = bytearray(72)
-            n1[8:8 + len(exp_ver)] = exp_ver
-            call(fd, 210, n1)
-            check(checks, 'permissive negotiate fd', bytes(n1[8:]).split(b'\0')[0] == exp_ver)
-            n2 = bytearray(72)
-            n2[8:8 + len(same_abi)] = same_abi
-            call(other, 210, n2)
-            check(checks, 'permissive negotiate other', bytes(n2[8:]).split(b'\0')[0] == same_abi)
-            q1 = bytearray(72)
-            struct.pack_into('<I', q1, 0, ord('2'))
-            call(fd, 210, q1)
-            check(checks, 'per-file version query fd', bytes(q1[8:]).split(b'\0')[0] == exp_ver)
-            q2 = bytearray(72)
-            struct.pack_into('<I', q2, 0, ord('2'))
-            call(other, 210, q2)
-            check(checks, 'per-file version query other', bytes(q2[8:]).split(b'\0')[0] == same_abi)
+            check_version(checks, 'permissive negotiate fd', fd, exp_ver)
+            check_version(checks, 'permissive negotiate other', other, same_abi)
+            check_version(checks, 'per-file version query fd', fd, exp_ver, query=True)
+            check_version(checks, 'per-file version query other', other, same_abi, query=True)
         else:
-            match = bytearray(72)
-            match[8:8 + len(exp_ver)] = exp_ver
-            call(fd, 210, match)
-            check(checks, 'configured driver version accepted', bytes(match[8:]).split(b'\0')[0] == exp_ver)
+            check_version(checks, 'configured driver version accepted', fd, exp_ver)
         h = root(checks, fd)
         g = root(checks, other)
         check(checks, 'per-file roots distinct', h != g)

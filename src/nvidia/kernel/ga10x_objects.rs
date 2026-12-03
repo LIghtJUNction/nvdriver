@@ -12,7 +12,9 @@ use core::ffi::c_void;
 use crate::dma::LinuxDma;
 use crate::ga10x::Ga10xGpu;
 use crate::ga10x_gsp::{self, DmaBuf, EINVAL, ENOMEM, ENOSPC};
+use nv_rs_abi::NvStatus;
 use nv_rs_core::gpu::ga10x_gsp as fw;
+use nv_rs_core::rmapi::channel::ENGINE_GR0;
 use nv_rs_core::uvm::channel_stop::{self, ChannelStop};
 
 unsafe extern "C" {
@@ -176,10 +178,20 @@ pub(crate) struct Objects {
 }
 
 impl Objects {
-    fn tsg(&mut self, client: u32, handle: u32) -> Option<usize> {
+    fn tsg(&self, client: u32, handle: u32) -> Option<usize> {
         self.tsg
             .iter()
             .position(|t| t.handle != 0 && t.client == client && t.handle == handle)
+    }
+
+    fn channel_engine(&self, channel: &Chan) -> Option<u32> {
+        let engine = if channel.tsg == 0 {
+            channel.engine
+        } else {
+            let group = self.tsg(channel.client, channel.tsg)?;
+            self.tsg[group].engine
+        };
+        Some(if engine == 0 { ENGINE_GR0 } else { engine })
     }
 
     fn chan(&mut self, client: u32, handle: u32) -> Option<usize> {
@@ -1767,19 +1779,7 @@ pub(crate) const fn nv2080_to_rm_engine_type(nv2080: u32) -> Option<usize> {
 pub(crate) fn work_submit_token(g: &mut Ga10xGpu, client: u32, object: u32) -> Option<(u32, u32)> {
     let c = g.objs.chan(client, object)?;
     let ch = g.objs.chan[c];
-    let engine_nv2080 = if ch.tsg != 0 {
-        let t = g.objs.tsg(client, ch.tsg)?;
-        if g.objs.tsg[t].engine != 0 {
-            g.objs.tsg[t].engine
-        } else {
-            1
-        }
-    } else if ch.engine != 0 {
-        ch.engine
-    } else {
-        1
-    };
-    let engine = nv2080_to_rm_engine_type(engine_nv2080)?;
+    let engine = nv2080_to_rm_engine_type(g.objs.channel_engine(&ch)?)?;
     if engine >= g.runlist.len() || !g.runlist_valid[engine] {
         return None;
     }
@@ -1818,18 +1818,8 @@ pub(crate) fn work_submit_token(g: &mut Ga10xGpu, client: u32, object: u32) -> O
     Some((token, 0))
 }
 
-/// UVM stops a channel before it unmaps the channel's context buffers (`uvm_va_space_destroy` ->
-/// `remove_gpu_va_space`). NVIDIA's UVM (`nvGpuOpsStopChannel`) sends `NVA06F_CTRL_CMD_STOP_CHANNEL` (0xa06f0112,
-/// the caller's bImmediate: 580.178.04 nv_gpu_ops.c:10960; one NvBool, ctrla06fgpfifo.h:241-243) on the channel, then
-/// for a GR channel `NV2080_CTRL_CMD_GPU_EVICT_CTX` (0x2080012c: engineType GR0, hClient, ChID 0, hChanClient, hObject;
-/// 20 bytes) on its session's subdevice, so the engine saves the context while the buffers are still mapped. Here on
-/// the channel's own client and subdevice (`channel_stop::gsp_stop_channel`). EVICT_CTX goes out whatever
-/// STOP_CHANNEL returned, as in stock (each control is only `NV_ASSERT_OK`, nv_gpu_ops.c:10961-10988).
-///
-/// `Unconfirmed` when neither control was answered: nothing shows that GSP-RM finished the stop, and the integrated
-/// UVM then keeps the channel's GPU VA space instead of unmapping it (`VaSpace::remove_gpu_va_space`). Logged once
-/// here. A channel the kernel side no longer has was freed in GSP-RM (`obj_free` runs only after GSP-RM freed it):
-/// `Stopped`.
+/// Runs the GSP stop sequence before UVM unmaps the channel's context buffers.
+/// A channel absent from the object table has already been freed in GSP-RM.
 #[inline(never)]
 pub(crate) fn stop_channel(
     g: &mut Ga10xGpu,
@@ -1837,58 +1827,41 @@ pub(crate) fn stop_channel(
     subdevice: u32,
     handle: u32,
     immediate: bool,
-) -> Result<ChannelStop, nv_rs_abi::NvStatus> {
+) -> Result<ChannelStop, NvStatus> {
     let Some(c) = g.objs.chan(client, handle) else {
         return Ok(ChannelStop::Stopped);
     };
-    let ch = g.objs.chan[c];
-    let engine = if ch.tsg != 0 {
-        g.objs.tsg(client, ch.tsg).map_or(1, |t| {
-            if g.objs.tsg[t].engine != 0 {
-                g.objs.tsg[t].engine
-            } else {
-                1
-            }
-        })
-    } else if ch.engine != 0 {
-        ch.engine
-    } else {
-        1
-    };
-    // A STOP_CHANNEL whose reply wait timed out here (bImmediate = 0 may wait for a busy channel) does not skip
-    // EVICT_CTX. GSP-RM answers in order (620.73.04 kernel_gsp.c:3957-3961, :1852-1854), so EVICT_CTX's reply
-    // comes only after GSP-RM has finished the stop; the late STOP_CHANNEL reply is dropped as stale
-    // (`Ga10xGsp::wait`).
-    let r = channel_stop::gsp_stop_channel(
+    let engine = g.objs.channel_engine(&g.objs.chan[c]).unwrap_or(ENGINE_GR0);
+    let replies = channel_stop::gsp_stop_channel(
         &mut |object, cmd, p: &mut [u8]| g.rm_control(client, object, cmd, p),
         client,
         subdevice,
         handle,
-        engine == 1,
+        engine == ENGINE_GR0,
         immediate,
     );
-    let (st, st2) = (r.stop.unwrap_or(0), r.evict.map_or(0, |e| e.unwrap_or(0)));
-    if st != 0 || st2 != 0 {
-        ga10x_gsp::error(
+    let outcome = replies.outcome();
+    match outcome {
+        Err(_) => ga10x_gsp::error(
             g.pci,
             b"stop channel: STOP_CHANNEL, EVICT_CTX status (handle)\0",
-            u64::from(st),
-            u64::from(st2),
+            u64::from(replies.stop.unwrap_or(0)),
+            u64::from(replies.evict.map_or(0, |reply| reply.unwrap_or(0))),
             u64::from(handle),
             0,
-        );
-    }
-    let outcome = r.outcome();
-    if outcome == Ok(ChannelStop::Unconfirmed) {
-        let errno = |reply: Result<u32, i32>| reply.err().map_or(0, |e| u64::from(e.unsigned_abs()));
-        ga10x_gsp::error(
-            g.pci,
-            b"stop channel: no answer to STOP_CHANNEL or EVICT_CTX, not confirmed stopped (errno, errno, handle)\0",
-            errno(r.stop),
-            r.evict.map_or(0, errno),
-            u64::from(handle),
-            0,
-        );
+        ),
+        Ok(ChannelStop::Unconfirmed) => {
+            let errno = |reply: Result<u32, i32>| u64::from(reply.err().unwrap_or(0).unsigned_abs());
+            ga10x_gsp::error(
+                g.pci,
+                b"stop channel: no answer to STOP_CHANNEL or EVICT_CTX, not confirmed stopped (errno, errno, handle)\0",
+                errno(replies.stop),
+                replies.evict.map_or(0, errno),
+                u64::from(handle),
+                0,
+            );
+        }
+        Ok(ChannelStop::Stopped) => {}
     }
     outcome
 }

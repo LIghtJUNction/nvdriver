@@ -414,17 +414,13 @@ impl VersionStore {
                 let cfg_len = self.copy_configured(&mut cfg_buf);
                 echoed_match = matches_cstr(&cfg_buf[..cfg_len]);
             }
-            if echoed_match {
-                if nv_rs_abi::Wire::encode(&request, bytes).is_err() {
-                    return -22;
-                }
-                return 0;
+            if !echoed_match {
+                Self::rewrite_mismatch_reply(&mut request.version_string, active_ver);
             }
-            Self::rewrite_mismatch_reply(&mut request.version_string, active_ver);
             if nv_rs_abi::Wire::encode(&request, bytes).is_err() {
                 return -22;
             }
-            return -22;
+            return if echoed_match { 0 } else { -22 };
         }
 
         let mut matched = false;
@@ -856,7 +852,7 @@ pub fn attach_ids<S: SystemView>(system: &S, params: &mut [u8]) -> NvStatus {
     status::OK
 }
 
-/// 0x127 `NV0000_CTRL_CMD_P2P_GET_CAPS_V2` (`_nv019707rm` [A][O], 176 bytes).
+/// 0x127 `NV0000_CTRL_CMD_P2P_GET_CAPS_V2` (`_nv019707rm` `[A][O]`, 176 bytes).
 pub fn p2p_get_caps_v2<S: SystemView>(system: &S, params: &mut [u8]) -> NvStatus {
     if params.len() < 176 {
         return status::INVALID_PARAM_STRUCT;
