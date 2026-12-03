@@ -3883,20 +3883,6 @@ pub unsafe extern "C" fn nv_rs_rmapi_set_force_p2p(node: *mut Node, force_p2p: u
     }
 }
 
-fn auto_default_version_for_abi() -> &'static [u8] {
-    #[cfg(not(nv_rs_edu_guest))]
-    {
-        match crate::gsp_bringup::gsp_abi() {
-            nv_rs_core::gpu::gsp_rpc::GspAbiVersion::R580 => b"580.178.04",
-            nv_rs_core::gpu::gsp_rpc::GspAbiVersion::R620 => b"620.73.04",
-        }
-    }
-    #[cfg(nv_rs_edu_guest)]
-    {
-        b"580.178.04"
-    }
-}
-
 /// Configures strict stock `NV_ESC_CHECK_VERSION_STR` matching (`strict_version_check`
 /// module param; default `false`).
 #[unsafe(no_mangle)]
@@ -3932,14 +3918,17 @@ pub unsafe extern "C" fn nv_rs_rmapi_get_driver_version(out: *mut u8, out_len: u
     }
 }
 
-/// Sets an optional runtime override for the reported NVIDIA driver version string.
-/// Empty or `"auto"` enables auto-selection from `gsp_abi` (`620.73.04` / `580.178.04`)
-/// and adopts valid versions negotiated by userspace clients.
+/// Sets the reported driver version and the Linux client ABI used for negotiation.
 ///
 /// # Safety
 /// `ptr` must be valid for `len` bytes when `len != 0`. Called once during module init.
 #[unsafe(no_mangle)]
-pub unsafe extern "C" fn nv_rs_rmapi_set_driver_version(ptr: *const u8, len: usize) {
+pub unsafe extern "C" fn nv_rs_rmapi_set_driver_version(
+    ptr: *const u8,
+    len: usize,
+    client_abi: u16,
+    auto_version: bool,
+) {
     unsafe {
         let raw = if ptr.is_null() || len == 0 {
             &[][..]
@@ -3948,23 +3937,12 @@ pub unsafe extern "C" fn nv_rs_rmapi_set_driver_version(ptr: *const u8, len: usi
             let end = s.iter().position(|&b| b == 0).unwrap_or(s.len());
             &s[..end]
         };
-        let is_auto = raw.is_empty()
-            || (raw.len() == 4
-                && raw[0] == b'a'
-                && raw[1] == b'u'
-                && raw[2] == b't'
-                && raw[3] == b'o');
         let _ver_guard = VersionLockGuard::acquire();
-        if is_auto {
-            let default_ver = auto_default_version_for_abi();
-            nv_rs_core::rmapi::client::set_auto_driver_version(true);
-            nv_rs_core::rmapi::client::set_configured_driver_version(default_ver);
-            nv_rs_core::rmapi::client::set_driver_version_override(default_ver);
-        } else {
-            nv_rs_core::rmapi::client::set_auto_driver_version(false);
-            nv_rs_core::rmapi::client::set_configured_driver_version(raw);
-            nv_rs_core::rmapi::client::set_driver_version_override(raw);
-        }
+        use nv_rs_core::rmapi::client;
+        client::global_version_store().set_client_abi(client_abi);
+        client::set_auto_driver_version(auto_version);
+        client::set_configured_driver_version(raw);
+        client::set_driver_version_override(raw);
     }
 }
 

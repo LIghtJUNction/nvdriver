@@ -5,21 +5,7 @@ These rules apply to every agent and subagent working in this directory. Put the
 ## Docs pointer map
 
 - `docs/KERNEL_COMPAT.md` — kernel-version compat guards (read when a `kernel-open` build breaks on a removed kernel symbol or before adding a version guard).
-- `docs/OFFLINE_TESTING.md` — offline RM and GSP property tests.
-- `docs/REPLAY_TESTING.md` — stock-620.73.04 ioctl transcripts and replay checks.
 - `docs/PARITY_AND_UNLOCKS.md` — parity/unlock status vs stock 580.178.04 (read before claiming any parity).
-
----
-
-## Code search: codegraph + geg (tested 2026-12-01)
-
-Use them in this order; fall back to `rg` for exact strings/regex.
-
-1. **codegraph** (`codegraph query <symbol>`, `codegraph explore "<question>"`, or the `codegraph_explore` MCP tool): exact definitions, callers/callees and source in one shot. First choice when you know or can guess a symbol name. Index lives in `.codegraph/` (`codegraph init -i` once, ~15 s; `codegraph sync` after large edits). Rust files with parse errors (e.g. `tests/oracles/*.rs`) contribute nothing.
-2. **geg** (semantic, local EmbeddingGemma; binary is `~/.cargo/bin/geg`, the mise shim does not work): for "where is behaviour X" when the name is unknown. Always scope to a subtree, e.g. `geg --jsonl --code -k 5 --no-progress 'GSP init-done handshake' src/nvidia/kernel`. Run on the whole `src/nvidia` the 32-candidate shortlist can miss the right file; widen with `--candidates 128` or use `geg index src/ && geg query --code ...`. Scores are not confidence: always open the hit and confirm.
-3. Then verify against current source and, for driver logic, with REA (section 1). Neither tool replaces REA evidence.
-
-`.geg/` and `.codegraph/` are local, git-ignored indexes (they hold absolute paths and source excerpts).
 
 ---
 

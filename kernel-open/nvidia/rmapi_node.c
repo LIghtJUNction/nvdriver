@@ -107,7 +107,7 @@ extern int nv_rs_rmapi_set_force_p2p(void *node, u32 force_p2p_mask);
 extern bool nv_rs_rmapi_set_gsp_abi(u32 gsp_abi_ver);
 extern void nv_rs_rmapi_set_strict_version_check(bool strict);
 extern size_t nv_rs_rmapi_get_driver_version(char *version, size_t len);
-extern void nv_rs_rmapi_set_driver_version(const char *version, size_t len);
+extern void nv_rs_rmapi_set_driver_version(const char *version, size_t len, u16 client_abi, bool auto_version);
 extern int nv_rs_rmapi_gpu_release(void *node, u32 minor);
 extern u32 nv_rs_rmapi_register_fd(bool caller_registered, bool target_control,
                                    bool target_registered, bool same_file);
@@ -669,7 +669,7 @@ static char *driver_version = "580.178.04";
 static bool strict_version_check = true;
 module_param(driver_version, charp, 0444);
 MODULE_PARM_DESC(driver_version,
-                 "Reported NVIDIA userspace driver version string (NV_RS_PCI_TEST_EDU default \"580.178.04\"; set \"auto\" to derive from gsp_abi and adopt valid client versions when strict_version_check=0)");
+                 "Reported NVIDIA userspace driver version string (NV_RS_PCI_TEST_EDU default \"580.178.04\"; set \"auto\" to derive from rm_api and adopt matching client versions when strict_version_check=0)");
 module_param(strict_version_check, bool, 0444);
 MODULE_PARM_DESC(strict_version_check,
                  "Enforce strict stock NV_ESC_CHECK_VERSION_STR matching against driver_version (NV_RS_PCI_TEST_EDU default 1=strict stock, 0=permissive auto-negotiation)");
@@ -3963,10 +3963,10 @@ int nv_rs_rmapi_node_init(void)
         if (!nv_rs_rmapi_set_gsp_abi(gsp_abi))
             pr_warn("nvidia_rs: gsp_abi=%u is not 580 or 620, keeping the default GSP-RM ABI\n",
                     gsp_abi);
-        const char *version = driver_version && *driver_version ? driver_version
-                                                                : nv_rs_client_version();
+        const char *version = nv_rs_client_version();
         nv_rs_rmapi_set_strict_version_check(strict_version_check);
-        nv_rs_rmapi_set_driver_version(version, strlen(version));
+        nv_rs_rmapi_set_driver_version(version, strlen(version), rm_api,
+                                       driver_version && !strcmp(driver_version, "auto"));
     }
     nv_rs_rmapi_state = state;
     result = misc_register(&nv_rs_rmapi_device);

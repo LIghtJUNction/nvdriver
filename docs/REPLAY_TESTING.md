@@ -81,8 +81,8 @@ capture into an original-driver golden.
 - `captures/golden/known-gaps.tsv`: controls the stock driver served that our 580-derived table does
   not match. The offline test fails on a new entry and on a stale one.
 - `captures/baseline/*.json`: divergences of the candidate driver you accept, written locally by
-  `replay_live.sh --update` (not committed; the live gate fails on a new divergence and reports
-  fixed ones, so a baseline only shrinks).
+  `replay_live.sh --update`. The ordinary live gate fails on new divergences and reports fixed
+  ones. An explicit update replaces the local baseline with the full set of current divergences.
 - Workloads: `nvidia-smi -L`, `nvidia-smi`, `tools/ioctl_capture/cuda_basic.py` (cuInit, context,
   alloc, H2D, D2H, free, destroy). Add a workload by recording it with `run` and listing it in
   `replay_live.sh` and `replay_diff.py golden`.
@@ -117,12 +117,21 @@ historical default is 620. For example, once the original 580 modules are loaded
 health has been established:
 
 ```sh
-mkdir -p captures/stock-580
-NV_CAPTURE_UVM_ABI=580 \
-NV_CAPTURE_LIBRARY_PATH="$PWD/target/r580-userspace/580.178.04" \
-CAPTURE_SUDO='sudo -n' \
-  sh tools/ioctl_capture/capture_stock.sh run stock-580/cuda-basic -- \
+mkdir -p captures/stock/r580
+export NV_CAPTURE_UVM_ABI=580
+export NV_CAPTURE_LIBRARY_PATH="$PWD/target/r580-userspace/580.178.04"
+export CAPTURE_SUDO='sudo -n'
+smi="$NV_CAPTURE_LIBRARY_PATH/nvidia-smi"
+sh tools/ioctl_capture/capture_stock.sh run stock/r580/nvidia-smi-L -- "$smi" -L
+sh tools/ioctl_capture/capture_stock.sh run stock/r580/nvidia-smi -- "$smi"
+sh tools/ioctl_capture/capture_stock.sh run stock/r580/cuda-basic -- \
   python3 tools/ioctl_capture/cuda_basic.py
+python3 tools/ioctl_capture/replay_diff.py golden \
+  --driver 'stock 580.178.04 open, AD107 RTX 4060 Laptop' \
+  --output captures/golden/stock-580.178.04.json \
+  captures/stock/r580/nvidia-smi-L.jsonl \
+  captures/stock/r580/nvidia-smi.jsonl \
+  captures/stock/r580/cuda-basic.jsonl
 ```
 
 Retain the original module, firmware and userspace hashes, successful workload output, raw

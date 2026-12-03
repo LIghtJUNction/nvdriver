@@ -47,12 +47,9 @@ def _read_optional_text(path, default):
 def version_settings():
     p = pathlib.Path('/sys/module/nvidia_rs/parameters')
     dv = _read_optional_text(p / 'driver_version', '580.178.04')
-    if not dv or dv == '(null)':
+    if dv in ('', '(null)', 'auto'):
         abi = _read_optional_text(p / 'rm_api', '580')
-        return (b'620.73.04' if abi == '620' else b'580.178.04'), False
-    if dv == 'auto':
-        abi = _read_optional_text(p / 'gsp_abi', '620')
-        return (b'580.178.04' if abi == '580' else b'620.73.04'), True
+        return (b'620.73.04' if abi == '620' else b'580.178.04'), dv == 'auto'
     return dv.encode(), False
 
 
@@ -77,23 +74,29 @@ def main():
         bad[8:12] = b'bad\0'
         expect_errno(checks, 'mismatched version EINVAL', lambda: call(fd, 210, bad), errno.EINVAL)
         check(checks, 'mismatch still copies correct version', bytes(bad[8:]).split(b'\0')[0] == exp_ver)
+        r580 = exp_ver.startswith(b'580.')
+        same_abi = b'580.196.07' if r580 else b'620.70.06'
+        other_abi = b'620.73.04' if r580 else b'580.178.04'
+        bad_abi = bytearray(72)
+        bad_abi[8:8 + len(other_abi)] = other_abi
+        expect_errno(checks, 'different UVM ABI EINVAL', lambda: call(fd, 210, bad_abi), errno.EINVAL)
         if auto_version and not is_strict_mode():
             n1 = bytearray(72)
-            n1[8:19] = b'580.178.04\0'
+            n1[8:8 + len(exp_ver)] = exp_ver
             call(fd, 210, n1)
-            check(checks, 'permissive negotiate fd', bytes(n1[8:]).split(b'\0')[0] == b'580.178.04')
+            check(checks, 'permissive negotiate fd', bytes(n1[8:]).split(b'\0')[0] == exp_ver)
             n2 = bytearray(72)
-            n2[8:19] = b'570.124.06\0'
+            n2[8:8 + len(same_abi)] = same_abi
             call(other, 210, n2)
-            check(checks, 'permissive negotiate other', bytes(n2[8:]).split(b'\0')[0] == b'570.124.06')
+            check(checks, 'permissive negotiate other', bytes(n2[8:]).split(b'\0')[0] == same_abi)
             q1 = bytearray(72)
             struct.pack_into('<I', q1, 0, ord('2'))
             call(fd, 210, q1)
-            check(checks, 'per-file version query fd', bytes(q1[8:]).split(b'\0')[0] == b'580.178.04')
+            check(checks, 'per-file version query fd', bytes(q1[8:]).split(b'\0')[0] == exp_ver)
             q2 = bytearray(72)
             struct.pack_into('<I', q2, 0, ord('2'))
             call(other, 210, q2)
-            check(checks, 'per-file version query other', bytes(q2[8:]).split(b'\0')[0] == b'570.124.06')
+            check(checks, 'per-file version query other', bytes(q2[8:]).split(b'\0')[0] == same_abi)
         else:
             match = bytearray(72)
             match[8:8 + len(exp_ver)] = exp_ver

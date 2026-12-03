@@ -35,6 +35,3 @@ __pycache__/
 /captures/*.jsonl
 /captures/*.stdout
 /captures/*.stderr
-/.geg/
-/.codegraph/
-/reports/emergency-*/
