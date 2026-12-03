@@ -60,7 +60,8 @@ modprobe --show-depends nvidia_rs
 ```
 
 The packaged profile uses `runtime_engines=1 rm_api=580 gsp_abi=580
-driver_version=580.196.07`. Rebuild the boot image if your setup embeds older
+driver_version=580.196.07` and automatically requests the fastest shared PCIe
+generation up to Gen5. [PCIe defaults and overrides](PCIE_LINK_SPEED.md) Rebuild the boot image if your setup embeds older
 modprobe settings, then reboot once.
 
 ## Verify after reboot

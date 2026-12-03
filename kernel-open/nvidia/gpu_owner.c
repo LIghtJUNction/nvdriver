@@ -13,6 +13,7 @@
 #include <linux/preempt.h>
 #include <linux/spinlock.h>
 #include <linux/pci.h>
+#include <linux/delay.h>
 #include <linux/fs.h>
 #include <linux/miscdevice.h>
 #include <linux/version.h>
@@ -268,7 +269,7 @@ u32 nv_rs_v100_p0_volt_uv(void) {
 }
 static unsigned int force_pcie_gen = 0;
 module_param(force_pcie_gen, uint, 0644);
-MODULE_PARM_DESC(force_pcie_gen, "Opt-in PCIe link-speed override (0=untouched default, 2=Gen2 5GT/s, 3=Gen3 8GT/s, 4=Gen4 16GT/s for CMP/P10x/legacy hosts, #168)");
+MODULE_PARM_DESC(force_pcie_gen, "Opt-in PCIe link-speed override (0=untouched default, 2=Gen2 5GT/s, 3=Gen3 8GT/s, 4=Gen4 16GT/s, 5=Gen5 32GT/s, #168)");
 u32 nv_rs_force_pcie_gen(void) { return READ_ONCE(force_pcie_gen); }
 static char force_pcie_gen_map[256] = "";
 module_param_string(force_pcie_gen_map, force_pcie_gen_map, sizeof(force_pcie_gen_map), 0644);
@@ -287,58 +288,129 @@ size_t nv_rs_force_pcie_gen_map_copy(u8 *out, size_t cap)
     kernel_param_unlock(THIS_MODULE);
     return n;
 }
-u32 nv_rs_pci_upstream_max_gen(struct nv_rs_pci *pci)
+/* Serialize link changes requested by this driver, including rollback. */
+static DEFINE_MUTEX(nv_rs_pcie_speed_lock);
+
+static u32 nv_rs_pcie_supported_speeds(struct pci_dev *pdev)
+{
+    u32 caps;
+    u32 max_gen;
+
+    if (pcie_capability_read_dword(pdev, PCI_EXP_LNKCAP2, &caps))
+        return 0;
+    if (caps & PCI_EXP_LNKCAP2_SLS)
+        return caps & PCI_EXP_LNKCAP2_SLS;
+
+    /* Older PCIe capabilities only advertise the highest supported speed. */
+    if (pcie_capability_read_dword(pdev, PCI_EXP_LNKCAP, &caps))
+        return 0;
+    max_gen = caps & PCI_EXP_LNKCAP_SLS;
+    return max_gen >= 1 && max_gen <= 2 ? GENMASK(max_gen, 1) : 0;
+}
+
+static int nv_rs_pcie_wait_link(struct pci_dev *port, u16 min_gen,
+                               u16 min_width, u16 *status)
+{
+    unsigned long deadline = jiffies + msecs_to_jiffies(1000);
+
+    do {
+        if (pcie_capability_read_word(port, PCI_EXP_LNKSTA, status) ||
+            *status == U16_MAX)
+            return -EIO;
+        if (!(*status & PCI_EXP_LNKSTA_LT) &&
+            (*status & PCI_EXP_LNKSTA_CLS) >= min_gen &&
+            (*status & PCI_EXP_LNKSTA_NLW) >= min_width)
+            return 0;
+        usleep_range(1000, 2000);
+    } while (time_before(jiffies, deadline));
+
+    return -ETIMEDOUT;
+}
+
+static int nv_rs_pcie_retrain(struct pci_dev *port)
+{
+    int ret = pcie_capability_set_word(port, PCI_EXP_LNKCTL, PCI_EXP_LNKCTL_RL);
+
+    if (!ret && port->clear_retrain_link)
+        ret = pcie_capability_clear_word(port, PCI_EXP_LNKCTL, PCI_EXP_LNKCTL_RL);
+    return ret ? pcibios_err_to_errno(ret) : 0;
+}
+
+int nv_rs_pci_raise_link_speed(struct nv_rs_pci *pci, u32 requested)
 {
     struct device *device = pci ? nv_rs_pci_device(pci) : NULL;
-    struct pci_dev *pdev, *bridge;
-    u32 lnkcap = 0;
-    if (!device)
+    struct pci_dev *pdev, *port;
+    u32 speeds;
+    u16 original, before = 0, after = 0, target, width;
+    int ret, restore = 0;
+
+    if (!device || requested < 2 || requested > 5)
         return 0;
     pdev = to_pci_dev(device);
-    bridge = pci_upstream_bridge(pdev);
-    if (!bridge || !pci_is_pcie(bridge))
+    port = pci_upstream_bridge(pdev);
+    if (!port || !pci_is_pcie(pdev) || !pci_is_pcie(port) ||
+        pci_physfn(pdev) != pdev || (pcie_caps_reg(port) & PCI_EXP_FLAGS_VERS) < 2)
         return 0;
-    if (pcie_capability_read_dword(bridge, PCI_EXP_LNKCAP, &lnkcap) != 0)
+    if (pci_pcie_type(port) != PCI_EXP_TYPE_ROOT_PORT &&
+        pci_pcie_type(port) != PCI_EXP_TYPE_DOWNSTREAM)
         return 0;
-    return lnkcap & PCI_EXP_LNKCAP_SLS;
+
+    mutex_lock(&nv_rs_pcie_speed_lock);
+    speeds = nv_rs_pcie_supported_speeds(port) &
+             nv_rs_pcie_supported_speeds(pdev) & GENMASK(requested, 1);
+    if (!speeds)
+        goto out;
+    target = fls(speeds) - 1;
+    if (nv_rs_pcie_wait_link(port, 1, 1 << PCI_EXP_LNKSTA_NLW_SHIFT, &before) ||
+        (before & PCI_EXP_LNKSTA_CLS) >= target)
+        goto out;
+    if (pcie_capability_read_word(port, PCI_EXP_LNKCTL2, &original) ||
+        original == U16_MAX)
+        goto out;
+
+    width = before & PCI_EXP_LNKSTA_NLW;
+    ret = pcie_capability_clear_and_set_word(port, PCI_EXP_LNKCTL2,
+                                             PCI_EXP_LNKCTL2_TLS, target);
+    if (ret) {
+        pci_warn(pdev, "PCIe Gen%u target write failed (%d)\n",
+                 target, pcibios_err_to_errno(ret));
+        goto out;
+    }
+
+    ret = nv_rs_pcie_retrain(port);
+    if (!ret)
+        ret = nv_rs_pcie_wait_link(port, target, width, &after);
+    if (!ret) {
+        pci_info(pdev, "PCIe link raised from Gen%u x%u to Gen%u x%u\n",
+                 before & PCI_EXP_LNKSTA_CLS,
+                 width >> PCI_EXP_LNKSTA_NLW_SHIFT,
+                 after & PCI_EXP_LNKSTA_CLS,
+                 (after & PCI_EXP_LNKSTA_NLW) >> PCI_EXP_LNKSTA_NLW_SHIFT);
+        goto out;
+    }
+
+    restore = pcie_capability_clear_and_set_word(port, PCI_EXP_LNKCTL2,
+                                                PCI_EXP_LNKCTL2_TLS,
+                                                original & PCI_EXP_LNKCTL2_TLS);
+    if (restore) {
+        restore = pcibios_err_to_errno(restore);
+    } else {
+        u16 status;
+
+        restore = nv_rs_pcie_wait_link(port, 0, 0, &status);
+        if (!restore)
+            restore = nv_rs_pcie_retrain(port);
+        if (!restore)
+            restore = nv_rs_pcie_wait_link(port, before & PCI_EXP_LNKSTA_CLS,
+                                          width, &status);
+    }
+    pci_warn(pdev, "PCIe Gen%u training failed (%d, link status %#06x), restore status %d\n",
+             target, ret, after, restore);
+out:
+    mutex_unlock(&nv_rs_pcie_speed_lock);
+    return restore;
 }
-u32 nv_rs_pci_upstream_get_target_gen(struct nv_rs_pci *pci)
-{
-    struct device *device = pci ? nv_rs_pci_device(pci) : NULL;
-    struct pci_dev *pdev, *bridge;
-    u16 lnkctl2 = 0;
-    if (!device)
-        return 0;
-    pdev = to_pci_dev(device);
-    bridge = pci_upstream_bridge(pdev);
-    if (!bridge || !pci_is_pcie(bridge))
-        return 0;
-    if (pcie_capability_read_word(bridge, PCI_EXP_LNKCTL2, &lnkctl2) != 0)
-        return 0;
-    return lnkctl2 & PCI_EXP_LNKCTL2_TLS;
-}
-int nv_rs_pci_upstream_set_target_gen(struct nv_rs_pci *pci, u32 target_gen)
-{
-    struct device *device = pci ? nv_rs_pci_device(pci) : NULL;
-    struct pci_dev *pdev, *bridge;
-    u32 lnkcap = 0, max_gen;
-    u16 lnkctl2 = 0;
-    if (!device || target_gen < 1 || target_gen > 5)
-        return -EINVAL;
-    pdev = to_pci_dev(device);
-    bridge = pci_upstream_bridge(pdev);
-    if (!bridge || !pci_is_pcie(bridge))
-        return 0;
-    if (pcie_capability_read_dword(bridge, PCI_EXP_LNKCAP, &lnkcap) != 0)
-        return 0;
-    max_gen = lnkcap & PCI_EXP_LNKCAP_SLS;
-    if (max_gen == 0 || target_gen > max_gen)
-        return -EINVAL;
-    if (pcie_capability_read_word(bridge, PCI_EXP_LNKCTL2, &lnkctl2) != 0)
-        return 0;
-    lnkctl2 = (u16)((lnkctl2 & ~PCI_EXP_LNKCTL2_TLS) | (target_gen & PCI_EXP_LNKCTL2_TLS));
-    return pcie_capability_write_word(bridge, PCI_EXP_LNKCTL2, lnkctl2);
-}
+
 static bool idle_pstate = false;
 module_param(idle_pstate, bool, 0644);
 MODULE_PARM_DESC(idle_pstate, "Opt-in built-in headless idle P-state power governor (default 0; 1 steps GPC to low-power idle after idle_pstate_delay_s, #169)");
