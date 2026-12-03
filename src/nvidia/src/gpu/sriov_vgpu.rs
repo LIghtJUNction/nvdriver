@@ -114,17 +114,29 @@ impl SriovVgpuManager {
         Err(NvStatus(0x57))
     }
 
-    /// Destroys a VF instance.
+    /// Destroys a VF instance and rewinds `next_vram_offset` to the highest active watermark.
     pub fn destroy_vf(&mut self, gfid: u8) -> NvStatus {
+        let mut found = false;
+        let mut watermark = 0u64;
         for slot in self.vfs.iter_mut() {
             if let Some(vf) = *slot {
                 if vf.gfid == gfid {
                     *slot = None;
-                    return NvStatus::OK;
+                    found = true;
+                } else {
+                    let end = vf.vram_offset.saturating_add(vf.vram_size);
+                    if end > watermark {
+                        watermark = end;
+                    }
                 }
             }
         }
-        NvStatus(0x57)
+        if found {
+            self.next_vram_offset = watermark;
+            NvStatus::OK
+        } else {
+            NvStatus(0x57)
+        }
     }
 }
 
@@ -143,5 +155,7 @@ mod tests {
         assert_eq!(mgr.set_dirty_page_tracking(vf1, true), NvStatus::OK);
         assert_eq!(mgr.mark_dirty_page(vf1, 3).unwrap(), 1 << 3);
         assert_eq!(mgr.destroy_vf(vf1), NvStatus::OK);
+        // Destroying the sole VF reclaims VRAM watermark so a full 16 GiB VF fits.
+        assert_eq!(mgr.create_vf(16 * 1024 * 1024 * 1024).unwrap(), 1);
     }
 }

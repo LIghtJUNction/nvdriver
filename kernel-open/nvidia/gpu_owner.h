@@ -34,6 +34,7 @@ bool nv_rs_runtime_engines(void);
 /* Opt-in storm-guarded PGRAPH-only PCI IRQ arming (`live_pci_irq=1`). */
 bool nv_rs_live_pci_irq(void);
 bool nv_rs_unlock_ada_tensor(void);
+void nv_rs_ada_tensor_unlock_log(u32 gpu_id, u8 status, u32 plm, u32 ss0, u32 ss1);
 bool nv_rs_dyn_bar1_p2p(void);
 bool nv_rs_disable_ecc(void);
 bool nv_rs_unpriv_profiling(void);
@@ -50,6 +51,7 @@ u32 nv_rs_v100_p0_volt_uv(void);
 u32 nv_rs_force_pcie_gen(void);
 bool nv_rs_idle_pstate(void);
 u32 nv_rs_idle_pstate_delay_s(void);
+u32 nv_rs_idle_pstate_gpc_khz(void);
 u32 nv_rs_vram_limit_mb(void);
 void nv_rs_p0_boost_log(u32 gpc_from_khz, u32 gpc_to_khz, u32 xbar_to_khz);
 void nv_rs_volt_scale_log(u32 gpu_id, u32 load_st, u32 get_st, u32 set_st,
@@ -74,4 +76,20 @@ void nv_rs_runtime_hshub_complete(struct nv_rs_pci *pci, int rc);
 int nv_rs_runtime_request_hshub_update(struct nv_rs_pci *pci, u32 cfg0, u32 cfg1, u32 cfg2, u32 cfg6);
 u32 nv_rs_pci_gpu_id(struct nv_rs_pci *pci);
 bool nv_rs_pci_bdf(struct nv_rs_pci *pci, u16 *domain, u8 *bus, u8 *dev, u8 *func);
+u32 nv_rs_vram_limit_mb(void);
+size_t nv_rs_vram_limit_mb_map_copy(u8 *out, size_t cap);
+u64 nv_rs_pci_dsn(struct nv_rs_pci *pci);
+u32 nv_rs_p100_hbm_ndiv(void);
+size_t nv_rs_p100_hbm_ndiv_map_copy(u8 *out, size_t cap);
+u32 nv_rs_ga100_hbm_ndiv(void);
+size_t nv_rs_ga100_hbm_ndiv_map_copy(u8 *out, size_t cap);
+void nv_rs_hbm_clock_arch_log(u32 arch_id, u32 from_khz, u32 to_khz, u32 from_ndiv, u32 to_ndiv, u32 lock_us);
+u32 nv_rs_force_pcie_gen(void);
+size_t nv_rs_force_pcie_gen_map_copy(u8 *out, size_t cap);
+u32 nv_rs_pci_upstream_max_gen(struct nv_rs_pci *pci);
+u32 nv_rs_pci_upstream_get_target_gen(struct nv_rs_pci *pci);
+int nv_rs_pci_upstream_set_target_gen(struct nv_rs_pci *pci, u32 target_gen);
+u32 nv_rs_gddr5x_timing_profile(void);
+size_t nv_rs_gddr5x_timing_map_copy(u8 *out, size_t cap);
+void nv_rs_gddr5x_timing_log(u32 profile, u32 from_t0, u32 to_t0, u32 from_t1, u32 to_t1);
 #endif

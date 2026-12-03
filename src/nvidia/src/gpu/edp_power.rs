@@ -21,6 +21,7 @@ pub struct EdpPowerSequencer {
     pub power_on_to_ml_ms: u32,
     pub power_off_to_on_ms: u32,
     pub last_transition_ms: u64,
+    pub has_powered_off: bool,
 }
 
 impl Default for EdpPowerSequencer {
@@ -36,6 +37,7 @@ impl EdpPowerSequencer {
             power_on_to_ml_ms: 200,  // T1+T3 default (200 ms)
             power_off_to_on_ms: 500, // T12 minimum off-to-on recovery (500 ms)
             last_transition_ms: 0,
+            has_powered_off: false,
         }
     }
 
@@ -44,7 +46,7 @@ impl EdpPowerSequencer {
         if self.state != EdpPanelState::Off {
             return NvStatus::OK;
         }
-        if self.last_transition_ms != 0
+        if self.has_powered_off
             && now_ms.saturating_sub(self.last_transition_ms) < u64::from(self.power_off_to_on_ms)
         {
             return NvStatus(0x63); // NV_ERR_STATE_IN_USE (T12 cooldown active)
@@ -81,6 +83,7 @@ impl EdpPowerSequencer {
     pub fn power_off(&mut self, now_ms: u64) {
         self.state = EdpPanelState::Off;
         self.last_transition_ms = now_ms;
+        self.has_powered_off = true;
     }
 }
 
@@ -99,5 +102,11 @@ mod tests {
         edp.power_off(2000);
         assert_eq!(edp.power_on_rail(2200), NvStatus(0x63)); // T12 < 500ms
         assert_eq!(edp.power_on_rail(2600), NvStatus::OK);
+
+        // Powering off at timestamp 0 must still enforce the T12 cooldown.
+        let mut edp0 = EdpPowerSequencer::new();
+        edp0.power_off(0);
+        assert_eq!(edp0.power_on_rail(100), NvStatus(0x63));
+        assert_eq!(edp0.power_on_rail(500), NvStatus::OK);
     }
 }

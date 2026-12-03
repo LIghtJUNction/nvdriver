@@ -261,7 +261,7 @@ fn fuzz_control_never_panics_and_is_deterministic() {
 #[test]
 fn fuzz_wrong_buffer_length_is_rejected() {
     // The adapter always copies what `prepare` asked for; a block of another length must
-    // end in INVALID_ARGUMENT, never an out-of-range slice.
+    // return the method's length error, never an out-of-range slice.
     let (mut node, objects) = setup();
     let call = Call {
         caller: who(),
@@ -291,13 +291,19 @@ fn fuzz_wrong_buffer_length_is_rejected() {
                 node.execute(&call, &mut top, &mut params, &mut UserWrites::default())
             }));
             assert!(r.is_ok(), "{:#x} len {len} panicked", m.id);
-            if len != m.param_size as usize {
-                assert_eq!(
-                    word(&top, 28),
-                    status::INVALID_ARGUMENT.0,
-                    "{:#x} len {len}",
-                    m.id
-                );
+            let pid_control = matches!(
+                m.id,
+                super::pid_info::CMD_GET_PIDS | super::pid_info::CMD_GET_PID_INFO
+            );
+            let expected_len = m.param_size as usize;
+            // PID controls consume a fixed prefix and ignore trailing bytes.
+            if len < expected_len || (len > expected_len && !pid_control) {
+                let length_error = if pid_control {
+                    status::INVALID_PARAM_STRUCT
+                } else {
+                    status::INVALID_ARGUMENT
+                };
+                assert_eq!(word(&top, 28), length_error.0, "{:#x} len {len}", m.id);
             } else {
                 assert!(defined(word(&top, 28)), "{:#x} len {len}", m.id);
             }

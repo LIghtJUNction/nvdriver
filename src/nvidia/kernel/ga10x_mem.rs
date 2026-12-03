@@ -64,6 +64,8 @@ pub(crate) struct Ga10xMem {
     pub bar1_size: u64,
     /// User video memory nvdriver's allocator hands out: [heap_base, client_last].
     pub client_last: u64,
+    /// Effective `vram_limit_mb` / `vram_limit_mb_map` ceiling in bytes (0 = uncapped).
+    pub vram_limit_bytes: u64,
     pub int_floor: u64,
     pub int_top: u64,
     map: *mut u64,
@@ -100,7 +102,18 @@ impl Ga10xMem {
         self.int_pages = (internal >> 12) as usize;
         self.int_top = (info.heap_limit + 1) & !0x1f_ffff;
         self.int_floor = self.int_top - internal;
-        self.client_last = self.int_floor - 1;
+        let natural_client_last = self.int_floor - 1;
+        let limit_mb = crate::adapter_start::effective_vram_limit_mb(pci);
+        let Some(client_last) = nv_rs_core::mmu::vram::clamp_client_heap_last(
+            info.heap_base,
+            natural_client_last,
+            limit_mb,
+        ) else {
+            return Err(ENOSPC);
+        };
+        self.client_last = client_last;
+        self.vram_limit_bytes =
+            nv_rs_core::mmu::vram::effective_vram_limit_bytes(info.fb_length, limit_mb);
         let p = crate::ga10x_gsp::alloc_zeroed(self.int_pages / 8).cast::<u64>();
         if p.is_null() {
             return Err(ENOMEM);
@@ -345,7 +358,7 @@ impl Ga10xMem {
         self.wr64(pd2, pde_vid(pd1));
         self.wr64(root, pde_vid(pd2));
         let _ = self.rd32(root);
-        let r = self.tlb_invalidate(0).and_then(|()| self.bar1_check());
+        let r = self.tlb_invalidate(0).and_then(|()| self.bar1_check(len));
         if let Err(e) = r {
             self.wr64(root, old);
             let _ = self.tlb_invalidate(0);
@@ -376,8 +389,11 @@ impl Ga10xMem {
 
     /// A word written through the BAR0 window reads back through BAR1, and the other way round.
     #[inline(never)]
-    fn bar1_check(&self) -> Result<(), i32> {
-        let va = self.info.heap_base + 0x1000;
+    fn bar1_check(&self, mapped_len: u64) -> Result<(), i32> {
+        let va = self.info.heap_base.checked_add(0x1000).ok_or(EINVAL)?;
+        if va.checked_add(0x1000).is_none_or(|end| end > mapped_len) {
+            return Err(EINVAL);
+        }
         let pci = self.regs.0;
         if unsafe { nv_rs_pci_bar1_map(pci, va, 0x1000) } != 0 {
             return Err(EIO);
@@ -479,14 +495,18 @@ impl Ga10xMem {
     /// Maps one 4 KiB page at `va` in the kernel-managed space with root `root` (PD3): PD3 (4 x 8 B, VA 48:47), PD2
     /// (512 x 8 B, 46:38), PD1 (512 x 8 B, 37:29), PD0 (256 x 16 B, 28:21; the small-page table in the upper 8
     /// bytes), PT (512 x 8 B, 20:12). `sys`: coherent system memory. `kind`: `NV_MMU_VER2_PTE_KIND` (bits 63:56).
+    /// `priv_only`: `NV_MMU_VER2_PTE_PRIVILEGE_TRUE` (bit 5). `read_only`: `NV_MMU_VER2_PTE_READ_ONLY_TRUE` (bit 6).
     #[inline(never)]
-    pub fn map4k_kind(
+    #[allow(clippy::too_many_arguments)]
+    pub fn map4k_flags(
         &mut self,
         root: u64,
         va: u64,
         pa: u64,
         sys: bool,
         kind: u8,
+        priv_only: bool,
+        read_only: bool,
     ) -> Result<(), i32> {
         let pd2 = self.pde_child(root, ((va >> 47) & 3) * 8).ok_or(ENOMEM)?;
         let pd1 = self
@@ -498,13 +518,29 @@ impl Ga10xMem {
         let pt = self
             .pde_child(pd0, ((va >> 21) & 0xff) * 16 + 8)
             .ok_or(ENOMEM)?;
-        // PTE: valid, aperture 0 video / 2 coherent system (+ VOL), address 53:8, kind 63:56
+        // PTE: valid, aperture 0 video / 2 coherent system (+ VOL), PRIVILEGE (5), READ_ONLY (6),
+        // address 53:8, kind 63:56
         let pte = (pa >> 4)
             | 1
             | if sys { (2 << 1) | (1 << 3) } else { 0 }
+            | if priv_only { 1 << 5 } else { 0 }
+            | if read_only { 1 << 6 } else { 0 }
             | (u64::from(kind) << 56);
         self.wr64(pt + ((va >> 12) & 0x1ff) * 8, pte);
         Ok(())
+    }
+
+    /// Maps one 4 KiB unprivileged read-write page with explicit `NV_MMU_VER2_PTE_KIND` (bits 63:56).
+    #[inline(never)]
+    pub fn map4k_kind(
+        &mut self,
+        root: u64,
+        va: u64,
+        pa: u64,
+        sys: bool,
+        kind: u8,
+    ) -> Result<(), i32> {
+        self.map4k_flags(root, va, pa, sys, kind, false, false)
     }
 
     /// Maps one 4 KiB page with kind 0 (pitch).

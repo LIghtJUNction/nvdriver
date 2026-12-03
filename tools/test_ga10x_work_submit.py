@@ -116,6 +116,7 @@ struct Channel {
     chid: u32,
     err: u64,
     err_pa: u64,
+    err_off: u64,
     err_size: u64,
     err_vram: bool,
     notif_index: u32,
@@ -172,7 +173,7 @@ impl Fixture {
                 chan: vec![Channel {
                     client: CLIENT, object: CHANNEL, tsg: GROUP,
                     chid: 0xabc, err: pointer as usize as u64,
-                    err_pa: 0, err_size: 4096, err_vram: false, notif_index: 1, engine: 0,
+                    err_pa: 0, err_off: 0, err_size: 4096, err_vram: false, notif_index: 1, engine: 0,
                 }],
                 tsg: vec![Group { client: CLIENT, object: GROUP, engine: 1 }],
             },

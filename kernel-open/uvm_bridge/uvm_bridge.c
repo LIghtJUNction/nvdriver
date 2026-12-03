@@ -449,6 +449,8 @@ static void bridge_chan_free(u64 handle)
 static inline u64 h2u(const void *p) { return (u64)(uintptr_t)p; }
 static inline void *u2h(u64 v) { return (void *)(uintptr_t)v; }
 
+#include "uvm_bridge_exports.h"
+
 NV_STATUS nvUvmInterfaceRegisterUvmCallbacks(struct UvmOpsUvmEvents *importedUvmOps)
 {
 	NV_STATUS st;

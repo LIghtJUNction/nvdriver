@@ -412,7 +412,9 @@ fn sort_extents_by_base(extents: &mut [Extent]) {
     }
 }
 
-/// In-place O(N) merge of adjacent/overlapping sorted `Extent`s. Returns the merged prefix length.
+/// In-place O(N) merge of adjacent, overlapping, or duplicate sorted `Extent`s.
+/// Guarantees the returned prefix is strictly disjoint and monotonically ordered by both
+/// `base` and `last`, which is required by descending (`FLAG_REVERSE`) walks in `free_blocks_sorted`.
 fn merge_sorted_extents(extents: &mut [Extent]) -> usize {
     if extents.is_empty() {
         return 0;
@@ -430,6 +432,22 @@ fn merge_sorted_extents(extents: &mut [Extent]) -> usize {
         }
     }
     write + 1
+}
+
+/// Counts whole `page`-aligned bytes inside the inclusive interval `[low, high]` without overflow.
+fn whole_aligned_bytes(low: u64, high: u64, page: u64) -> u64 {
+    if page == 0 {
+        return 0;
+    }
+    let Some(start) = low.div_ceil(page).checked_mul(page) else {
+        return 0;
+    };
+    if high < start {
+        return 0;
+    }
+    let span = high - start;
+    let pages = span / page + u64::from(span % page == page - 1);
+    pages.saturating_mul(page)
 }
 
 /// One physical segment of a non-contiguous video allocation (`scatter_id != 0`), linked
@@ -709,6 +727,9 @@ pub fn first_fit(
     align: u64,
     used: &dyn Fn(usize) -> Option<Extent>,
 ) -> Option<u64> {
+    if size == 0 || align == 0 {
+        return None;
+    }
     free_blocks(first, last, used, false, |low, high| {
         let start = low.checked_add(align - 1)? / align * align;
         let end = start.checked_add(size - 1)?;
@@ -725,6 +746,9 @@ pub fn last_fit(
     align: u64,
     used: &dyn Fn(usize) -> Option<Extent>,
 ) -> Option<u64> {
+    if size == 0 || align == 0 {
+        return None;
+    }
     free_blocks(first, last, used, true, |low, high| {
         let start = (high - low).checked_sub(size - 1)?.checked_add(low)? / align * align;
         (start >= low).then_some(start)
@@ -733,12 +757,12 @@ pub fn last_fit(
 
 /// Bytes of whole `page`-aligned pages that are free in `[first, last]`.
 fn free_pages(first: u64, last: u64, page: u64, used: &dyn Fn(usize) -> Option<Extent>) -> u64 {
+    if page == 0 {
+        return 0;
+    }
     let mut total = 0u64;
     free_blocks(first, last, used, false, |low, high| -> Option<()> {
-        let start = low.div_ceil(page) * page;
-        if high >= start {
-            total += (high - start + 1) / page * page;
-        }
+        total = total.saturating_add(whole_aligned_bytes(low, high, page));
         None
     });
     total
@@ -764,7 +788,7 @@ pub fn heap_fit(
         }
         let (block_lo, block_hi) = (low.max(range.base), high.min(range.last));
         let start = if down {
-            block_hi.wrapping_sub(size).wrapping_add(1) / align * align
+            block_hi.checked_sub(size - 1)? / align * align
         } else {
             block_lo.checked_add(align - 1)? / align * align
         };
@@ -1310,7 +1334,7 @@ fn virtual_request(
                 }
                 let (block_lo, block_hi) = (low.max(range.base), high.min(range.last));
                 let start = if down {
-                    block_hi.wrapping_sub(size).wrapping_add(1) / align * align
+                    block_hi.checked_sub(size - 1)? / align * align
                 } else {
                     block_lo.checked_add(align - 1)? / align * align
                 };
@@ -1502,6 +1526,18 @@ pub trait OsMemory {
         descriptor: i32,
     ) -> Result<u64, NvStatus>;
     /// Hardware: the end of such a mapping.
+    fn map_pascal_userd(
+        &mut self,
+        _gpu: u32,
+        _address: u64,
+        _length: u64,
+        _descriptor: i32,
+        _owner: u64,
+        _block: u32,
+    ) -> Result<(u64, u64), NvStatus> {
+        Err(status::NOT_SUPPORTED)
+    }
+    fn unmap_pascal_userd(&mut self, _cookie: u64) {}
     fn unmap_video(&mut self, gpu: u32, address: u64);
     /// Hardware: a CPU mapping of a BAR0 register window (`0xc361` usermode doorbell or
     /// `0x90e6` PMC page); returns the physical address (`BAR0 + offset`) and attaches an
@@ -1531,6 +1567,11 @@ pub trait OsMemory {
         _bytes: &[u8],
     ) -> NvStatus {
         status::NOT_SUPPORTED
+    }
+    /// Resolves (and lazily DMA-maps for `gpu`) the 4 KiB-aligned GPU-visible address of
+    /// `page_index` inside a system-memory allocation (`nv_rs_rmapi_os_page_dma`).
+    fn page_dma(&mut self, _gpu: u32, _pages: OsToken, _page_index: u64) -> Result<u64, NvStatus> {
+        Err(status::NOT_SUPPORTED)
     }
 }
 
@@ -1662,6 +1703,8 @@ pub struct Mapping {
     /// The address the request returned; `NV_ESC_RM_UNMAP_MEMORY` names the mapping by it.
     pub address: u64,
     pub video: bool,
+    /// GPU file's unique USERD VMA key; zero for other mappings.
+    pub userd_cookie: u64,
 }
 
 pub const OBJECTS: usize = 2560;
@@ -1995,6 +2038,18 @@ impl<A: RmAlloc> Table<A> {
         heap: &Heap,
         reserved: Option<Extent>,
     ) -> Result<Option<Extent>, NvStatus> {
+        self.virtual_alloc_with_reserved(block, heap, reserved, |c, s| c == client && s == space)
+    }
+    /// Allocates a virtual range against all existing extents whose `(client, space)`
+    /// satisfy `same_space`, allowing original and duplicated VA-space handles to share
+    /// a single non-overlapping extent set, while excluding an optional reserved range.
+    pub fn virtual_alloc_with_reserved(
+        &mut self,
+        block: &mut [u8],
+        heap: &Heap,
+        reserved: Option<Extent>,
+        mut same_space: impl FnMut(u32, u32) -> bool,
+    ) -> Result<Option<Extent>, NvStatus> {
         self.scratch.clear();
         if let Some(res) = reserved {
             if !self.scratch.try_push(res) {
@@ -2007,13 +2062,14 @@ impl<A: RmAlloc> Table<A> {
                 range: Some(ext),
             } = object.backing
             {
-                if object.client == client && owner == space && !self.scratch.try_push(ext) {
+                if same_space(object.client, owner) && !self.scratch.try_push(ext) {
                     return Err(status::INSUFFICIENT_RESOURCES);
                 }
             }
         }
         sort_extents_by_base(self.scratch.as_mut_slice());
-        virtual_memory_sorted(block, heap, self.scratch.as_slice())
+        let merged_len = merge_sorted_extents(self.scratch.as_mut_slice());
+        virtual_memory_sorted(block, heap, &self.scratch.as_slice()[..merged_len])
     }
     pub fn find(&self, client: u32, handle: u32) -> Option<Object> {
         self.objects
@@ -2152,6 +2208,31 @@ impl<A: RmAlloc> Table<A> {
         }
     }
 
+    /// Returns whether an orphaned (`handle == 0`) system-memory allocation for `pages` is
+    /// still retained in the table.
+    pub fn has_system_orphan(&self, pages: OsToken) -> bool {
+        pages != 0
+            && self.objects.iter().flatten().any(|object| {
+                object.handle == 0
+                    && matches!(object.backing, Backing::System { pages: p, .. } if p == pages)
+            })
+    }
+    /// Removes and returns the orphaned (`handle == 0`) system-memory allocation for `pages`
+    /// so the caller can release its OS pages once the last channel exits.
+    pub fn take_system_orphan(&mut self, pages: OsToken) -> Option<Object> {
+        if pages == 0 {
+            return None;
+        }
+        self.objects
+            .iter_mut()
+            .find(|slot| {
+                slot.is_some_and(|object| {
+                    object.handle == 0
+                        && matches!(object.backing, Backing::System { pages: p, .. } if p == pages)
+                })
+            })
+            .and_then(Option::take)
+    }
     /// Total distinct bytes of video memory currently allocated on `gpu` in O(N log N)
     /// using `self.scratch` (merging duplicate/overlapping physical ranges so duped or
     /// IPC-aliased handles are counted once).
@@ -2218,6 +2299,7 @@ impl<A: RmAlloc> Table<A> {
                 .iter()
                 .take_while(|e| e.base == offset)
                 .filter(|e| e.last == last)
+                .take(2)
                 .count();
             let share = if holders <= 1 {
                 VideoShare::Private
@@ -2234,14 +2316,25 @@ impl<A: RmAlloc> Table<A> {
     /// O(N log N) using `self.scratch`, merging duplicate/overlapping physical ranges
     /// so duped or IPC-aliased handles are counted once.
     pub fn video_heap_stats(&mut self, gpu: u32, region: Extent) -> Result<(u64, u64), NvStatus> {
+        self.video_heap_stats_with_base(gpu, region)
+            .map(|(used, largest_free, _)| (used, largest_free))
+    }
+    /// Returns `(allocated_bytes, largest_free_bytes, largest_free_base)` within `region`
+    /// on `gpu`. When the heap is empty, `largest_free_base == region.base`.
+    pub fn video_heap_stats_with_base(
+        &mut self,
+        gpu: u32,
+        region: Extent,
+    ) -> Result<(u64, u64, u64), NvStatus> {
         if region.base > region.last {
-            return Ok((0, 0));
+            return Ok((0, 0, region.base));
         }
         self.collect_video_extents(gpu)?;
         sort_extents_by_base(self.scratch.as_mut_slice());
         let mut cursor = region.base;
         let mut used = 0u64;
         let mut largest_free = 0u64;
+        let mut largest_free_base = region.base;
         let mut exhausted = false;
         for &ext in self.scratch.as_slice() {
             if ext.last < cursor {
@@ -2254,6 +2347,7 @@ impl<A: RmAlloc> Table<A> {
                 let gap = ext.base - cursor;
                 if gap > largest_free {
                     largest_free = gap;
+                    largest_free_base = cursor;
                 }
                 cursor = ext.base;
             }
@@ -2269,9 +2363,10 @@ impl<A: RmAlloc> Table<A> {
             let gap = region.last.saturating_sub(cursor).saturating_add(1);
             if gap > largest_free {
                 largest_free = gap;
+                largest_free_base = cursor;
             }
         }
-        Ok((used, largest_free))
+        Ok((used, largest_free, largest_free_base))
     }
     /// The `index`-th physical range the allocator of `gpu` has handed out (expanding
     /// non-contiguous scatter allocations into their constituent physical extents).
@@ -3111,6 +3206,67 @@ mod tests {
             ext.base,
             reserved.last
         );
+    }
+
+    #[test]
+    fn reverse_video_alloc_merges_overlapping_extents_and_guards_zero_inputs() {
+        assert_eq!(first_fit(0, 0xffff, 0, 0x1000, &none), None);
+        assert_eq!(first_fit(0, 0xffff, 0x1000, 0, &none), None);
+        assert_eq!(last_fit(0, 0xffff, 0, 0x1000, &none), None);
+        assert_eq!(last_fit(0, 0xffff, 0x1000, 0, &none), None);
+        assert_eq!(whole_aligned_bytes(u64::MAX - 0x10, u64::MAX, PAGE_64K), 0);
+
+        let mut table: Table = Table::new();
+        // Two overlapping extents where the second has a larger `base` but smaller `last`:
+        // without merging, a FLAG_REVERSE scan would hand out space inside the first extent.
+        table
+            .insert(Object {
+                client: 1,
+                handle: 1,
+                gpu: 7,
+                size: 0x0040_0000,
+                backing: Backing::Video {
+                    offset: 0x0010_0000,
+                    bytes: 0x0040_0000,
+                    page: PAGE_64K,
+                    pte_kind: 0,
+                    scatter_id: 0,
+                },
+                p2p: 0,
+                duped: false,
+            })
+            .unwrap();
+        table
+            .insert(Object {
+                client: 2,
+                handle: 2,
+                gpu: 7,
+                size: 0x0010_0000,
+                backing: Backing::Video {
+                    offset: 0x0020_0000,
+                    bytes: 0x0010_0000,
+                    page: PAGE_64K,
+                    pte_kind: 0,
+                    scatter_id: 0,
+                },
+                p2p: 0,
+                duped: true,
+            })
+            .unwrap();
+
+        let mut block = [0u8; PARAMS];
+        put(&mut block, 0, 0xc1d0_0001);
+        put(&mut block, 8, FLAG_REVERSE);
+        put(&mut block, 24, 0x1100_0000); // VIDMEM + 64K + contiguous
+        put_quad(&mut block, 64, 0x0010_0000);
+        let region = VideoRegion {
+            base: 0,
+            last: 0x004f_ffff,
+        };
+        let granted = table.video_alloc(7, &mut block, &region).unwrap();
+        // Must land at 0, below the merged extent [0x10_0000, 0x4f_ffff]; without merging,
+        // the descending walk would hand out 0x0040_0000 inside the first extent.
+        assert_eq!(granted.offset, 0);
     }
 
     #[test]

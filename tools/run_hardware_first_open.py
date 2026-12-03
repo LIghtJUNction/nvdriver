@@ -184,6 +184,22 @@ try:
     report["driver_after_load"] = driver()
     if report["driver_after_load"] != "nvidia_rs":
         raise RuntimeError(f"GPU is bound to {report['driver_after_load']}")
+    # Read the loaded module's parameters rather than guessing from a spelling such as
+    # runtime_engines=Y/on/1. Any positive bringup=N overrides runtime_engines in
+    # resolve_bringup_mode(), so diagnostic mode expects EOPNOTSUPP while effective
+    # runtime mode (runtime_engines=Y and bringup=0) must open successfully (#57).
+    runtime = Path("/sys/module/nvidia_rs/parameters/runtime_engines").read_text().strip()
+    if runtime not in ("Y", "N"):
+        raise RuntimeError(f"unexpected runtime_engines value {runtime!r}")
+    bringup_raw = Path("/sys/module/nvidia_rs/parameters/bringup").read_text().strip()
+    try:
+        bringup_param = int(bringup_raw, 0)
+    except ValueError as error:
+        raise RuntimeError(f"unexpected bringup value {bringup_raw!r}") from error
+    if bringup_param < 0:
+        raise RuntimeError(f"unexpected negative bringup value {bringup_param!r}")
+    report["runtime_engines"] = runtime == "Y"
+    report["effective_runtime_engines"] = (runtime == "Y") and (bringup_param == 0)
     for _ in range(50):
         if node.exists():
             break
@@ -195,7 +211,10 @@ try:
         report["first_open"] = errno.errorcode.get(error.errno, str(error.errno))
         report["first_open_errno"] = error.errno
     # Linux gives EOPNOTSUPP and ENOTSUP the same number; errorcode names it ENOTSUP.
-    if report.get("first_open_errno") != errno.EOPNOTSUPP:
+    expected_open = (report.get("first_open") == "succeeded"
+                     if report["effective_runtime_engines"]
+                     else report.get("first_open_errno") == errno.EOPNOTSUPP)
+    if not expected_open:
         raise RuntimeError(f"unexpected first open result {report['first_open']}")
 except Exception as error:  # the restore below must still run
     failure = str(error)

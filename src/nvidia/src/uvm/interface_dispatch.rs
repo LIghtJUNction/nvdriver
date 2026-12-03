@@ -91,10 +91,15 @@ impl UvmGpuDescriptor {
             name[i] = src[i];
             i += 1;
         }
-        let fb_size = if fb_size_bytes >= (1u64 << 30) {
+        let fb_size = if fb_size_bytes > 0 {
             fb_size_bytes
         } else {
             32 * 1024 * 1024 * 1024
+        };
+        let reserved_fb_bytes = if fb_size / 8 < 256 * 1024 * 1024 {
+            fb_size / 8
+        } else {
+            256 * 1024 * 1024
         };
         Self {
             uuid,
@@ -107,7 +112,7 @@ impl UvmGpuDescriptor {
             tpc_count: 40,
             max_tpc_per_gpc_count: 7,
             fb_size_bytes: fb_size,
-            reserved_fb_bytes: 256 * 1024 * 1024,
+            reserved_fb_bytes,
             ecc_enabled: true,
             nvlink_recovery_enabled: false,
             numa_enabled: false,
@@ -1167,9 +1172,17 @@ impl UvmInterfaceRegistry {
         if !align.is_power_of_two() {
             return Err(NvStatus::INVALID_ARGUMENT);
         }
-        let gpu_va = (self.next_gpu_va + align - 1) & !(align - 1);
+        let gpu_va = self
+            .next_gpu_va
+            .checked_add(align - 1)
+            .ok_or(NV_ERR_INSUFFICIENT_RESOURCES)?
+            & !(align - 1);
+        let aligned_len = length
+            .checked_add(0xfff)
+            .ok_or(NV_ERR_INSUFFICIENT_RESOURCES)?
+            & !0xfff;
         let next = gpu_va
-            .checked_add((length + 0xfff) & !0xfff)
+            .checked_add(aligned_len)
             .ok_or(NV_ERR_INSUFFICIENT_RESOURCES)?;
         let phys_handle = if alloc_info.h_phys_handle != 0 {
             alloc_info.h_phys_handle
@@ -1742,8 +1755,12 @@ impl UvmInterfaceRegistry {
     /// Allocates an aligned internal GPU VA inside `[0x1_0000_0000, 0x1_2000_0000)` for GPFIFO.
     pub fn alloc_internal_gpu_va(&mut self, bytes: u64, align: u64) -> Option<u64> {
         let align = align.max(0x1000);
-        let va = (self.next_gpu_va + align - 1) & !(align - 1);
-        let next = va.checked_add((bytes + 0xfff) & !0xfff)?;
+        if !align.is_power_of_two() {
+            return None;
+        }
+        let va = self.next_gpu_va.checked_add(align - 1)? & !(align - 1);
+        let aligned_bytes = bytes.checked_add(0xfff)? & !0xfff;
+        let next = va.checked_add(aligned_bytes)?;
         self.next_gpu_va = next;
         Some(va)
     }
@@ -2014,10 +2031,27 @@ impl UvmInterfaceRegistry {
         if page_size == 0 || !page_size.is_power_of_two() || out_pages.is_empty() {
             return NvStatus::INVALID_ARGUMENT;
         }
+        // Preflight overflow & VRAM bounds before mutating `pma_next_phys` or `out_pages`.
+        let mut cursor = gpu.pma_next_phys;
+        for _ in 0..out_pages.len() {
+            let Some(aligned) = cursor
+                .checked_add(page_size - 1)
+                .map(|v| v & !(page_size - 1))
+            else {
+                return NV_ERR_INSUFFICIENT_RESOURCES;
+            };
+            let Some(next) = aligned.checked_add(page_size) else {
+                return NV_ERR_INSUFFICIENT_RESOURCES;
+            };
+            if gpu.desc.fb_size_bytes != 0 && next > gpu.desc.fb_size_bytes {
+                return NV_ERR_INSUFFICIENT_RESOURCES;
+            }
+            cursor = next;
+        }
         for slot in out_pages.iter_mut() {
             let aligned = (gpu.pma_next_phys + page_size - 1) & !(page_size - 1);
             *slot = aligned;
-            gpu.pma_next_phys = aligned.saturating_add(page_size);
+            gpu.pma_next_phys = aligned + page_size;
         }
         NvStatus::OK
     }
@@ -2727,6 +2761,15 @@ mod tests {
         assert_eq!(d32.fb_size_bytes, 32 * 1024 * 1024 * 1024);
         assert!(d32.name.starts_with(b"Tesla V100-SXM2-32GB\0"));
 
+        // Sub-1 GiB clamped VRAM limits must be preserved (never expanded to 32 GiB), while
+        // fb_size_bytes == 0 retains the 32 GiB unknown-size fallback.
+        let d_small = UvmGpuDescriptor::tesla_v100(uuid16, 0x1db1 << 16, 512 * 1024 * 1024);
+        assert_eq!(d_small.fb_size_bytes, 512 * 1024 * 1024);
+        assert_eq!(d_small.reserved_fb_bytes, 64 * 1024 * 1024);
+        let d_unknown = UvmGpuDescriptor::tesla_v100(uuid32, 0x1db5 << 16, 0);
+        assert_eq!(d_unknown.fb_size_bytes, 32 * 1024 * 1024 * 1024);
+        assert_eq!(d_unknown.reserved_fb_bytes, 256 * 1024 * 1024);
+
         let mut reg = UvmInterfaceRegistry::new(false, false);
         reg.add_probed_gpu(d32).unwrap();
         reg.set_gpu_pma_base(&uuid32, 0x4_0000_0000);
@@ -2947,5 +2990,35 @@ mod tests {
             reg.p2p_object_destroy(sess2, p_other),
             NV_ERR_INVALID_OBJECT_HANDLE
         );
+    }
+
+    #[test]
+    fn va_and_pma_allocators_reject_overflow_and_vram_overrun() {
+        let mut reg = UvmInterfaceRegistry::new(false, false);
+        let mut desc = UvmGpuDescriptor::tesla_v100_32gb([0x55; 16]);
+        desc.fb_size_bytes = 0x0400_0000; // 64 MiB
+        reg.add_probed_gpu(desc).unwrap();
+        let (sess, _) = reg.session_create().unwrap();
+        let dev = reg.device_create(sess, &[0x55; 16]).unwrap();
+
+        // Overflowing internal GPU VA request returns None without mutating next_gpu_va.
+        let before = reg.next_gpu_va;
+        assert_eq!(reg.alloc_internal_gpu_va(u64::MAX, 0x1000), None);
+        assert_eq!(reg.alloc_internal_gpu_va(0x1000, 0x3000), None);
+        assert_eq!(reg.next_gpu_va, before);
+
+        // PMA allocation exceeding VRAM fails atomically without mutating pma_next_phys.
+        let mut pages = [0u64; 33]; // 33 * 2 MiB = 66 MiB > 64 MiB
+        assert_eq!(
+            reg.pma_alloc_pages(dev, 0x20_0000, &mut pages),
+            NV_ERR_INSUFFICIENT_RESOURCES
+        );
+        // Smaller allocation still succeeds cleanly starting at 0x100_0000 (initial pma_next_phys).
+        let mut ok_pages = [0u64; 2];
+        assert_eq!(
+            reg.pma_alloc_pages(dev, 0x20_0000, &mut ok_pages),
+            NvStatus::OK
+        );
+        assert!(ok_pages[1] > ok_pages[0]);
     }
 }

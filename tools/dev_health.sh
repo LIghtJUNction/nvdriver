@@ -9,6 +9,7 @@
 # NV_RS_CUDA_LIBDIR selects isolated libraries and their paired nvidia-smi.
 # Exit 0 = healthy, 1 = stop all GPU work and report to the user, 2 = usage.
 set -u
+ROOT=$(CDPATH= cd -- "$(dirname -- "$0")/.." && pwd)
 MODE=${1:-pre}
 case "$MODE:$#" in
     pre:0|pre:1|post:1) ;;
@@ -19,9 +20,14 @@ BAD=0
 fail() { echo "FAIL: $*"; BAD=1; }
 warn() { echo "warn: $*"; }
 
-TAINT=$(cat /proc/sys/kernel/tainted)
-[ $((TAINT & 128)) -eq 0 ] || fail "kernel has oopsed (taint $TAINT); reboot is the only clean recovery"
-[ $((TAINT & 32)) -eq 0 ] || warn "bad page taint (taint $TAINT)"
+TAINT=$(cat /proc/sys/kernel/tainted 2>/dev/null || true)
+case "$TAINT" in
+    ''|*[!0-9]*) fail "cannot read numeric /proc/sys/kernel/tainted (got '$TAINT')" ;;
+    *)
+        [ $((TAINT & 128)) -eq 0 ] || fail "kernel has oopsed (taint $TAINT); reboot is the only clean recovery"
+        [ $((TAINT & 32)) -eq 0 ] || warn "bad page taint (taint $TAINT)"
+        ;;
+esac
 
 # nvidia_rs_rt* parks in D state by design; any other D-state nvidia thread is a hang.
 STUCK=$(ps -eLo pid=,stat=,comm= | awk '$2 ~ /^D/ && $3 ~ /nv_open_q|nvidia|nv_queue|rmmod|insmod/ && $3 !~ /^nvidia_rs_rt/')
@@ -42,7 +48,7 @@ fi
 
 sudo -n true 2>/dev/null || fail "passwordless sudo is not available"
 
-if [ -x tools/dev_mode.sh ] && ! sh tools/dev_mode.sh status 2>/dev/null | grep -q ': on'; then
+if [ -f "$ROOT/tools/dev_mode.sh" ] && ! sh "$ROOT/tools/dev_mode.sh" status 2>/dev/null | grep -q ': on'; then
     warn "dev mode is off: desktop processes can pin the module (sh tools/dev_mode.sh on)"
 fi
 
@@ -115,10 +121,12 @@ if [ "$MODE" = post ] && [ "$BAD" -eq 0 ]; then
     [ -z "$SMI_LIBDIR" ] || set -- env "LD_LIBRARY_PATH=$SMI_LIBDIR" "$@"
     if ! timeout -k 5 30 sudo -n "$@" >"$SMI" 2>&1; then
         fail "nvidia-smi -L failed or timed out (30 s); GSP-RM may be wedged. Do not retry:"
+        cat "$SMI"
+    else
+        cat "$SMI"
+        grep -q '^GPU 0:' "$SMI" || fail "nvidia-smi lists no GPU; runtime init failed (journalctl -k; if -12/ENOMEM: sync; echo 3 > /proc/sys/vm/drop_caches; echo 1 > /proc/sys/vm/compact_memory, then reload)"
+        sudo -n dmesg --level=err,crit,alert,emerg 2>/dev/null | tail -5 | grep -i nvidia_rs && warn "nvidia_rs logged errors above"
     fi
-    cat "$SMI"
-    grep -q '^GPU 0:' "$SMI" || fail "nvidia-smi lists no GPU; runtime init failed (journalctl -k; if -12/ENOMEM: sync; echo 3 > /proc/sys/vm/drop_caches; echo 1 > /proc/sys/vm/compact_memory, then reload)"
-    sudo -n dmesg --level=err,crit,alert,emerg 2>/dev/null | tail -5 | grep -i nvidia_rs && warn "nvidia_rs logged errors above"
 fi
 
 [ "$BAD" -eq 0 ] && echo "health ($MODE): ok"

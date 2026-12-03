@@ -240,40 +240,40 @@ pub fn bios_info_v1(params: &[u8], nested: &mut [u8]) -> NvStatus {
 }
 
 /// 0x2080013f `_nv057831rm` (`NV2080_CTRL_CMD_GPU_GET_OEM_BOARD_INFO`, 136 bytes),
-/// populated from live SPI/PROM InfoROM `OBD` when available, with GV100-SXM2-32GB fallback.
+/// populated from live SPI/PROM InfoROM `OBD` when available; returns `NOT_SUPPORTED`
+/// when no live OBD object is present instead of fabricating a board serial number.
 #[inline(never)]
 pub fn gpu_oem_board_info_from_inforom(
     inforom: Option<&crate::gpu::inforom_spi::LiveInfoRom>,
     params: &mut [u8],
 ) -> NvStatus {
-    let st = gpu_oem_board_info(params);
-    if st != status::OK {
-        return st;
+    if params.len() < 136 {
+        return status::INVALID_PARAM_STRUCT;
     }
-    if let Some(ir) = inforom {
-        if let Some(obd) = ir.obd {
-            put(params, 0x00, obd.build_date);
-            if obd.marketing_name[0] != 0 {
-                let mut i = 0usize;
-                while i < 24 {
-                    params[0x04 + i] = obd.marketing_name[i];
-                    i += 1;
-                }
-            }
-            if obd.serial_number[0] != 0 {
-                let mut i = 0usize;
-                while i < 16 {
-                    params[0x1c + i] = obd.serial_number[i];
-                    i += 1;
-                }
-            }
-            if obd.part_number[0] != 0 {
-                let mut i = 0usize;
-                while i < 20 {
-                    params[0x44 + i] = obd.part_number[i];
-                    i += 1;
-                }
-            }
+    zero_slice(params);
+    let Some(obd) = inforom.and_then(|ir| ir.obd) else {
+        return status::NOT_SUPPORTED;
+    };
+    put(params, 0x00, obd.build_date);
+    if obd.marketing_name[0] != 0 {
+        let mut i = 0usize;
+        while i < 24 {
+            params[0x04 + i] = core::hint::black_box(obd.marketing_name[i]);
+            i += 1;
+        }
+    }
+    if obd.serial_number[0] != 0 {
+        let mut i = 0usize;
+        while i < 16 {
+            params[0x1c + i] = core::hint::black_box(obd.serial_number[i]);
+            i += 1;
+        }
+    }
+    if obd.part_number[0] != 0 {
+        let mut i = 0usize;
+        while i < 20 {
+            params[0x44 + i] = core::hint::black_box(obd.part_number[i]);
+            i += 1;
         }
     }
     status::OK
@@ -1729,6 +1729,59 @@ mod tests {
             u32::from_le_bytes([nested[12], nested[13], nested[14], nested[15]]),
             0x01
         );
+    }
+
+    #[test]
+    fn gpu_oem_board_info_from_inforom_populates_live_obd_and_rejects_absent() {
+        let mut params = [0xa5u8; 136];
+        // Short buffer returns INVALID_PARAM_STRUCT.
+        assert_eq!(
+            gpu_oem_board_info_from_inforom(None, &mut params[..135]),
+            status::INVALID_PARAM_STRUCT
+        );
+        // No InfoROM / no OBD returns NOT_SUPPORTED and zeroes params.
+        assert_eq!(
+            gpu_oem_board_info_from_inforom(None, &mut params),
+            status::NOT_SUPPORTED
+        );
+        assert!(params.iter().all(|&b| b == 0));
+
+        let mut ir = crate::gpu::inforom_spi::LiveInfoRom::empty();
+        ir.valid = true;
+        assert_eq!(
+            gpu_oem_board_info_from_inforom(Some(&ir), &mut params),
+            status::NOT_SUPPORTED
+        );
+
+        let mut obd = crate::gpu::vbios_devinit::InfoRomObd {
+            header: crate::gpu::vbios_devinit::InfoRomObjectHeader {
+                object_type: *b"OBD",
+                version: 1,
+                subversion: 1,
+                size: 128,
+                checksum: 0,
+            },
+            build_date: 0x2018_0615,
+            marketing_name: [0; 24],
+            serial_number: [0; 16],
+            part_number: [0; 20],
+        };
+        obd.marketing_name[..10].copy_from_slice(b"Tesla V100");
+        obd.serial_number[..13].copy_from_slice(b"0322718017841");
+        obd.part_number[..15].copy_from_slice(b"699-2G503-0201-");
+        ir.obd = Some(obd);
+
+        assert_eq!(
+            gpu_oem_board_info_from_inforom(Some(&ir), &mut params),
+            status::OK
+        );
+        assert_eq!(
+            u32::from_le_bytes([params[0], params[1], params[2], params[3]]),
+            0x2018_0615
+        );
+        assert_eq!(&params[0x04..0x0e], b"Tesla V100");
+        assert_eq!(&params[0x1c..0x29], b"0322718017841");
+        assert_eq!(&params[0x44..0x53], b"699-2G503-0201-");
     }
 
     #[test]

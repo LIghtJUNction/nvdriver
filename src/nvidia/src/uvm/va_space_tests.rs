@@ -36,6 +36,8 @@ struct Mock {
     next_token: u64,
     /// Resources `retain_channel` reports, by channel object handle.
     channels: Vec<(u32, Option<u32>, Vec<ChannelResource>)>,
+    /// Optional `NV2080_CTRL_MC_ARCH_INFO_ARCHITECTURE_*` override (0 = Volta default).
+    arch: u32,
 }
 
 impl Mock {
@@ -71,7 +73,7 @@ impl Backend for Mock {
                 self.known.len() - 1
             }
         };
-        Ok(Ok(GpuProperties::volta(id as u8, *uuid)))
+        Ok(Ok(GpuProperties::for_arch(id as u8, *uuid, self.arch)))
     }
     fn release_gpu(&mut self, gpu: u8) -> Result<(), Unavailable> {
         self.log.push(format!("release_gpu {gpu}"));
@@ -3581,4 +3583,75 @@ fn set_range_group_matches_580_layout_and_non_migratable_migration() {
     );
     assert_eq!(rg_at(&file, 0x5000_0000), 0);
     assert_eq!(rg_at(&file, 0x5002_0000), 0);
+}
+
+#[test]
+fn pascal_system_wide_atomics_succeeds_while_volta_and_maxwell_return_not_supported() {
+    let run_uvm = |file: &mut TestFile, backend: &mut Mock, cmd: u32, block: &mut [u8]| -> u32 {
+        file.ioctl(&ENV, backend, cmd, block, MmTarget::NotUvm)
+            .unwrap();
+        let route = ioctl::route_of(cmd).unwrap();
+        ioctl::get32(block, route.status)
+    };
+    for (arch, expected) in [
+        (0x130u32, status::OK.0),
+        (0x140u32, status::NOT_SUPPORTED.0),
+        (0x110u32, status::NOT_SUPPORTED.0),
+    ] {
+        let mut file = TestFile::open();
+        let mut backend = Mock {
+            arch,
+            ..Mock::default()
+        };
+        let mut init = [0u8; 16];
+        assert_eq!(
+            run_uvm(&mut file, &mut backend, ioctl::UVM_INITIALIZE, &mut init),
+            0
+        );
+
+        let mut reg = [0u8; 0x28];
+        reg[0..16].copy_from_slice(&UUID_A);
+        assert_eq!(
+            run_uvm(&mut file, &mut backend, ioctl::UVM_REGISTER_GPU, &mut reg),
+            0
+        );
+
+        let mut disable = [0u8; 20];
+        disable[0..16].copy_from_slice(&UUID_A);
+        assert_eq!(
+            run_uvm(
+                &mut file,
+                &mut backend,
+                ioctl::UVM_DISABLE_SYSTEM_WIDE_ATOMICS,
+                &mut disable
+            ),
+            expected,
+            "DISABLE_SYSTEM_WIDE_ATOMICS for arch {arch:#x}"
+        );
+
+        let mut enable = [0u8; 20];
+        enable[0..16].copy_from_slice(&UUID_A);
+        assert_eq!(
+            run_uvm(
+                &mut file,
+                &mut backend,
+                ioctl::UVM_ENABLE_SYSTEM_WIDE_ATOMICS,
+                &mut enable
+            ),
+            expected,
+            "ENABLE_SYSTEM_WIDE_ATOMICS for arch {arch:#x}"
+        );
+
+        let mut missing = [0u8; 20];
+        missing[0..16].copy_from_slice(&UUID_B);
+        assert_eq!(
+            run_uvm(
+                &mut file,
+                &mut backend,
+                ioctl::UVM_DISABLE_SYSTEM_WIDE_ATOMICS,
+                &mut missing
+            ),
+            status::INVALID_DEVICE.0
+        );
+    }
 }

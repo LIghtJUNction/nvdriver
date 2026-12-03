@@ -11,6 +11,7 @@ the check _nv031156rm and the diagnostic _nv047869rm. No hardware is involved.
 """
 import argparse
 import bisect
+from _binary_path import resolve_580_binary
 import hashlib
 import itertools
 import json
@@ -39,9 +40,7 @@ else:
     default_report = ROOT / "reports/gpu-acr-wpr-region-original.json"
 args.output_dir = args.output_dir or default_output_dir
 args.report = args.report or default_report
-LOCAL_ORIGINAL = ROOT / "target/reference-580.178.04/kernel/nvidia/nv-kernel.o_binary"
-ORIGINAL = Path(os.environ.get("NV_RS_ORIGINAL", LOCAL_ORIGINAL if LOCAL_ORIGINAL.is_file()
-                               else "/home/geodd/nvidia-driver/analysis-580.178.04/extracted/kernel/nvidia/nv-kernel.o_binary"))
+ORIGINAL = resolve_580_binary()
 DIGEST = "5269a23ffba19a17fe16f076463e7ad4151254659441d1711bee6c6221ff6f4b"
 TEXT, DATA, STACK, STOP = 0x10000000, 0x30000000, 0x40000000, 0x50000000
 GPU, ACR, CHIP, RM, OUT = DATA, DATA + 0x10000, DATA + 0x20000, DATA + 0x21000, DATA + 0x22000

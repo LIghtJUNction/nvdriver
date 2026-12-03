@@ -95,17 +95,25 @@ impl CbcBackingStore {
         Err(NvStatus(0x1a))
     }
 
-    /// Releases all compbit tags owned by `owner_handle`.
+    /// Releases all compbit tags owned by `owner_handle` and rewinds `next_tag` to the
+    /// highest still-active watermark (or `1` when idle) so freed tags are reclaimed.
     pub fn free_tags(&mut self, owner_handle: u32) -> usize {
         let mut freed = 0usize;
+        let mut watermark = 1u32;
         for slot in self.allocs.iter_mut() {
             if let Some(a) = *slot {
                 if a.owner_handle == owner_handle {
                     *slot = None;
                     freed += 1;
+                } else {
+                    let end = a.tag_start.saturating_add(a.tag_count);
+                    if end > watermark {
+                        watermark = end;
+                    }
                 }
             }
         }
+        self.next_tag = watermark;
         freed
     }
 }
@@ -145,5 +153,7 @@ mod tests {
         let t1 = cbc.alloc_tags(0xabc, 256).unwrap();
         assert_eq!(t1, 1);
         assert_eq!(cbc.free_tags(0xabc), 1);
+        // Watermark rewinds to 1 after all allocations are freed.
+        assert_eq!(cbc.alloc_tags(0xdef, 65_000).unwrap(), 1);
     }
 }

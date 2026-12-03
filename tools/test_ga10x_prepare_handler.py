@@ -287,9 +287,10 @@ static int nv_rs_rmapi_gpu_prepare_reload(void *state, int minor)
     return firmware_result;
 }
 
-static struct nv_rs_rmapi_file *nv_rs_rmapi_context(int gpu)
+static struct nv_rs_rmapi_file *nv_rs_rmapi_context(struct file *file, int gpu)
 {
     struct nv_rs_rmapi_file *context;
+    (void)file;
     assert(gpu == 0);
     if (fail_context)
         return NULL;

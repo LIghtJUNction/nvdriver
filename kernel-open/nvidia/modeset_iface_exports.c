@@ -17,6 +17,16 @@ extern int nv_rs_modeset_open_gpu(u32 gpu_id, void *sp);
 extern void nv_rs_modeset_close_gpu(u32 gpu_id, void *sp);
 extern void nv_rs_modeset_op(void *sp, void *ops_cmd);
 extern int nv_rs_modeset_set_callbacks(const void *cb);
+extern u32 nv_rs_nvkms_param_size_580(u32 cmd);
+extern int nv_rs_nvkms_validate_alloc_device(u64 address, u32 size, u32 rm_device_id,
+                                             u32 mig_device);
+extern int nv_rs_nvkms_validate_event_interest(u64 address, u32 size, u32 mask);
+extern int nv_rs_nvkms_validate_alloc_swap_group(u64 address, u32 size, const u32 *head_masks);
+extern int nv_rs_nvkms_validate_fbcon_disabled_userspace(u64 address, u32 size, u8 device_exists);
+extern int nv_rs_drm_validate_gem_alloc_nvkms(u8 modeset_enabled, u16 pad0, u32 pad1,
+                                              u64 memory_size, u64 *out_aligned_size);
+extern int nv_rs_drm_validate_gem_import_userspace(u64 address, u64 size, u64 page_size,
+                                                   u64 *out_pages_count);
 
 EXPORT_SYMBOL(nv_rs_modeset_get_rm_ops);
 EXPORT_SYMBOL(nv_rs_modeset_alloc_stack);
@@ -26,3 +36,10 @@ EXPORT_SYMBOL(nv_rs_modeset_open_gpu);
 EXPORT_SYMBOL(nv_rs_modeset_close_gpu);
 EXPORT_SYMBOL(nv_rs_modeset_op);
 EXPORT_SYMBOL(nv_rs_modeset_set_callbacks);
+EXPORT_SYMBOL(nv_rs_nvkms_param_size_580);
+EXPORT_SYMBOL(nv_rs_nvkms_validate_alloc_device);
+EXPORT_SYMBOL(nv_rs_nvkms_validate_event_interest);
+EXPORT_SYMBOL(nv_rs_nvkms_validate_alloc_swap_group);
+EXPORT_SYMBOL(nv_rs_nvkms_validate_fbcon_disabled_userspace);
+EXPORT_SYMBOL(nv_rs_drm_validate_gem_alloc_nvkms);
+EXPORT_SYMBOL(nv_rs_drm_validate_gem_import_userspace);

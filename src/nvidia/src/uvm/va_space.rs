@@ -91,11 +91,16 @@ pub struct GpuProperties {
     pub plc_supported: bool,
     /// Page sizes of the MMU mode (`hal->page_sizes()`), as a mask.
     pub page_sizes: u64,
+    /// `parent->scoped_atomics_supported` (`uvm_volta.c:91` true; `uvm_pascal.c:95` false).
+    pub scoped_atomics_supported: bool,
+    /// `parent->replayable_faults_supported` (`uvm_pascal.c:89` true; Maxwell false).
+    pub replayable_faults_supported: bool,
 }
 
 impl GpuProperties {
-    /// A Volta GPU without NUMA onlining (`uvm_volta.c`, `uvm_pascal_mmu.c`): 49 VA bits,
-    /// channel VAs below 1 << 40, no post-L2 compression, 4K, 64K and 2M pages.
+    /// A Volta+ GPU without NUMA onlining (`uvm_volta.c`, `uvm_pascal_mmu.c`): 49 VA bits,
+    /// channel VAs below 1 << 40, no post-L2 compression, 4K, 64K and 2M pages, scoped atomics
+    /// and replayable faults supported.
     pub const fn volta(id: u8, uuid: [u8; 16]) -> Self {
         Self {
             id,
@@ -106,7 +111,29 @@ impl GpuProperties {
             max_channel_va: 1 << 40,
             plc_supported: false,
             page_sizes: 0x1000 | 0x1_0000 | 0x20_0000,
+            scoped_atomics_supported: true,
+            replayable_faults_supported: true,
         }
+    }
+
+    /// Architecture-aware UVM parent-GPU properties (`uvm_maxwell.c`, `uvm_pascal.c`,
+    /// `uvm_volta.c`): Pascal (`0x130`) supports replayable faults without scoped atomics,
+    /// Maxwell (`0x110`/`0x120`) supports neither, and Volta+ (`>= 0x140`, or unknown `0`)
+    /// supports both.
+    pub const fn for_arch(id: u8, uuid: [u8; 16], arch: u32) -> Self {
+        let mut props = Self::volta(id, uuid);
+        match arch {
+            0x110 | 0x120 => {
+                props.scoped_atomics_supported = false;
+                props.replayable_faults_supported = false;
+            }
+            0x130 => {
+                props.scoped_atomics_supported = false;
+                props.replayable_faults_supported = true;
+            }
+            _ => {}
+        }
+        props
     }
 }
 
@@ -420,6 +447,7 @@ struct ExternalMap {
 struct Gpu {
     properties: GpuProperties,
     va_space: Option<u64>,
+    system_wide_atomics_enabled: bool,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -822,9 +850,12 @@ impl<const R: usize, const C: usize> VaSpace<R, C> {
             backend.release_gpu(properties.id)?;
             return Ok(status::INVALID_DEVICE);
         }
+        let system_wide_atomics_enabled =
+            properties.replayable_faults_supported && !properties.scoped_atomics_supported;
         self.gpus[slot] = Some(Gpu {
             properties,
             va_space: None,
+            system_wide_atomics_enabled,
         });
         // uvm_va_range_register_gpu: only semaphore pools act.
         for index in 0..R {
@@ -2744,11 +2775,28 @@ impl<const R: usize, const C: usize> VaSpace<R, C> {
                 }
             }
             ioctl::UVM_ENABLE_SYSTEM_WIDE_ATOMICS | ioctl::UVM_DISABLE_SYSTEM_WIDE_ATOMICS => {
-                // uvm_policy.c:963: Volta+ sets scoped_atomics_supported = true -> NOT_SUPPORTED.
-                if self.gpu_by_uuid(&uuid(block, 0)).is_none() {
-                    status::INVALID_DEVICE
+                // uvm_policy.c:963 `system_wide_atomics_set()`: returns NOT_SUPPORTED when the
+                // GPU supports scoped atomics (Volta+) or lacks replayable faults (Maxwell);
+                // Pascal (`scoped_atomics_supported = false`, `replayable_faults_supported = true`)
+                // toggles `system_wide_atomics_enabled` and returns OK (#349).
+                let target_uuid = uuid(block, 0);
+                if let Some(gpu) = self
+                    .gpus
+                    .iter_mut()
+                    .flatten()
+                    .find(|g| g.properties.uuid == target_uuid)
+                {
+                    if gpu.properties.scoped_atomics_supported
+                        || !gpu.properties.replayable_faults_supported
+                    {
+                        status::NOT_SUPPORTED
+                    } else {
+                        gpu.system_wide_atomics_enabled =
+                            command == ioctl::UVM_ENABLE_SYSTEM_WIDE_ATOMICS;
+                        status::OK
+                    }
                 } else {
-                    status::NOT_SUPPORTED
+                    status::INVALID_DEVICE
                 }
             }
             ioctl::UVM_TOOLS_FLUSH_EVENTS

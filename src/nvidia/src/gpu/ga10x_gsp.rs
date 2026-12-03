@@ -19,6 +19,11 @@
 //! `g_rpc-structures.h`, `nvfw/hs.h`). The sequence was checked call by call against NVIDIA's open 580.178.04 kernel
 //! modules on an RTX 3090.
 
+use super::gsp_rpc::{
+    mctp_header_version, nvdm_header_vendor_id, GspAbiVersion, RpcHeader as RpcHeaderV2,
+    MCTP_HEADER_VERSION_1, MCTP_MAGIC, MCTP_MSG_HEADER_VENDOR_ID_NV, MSG_ELEM_HDR_620_NO_ENC,
+    NVDM_TYPE_RM_RPC,
+};
 use crate::gpu::gsp_boot::{GspFirmwareChipFamily, GspFwWprMeta};
 
 pub const fn is_turing(family: GspFirmwareChipFamily) -> bool {
@@ -212,6 +217,16 @@ const FALCON_APP_FWSEC: [u8; 2] = [0x05, 0x85];
 /// it. A truncated image record ends the image walk; the BIT entries and the falcon table entries are each checked
 /// to fit before they are read.
 pub fn find_fwsec(rom: &[u8]) -> Result<VbiosFwsec> {
+    find_fwsec_inner(rom, None)
+}
+
+/// Like [`find_fwsec`], but filters BIT FWSEC entries to V2 (`want_v2 = true`, Turing) or V3
+/// (`want_v2 = false`, Ampere/Ada+) so a GA10x VBIOS carrying both descriptors never selects V2.
+pub fn find_fwsec_for_arch(rom: &[u8], want_v2: bool) -> Result<VbiosFwsec> {
+    find_fwsec_inner(rom, Some(want_v2))
+}
+
+fn find_fwsec_inner(rom: &[u8], want_v2: Option<bool>) -> Result<VbiosFwsec> {
     if rd16(rom, 0)? != ROM_SIG {
         return Err(Error::BadMagic);
     }
@@ -224,15 +239,26 @@ pub fn find_fwsec(rom: &[u8]) -> Result<VbiosFwsec> {
         }
         let image = (|| -> Result<(u32, u8, bool)> {
             let p = b
-                .checked_add(usize::from(rd16(rom, b + 0x18)?))
+                .checked_add(usize::from(rd16(
+                    rom,
+                    b.checked_add(0x18).ok_or(Error::Truncated)?,
+                )?))
                 .ok_or(Error::Truncated)?;
-            let mut size = u32::from(rd16(rom, p + 0x10)?) * 512;
-            let kind = rd8(rom, p + 0x14)?;
-            let mut last = rd8(rom, p + 0x15)? & 0x80 != 0;
-            let n = (p + usize::from(rd16(rom, p + 0xa)?) + 0xf) & !0xf;
+            let mut size =
+                u32::from(rd16(rom, p.checked_add(0x10).ok_or(Error::Truncated)?)?) * 512;
+            let kind = rd8(rom, p.checked_add(0x14).ok_or(Error::Truncated)?)?;
+            let mut last = rd8(rom, p.checked_add(0x15).ok_or(Error::Truncated)?)? & 0x80 != 0;
+            let n = p
+                .checked_add(usize::from(rd16(
+                    rom,
+                    p.checked_add(0xa).ok_or(Error::Truncated)?,
+                )?))
+                .and_then(|v| v.checked_add(0xf))
+                .ok_or(Error::Truncated)?
+                & !0xf;
             if kind != 0x70 && rd32(rom, n).ok() == Some(NPDE) {
-                size = u32::from(rd16(rom, n + 8)?) * 512;
-                last = rd8(rom, n + 0xa)? & 0x80 != 0;
+                size = u32::from(rd16(rom, n.checked_add(8).ok_or(Error::Truncated)?)?) * 512;
+                last = rd8(rom, n.checked_add(0xa).ok_or(Error::Truncated)?)? & 0x80 != 0;
             }
             Ok((size, kind, last))
         })();
@@ -255,14 +281,17 @@ pub fn find_fwsec(rom: &[u8]) -> Result<VbiosFwsec> {
         .windows(5)
         .position(|w| w[0] == 0xff && w[1] == 0xb8 && w[2] == b'B' && w[3] == b'I' && w[4] == b'T')
         .ok_or(Error::NotFound)?;
-    let entry_len = usize::from(rd8(rom, bit + 9)?);
-    let entries = usize::from(rd8(rom, bit + 10)?);
+    let entry_len = usize::from(rd8(rom, bit.checked_add(9).ok_or(Error::Truncated)?)?);
+    let entries = usize::from(rd8(rom, bit.checked_add(10).ok_or(Error::Truncated)?)?);
     if entry_len < 6 {
         return Err(Error::Unsupported);
     }
     let mut table = 0u32;
     for i in 0..entries {
-        let e = bit + 12 + i * entry_len;
+        let e = i
+            .checked_mul(entry_len)
+            .and_then(|d| bit.checked_add(12)?.checked_add(d))
+            .ok_or(Error::Truncated)?;
         let ent = span(rom, e, 6)?;
         if ent[0] == b'p' && ent[1] == 2 && rd16(ent, 2)? >= 4 {
             table = v.rd32(rom, u32::from(rd16(ent, 4)?))?;
@@ -271,26 +300,30 @@ pub fn find_fwsec(rom: &[u8]) -> Result<VbiosFwsec> {
     if table == 0 {
         return Err(Error::NotFound);
     }
-    let header = u32::from(v.rd8(rom, table + 1)?);
-    let len = u32::from(v.rd8(rom, table + 2)?);
-    let count = u32::from(v.rd8(rom, table + 3)?);
+    let header = u32::from(v.rd8(rom, table.checked_add(1).ok_or(Error::Truncated)?)?);
+    let len = u32::from(v.rd8(rom, table.checked_add(2).ok_or(Error::Truncated)?)?);
+    let count = u32::from(v.rd8(rom, table.checked_add(3).ok_or(Error::Truncated)?)?);
     if len < 6 {
         return Err(Error::Unsupported);
     }
     for i in 0..count {
-        let e = table + header + i * len;
+        let e = i
+            .checked_mul(len)
+            .and_then(|d| table.checked_add(header)?.checked_add(d))
+            .ok_or(Error::Truncated)?;
         if !FALCON_APP_FWSEC.contains(&v.rd8(rom, e)?) {
             continue;
         }
         // s_vbiosParseFwsecUcodeDescFromBit: an entry whose fixed descriptor is unreadable, unversioned, or not a V2
         // of at least 60 bytes or a V3 of at least 44 is skipped
-        let desc = v.translate(v.rd32(rom, e + 2)?);
+        let data = v.rd32(rom, e.checked_add(2).ok_or(Error::Truncated)?)?;
+        let desc = v.translate(data);
         let Ok(hdr) = rd32(rom, desc as usize) else {
             continue;
         };
-        let fixed = match ((hdr >> 8) & 0xff, hdr >> 16) {
-            (2, 60..) => 60,
-            (3, 44..) => 44,
+        let fixed = match ((hdr >> 8) & 0xff, hdr >> 16, want_v2) {
+            (2, 60.., None | Some(true)) => 60,
+            (3, 44.., None | Some(false)) => 44,
             _ => continue,
         };
         if hdr & 1 != 0 && span(rom, desc as usize, fixed).is_ok() {
@@ -544,6 +577,7 @@ pub fn parse_fwsec_v2(rom: &[u8], v: &VbiosFwsec) -> Result<FwsecV2> {
         u64::from(pa) + u64::from(len) <= u64::from(room) && pa < room
     };
     if !fits(fw.imem_ns_pa, fw.imem_size, fw.code_bytes())
+        || !fits(fw.imem_sec_pa, fw.imem_sec_size, fw.code_bytes())
         || !fits(fw.dmem_pa, fw.dmem_size, fw.data_bytes())
         || interface >= dmem_load
     {
@@ -576,59 +610,88 @@ pub fn write_bl_dmem_desc(
     wr32(out, 0x48, fw.dmem_size)
 }
 
+/// `sizeof(FALCON_APPLICATION_INTERFACE_HEADER_V1)` (`version`, `headerSize`, `entrySize`, `entryCount`).
+/// 620.73.04 starts the entry walk here and ignores the declared `headerSize`.
+const FALCON_APP_IFACE_HDR_BYTES: usize = 4;
+
+/// Size of one `FALCON_APPLICATION_INTERFACE_ENTRY_V1` (`{ NvU32 id; NvU32 dmemOffset; }`).
+const FALCON_APP_IFACE_ENTRY_BYTES: usize = 8;
+
+/// `sizeof(FALCON_APPLICATION_INTERFACE_DMEM_MAPPER_V3)` at its 620.73.04 layout.
+const FALCON_DMEM_MAPPER_BYTES: usize = 64;
+
+/// `NV_PGC6_AON_FRTS_INPUT_WPR_SIZE_SECURE_SCRATCH_GROUP_03_0_WPR_SIZE_1MB_IN_4K`: the FRTS region size
+/// the closed driver always programs (`kvbiosPrepareFwsecCmd_TU102`), as a register default rather
+/// than from the WPR layout.
+const FWSEC_FRTS_REGION_SIZE_4K: u32 = 0x100;
+
 /// Patches FWSEC's DMEM (a copy in the image buffer, `dmem` = its DMEM part) through the DMEM-mapper application
-/// interface: the command to run and its arguments (nouveau `nvkm_gsp_fwsec_patch`; FRTS: the FRTS region, 4 KiB
-/// units). Every table, record and the command's whole argument block are checked against `dmem` first. Returns
-/// the command buffer's DMEM offset.
-pub fn patch_fwsec_dmem(
-    dmem: &mut [u8],
-    interface: u32,
-    cmd: u32,
-    frts_addr: u64,
-    frts_size: u64,
-) -> Result<u32> {
+/// interface: the command to run and its arguments (FRTS: the FRTS region, 4 KiB units). Returns the command
+/// buffer's DMEM offset.
+///
+/// Follows 620.73.04 `kvbiosPatchFwsecCmd_TU102` exactly, including the parts that differ from nouveau:
+/// at least two interface entries are required, the first entry is read at a fixed `sizeof(header)` and
+/// entries are walked at a fixed 8-byte stride (neither declared size is used), the mapper's signature is
+/// not checked, and the
+/// command block is bounded against the *last walked entry's* `dmemOffset + cmdBufferSize` rather than
+/// against the command buffer's own offset. Only the final write is additionally kept inside `dmem`,
+/// where the closed driver would memcpy blind.
+pub fn patch_fwsec_dmem(dmem: &mut [u8], interface: u32, cmd: u32, frts_addr: u64) -> Result<u32> {
     let ih = interface as usize;
-    if rd8(dmem, ih)? != 1 {
-        return Err(Error::Unsupported);
-    }
-    let hdr = usize::from(rd8(dmem, ih + 1)?);
-    let entry = usize::from(rd8(dmem, ih + 2)?);
     let count = usize::from(rd8(dmem, ih + 3)?);
-    if entry < 8 {
-        return Err(Error::Unsupported);
+    if count < 2 {
+        return Err(Error::BadLayout); // "too few interface entries found for FWSEC cmd"
     }
-    for i in 0..count {
-        let app = ih + hdr + i * entry;
-        if rd32(dmem, app)? != 4 {
-            continue; // FALCON_APPLICATION_INTERFACE_ENTRY_ID_DMEMMAPPER
+    // `sizeof(FWSECLIC_FRTS_CMD)` / `sizeof(FWSECLIC_READ_VBIOS_DESC)`: 44 usable bytes plus the four
+    // bytes of tail padding the 8-byte-aligned `NvU64` member adds; the closed driver copies the whole
+    // struct, and bounds the command against that size.
+    let args = if cmd == FWSEC_CMD_FRTS { 48 } else { 24 };
+
+    let mut app = ih + FALCON_APP_IFACE_HDR_BYTES;
+    let mut map: Option<usize> = None;
+    let mut last_dmem_offset = 0u32;
+    for _ in 0..count {
+        span(dmem, app, FALCON_APP_IFACE_ENTRY_BYTES)?;
+        last_dmem_offset = rd32(dmem, app + 4)?;
+        if rd32(dmem, app)? == 4 {
+            // FALCON_APPLICATION_INTERFACE_ENTRY_ID_DMEMMAPPER
+            let m = last_dmem_offset as usize;
+            span(dmem, m, FALCON_DMEM_MAPPER_BYTES)?;
+            map = Some(m);
         }
-        let map = rd32(dmem, app + 4)? as usize;
-        span(dmem, map, 48)?;
-        if rd32(dmem, map)? != 0x5041_4d44 {
-            return Err(Error::BadMagic); // "DMAP"
-        }
-        let cmd_off = rd32(dmem, map + 8)?;
-        let args = if cmd == FWSEC_CMD_FRTS { 44 } else { 24 };
-        span(dmem, cmd_off as usize, args)?;
-        wr32(dmem, map + 44, cmd)?; // init_cmd
-        let c = cmd_off as usize;
-        // FWSECLIC_READ_VBIOS_DESC: version 1, size 24, gfwImageOffset 0, gfwImageSize 0, flags 2
-        wr32(dmem, c, 1)?;
-        wr32(dmem, c + 4, 24)?;
-        wr64(dmem, c + 8, 0)?;
-        wr32(dmem, c + 16, 0)?;
-        wr32(dmem, c + 20, 2)?;
-        if cmd == FWSEC_CMD_FRTS {
-            // FWSECLIC_FRTS_REGION_DESC: version 1, size 20, offset >> 12, size >> 12, media FB (2)
-            wr32(dmem, c + 24, 1)?;
-            wr32(dmem, c + 28, 20)?;
-            wr32(dmem, c + 32, (frts_addr >> 12) as u32)?;
-            wr32(dmem, c + 36, (frts_size >> 12) as u32)?;
-            wr32(dmem, c + 40, 2)?;
-        }
-        return Ok(cmd_off);
+        app += FALCON_APP_IFACE_ENTRY_BYTES;
     }
-    Err(Error::NotFound)
+    let map = map.ok_or(Error::NotFound)?; // "failed to find required interface entry"
+
+    let c = rd32(dmem, map + 8)? as usize; // cmd_in_buffer_offset
+    wr32(dmem, map + 44, cmd)?; // init_cmd
+    if c >= dmem.len() {
+        return Err(Error::Truncated);
+    }
+    // The closed driver's bound (a quirk: it adds to the entry's dmemOffset, not to `c`).
+    let quirk_end = last_dmem_offset
+        .checked_add(args as u32)
+        .ok_or(Error::Truncated)? as usize;
+    if quirk_end > dmem.len() {
+        return Err(Error::Truncated);
+    }
+    span(dmem, c, args)?; // the write itself must also stay inside dmem
+
+    // FWSECLIC_READ_VBIOS_DESC: version 1, size 24, gfwImageOffset 0, gfwImageSize 0, flags 2
+    wr32(dmem, c, 1)?;
+    wr32(dmem, c + 4, 24)?;
+    wr64(dmem, c + 8, 0)?;
+    wr32(dmem, c + 16, 0)?;
+    wr32(dmem, c + 20, 2)?;
+    if cmd == FWSEC_CMD_FRTS {
+        // FWSECLIC_FRTS_REGION_DESC: version 1, size 20, offset >> 12, size (1 MiB in 4K), media FB (2)
+        wr32(dmem, c + 24, 1)?;
+        wr32(dmem, c + 28, 20)?;
+        wr32(dmem, c + 32, (frts_addr >> 12) as u32)?;
+        wr32(dmem, c + 36, FWSEC_FRTS_REGION_SIZE_4K)?;
+        wr32(dmem, c + 40, 2)?;
+    }
+    Ok(c as u32)
 }
 
 /// A Booter image (`nvfw_bin_hdr` + `nvfw_hs_header_v2` + `nvfw_hs_load_header_v2`, as nouveau and linux-firmware
@@ -1097,6 +1160,134 @@ pub fn frame_element(
     Ok(len)
 }
 
+// ---- element framing per GSP-RM wire ABI ----
+//
+// R580 (Turing/GA100/GA10x/AD10x, `gsp_abi=580`) puts a 48-byte `GSP_MSG_QUEUE_ELEMENT` header in front of the RPC and
+// page-pads the element; R620 (`gsp_abi=620`, the default, and the only ABI 620.7x firmware speaks) uses a 24-byte
+// (`0x18`) MCTP + NVDM header (`GspMsgQueueSendCommand`, `message_queue_cpu.c:483`) and is not page padded on the wire. The
+// queue advances by `div_ceil(length, 4 KiB)` pages in both cases.
+
+/// Element header bytes in front of the RPC header for `abi` (48 for R580, 24 for R620).
+pub const fn element_header_bytes(abi: GspAbiVersion) -> usize {
+    match abi {
+        GspAbiVersion::R620 => MSG_ELEM_HDR_620_NO_ENC,
+        GspAbiVersion::R580 => ELEMENT_HEADER_BYTES,
+    }
+}
+
+/// Largest RPC payload a single element carries for `abi`.
+pub const fn max_rpc_payload(abi: GspAbiVersion) -> usize {
+    MAX_ELEMENT_BYTES - element_header_bytes(abi) - RPC_HEADER_BYTES
+}
+
+/// Builds one command-queue element for `abi`, zeroing the bytes it uses.
+///
+/// R580: element header + RPC header + payload, page padded, XOR checksummed ([`frame_element`]).
+/// R620: MCTP + NVDM frame around the same RPC header and payload ([`super::gsp_rpc::pack_message_620`]).
+pub fn frame_element_abi(
+    buf: &mut [u8],
+    function: u32,
+    payload: &[u8],
+    rpc_seq: u32,
+    elem_seq: u32,
+    abi: GspAbiVersion,
+) -> Result<usize> {
+    if payload.len() > max_rpc_payload(abi) {
+        return Err(Error::BadLayout);
+    }
+    match abi {
+        GspAbiVersion::R580 => {
+            let hdr = element_header_bytes(abi);
+            let total =
+                align_up((hdr + RPC_HEADER_BYTES + payload.len()) as u64, GSP_PAGE) as usize;
+            if total > MAX_ELEMENT_BYTES || buf.len() < total {
+                return Err(Error::BadLayout);
+            }
+            zero(&mut buf[..total]);
+            copy(
+                &mut buf[hdr + RPC_HEADER_BYTES..hdr + RPC_HEADER_BYTES + payload.len()],
+                payload,
+            );
+            frame_element(buf, function, payload.len(), rpc_seq, elem_seq)
+        }
+        GspAbiVersion::R620 => {
+            let rpc = RpcHeaderV2::request(function, payload.len() as u32, rpc_seq, 0);
+            let (total, _pages) =
+                super::gsp_rpc::pack_message_620(buf, NVDM_TYPE_RM_RPC, &rpc, payload, false, None)
+                    .map_err(|_| Error::BadLayout)?;
+            Ok(total)
+        }
+    }
+}
+
+/// RPC header of a received element, read from the first byte of the element in the queue.
+pub fn parse_reply_abi(head: &[u8], abi: GspAbiVersion) -> Result<RpcReply> {
+    match abi {
+        GspAbiVersion::R580 => {
+            if head.len() < ELEMENT_HEADER_BYTES + RPC_HEADER_BYTES {
+                return Err(Error::Truncated);
+            }
+            RpcReply::parse(&head[ELEMENT_HEADER_BYTES..])
+        }
+        GspAbiVersion::R620 => {
+            if head.len() < MSG_ELEM_HDR_620_NO_ENC + RPC_HEADER_BYTES {
+                return Err(Error::Truncated);
+            }
+            if rd32(head, 0)? != MCTP_MAGIC {
+                return Err(Error::BadMagic);
+            }
+            // The envelope itself must be one the sender could have produced: MCTP version 1, the NVIDIA NVDM
+            // vendor id, and an unencrypted MCTP length that is exactly the header plus the NVDM payload.
+            if mctp_header_version(rd32(head, 8)?) != MCTP_HEADER_VERSION_1 as u8 {
+                return Err(Error::BadLayout);
+            }
+            if nvdm_header_vendor_id(rd32(head, 12)?) != MCTP_MSG_HEADER_VENDOR_ID_NV as u16 {
+                return Err(Error::BadMagic);
+            }
+            let rpc = RpcHeaderV2::decode(&head[MSG_ELEM_HDR_620_NO_ENC..])
+                .map_err(|_| Error::BadLayout)?;
+            if (rpc.length as usize) < RPC_HEADER_BYTES {
+                return Err(Error::BadLayout);
+            }
+            // The MCTP and NVDM declarations have to agree with the RPC header. A frame that claims more pages
+            // than its payload occupies would make the receive path walk into the message queued behind it.
+            let mctp_bytes = rd32(head, 4)? as usize;
+            let nvdm_bytes = rd32(head, 0x10)? as usize;
+            if mctp_bytes != MSG_ELEM_HDR_620_NO_ENC + nvdm_bytes
+                || mctp_bytes > MAX_ELEMENT_BYTES
+                || nvdm_bytes < RPC_HEADER_BYTES
+                || rpc.length as usize > nvdm_bytes
+            {
+                return Err(Error::BadLayout);
+            }
+            Ok(RpcReply {
+                length: rpc.length,
+                function: rpc.function,
+                result: rpc.rpc_result,
+                result_private: rpc.rpc_result_private,
+                sequence: rpc.sequence,
+            })
+        }
+    }
+}
+
+/// Pages an element occupies in the queue for `abi`, taken from its own header.
+pub fn element_pages(head: &[u8], abi: GspAbiVersion) -> Result<u32> {
+    match abi {
+        GspAbiVersion::R580 => rd32(head, 40),
+        GspAbiVersion::R620 => {
+            // Unencrypted frames carry exactly their header plus NVDM payload; pages are derived from that
+            // same extent so a frame cannot advertise pages it does not contain.
+            let mctp = rd32(head, 4)? as usize;
+            let nvdm = rd32(head, 0x10)? as usize;
+            if mctp != MSG_ELEM_HDR_620_NO_ENC + nvdm || mctp == 0 {
+                return Err(Error::BadLayout);
+            }
+            Ok(mctp.div_ceil(GSP_PAGE as usize) as u32)
+        }
+    }
+}
+
 /// The RPC header of a received message (the bytes from `rpc_message_header_v` on).
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct RpcReply {
@@ -1350,25 +1541,83 @@ pub fn write_system_info(out: &mut [u8], s: &SystemInfo) -> Result<()> {
     wr64(out, 0x398, s.host_page_size)
 }
 
-/// The registry GSP-RM boots with (`PACKED_REGISTRY_TABLE`: size, count, then entries of nameOffset, type, data,
-/// length, then the names).
+/// Base registry keys GSP-RM always boots with (`PACKED_REGISTRY_TABLE`: size, count, then
+/// entries of nameOffset, type, data, length, then the NUL-terminated names).
 pub const REGISTRY: [(&[u8], u32); 3] = [
     (b"RMSecBusResetEnable\0", 1),
     (b"RMForcePcieConfigSave\0", 1),
     (b"RMDevidCheckIgnore\0", 1),
 ];
 
+/// Feature-unlock options encoded into the `SET_REGISTRY` boot RPC alongside [`REGISTRY`].
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct BootRegistryOptions {
+    pub enable_resizable_bar: bool,
+    pub enable_dyn_bar1_p2p: bool,
+    pub unpriv_profiling: bool,
+    pub disable_ecc: bool,
+}
+
+impl Default for BootRegistryOptions {
+    fn default() -> Self {
+        Self {
+            enable_resizable_bar: true,
+            enable_dyn_bar1_p2p: true,
+            unpriv_profiling: true,
+            disable_ecc: false,
+        }
+    }
+}
+
+/// Encodes only the 3 base [`REGISTRY`] keys into `out`.
 pub fn write_registry(out: &mut [u8]) -> Result<usize> {
-    let n = REGISTRY.len();
+    write_registry_entries(out, &REGISTRY)
+}
+
+/// Encodes [`REGISTRY`] plus opt-in/default feature-unlock keys (`EnableResizableBar`,
+/// `RMDynBar1P2PEnable`, `RMDisableFeatureDisablement`, `RMForceP2PType`,
+/// `RMRestrictProfilingToAdminUsers`, and `RMEnableEcc = 0` when `disable_ecc` is set).
+pub fn write_registry_with_options(out: &mut [u8], opts: &BootRegistryOptions) -> Result<usize> {
+    let mut entries: [(&[u8], u32); 9] = [(b"\0", 0); 9];
+    let mut n = 0usize;
+    for &(name, val) in REGISTRY.iter() {
+        entries[n] = (name, val);
+        n += 1;
+    }
+    if opts.enable_resizable_bar {
+        entries[n] = (b"EnableResizableBar\0", 1);
+        n += 1;
+    }
+    if opts.enable_dyn_bar1_p2p {
+        entries[n] = (b"RMDynBar1P2PEnable\0", 1);
+        n += 1;
+        entries[n] = (b"RMDisableFeatureDisablement\0", 1);
+        n += 1;
+        entries[n] = (b"RMForceP2PType\0", 2);
+        n += 1;
+    }
+    if opts.unpriv_profiling {
+        entries[n] = (b"RMRestrictProfilingToAdminUsers\0", 0);
+        n += 1;
+    }
+    if opts.disable_ecc {
+        entries[n] = (b"RMEnableEcc\0", 0);
+        n += 1;
+    }
+    write_registry_entries(out, &entries[..n])
+}
+
+fn write_registry_entries(out: &mut [u8], entries: &[(&[u8], u32)]) -> Result<usize> {
+    let n = entries.len();
     let mut size = 8 + n * 16;
-    for (name, _) in REGISTRY.iter() {
+    for (name, _) in entries.iter() {
         size += name.len();
     }
     span(out, 0, size)?;
     wr32(out, 0, size as u32)?;
     wr32(out, 4, n as u32)?;
     let mut str_off = 8 + n * 16;
-    for (i, (name, value)) in REGISTRY.iter().enumerate() {
+    for (i, (name, value)) in entries.iter().enumerate() {
         let e = 8 + i * 16;
         wr32(out, e, str_off as u32)?;
         wr8(out, e + 4, 1)?; // REGISTRY_TABLE_ENTRY_TYPE_DWORD
@@ -1378,6 +1627,32 @@ pub fn write_registry(out: &mut [u8]) -> Result<usize> {
         str_off += name.len();
     }
     Ok(size)
+}
+
+/// Classification of a non-FMC Booter Unload run (`kgspExecuteBooterUnloadIfNeeded_TU102`).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum BooterUnloadOutcome {
+    /// Booter Unload returned `mbox0 == 0` and WPR2 is cleared (`(wpr2_hi >> 4) == 0`).
+    Clean,
+    /// Booter Unload halted with a non-zero error code in `NV_PFALCON_FALCON_MAILBOX0`.
+    MailboxError(u32),
+    /// Booter Unload returned `mbox0 == 0`, but WPR2 remained active in `NV_PFB_PRI_MMU_WPR2_ADDR_HI`.
+    Wpr2StillUp { lo: u32, hi: u32 },
+}
+
+/// Checks Booter Unload's mailbox status and post-unload WPR2 state against 580.178.04
+/// `s_executeBooterUcode_TU102` / `kgspExecuteBooterUnloadIfNeeded_TU102`.
+pub const fn classify_booter_unload(mbox0: u32, wpr2_lo: u32, wpr2_hi: u32) -> BooterUnloadOutcome {
+    if mbox0 != 0 {
+        return BooterUnloadOutcome::MailboxError(mbox0);
+    }
+    if (wpr2_hi >> 4) != 0 {
+        return BooterUnloadOutcome::Wpr2StillUp {
+            lo: wpr2_lo,
+            hi: wpr2_hi,
+        };
+    }
+    BooterUnloadOutcome::Clean
 }
 
 // ---- GspStaticConfigInfo (580.178.04: 0x700 bytes) ----
@@ -1813,29 +2088,72 @@ mod tests {
         for len in [0x206usize, 0x20f, 0x282, 0x305, 0x308] {
             assert!(find_fwsec(&rom[..len]).is_err(), "len {len:#x}");
         }
+        // Corrupt BIT falcon-table pointer near u32::MAX must return Err(Error::Truncated), not panic.
+        for bad_table in [u32::MAX, u32::MAX - 1, u32::MAX - 2] {
+            let mut bad_rom = rom.clone();
+            wr32(&mut bad_rom, 0x280, bad_table).unwrap();
+            assert_eq!(find_fwsec(&bad_rom), Err(Error::Truncated));
+        }
     }
 
     #[test]
     fn fwsec_dmem_patch_checks_the_command_block() {
         let mut dmem = vec![0u8; 0x800];
-        // interface table at 0x100: version 1, header 4, entry 8, one entry: DMEMMAPPER at 0x200
-        dmem[0x100..0x104].copy_from_slice(&[1, 4, 8, 1]);
+        // interface table at 0x100: version 1, header 4, entry 8, two entries, DMEMMAPPER at 0x200
+        dmem[0x100..0x104].copy_from_slice(&[1, 4, 8, 2]);
         wr32(&mut dmem, 0x104, 4).unwrap();
         wr32(&mut dmem, 0x108, 0x200).unwrap();
-        wr32(&mut dmem, 0x200, 0x5041_4d44).unwrap();
+        wr32(&mut dmem, 0x10c, 0x99).unwrap(); // second entry, not the mapper
+        wr32(&mut dmem, 0x110, 0x300).unwrap();
+        // no mapper signature is written: 620 never reads one
         wr32(&mut dmem, 0x208, 0x7c0).unwrap();
         assert_eq!(
-            patch_fwsec_dmem(&mut dmem, 0x100, FWSEC_CMD_SB, 0, 0).unwrap(),
+            patch_fwsec_dmem(&mut dmem, 0x100, FWSEC_CMD_SB, 0).unwrap(),
             0x7c0
         );
-        // FRTS needs 44 bytes at 0x7c0: 0x7ec > 0x800 is fine; at 0x7e0 it is not
-        assert!(
-            patch_fwsec_dmem(&mut dmem, 0x100, FWSEC_CMD_FRTS, 0x5_ffe0_0000, 0x10_0000).is_ok()
-        );
+        assert!(patch_fwsec_dmem(&mut dmem, 0x100, FWSEC_CMD_FRTS, 0x5_ffe0_0000).is_ok());
         assert_eq!(rd32(&dmem, 0x7c0 + 32).unwrap(), 0x5ffe00);
+        assert_eq!(rd32(&dmem, 0x7c0 + 36).unwrap(), 0x100); // 1 MiB in 4 KiB units
+
+        // 620 bounds the command by the last entry's dmemOffset, not by the buffer
+        wr32(&mut dmem, 0x110, 0x7e0).unwrap();
+        assert!(patch_fwsec_dmem(&mut dmem, 0x100, FWSEC_CMD_FRTS, 0).is_err());
+        wr32(&mut dmem, 0x110, 0x300).unwrap();
+        // a command buffer that does not fit is refused
         wr32(&mut dmem, 0x208, 0x7e0).unwrap();
-        assert!(patch_fwsec_dmem(&mut dmem, 0x100, FWSEC_CMD_FRTS, 0, 0).is_err());
-        assert!(patch_fwsec_dmem(&mut dmem, 0x7fe, FWSEC_CMD_SB, 0, 0).is_err());
+        assert!(patch_fwsec_dmem(&mut dmem, 0x100, FWSEC_CMD_FRTS, 0).is_err());
+        // one interface entry is too few, and a table past the end is refused
+        dmem[0x103] = 1;
+        assert!(patch_fwsec_dmem(&mut dmem, 0x100, FWSEC_CMD_SB, 0).is_err());
+        assert!(patch_fwsec_dmem(&mut dmem, 0x7fe, FWSEC_CMD_SB, 0).is_err());
+    }
+
+    #[test]
+    fn fwsec_frts_uses_the_native_command_extent() {
+        let mut dmem = vec![0u8; 0x800];
+        dmem[0x100..0x104].copy_from_slice(&[1, 4, 8, 2]);
+        wr32(&mut dmem, 0x104, 4).unwrap();
+        wr32(&mut dmem, 0x108, 0x200).unwrap();
+        wr32(&mut dmem, 0x10c, 0x99).unwrap();
+        wr32(&mut dmem, 0x110, 0x300).unwrap();
+        // `c = 0x7d4`: 44 bytes end exactly at 0x800, the native 48-byte struct does not.
+        wr32(&mut dmem, 0x208, 0x7d4).unwrap();
+        assert!(patch_fwsec_dmem(&mut dmem, 0x100, FWSEC_CMD_FRTS, 0).is_err());
+        // SB keeps its 24-byte struct, which still fits at the same offset.
+        assert!(patch_fwsec_dmem(&mut dmem, 0x100, FWSEC_CMD_SB, 0).is_ok());
+    }
+
+    #[test]
+    fn fwsec_entry_walk_starts_at_the_fixed_header_size() {
+        let mut dmem = vec![0u8; 0x800];
+        // The declared headerSize is 8, but 620 starts the walk at the 4-byte header anyway.
+        dmem[0x100..0x104].copy_from_slice(&[1, 8, 8, 2]);
+        wr32(&mut dmem, 0x104, 4).unwrap(); // mapper entry immediately after the header
+        wr32(&mut dmem, 0x108, 0x200).unwrap();
+        wr32(&mut dmem, 0x10c, 0x99).unwrap();
+        wr32(&mut dmem, 0x110, 0x300).unwrap();
+        wr32(&mut dmem, 0x208, 0x7c0).unwrap();
+        assert!(patch_fwsec_dmem(&mut dmem, 0x100, FWSEC_CMD_FRTS, 0).is_ok());
     }
 
     #[test]
@@ -1930,6 +2248,258 @@ mod tests {
         assert_eq!(main_ctx_buffer_size(0x15_6000, 64, true), 0x19_6000);
         // Without per-subcontext header support, keep the raw base size.
         assert_eq!(main_ctx_buffer_size(0x9_d800, 64, false), 0x9_d800);
+    }
+
+    #[test]
+    fn unlocked_cmp_and_high_vram_fb_layouts_and_client_clamp_keep_wpr2_intact() {
+        // Verify 12 GiB, 22 GiB, 40 GiB, 64 GiB, and 80 GiB layouts scale cleanly (#174).
+        for (mb, has_frts) in [
+            (12_288u32, true),  // 12 GiB (e.g. RTX 3060 / CMP)
+            (22_528u32, true),  // 22 GiB modded RTX 2080 Ti
+            (40_960u32, false), // 40 GiB GA100 / CMP 170HX 10GB unlocked
+            (65_536u32, false), // 64 GiB GA100 / CMP 170HX 8GB unlocked
+            (81_920u32, false), // 80 GiB A100 / CMP 170HX
+        ] {
+            let mut layout = fb_layout_for_family(mb, 1, has_frts).unwrap();
+            assert_eq!(layout.fb_size, u64::from(mb) << 20);
+            assert_eq!(layout.frts_size, if has_frts { 0x10_0000 } else { 0 });
+            let libos2 = mb == 22_528;
+            layout.place_wpr2(64 << 10, 64 << 20, libos2).unwrap();
+            assert!(layout.wpr2_addr < layout.fb_size);
+            assert!(layout.wpr2_addr + layout.wpr2_size <= layout.fb_size);
+            assert!(layout.heap_size >= if libos2 { 64 << 20 } else { 128 << 20 });
+        }
+
+        // Verify clamping a 64 GiB CMP 170HX down to 40 GiB (40960 MiB) keeps WPR2 at
+        // physical 64 GiB top-of-VRAM while restricting client_last to 40 GiB.
+        let mut phys = fb_layout_for_family(65_536, 1, false).unwrap();
+        phys.place_wpr2(64 << 10, 64 << 20, false).unwrap();
+        let heap_base = 0x20_0000u64;
+        let natural_last = phys.nonwpr_addr - 1;
+        let clamped_last =
+            crate::mmu::vram::clamp_client_heap_last(heap_base, natural_last, 40_960).unwrap();
+        assert_eq!(clamped_last, (40_960u64 << 20) - 1);
+        assert!(clamped_last < phys.nonwpr_addr);
+        assert!(phys.wpr2_addr > (60u64 << 30));
+    }
+
+    #[test]
+    fn frame_element_abi_r580_is_frame_element() {
+        let payload = [0x11u8, 0x22, 0x33, 0x44];
+        let mut abi_buf = vec![0u8; MAX_ELEMENT_BYTES];
+        let mut plain = vec![0u8; MAX_ELEMENT_BYTES];
+        let abi_len =
+            frame_element_abi(&mut abi_buf, 76, &payload, 7, 3, GspAbiVersion::R580).unwrap();
+        zero(&mut plain[..GSP_PAGE as usize]);
+        copy(
+            &mut plain[ELEMENT_HEADER_BYTES + RPC_HEADER_BYTES..][..payload.len()],
+            &payload,
+        );
+        let plain_len = frame_element(&mut plain, 76, payload.len(), 7, 3).unwrap();
+        assert_eq!(abi_len, plain_len);
+        assert_eq!(&abi_buf[..abi_len], &plain[..plain_len]);
+        assert_eq!(
+            element_header_bytes(GspAbiVersion::R580),
+            ELEMENT_HEADER_BYTES
+        );
+    }
+
+    #[test]
+    fn frame_element_abi_r620_writes_mctp_nvdm_and_round_trips() {
+        // The payload `GSP_SET_SYSTEM_INFO` carries is 0x3a8 bytes; it must survive framing unchanged.
+        let payload = vec![0xa5u8; 0x3a8];
+        let mut buf = vec![0u8; MAX_ELEMENT_BYTES];
+        let len = frame_element_abi(&mut buf, 72, &payload, 5, 0, GspAbiVersion::R620).unwrap();
+        // 24-byte (0x18) MCTP+NVDM header + 32-byte RPC header + payload, not page padded.
+        assert_eq!(
+            len,
+            MSG_ELEM_HDR_620_NO_ENC + RPC_HEADER_BYTES + payload.len()
+        );
+        assert_eq!(rd32(&buf, 0).unwrap(), MCTP_MAGIC);
+        let (ty, rpc, got) = super::super::gsp_rpc::unpack_message_620(&buf[..len], false).unwrap();
+        assert_eq!(ty, NVDM_TYPE_RM_RPC);
+        assert_eq!(rpc.function, 72);
+        assert_eq!(rpc.sequence, 5);
+        assert_eq!(got, &payload[..]);
+    }
+
+    #[test]
+    fn parse_reply_abi_reads_each_framing() {
+        let payload = [0x5au8; 16];
+        for abi in [GspAbiVersion::R580, GspAbiVersion::R620] {
+            let mut buf = vec![0u8; MAX_ELEMENT_BYTES];
+            let len = frame_element_abi(&mut buf, 65, &payload, 9, 2, abi).unwrap();
+            let reply = parse_reply_abi(&buf[..len], abi).expect("reply parses");
+            assert_eq!(reply.function, 65);
+            assert_eq!(reply.sequence, 9);
+            assert_eq!(reply.payload_len(), payload.len());
+            let pages = element_pages(&buf, abi).unwrap();
+            assert_eq!(pages, len.div_ceil(GSP_PAGE as usize) as u32);
+        }
+    }
+
+    #[test]
+    fn r620_reply_rejects_lengths_that_disagree_with_its_element_header() {
+        let payload = [0x5au8; 16];
+        let mut buf = vec![0u8; MAX_ELEMENT_BYTES];
+        let len = frame_element_abi(&mut buf, 65, &payload, 9, 2, GspAbiVersion::R620).unwrap();
+        let rpc_len = (RPC_HEADER_BYTES + payload.len()) as u32;
+        assert!(parse_reply_abi(&buf[..len], GspAbiVersion::R620).is_ok());
+        // The NVDM declaration no longer holds the RPC its header claims.
+        let mut short_nvdm = buf.clone();
+        short_nvdm[0x10..0x14].copy_from_slice(&(rpc_len - 4).to_le_bytes());
+        assert!(parse_reply_abi(&short_nvdm[..len], GspAbiVersion::R620).is_err());
+        // The MCTP declaration no longer holds the element header and its NVDM.
+        let mut short_mctp = buf.clone();
+        short_mctp[4..8].copy_from_slice(&(MSG_ELEM_HDR_620_NO_ENC as u32).to_le_bytes());
+        assert!(parse_reply_abi(&short_mctp[..len], GspAbiVersion::R620).is_err());
+    }
+
+    #[test]
+    fn r620_replies_reject_envelopes_the_sender_cannot_produce() {
+        let payload = [0x5au8; 16];
+        let mut buf = vec![0u8; MAX_ELEMENT_BYTES];
+        let len = frame_element_abi(&mut buf, 65, &payload, 9, 2, GspAbiVersion::R620).unwrap();
+        assert!(parse_reply_abi(&buf[..len], GspAbiVersion::R620).is_ok());
+
+        // MCTP version 0 in an otherwise valid frame.
+        let mut bad_version = buf.clone();
+        bad_version[8] &= 0xf0;
+        assert_eq!(
+            parse_reply_abi(&bad_version[..len], GspAbiVersion::R620),
+            Err(Error::BadLayout)
+        );
+
+        // An NVDM vendor id other than NVIDIA's.
+        let mut bad_vendor = buf.clone();
+        bad_vendor[13] = 0;
+        bad_vendor[14] = 0;
+        assert_eq!(
+            parse_reply_abi(&bad_vendor[..len], GspAbiVersion::R620),
+            Err(Error::BadMagic)
+        );
+
+        // An MCTP length that claims a page more than the payload occupies.
+        let mut overlong = buf.clone();
+        let mctp = rd32(&buf, 4).unwrap() + GSP_PAGE as u32;
+        overlong[4..8].copy_from_slice(&mctp.to_le_bytes());
+        assert_eq!(
+            parse_reply_abi(&overlong[..len], GspAbiVersion::R620),
+            Err(Error::BadLayout)
+        );
+        assert_eq!(
+            element_pages(&overlong, GspAbiVersion::R620),
+            Err(Error::BadLayout)
+        );
+    }
+
+    #[test]
+    fn short_r580_replies_are_refused_not_panicking() {
+        // `RpcReply::parse` indexes from `ELEMENT_HEADER_BYTES`; a shorter head must be an error.
+        assert_eq!(
+            parse_reply_abi(&[], GspAbiVersion::R580).unwrap_err(),
+            Error::Truncated
+        );
+        let head = [0u8; ELEMENT_HEADER_BYTES + RPC_HEADER_BYTES - 1];
+        assert_eq!(
+            parse_reply_abi(&head, GspAbiVersion::R580).unwrap_err(),
+            Error::Truncated
+        );
+    }
+
+    #[test]
+    fn r620_payload_limit_is_one_header_smaller_than_r580() {
+        assert_eq!(
+            max_rpc_payload(GspAbiVersion::R620),
+            max_rpc_payload(GspAbiVersion::R580) + ELEMENT_HEADER_BYTES - MSG_ELEM_HDR_620_NO_ENC
+        );
+        // The largest payload the 620 header allows must actually frame, and fill one 64 KiB element.
+        let max_payload = vec![0u8; max_rpc_payload(GspAbiVersion::R620)];
+        let mut buf = vec![0u8; MAX_ELEMENT_BYTES];
+        let len = frame_element_abi(&mut buf, 76, &max_payload, 0, 0, GspAbiVersion::R620).unwrap();
+        assert_eq!(len, MAX_ELEMENT_BYTES);
+        let too_big = vec![0u8; max_rpc_payload(GspAbiVersion::R620) + 1];
+        assert!(frame_element_abi(&mut buf, 76, &too_big, 0, 0, GspAbiVersion::R620).is_err());
+    }
+
+    #[test]
+    fn boot_registry_options_encode_unlocks_and_disable_ecc() {
+        let mut buf = [0u8; 512];
+        let base_len = write_registry(&mut buf).unwrap();
+        assert_eq!(rd32(&buf, 0).unwrap() as usize, base_len);
+        assert_eq!(rd32(&buf, 4).unwrap(), 3);
+
+        let opts = BootRegistryOptions {
+            enable_resizable_bar: true,
+            enable_dyn_bar1_p2p: true,
+            unpriv_profiling: true,
+            disable_ecc: true,
+        };
+        let mut full = [0u8; 512];
+        let full_len = write_registry_with_options(&mut full, &opts).unwrap();
+        assert_eq!(rd32(&full, 0).unwrap() as usize, full_len);
+        assert_eq!(rd32(&full, 4).unwrap(), 9);
+        assert!(full_len <= 512);
+
+        // Decode every entry and confirm names + DWORD values match.
+        let mut found_ecc = false;
+        let mut found_p2p = false;
+        let mut found_prof = false;
+        for i in 0..9usize {
+            let e = 8 + i * 16;
+            let name_off = rd32(&full, e).unwrap() as usize;
+            let ty = rd8(&full, e + 4).unwrap();
+            let val = rd32(&full, e + 8).unwrap();
+            let len = rd32(&full, e + 12).unwrap();
+            assert_eq!(ty, 1);
+            assert_eq!(len, 4);
+            let nul = full[name_off..full_len]
+                .iter()
+                .position(|&b| b == 0)
+                .unwrap();
+            let name = &full[name_off..name_off + nul];
+            if name == b"RMEnableEcc" {
+                assert_eq!(val, 0);
+                found_ecc = true;
+            } else if name == b"RMDynBar1P2PEnable" {
+                assert_eq!(val, 1);
+                found_p2p = true;
+            } else if name == b"RMRestrictProfilingToAdminUsers" {
+                assert_eq!(val, 0);
+                found_prof = true;
+            }
+        }
+        assert!(found_ecc && found_p2p && found_prof);
+
+        // Buffer smaller than encoded size fails cleanly with Truncated.
+        let mut small = [0u8; 64];
+        assert_eq!(
+            write_registry_with_options(&mut small, &opts),
+            Err(Error::Truncated)
+        );
+    }
+
+    #[test]
+    fn classify_booter_unload_detects_mailbox_and_wpr2_failures() {
+        assert_eq!(classify_booter_unload(0, 0, 0), BooterUnloadOutcome::Clean);
+        // Low 4 bits of WPR2_ADDR_HI are not part of the address field (shifted >> 4).
+        assert_eq!(
+            classify_booter_unload(0, 0, 0xf),
+            BooterUnloadOutcome::Clean
+        );
+        // GA104M field report (#83): mbox0 = 0x88 with WPR2 still up.
+        assert_eq!(
+            classify_booter_unload(0x88, 0x3f3_5000, 0x3ff_ee00),
+            BooterUnloadOutcome::MailboxError(0x88)
+        );
+        // Zero mailbox but WPR2 still active -> Wpr2StillUp.
+        assert_eq!(
+            classify_booter_unload(0, 0x3f3_5000, 0x3ff_ee00),
+            BooterUnloadOutcome::Wpr2StillUp {
+                lo: 0x3f3_5000,
+                hi: 0x3ff_ee00,
+            }
+        );
     }
 
     #[test]

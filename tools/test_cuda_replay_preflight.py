@@ -341,12 +341,14 @@ if action == "gcc":
     sys.exit(0)
 if action == "sudo":
     assert args.pop(0) == "-n"
+    if args == ["true"]:
+        sys.exit(0)
     os.environ.pop("LD_LIBRARY_PATH", None)
     os.execvp(args[0], args)
 if action == "timeout":
-    assert args[:3] == ["-k", "5", "30"]
+    assert args[:4] == ["-k", "5", "--", "30"]
     os.environ.pop("LD_PRELOAD", None)
-    os.execvp(args[3], args[3:])
+    os.execvp(args[4], args[4:])
 if action == "workload":
     Path(os.environ["NV_CAPTURE_OUT"]).write_text('{"fixture":true}\n')
     sys.exit(0)

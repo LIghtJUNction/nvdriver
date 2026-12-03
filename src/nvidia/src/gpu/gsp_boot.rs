@@ -65,7 +65,7 @@ pub struct GspFwWprMeta {
     pub ls_ucode_version: u32,              // +0xec
     pub gsp_fw_heap_vf_partition_count: u8, // +0xf0
     pub flags: u8,                          // +0xf1
-    pub padding: [u8; 2],                   // +0xf2
+    pub paging_config: u16,                 // +0xf2 pagingConfig
     pub pmu_reserved_size: u32,             // +0xf4
     pub verified: u64,                      // +0xf8
 }
@@ -107,7 +107,7 @@ impl GspFwWprMeta {
             ls_ucode_version: 0,
             gsp_fw_heap_vf_partition_count: 0,
             flags: 0,
-            padding: [0; 2],
+            paging_config: 0,
             pmu_reserved_size: 0,
             verified: 0,
         }
@@ -117,16 +117,6 @@ impl GspFwWprMeta {
         self.magic == GSP_FW_WPR_META_MAGIC
             && self.revision == GSP_FW_WPR_META_REVISION
             && self.verified == GSP_FW_WPR_META_VERIFIED
-    }
-
-    /// Reads 620.70.06 `pagingConfig` (`+0xf2..+0xf4`, `NV_REG_STR_RM_GSP_PAGING_CONFIG`).
-    pub const fn paging_config(&self) -> u16 {
-        u16::from_le_bytes(self.padding)
-    }
-
-    /// Sets 620.70.06 `pagingConfig` (`+0xf2..+0xf4`, `NV_REG_STR_RM_GSP_PAGING_CONFIG`).
-    pub fn set_paging_config(&mut self, cfg: u16) {
-        self.padding = cfg.to_le_bytes();
     }
 
     /// Serializes this 256-byte `GspFwWprMeta` in little-endian wire layout into `out`.
@@ -175,8 +165,7 @@ impl GspFwWprMeta {
         put32(out, 0xec, self.ls_ucode_version);
         out[0xf0] = self.gsp_fw_heap_vf_partition_count;
         out[0xf1] = self.flags;
-        out[0xf2] = self.padding[0];
-        out[0xf3] = self.padding[1];
+        out[0xf2..0xf4].copy_from_slice(&self.paging_config.to_le_bytes());
         put32(out, 0xf4, self.pmu_reserved_size);
         put64(out, 0xf8, self.verified);
         Some(256)
@@ -217,8 +206,9 @@ pub fn init_wpr_meta_tu102(inp: &Tu102WprInputs) -> Option<GspFwWprMeta> {
     m.fb_size = inp.fb_size;
 
     let (vga_off, vga_sz) = match inp.vga_workspace_offset {
+        Some(off) if off > inp.fb_size => return None,
         Some(off) if off >= inp.fb_size.saturating_sub(DEFAULT_VGA_WORKSPACE_SIZE) => {
-            (off, inp.fb_size.saturating_sub(off))
+            (off, inp.fb_size.checked_sub(off)?)
         }
         Some(_) => (
             inp.fb_size.checked_sub(GH100_VGA_WORKSPACE_SIZE)?,
@@ -828,6 +818,9 @@ pub fn page_run_address(runs: &[PageRun], page: u64) -> Option<u64> {
     let byte = page.checked_mul(0x1000)?;
     let mut base = 0u64;
     for run in runs {
+        if (run.dma & 0xfff) != 0 || (run.bytes & 0xfff) != 0 {
+            return None;
+        }
         let end = base.checked_add(run.bytes)?;
         if byte < end {
             return run.dma.checked_add(byte - base);
@@ -1096,6 +1089,19 @@ mod tests {
         assert_eq!(m.gsp_fw_rsvd_start, m.gsp_fw_wpr_start - 0x20_0000);
         assert_eq!(m.flags, GSP_FW_WPR_META_FLAG_BOOST_CLOCKS);
         assert!(!m.is_verified());
+
+        // VGA workspace offset past fb_size must be rejected instead of placing WPR2 outside VRAM.
+        let mut oob = inp;
+        oob.vga_workspace_offset = Some(fb + 0x1000);
+        assert!(init_wpr_meta_tu102(&oob).is_none());
+
+        // Unaligned PageRun dma or bytes must be rejected by page_run_address.
+        assert_eq!(page_run_address(&[PageRun::new(0x1004, 0x1000)], 0), None);
+        assert_eq!(page_run_address(&[PageRun::new(0x1000, 0x1004)], 0), None);
+        assert_eq!(
+            page_run_address(&[PageRun::new(0x1000, 0x2000)], 1),
+            Some(0x2000)
+        );
     }
 
     #[test]

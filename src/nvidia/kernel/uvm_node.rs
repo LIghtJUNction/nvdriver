@@ -30,6 +30,7 @@ unsafe extern "C" {
     fn nv_rs_uvm_free_pt_page(cpu_ptr: *mut c_void);
     fn nv_rs_uvm_cpu_to_dma(gpu_id: u32, cpu_ptr: *mut c_void) -> u64;
     fn nv_rs_uvm_fault_poll_start();
+    fn nv_rs_uvm_schedule_deferred_drain();
     fn nv_rs_uvm_write64(cpu_ptr: *mut c_void, offset: u32, val: u64);
     fn nv_rs_uvm_write32(cpu_ptr: *mut c_void, offset: u32, val: u32);
     fn nv_rs_uvm_insert_page(vma: *mut c_void, addr: u64, cpu_ptr: *mut c_void) -> i32;
@@ -667,10 +668,20 @@ impl Backend for KernelUvmBackend {
     fn retain_gpu(
         &mut self,
         uuid: &[u8; 16],
-        _rm: &RmUserObject,
+        rm: &RmUserObject,
     ) -> Result<Result<GpuProperties, NvStatus>, Unavailable> {
-        let minor = unsafe { rmapi_node::lookup_gpu_by_uuid(uuid) }.map_or(0, |(m, _)| m);
-        Ok(Ok(GpuProperties::volta(minor, *uuid)))
+        if rm.control_fd >= 0 && rm.client != 0 && rm.object != 0 {
+            let st =
+                unsafe { rmapi_node::uvm_may_use_rm_object(rm.control_fd, rm.client, rm.object) };
+            if st != status::OK {
+                return Ok(Err(st));
+            }
+        }
+        let Some((minor, _)) = (unsafe { rmapi_node::lookup_gpu_by_uuid(uuid) }) else {
+            return Ok(Err(NvStatus(0x12))); // NV_ERR_GPU_UUID_NOT_FOUND
+        };
+        let arch = unsafe { rmapi_node::gpu_arch_of_minor(minor) };
+        Ok(Ok(GpuProperties::for_arch(minor, *uuid, arch)))
     }
 
     fn release_gpu(&mut self, _gpu: u8) -> Result<(), Unavailable> {
@@ -709,15 +720,15 @@ impl Backend for KernelUvmBackend {
     fn destroy_gpu_va_space(&mut self, gpu_va_space: u64) -> Result<(), Unavailable> {
         let client = (gpu_va_space >> 32) as u32;
         let handle = gpu_va_space as u32;
-        let _st = unsafe { rmapi_node::set_vaspace_page_directory(client, handle, None) };
-        // GA10x: when GSP-RM refused the UNSET, its channels may still walk the tree: it is kept (a leak, not a reuse)
-        #[cfg(not(nv_rs_edu_guest))]
-        if _st != status::OK
-            && find_tree(gpu_va_space).is_some_and(|t| crate::gsp_route::ga10x_gpu(t.gpu_id))
-        {
+        let st = unsafe { rmapi_node::set_vaspace_page_directory(client, handle, None) };
+        // When UNSET fails on any build (not only GA10x), GPU channels or deferred
+        // `vma_closed` drains may still rely on this tree to flush pending translations
+        // before freeing host backing pages — keep the tree (leak, never UAF/reuse).
+        if st != status::OK {
             return Ok(());
         }
         if let Some(tree) = find_tree_mut(gpu_va_space) {
+            unsafe { rmapi_node::flush_gpu_tlb(tree.gpu_id, tree.root_phys) };
             tree.destroy();
         }
         Ok(())
@@ -1233,7 +1244,7 @@ impl Backend for KernelUvmBackend {
         }
         let owner = unsafe { *ptr::addr_of!(CURRENT_UVM_FILE) };
         let table = unsafe { &mut *ptr::addr_of_mut!(MANAGED_RANGES) };
-        let slot_idx = if let Some(idx) = table.iter().position(|e| !e.active) {
+        let slot_idx = if let Some(idx) = table.iter().position(|e| !e.active && !e.pending_free) {
             idx
         } else {
             let Some(idx) = table.push(ManagedRange::empty()) else {
@@ -1323,6 +1334,7 @@ impl Backend for KernelUvmBackend {
         }
         table.as_mut_slice()[slot_idx] = ManagedRange {
             active: true,
+            pending_free: false,
             owner,
             base,
             pages: pages as u32,
@@ -1341,7 +1353,7 @@ impl Backend for KernelUvmBackend {
             .iter_mut()
             .find(|e| e.active && e.owner == owner && e.base == base)
         {
-            free_managed_range_slot(slot);
+            free_managed_range_slot(slot, false);
         }
         Ok(())
     }
@@ -1380,11 +1392,17 @@ impl Backend for KernelUvmBackend {
             return Ok(status::INVALID_STATE);
         };
         let table = unsafe { &*ptr::addr_of!(MANAGED_RANGES) };
+        let tree_owner = tree.owner;
         let pages = length / PAGE_4K;
         for i in 0..pages {
-            let va = base + i * PAGE_4K;
+            let Some(va) = i.checked_mul(PAGE_4K).and_then(|d| base.checked_add(d)) else {
+                return Ok(status::INVALID_ADDRESS);
+            };
             let Some(range) = table.iter().find(|r| {
-                r.active && va >= r.base && va < r.base.saturating_add(u64::from(r.pages) * PAGE_4K)
+                r.active
+                    && (tree_owner == 0 || r.owner == tree_owner)
+                    && va >= r.base
+                    && va < r.base.saturating_add(u64::from(r.pages) * PAGE_4K)
             }) else {
                 return Ok(status::INVALID_ADDRESS);
             };
@@ -1419,10 +1437,7 @@ impl Backend for KernelUvmBackend {
             return Ok(());
         }
         if let Some(tree) = find_tree(gpu_va_space) {
-            let pages = length / PAGE_4K;
-            for i in 0..pages {
-                tree.unmap_page_4k(base + i * PAGE_4K);
-            }
+            tree.unmap_range(base, length);
             unsafe { rmapi_node::flush_gpu_tlb(tree.gpu_id, tree.root_phys) };
         }
         Ok(())
@@ -1432,6 +1447,7 @@ impl Backend for KernelUvmBackend {
 #[derive(Clone, Copy)]
 struct ManagedRange {
     active: bool,
+    pending_free: bool,
     owner: usize,
     base: u64,
     pages: u32,
@@ -1442,6 +1458,7 @@ impl ManagedRange {
     const fn empty() -> Self {
         Self {
             active: false,
+            pending_free: false,
             owner: 0,
             base: 0,
             pages: 0,
@@ -1454,7 +1471,51 @@ static mut MANAGED_RANGES: KernelVec<ManagedRange> = KernelVec::new();
 static TLB_FLUSH_PENDING: core::sync::atomic::AtomicBool =
     core::sync::atomic::AtomicBool::new(false);
 
-fn free_managed_range_slot(slot: &mut ManagedRange) {
+fn free_managed_backing_pages(pages: usize, ptr_array: *mut *mut c_void) {
+    if !ptr_array.is_null() {
+        for i in 0..pages {
+            let cpu = unsafe { ptr::read(ptr_array.add(i)) };
+            if !cpu.is_null() {
+                unsafe { nv_rs_uvm_free_pt_page(cpu) };
+            }
+        }
+        unsafe { nv_rs_uvm_kvfree(ptr_array.cast()) };
+    }
+}
+
+fn drain_deferred_tlb_and_frees(rmapi_lock_held: bool) {
+    let ranges = unsafe { &mut *ptr::addr_of_mut!(MANAGED_RANGES) };
+    let has_pending_free = ranges.iter().any(|s| s.pending_free);
+    let need_flush =
+        TLB_FLUSH_PENDING.load(core::sync::atomic::Ordering::Acquire) || has_pending_free;
+    if !need_flush {
+        return;
+    }
+    let trees = unsafe { &*ptr::addr_of!(PAGE_TREES) };
+    let mut all_flushed = true;
+    for tree in trees.iter() {
+        if tree.active {
+            if rmapi_lock_held {
+                unsafe { rmapi_node::flush_gpu_tlb(tree.gpu_id, tree.root_phys) };
+            } else if !unsafe { rmapi_node::flush_gpu_tlb_trylock(tree.gpu_id, tree.root_phys) } {
+                all_flushed = false;
+            }
+        }
+    }
+    if !all_flushed {
+        TLB_FLUSH_PENDING.store(true, core::sync::atomic::Ordering::Release);
+        return;
+    }
+    TLB_FLUSH_PENDING.store(false, core::sync::atomic::Ordering::Release);
+    for slot in ranges.iter_mut() {
+        if slot.pending_free {
+            free_managed_backing_pages(slot.pages as usize, slot.cpu_pages);
+            *slot = ManagedRange::empty();
+        }
+    }
+}
+
+fn free_managed_range_slot(slot: &mut ManagedRange, rmapi_lock_held: bool) {
     if !slot.active {
         return;
     }
@@ -1463,37 +1524,45 @@ fn free_managed_range_slot(slot: &mut ManagedRange) {
     let ptr_array = slot.cpu_pages;
     let base = slot.base;
     let trees = unsafe { &*ptr::addr_of!(PAGE_TREES) };
-    for i in 0..pages {
-        for tree in trees.iter() {
-            if tree.active && tree.owner == owner {
-                tree.unmap_page_4k(base + (i as u64) * PAGE_4K);
-            }
-        }
-        if !ptr_array.is_null() {
-            let cpu = unsafe { ptr::read(ptr_array.add(i)) };
-            if !cpu.is_null() {
-                unsafe { nv_rs_uvm_free_pt_page(cpu) };
-            }
-        }
-    }
-    if !ptr_array.is_null() {
-        unsafe { nv_rs_uvm_kvfree(ptr_array.cast()) };
-    }
+    let total_len = (pages as u64).saturating_mul(PAGE_4K);
+    // 1. Unmap both 4 KiB and 2 MiB THP PDE0 entries before flushing TLB.
     for tree in trees.iter() {
         if tree.active && tree.owner == owner {
-            if !unsafe { rmapi_node::flush_gpu_tlb_trylock(tree.gpu_id, tree.root_phys) } {
-                TLB_FLUSH_PENDING.store(true, core::sync::atomic::Ordering::Release);
+            tree.unmap_range(base, total_len);
+        }
+    }
+    // 2. Flush GPU TLBs before returning backing host pages to Linux.
+    let mut all_flushed = true;
+    for tree in trees.iter() {
+        if tree.active && tree.owner == owner {
+            if rmapi_lock_held {
+                unsafe { rmapi_node::flush_gpu_tlb(tree.gpu_id, tree.root_phys) };
+            } else if !unsafe { rmapi_node::flush_gpu_tlb_trylock(tree.gpu_id, tree.root_phys) } {
+                all_flushed = false;
             }
         }
     }
-    *slot = ManagedRange::empty();
+    // 3. Free backing host pages only after GPU TLB invalidation has completed.
+    //    If trylock contended under mmap_lock, keep ownership in-place in this
+    //    slot (allocation-free) marked `pending_free` until the next TLB flush.
+    if all_flushed || ptr_array.is_null() {
+        free_managed_backing_pages(pages, ptr_array);
+        *slot = ManagedRange::empty();
+    } else {
+        TLB_FLUSH_PENDING.store(true, core::sync::atomic::Ordering::Release);
+        slot.active = false;
+        slot.pending_free = true;
+        slot.owner = 0;
+        slot.base = 0;
+        unsafe { nv_rs_uvm_schedule_deferred_drain() };
+    }
 }
 
-fn free_managed_ranges_for_owner(owner: usize) {
+fn free_managed_ranges_for_owner(owner: usize, rmapi_lock_held: bool) {
     let table = unsafe { &mut *ptr::addr_of_mut!(MANAGED_RANGES) };
     for slot in table.iter_mut() {
         if slot.active && slot.owner == owner {
-            free_managed_range_slot(slot);
+            free_managed_range_slot(slot, rmapi_lock_held);
         }
     }
 }
@@ -1512,8 +1581,16 @@ impl FaultPageMapper for ManagedFaultMapper {
     fn map_fault_page(&mut self, fault: &CoalescedFault) -> FaultMapResult {
         let va = fault.page_va;
         let table = unsafe { &*ptr::addr_of!(MANAGED_RANGES) };
+        let trees_ro = unsafe { &*ptr::addr_of!(PAGE_TREES) };
         let Some(range) = table.iter().find(|r| {
-            r.active && va >= r.base && va < r.base.saturating_add(u64::from(r.pages) * PAGE_4K)
+            r.active
+                && va >= r.base
+                && va < r.base.saturating_add(u64::from(r.pages) * PAGE_4K)
+                && trees_ro.iter().any(|t| {
+                    t.active
+                        && (self.faulting_gpu_id == 0 || t.gpu_id == self.faulting_gpu_id)
+                        && (r.owner == 0 || t.owner == 0 || t.owner == r.owner)
+                })
         }) else {
             return FaultMapResult::Cancel;
         };
@@ -1744,14 +1821,7 @@ pub unsafe extern "C" fn nv_rs_uvm_file_ioctl(
         if !valid(file) || (block.is_null() && length != 0) {
             return EINVAL;
         }
-        if TLB_FLUSH_PENDING.swap(false, core::sync::atomic::Ordering::AcqRel) {
-            let trees = &*ptr::addr_of!(PAGE_TREES);
-            for tree in trees.iter() {
-                if tree.active {
-                    rmapi_node::flush_gpu_tlb(tree.gpu_id, tree.root_phys);
-                }
-            }
-        }
+        drain_deferred_tlb_and_frees(true);
         let slice = if length == 0 {
             &mut []
         } else {
@@ -1865,22 +1935,35 @@ pub unsafe extern "C" fn nv_rs_uvm_file_release(file: *mut UvmFile) {
         let mut backend = KernelUvmBackend;
         let _ = (&mut *file).release(&mut backend);
         (&mut *ptr::addr_of_mut!(SEM_POOLS)).free_all_for_owner(owner);
-        free_managed_ranges_for_owner(owner);
+        free_managed_ranges_for_owner(owner, true);
+        drain_deferred_tlb_and_frees(true);
         *ptr::addr_of_mut!(CURRENT_UVM_FILE) = 0;
     }
+}
+
+/// Drains any pending GPU TLB flushes and deferred managed-range page frees
+/// scheduled when `vma_closed` contended on `nv_rs_rmapi_lock`.
+///
+/// # Safety
+/// Caller holds `nv_rs_rmapi_node_lock` followed by `nv_rs_uvm_lock`.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn nv_rs_uvm_drain_deferred_frees() {
+    drain_deferred_tlb_and_frees(true);
 }
 
 /// Releases all dynamically allocated UVM kernel slabs on module unload.
 ///
 /// # Safety
-/// Caller holds `nv_rs_uvm_lock` after deregistering `/dev/nvidia-rs-uvm` and stopping fault polling.
+/// Caller holds `nv_rs_rmapi_node_lock` followed by `nv_rs_uvm_lock` after
+/// deregistering `/dev/nvidia-rs-uvm` and stopping fault polling.
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn nv_rs_uvm_node_cleanup() {
     unsafe {
         let ranges = &mut *ptr::addr_of_mut!(MANAGED_RANGES);
         for slot in ranges.iter_mut() {
-            free_managed_range_slot(slot);
+            free_managed_range_slot(slot, true);
         }
+        drain_deferred_tlb_and_frees(true);
         ranges.clear_and_free();
 
         (&mut *ptr::addr_of_mut!(SEM_POOLS)).destroy_all();

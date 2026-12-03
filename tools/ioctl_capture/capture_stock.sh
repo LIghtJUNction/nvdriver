@@ -16,7 +16,6 @@ set -u
 cd "$(dirname "$0")/../.." || exit 2
 STOCK_SRC=${STOCK_SRC:-$(pwd)/../nvidia-open-620.73.04/kernel-open}
 SHIM_DIR=captures/.build
-mkdir -p captures "$SHIM_DIR"
 
 bounded() { # bounded SECONDS CMD...: run, report and fail if it does not return in time
     t=$1; shift
@@ -73,6 +72,7 @@ restore_preflight() {
 
 case "${1:-}" in
 swap)
+    [ "$#" -eq 1 ] || { echo "usage: $0 swap"; exit 2; }
     sh tools/dev_health.sh pre || exit 1
     capture_target || exit "$?"
     for m in nvidia.ko nvidia-uvm.ko; do
@@ -90,8 +90,14 @@ swap)
     ls -l /dev/nvidia* && cat /proc/driver/nvidia/version
     ;;
 run)
-    name=${2:?capture name}; shift 2
+    [ "$#" -ge 2 ] || { echo "usage: $0 run NAME -- CMD..."; exit 2; }
+    name=$2; shift 2
     [ "${1:-}" = "--" ] && shift
+    case "$name" in
+    ""|/*|*/|..|../*|*/..|*/../*|*[![:alnum:]._/-]*)
+        echo "invalid capture name: $name"; exit 2 ;;
+    esac
+    [ "$#" -gt 0 ] || { echo "missing command for capture '$name'"; exit 2; }
     capture_abi=${NV_CAPTURE_UVM_ABI:-}
     if [ -z "$capture_abi" ] && [ -r /sys/module/nvidia_rs/parameters/rm_api ]; then
         capture_abi=$(cat /sys/module/nvidia_rs/parameters/rm_api) || exit 2
@@ -101,20 +107,47 @@ run)
         580|620) ;;
         *) echo "NV_CAPTURE_UVM_ABI must be 580 or 620" >&2; exit 2 ;;
     esac
+    mkdir -p captures "$SHIM_DIR"
     gcc -shared -fPIC -O1 -pthread -o "$SHIM_DIR/nv_ioctl_capture.so" tools/ioctl_capture/nv_ioctl_capture.c -ldl || exit 2
     out=captures/$name.jsonl
-    : > "$out" || exit 2
-    set -- timeout -k 5 30 "$@"
+    mkdir -p "$(dirname "$out")"
+    : > "$out"
+    # CAPTURE_SUDO=sudo is needed against nvidia_rs when dev mode makes the nodes root-only.
+    if [ -n "${CAPTURE_SUDO:-}" ]; then
+        if ! ${CAPTURE_SUDO} true; then
+            echo "CAPTURE_SUDO (${CAPTURE_SUDO}) failed; refusing to run capture" >&2
+            exit 1
+        fi
+    fi
+    timeout_s=${CAPTURE_TIMEOUT:-30}
+    case "$timeout_s" in
+    ""|*[!0-9]*|0)
+        echo "invalid CAPTURE_TIMEOUT=$timeout_s (expected positive integer seconds)" >&2
+        exit 2 ;;
+    esac
+    set -- timeout -k 5 -- "$timeout_s" "$@"
     if [ -n "${NV_CAPTURE_LIBRARY_PATH:-}" ]; then
         set -- "LD_LIBRARY_PATH=$NV_CAPTURE_LIBRARY_PATH" "$@"
     fi
-    # CAPTURE_SUDO=sudo is needed against nvidia_rs when dev mode makes the nodes root-only.
-    ${CAPTURE_SUDO:-} env NV_CAPTURE_OUT="$(pwd)/$out" NV_CAPTURE_UVM_ABI="$capture_abi" \
-        LD_PRELOAD="$(pwd)/$SHIM_DIR/nv_ioctl_capture.so" "$@" \
+    ${CAPTURE_SUDO:-} env NV_CAPTURE_OUT="$(pwd)/$out" NV_CAPTURE_UVM_ABI="$capture_abi" LD_PRELOAD="$(pwd)/$SHIM_DIR/nv_ioctl_capture.so" "$@" \
         > "captures/$name.stdout" 2> "captures/$name.stderr"
-    result=$?
-    echo "exit=$result records=$(wc -l < "$out")"
-    exit "$result"
+    rc=$?
+    records=$(wc -l < "$out")
+    echo "exit=$rc records=$records"
+    # Keep launch failures (125/126/127), timeouts (124), and signal kills (>=128) fatal
+    # even when NV_CAPTURE_ALLOW_WORKLOAD_FAIL=1 permits expected non-zero driver exits.
+    if [ "$rc" -eq 124 ] || [ "$rc" -eq 125 ] || [ "$rc" -eq 126 ] || [ "$rc" -eq 127 ] || [ "$rc" -ge 128 ]; then
+        echo "capture launch/timeout/signal failure (exit=$rc); refusing to accept result" >&2
+        exit "$rc"
+    fi
+    if [ "${NV_CAPTURE_ALLOW_WORKLOAD_FAIL:-0}" = "1" ]; then
+        if [ "$rc" -ne 0 ] && [ "$records" -eq 0 ]; then
+            echo "capture exited non-zero ($rc) with 0 ioctl records; refusing to accept empty capture" >&2
+            exit "$rc"
+        fi
+        exit 0
+    fi
+    exit "$rc"
     ;;
 restore)
     capture_target || exit "$?"

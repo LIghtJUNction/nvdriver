@@ -100,6 +100,14 @@ unsafe extern "C" {
     fn nv_rs_v100_p0_volt_uv() -> u32;
     fn nv_rs_idle_pstate() -> bool;
     fn nv_rs_idle_pstate_delay_s() -> u32;
+    fn nv_rs_idle_pstate_gpc_khz() -> u32;
+    fn nv_rs_rmapi_update_power_telemetry(
+        gpu_id: u32,
+        idle_mode: u8,
+        transitions: u64,
+        idle_secs: u64,
+        power_cap_mw: u32,
+    );
     fn nv_rs_pci_bdf(
         pci: *mut c_void,
         domain: *mut u16,
@@ -2089,7 +2097,11 @@ fn runtime_nvdec_boot(io: &mut PmuIo<'_, '_>, nvdec_wpr_addr: u64) {
         let _ = RegisterIo::write32(io.registers, base + ls::ENGINE_RESET, rst & !1);
     }
     for _ in 0..10_000 {
-        if RegisterIo::read32(io.registers, base + flcn::DMACTL).unwrap_or(0) & 0x6 == 0 {
+        let v = RegisterIo::read32(io.registers, base + flcn::DMACTL).unwrap_or(u32::MAX);
+        if v == u32::MAX {
+            return;
+        }
+        if v & 0x6 == 0 {
             break;
         }
         unsafe { nv_rs_os_busy_us(1) };
@@ -2106,7 +2118,11 @@ fn runtime_nvdec_boot(io: &mut PmuIo<'_, '_>, nvdec_wpr_addr: u64) {
     // `_nv028401rm` (LS segment-table start): wait DMATRFCMD not-full (bit 0 == 0),
     // program DMATRFBASE/BASE1 with WPR image phys, DMATRFMOFFS=0, DMATRFFBOFFS=0, start CPU.
     for _ in 0..10_000 {
-        if RegisterIo::read32(io.registers, base + 0x118).unwrap_or(0) & 1 == 0 {
+        let v = RegisterIo::read32(io.registers, base + 0x118).unwrap_or(u32::MAX);
+        if v == u32::MAX {
+            return;
+        }
+        if v & 1 == 0 {
             break;
         }
         unsafe { nv_rs_os_busy_us(1) };
@@ -2150,7 +2166,11 @@ fn runtime_nvenc_boot_one(
         let _ = RegisterIo::write32(regs, base + ls::ENGINE_RESET, rst & !1);
     }
     for _ in 0..10_000 {
-        if RegisterIo::read32(regs, base + flcn::DMACTL).unwrap_or(0) & 0x6 == 0 {
+        let v = RegisterIo::read32(regs, base + flcn::DMACTL).unwrap_or(u32::MAX);
+        if v == u32::MAX {
+            return u32::MAX;
+        }
+        if v & 0x6 == 0 {
             break;
         }
         unsafe { nv_rs_os_busy_us(1) };
@@ -2167,7 +2187,11 @@ fn runtime_nvenc_boot_one(
     }
     // `_nv028400rm`: wait DMATRFCMD not-full, set DMATRFBASE/BASE1.
     for _ in 0..10_000 {
-        if RegisterIo::read32(regs, base + 0x118).unwrap_or(0) & 1 == 0 {
+        let v = RegisterIo::read32(regs, base + 0x118).unwrap_or(u32::MAX);
+        if v == u32::MAX {
+            return u32::MAX;
+        }
+        if v & 1 == 0 {
             break;
         }
         unsafe { nv_rs_os_busy_us(1) };
@@ -2179,7 +2203,11 @@ fn runtime_nvenc_boot_one(
     let _ = RegisterIo::write32(regs, base + 0x11c, os_data_off);
     let _ = RegisterIo::write32(regs, base + 0x118, 0x6600);
     for _ in 0..10_000 {
-        if RegisterIo::read32(regs, base + 0x118).unwrap_or(0) & 2 != 0 {
+        let v = RegisterIo::read32(regs, base + 0x118).unwrap_or(u32::MAX);
+        if v == u32::MAX {
+            return u32::MAX;
+        }
+        if v & 2 != 0 {
             break;
         }
         unsafe { nv_rs_os_busy_us(1) };
@@ -2192,7 +2220,11 @@ fn runtime_nvenc_boot_one(
         let _ = RegisterIo::write32(regs, base + 0x11c, os_code_off.wrapping_add(off));
         let _ = RegisterIo::write32(regs, base + 0x118, 0x6610);
         for _ in 0..10_000 {
-            if RegisterIo::read32(regs, base + 0x118).unwrap_or(0) & 2 != 0 {
+            let v = RegisterIo::read32(regs, base + 0x118).unwrap_or(u32::MAX);
+            if v == u32::MAX {
+                return u32::MAX;
+            }
+            if v & 2 != 0 {
                 break;
             }
             unsafe { nv_rs_os_busy_us(1) };
@@ -2652,6 +2684,10 @@ impl gr_bringup::WhileLoaded for Start<'_, '_> {
                                     );
                                 }
                                 let mut idle_gov = pmu_pmgr::IdlePstateGovernor::new();
+                                let init_gpu_id =
+                                    unsafe { nv_rs_pci_gpu_id(io.registers.pci_token()) };
+                                let mut last_activity_epoch =
+                                    crate::rmapi_node::gpu_activity_epoch(init_gpu_id);
                                 let mut power_cap_gov =
                                     nv_rs_core::gpu::thermal_power::PowerCapGovernor::new(
                                         300_000,
@@ -2783,35 +2819,57 @@ impl gr_bringup::WhileLoaded for Start<'_, '_> {
                                             }
                                         }
                                     }
-                                    if let Some(ref mut st) = p0_restore {
-                                        let _ =
-                                            nv_rs_core::gpu::gv100_p0_boost::thermal_tick_gv100_p0(
-                                                regs,
-                                                st,
-                                                |us| unsafe { nv_rs_os_busy_us(us) },
-                                            );
-                                    }
                                     let hw_util = pmu_pmgr::sample_hw_idle_utilization(regs);
+                                    let cur_activity_epoch =
+                                        crate::rmapi_node::gpu_activity_epoch(this_gpu_id);
+                                    let activity_seen = cur_activity_epoch != last_activity_epoch;
+                                    last_activity_epoch = cur_activity_epoch;
                                     // Opt-in built-in headless idle P-state governor (#169): step
-                                    // GPC down to boot clock (555 MHz) after idle_pstate_delay_s of
-                                    // 0% utilization and restore P0 boost immediately on activity.
+                                    // GPC down to idle floor (default 555 MHz / NDIV 74) after
+                                    // idle_pstate_delay_s of 0% utilization and restore P0 boost
+                                    // immediately on hardware utilization or channel/RM activity.
                                     let util_pct = hw_util.map(|(g, _)| g).unwrap_or(100);
-                                    if let Some(new_mode) = idle_gov.tick(
-                                        unsafe { nv_rs_idle_pstate() },
-                                        unsafe { nv_rs_idle_pstate_delay_s() },
-                                        util_pct,
-                                    ) {
-                                        let target_ndiv = match new_mode {
-                                            pmu_pmgr::IdlePstateMode::LowPower => 74u16, // 555 MHz
-                                            pmu_pmgr::IdlePstateMode::Active => {
-                                                applied_gpc_ndiv.max(74)
-                                            }
-                                        };
-                                        let _ = nv_rs_core::gpu::gv100_p0_boost::boost_gv100_p0(
-                                            regs,
-                                            target_ndiv,
-                                            |us| unsafe { nv_rs_os_busy_us(us) },
-                                        );
+                                    let idle_ndiv = pmu_pmgr::idle_gpc_ndiv_for_khz(unsafe {
+                                        nv_rs_idle_pstate_gpc_khz()
+                                    });
+                                    let active_ndiv = applied_gpc_ndiv.max(
+                                        nv_rs_core::gpu::gv100_p0_boost::MIN_SAFE_GPC_NDIV,
+                                    );
+                                    if let Some(pmu_pmgr::IdlePstateMode::Active) =
+                                        idle_gov.tick_with_clock(
+                                            unsafe { nv_rs_idle_pstate() },
+                                            unsafe { nv_rs_idle_pstate_delay_s() },
+                                            util_pct,
+                                            activity_seen,
+                                            idle_ndiv,
+                                            active_ndiv,
+                                            |_mode, target_ndiv| {
+                                                matches!(
+                                                    nv_rs_core::gpu::gv100_p0_boost::boost_gv100_p0(
+                                                        regs,
+                                                        target_ndiv,
+                                                        |us| unsafe { nv_rs_os_busy_us(us) },
+                                                    ),
+                                                    nv_rs_core::gpu::gv100_p0_boost::P0BoostStatus::Boosted { .. }
+                                                )
+                                            },
+                                        )
+                                    {
+                                        if let Some(ref mut st) = p0_restore {
+                                            st.cur_gpc_ndiv = active_ndiv;
+                                        }
+                                    }
+                                    // Only run P0 thermal restoration while Active so it never
+                                    // fights IdlePstateGovernor in LowPower mode (#169).
+                                    if idle_gov.mode() == pmu_pmgr::IdlePstateMode::Active {
+                                        if let Some(ref mut st) = p0_restore {
+                                            let _ =
+                                                nv_rs_core::gpu::gv100_p0_boost::thermal_tick_gv100_p0(
+                                                    regs,
+                                                    st,
+                                                    |us| unsafe { nv_rs_os_busy_us(us) },
+                                                );
+                                        }
                                     }
                                     let hw_power_mw = ina3221_loc.and_then(|(port, addr)| {
                                         runtime_ina3221_poll(regs, port, addr)
@@ -2821,6 +2879,18 @@ impl gr_bringup::WhileLoaded for Start<'_, '_> {
                                     // proportional open-loop GPC cap when no sensor is present.
                                     let target_pl_mw =
                                         crate::rmapi_node::gpu_power_limit_mw(this_gpu_id);
+                                    unsafe {
+                                        nv_rs_rmapi_update_power_telemetry(
+                                            this_gpu_id,
+                                            u8::from(
+                                                idle_gov.mode()
+                                                    == pmu_pmgr::IdlePstateMode::LowPower,
+                                            ),
+                                            idle_gov.transitions(),
+                                            idle_gov.total_idle_secs(),
+                                            target_pl_mw,
+                                        );
+                                    }
                                     if target_pl_mw != 0 && idle_gov.mode() == pmu_pmgr::IdlePstateMode::Active {
                                         let pl_gpc =
                                             power_cap_gov.tick(target_pl_mw, new_gpc, hw_power_mw);

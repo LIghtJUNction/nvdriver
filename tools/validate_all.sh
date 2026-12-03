@@ -1,8 +1,23 @@
 #!/bin/bash
 # The handoff's full validation list. Prints one PASS/FAIL/SKIP line per step; logs go
 # to target/validate-logs/. Exit status is nonzero if any step failed.
+# Pass --offline (or NV_RS_SKIP_LIVE=1) to skip the host-kernel `run_live_control.py` step.
 cd "$(dirname "$0")/.." || exit 2
 export PATH="$HOME/.cargo/bin:$PATH"
+SKIP_LIVE=${NV_RS_SKIP_LIVE:-0}
+for arg in "$@"; do
+    case "$arg" in
+        --offline) SKIP_LIVE=1 ;;
+        -h|--help)
+            echo "usage: $0 [--offline]"
+            exit 0
+            ;;
+        *)
+            echo "unknown option: $arg" >&2
+            exit 2
+            ;;
+    esac
+done
 LOGS=target/validate-logs; mkdir -p "$LOGS"; rc=0
 step() {
     local name=$1
@@ -42,7 +57,9 @@ step ga10x_prepare_handler python3 tools/test_ga10x_prepare_handler.py
 for t in device_software software_manager timeout_runtime pf_software dma_bridge clock_store file_cleanup gpu_arch_codegen gpu_registry pci_bridge registry_bridge rom_capture_bridge system_memory_bridge thread_state_bridge wpr_shadow_owner; do step test_$t sh tools/test_$t.sh; done
 optional_step test_native_compute sh tools/test_native_compute.sh
 step test_kernel_module_gate python3 tests/kernel-module-gate/test_gate_cases.py
+step test_symbol_conformance python3 tests/kernel-module-gate/test_symbol_conformance.py
 step test_kernel_archive python3 tests/kernel-module-gate/test_kernel_archive.py
+step test_first_open_verdict python3 tests/first-open-verdict/test_runner.py
 for t in gpu_firmware_owner lsf_image_owner; do step test_$t bash tools/test_$t.sh; done
 step modules make modules
 step audit make -C src/nvidia audit-codegen
@@ -66,13 +83,20 @@ else
 fi
 step result_gate python3 tests/vm/test_result_gate.py
 # The live step runs target/compat32-rust-driver; build it on a fresh tree (a failure shows up as FAIL live).
-[ -x target/compat32-rust-driver ] || python3 tools/build_compat32_probe.py --node /dev/nvidia-rsctl --out target/compat32-rust-driver >"$LOGS/compat32_build.log" 2>&1
-if [ "${NV_RS_LIVE_CONTROL_GUEST:-0}" = 1 ]; then
-    step live python3 tools/vm/run_live_control_guest.py
+if [ "$SKIP_LIVE" = "1" ]; then
+    echo "SKIP live (--offline / NV_RS_SKIP_LIVE=1)"
 else
-    step live sudo -n python3 tools/run_live_control.py
+    [ -x target/compat32-rust-driver ] || python3 tools/build_compat32_probe.py --node /dev/nvidia-rsctl --out target/compat32-rust-driver >"$LOGS/compat32_build.log" 2>&1
+    if [ "${NV_RS_LIVE_CONTROL_GUEST:-0}" = 1 ]; then
+        step live python3 tools/vm/run_live_control_guest.py
+    else
+        step live sudo -n python3 tools/run_live_control.py
+    fi
 fi
 grep -h "test result" "$LOGS/test.log" | awk '{p+=$4; f+=$6} END{print "tests passed",p,"failed",f}'
-modinfo -F vermagic kernel-open/nvidia_rs.ko
+MODINFO=$(command -v modinfo 2>/dev/null || ([ -x /sbin/modinfo ] && echo /sbin/modinfo) || ([ -x /usr/sbin/modinfo ] && echo /usr/sbin/modinfo) || true)
+if [ -n "$MODINFO" ]; then
+    "$MODINFO" -F vermagic kernel-open/nvidia_rs.ko
+fi
 sha256sum kernel-open/nvidia_rs.ko target/vm-module/nv_rs_edu_test.ko
 exit $rc

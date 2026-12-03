@@ -103,22 +103,46 @@ static void hex(const unsigned char *b, size_t n) {
     for (size_t i = 0; i < n; i++) fprintf(out, "%02x", b[i]);
 }
 
+static void json_str(const char *s) {
+    for (const unsigned char *p = (const unsigned char *)s; *p; p++) {
+        if (*p == '"' || *p == '\\') {
+            fputc('\\', out);
+            fputc(*p, out);
+        } else if (*p < 0x20) {
+            fprintf(out, "\\u%04x", *p);
+        } else {
+            fputc(*p, out);
+        }
+    }
+}
+
 int ioctl(int fd, unsigned long req, ...) {
+    int saved_errno = errno;
     va_list ap;
     va_start(ap, req);
     void *arg = va_arg(ap, void *);
     va_end(ap);
+
     pthread_once(&resolve_once, resolve_ioctl);
+    if (!real_ioctl) {
+        errno = ENOSYS;
+        return -1;
+    }
 
     char link[64], dev[128];
-    snprintf(link, sizeof link, "/proc/self/fd/%d", fd);
-    ssize_t dn = readlink(link, dev, sizeof dev - 1);
     int nv = 0;
-    if (dn > 0) {
-        dev[dn] = 0;
-        nv = strncmp(dev, "/dev/nvidia", 11) == 0;
+    if (fd >= 0) {
+        snprintf(link, sizeof link, "/proc/self/fd/%d", fd);
+        ssize_t dn = readlink(link, dev, sizeof dev - 1);
+        if (dn > 0) {
+            dev[dn] = 0;
+            nv = strncmp(dev, "/dev/nvidia", 11) == 0;
+        }
     }
-    if (!nv) return real_ioctl(fd, req, arg);
+    if (!nv) {
+        errno = saved_errno;
+        return real_ioctl(fd, req, arg);
+    }
 
     pthread_once(&capture_once, open_capture);
     unsigned type = (req >> 8) & 0xff, nr = req & 0xff;
@@ -136,24 +160,33 @@ int ioctl(int fd, unsigned long req, ...) {
     uint64_t pptr = 0;
     if (out) {
         top_in_n = safe_read(arg, top_in, cap);
-        if (is_rm && (nr == 0x2a || nr == 0x2b) && top_in_n >= 28) {
+        if (is_rm && (nr == 0x2a || nr == 0x2b)) {
             uint32_t l = 0;
-            memcpy(&pptr, top_in + 16, 8);
-            if (nr == 0x2a) memcpy(&l, top_in + 24, 4);
-            else if (size >= 48) memcpy(&l, top_in + 32, 4);
-            else memcpy(&l, top_in + 24, 4);
-            if (nr == 0x2b && !l && pptr) {
+            if (nr == 0x2a && top_in_n >= 28) {
+                memcpy(&pptr, top_in + 16, 8);
+                memcpy(&l, top_in + 24, 4);
+            } else if (nr == 0x2b && size >= 48 && top_in_n >= 36) {
+                memcpy(&pptr, top_in + 16, 8);
+                memcpy(&l, top_in + 32, 4);
+            } else if (nr == 0x2b && size < 48 && top_in_n >= 28) {
+                memcpy(&pptr, top_in + 16, 8);
+                memcpy(&l, top_in + 24, 4);
+            }
+            if (nr == 0x2b && !l && pptr && top_in_n >= 16) {
                 uint32_t class;
                 memcpy(&class, top_in + 12, sizeof class);
                 /* A zero paramsSize lets RM choose the class's fixed layout. */
                 if (class == 0x05 || class == 0x79)
                     l = RM_ALLOC_EVENT_PARAMS;
             }
-            plen = l > sizeof pin ? sizeof pin : l;
+            if (pptr != 0) {
+                plen = l > sizeof pin ? sizeof pin : l;
+            }
         }
     }
     size_t pin_n = plen ? safe_read((void *)(uintptr_t)pptr, pin, plen) : 0;
 
+    errno = saved_errno;
     int rc = real_ioctl(fd, req, arg);
     int err = errno;
 
@@ -161,8 +194,11 @@ int ioctl(int fd, unsigned long req, ...) {
         size_t top_out_n = safe_read(arg, top_out, cap);
         size_t pout_n = plen ? safe_read((void *)(uintptr_t)pptr, pout, plen) : 0;
         pthread_mutex_lock(&lock);
-        fprintf(out, "{\"seq\":%lu,\"tid\":%ld,\"dev\":\"%s\",\"request\":\"0x%lx\",\"nr\":\"0x%x\",\"rc\":%d,\"errno\":%d,\"in\":\"",
-                seq++, (long)syscall(SYS_gettid), dev, req, nr, rc, rc < 0 ? err : 0);
+        fprintf(out, "{\"seq\":%lu,\"tid\":%ld,\"dev\":\"",
+                seq++, (long)syscall(SYS_gettid));
+        json_str(dev);
+        fprintf(out, "\",\"request\":\"0x%lx\",\"nr\":\"0x%x\",\"rc\":%d,\"errno\":%d,\"in\":\"",
+                req, nr, rc, rc < 0 ? err : 0);
         hex(top_in, top_in_n);
         fprintf(out, "\",\"out\":\"");
         hex(top_out, top_out_n);

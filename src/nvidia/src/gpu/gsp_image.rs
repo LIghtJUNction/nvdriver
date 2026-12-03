@@ -437,11 +437,20 @@ impl<'a> GspFirmware<'a> {
             }
         }
         let str_hdr = shoff + shstrndx * ELF64_SHDR_BYTES;
+        let shstr_type = u32_le(bytes, str_hdr + 4);
+        if shstr_type != 3 {
+            // Must be SHT_STRTAB (3); reject SHT_NULL / SHT_NOBITS / other sections.
+            return Err(Error::MissingShstrtab);
+        }
         let shstr_off =
             usize::try_from(u64_le(bytes, str_hdr + 24)).map_err(|_| Error::MissingShstrtab)?;
         let shstr_size =
             usize::try_from(u64_le(bytes, str_hdr + 32)).map_err(|_| Error::MissingShstrtab)?;
-        if shstr_size == 0 || shstr_off.saturating_add(shstr_size) > bytes.len() {
+        if shstr_size == 0
+            || shstr_off
+                .checked_add(shstr_size)
+                .is_none_or(|end| end > bytes.len())
+        {
             return Err(Error::MissingShstrtab);
         }
         Ok(Self {
@@ -706,6 +715,16 @@ mod tests {
     fn rejects_truncated_or_bad_magic_elf() {
         assert_eq!(GspFirmware::parse(&[0; 16]).unwrap_err(), Error::TooShort);
         assert_eq!(GspFirmware::parse(&[0; 64]).unwrap_err(), Error::BadMagic);
+
+        // shstrndx pointing to SHT_NOBITS (type 8) instead of SHT_STRTAB (3) must be rejected.
+        let mut bad = build_fake_gsp_elf();
+        let shoff = u64::from_le_bytes(bad[40..48].try_into().unwrap()) as usize;
+        let str_hdr = shoff + 4 * ELF64_SHDR_BYTES;
+        bad[str_hdr + 4..str_hdr + 8].copy_from_slice(&8u32.to_le_bytes());
+        assert_eq!(
+            GspFirmware::parse(&bad).unwrap_err(),
+            Error::MissingShstrtab
+        );
     }
 
     #[test]

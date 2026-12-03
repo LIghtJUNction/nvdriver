@@ -22,6 +22,7 @@ if ! printf '%s\n' "$NV_RS_DEV_RELOAD_BDF" | grep -qxE '[0-9a-f]{4,8}:[0-9a-f]{2
     echo "refusing: set NV_RS_DEV_RELOAD_BDF=<domain:bus:dev.fn> (the one GPU this reload may unbind)"
     exit 2
 fi
+[ -d "/sys/bus/pci/devices/$NV_RS_DEV_RELOAD_BDF" ] || { echo "refusing: PCI device $NV_RS_DEV_RELOAD_BDF does not exist" >&2; exit 2; }
 DRIVER=/sys/bus/pci/drivers/nvidia_rs
 for d in "$DRIVER"/*:*:*.*; do
     [ -e "$d" ] || continue
@@ -57,7 +58,7 @@ sh tools/dev_health.sh pre || { echo "health check failed: no reload attempted";
 
 holders() {
     for p in /proc/[0-9]*; do
-        if sudo ls -l "$p/fd" 2>/dev/null | grep -q 'nvidia-rs'; then
+        if sudo ls -l "$p/fd" 2>/dev/null | grep -Eq 'nvidia-rs|/dev/nvidia(ctl|[0-9]|-uvm|-modeset)'; then
             echo "  ${p#/proc/} $(cat "$p/comm" 2>/dev/null)"
         fi
     done
@@ -122,7 +123,10 @@ if [ -e /sys/module/nvidia_rs ]; then
     fi
     # The standard-path aliases keep the old inodes across a reload; drop them now and rebind after insmod.
     mountpoint -q /dev/nvidiactl 2>/dev/null && REBIND=1
-    sudo bash tools/bind_dev_nodes.sh --unbind || exit 1
+    if ! sudo bash tools/bind_dev_nodes.sh --unbind; then
+        echo "failed to unbind /dev/nvidia* node aliases; aborting reload" >&2
+        exit 1
+    fi
     if [ -e "$DRIVER/$NV_RS_DEV_RELOAD_BDF" ]; then
         # The privileged shell receives the BDF and sysfs path as positional arguments.
         # shellcheck disable=SC2016

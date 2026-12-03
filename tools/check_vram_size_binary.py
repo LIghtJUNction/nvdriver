@@ -3,7 +3,8 @@
 Private Unicorn execution only. Address/aperture/volatility getters are explicit
 owned-descriptor models; no native driver, MMIO, root bind or TLB runs.
 """
-import argparse,hashlib,json,os,struct,warnings
+import argparse,hashlib,json,struct,warnings
+from _binary_path import resolve_580_binary
 from pathlib import Path
 warnings.filterwarnings('ignore',category=UserWarning,module='unicorn')
 from elftools.elf.elffile import ELFFile
@@ -11,9 +12,7 @@ from unicorn import Uc,UC_ARCH_X86,UC_MODE_64,UC_HOOK_CODE
 from unicorn.x86_const import *
 parser=argparse.ArgumentParser();parser.add_argument('--check',action='store_true');options=parser.parse_args()
 R=Path(__file__).resolve().parents[1]
-LOCAL_ORIGINAL=R/'target/reference-580.178.04/kernel/nvidia/nv-kernel.o_binary'
-P=Path(os.environ.get('NV_RS_ORIGINAL', LOCAL_ORIGINAL if LOCAL_ORIGINAL.is_file()
-                      else '/home/geodd/nvidia-driver/analysis-580.178.04/extracted/kernel/nvidia/nv-kernel.o_binary'))
+P=resolve_580_binary(verify=True)
 TEXT=0x10000000;RO=0x18000000;DATA=0x30000000;STACK=0x40000000;STUB=0x50000000;STOP=0x60000000
 GPU=DATA;MMU=DATA+0x10000;FAMILY=DATA+0x20000;BUS=DATA+0x30000;INSTANCE=DATA+0x40000;LEVELS=DATA+0x50000;DESC=DATA+0x60000;FMT64=DATA+0x70000;FMT128=DATA+0x71000
 names=['_nv041679rm'];hooks={}
