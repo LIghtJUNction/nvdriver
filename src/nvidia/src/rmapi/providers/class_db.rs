@@ -119,6 +119,9 @@ pub const fn map_class_for_arch(arch: [u32; 3], class: u32) -> Option<u32> {
             ArchFamily::Pascal => Some(0xb069),
             _ => Some(class),
         },
+        // Tegra194 GV11B NVDEC (15480000.nvdec) and NVENC (154c0000.nvenc) are
+        // Host1x SoC engines outside 17000000.gpu, not discrete BAR0 engines.
+        0xc3b0 | 0xc3b7 if (arch[0] >> 4) == 0x15 => None,
         other => Some(other),
     }
 }
@@ -355,5 +358,30 @@ mod tests {
             .collect();
         assert_eq!(gp100_classes.iter().filter(|&&c| c == 0xc0b5).count(), 1);
         assert!(!gp100_classes.contains(&0xc1b5));
+    }
+
+    #[test]
+    fn gv11b_filters_discrete_bar0_media_engines() {
+        let mut list = [0u8; 800];
+        let count = class_list_for_arch([0x150, 0xb, 0xa2], Stage::Swept(ABSENT), 200, &mut list)
+            .expect("GV11B class list must succeed");
+        let gv11b_classes: Vec<u32> = (0..count as usize)
+            .map(|i| u32::from_le_bytes(list[4 * i..4 * i + 4].try_into().unwrap()))
+            .collect();
+        for expected in [0xc3c0, 0xc397, 0x902d, 0xc3b5, 0xc36f, 0xc361, 0xc369] {
+            assert!(gv11b_classes.contains(&expected), "missing {expected:#x}");
+        }
+        assert!(!gv11b_classes.contains(&0xc3b0));
+        assert!(!gv11b_classes.contains(&0xc3b7));
+        assert!(!gv11b_classes.contains(&0x73));
+
+        let gv100_count =
+            class_list_for_arch([0x140, 0, 0xa1], Stage::Swept(ABSENT), 200, &mut list)
+                .expect("GV100 class list must succeed");
+        let gv100_classes: Vec<u32> = (0..gv100_count as usize)
+            .map(|i| u32::from_le_bytes(list[4 * i..4 * i + 4].try_into().unwrap()))
+            .collect();
+        assert!(gv100_classes.contains(&0xc3b0));
+        assert!(gv100_classes.contains(&0xc3b7));
     }
 }

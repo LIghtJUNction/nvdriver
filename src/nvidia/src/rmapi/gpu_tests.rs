@@ -5820,3 +5820,12 @@ fn first_subdevice_for_gpu_matches_gpu_id_zero_exactly() {
         Some(0x2081)
     );
 }
+
+#[test]
+fn gv11b_facts_initialize_xavier_15w_power_limit_default() {
+    let gv11b = GpuFacts::new(0x15b0_00a2, 0x15b0_10de, 0x15b0_10de, 0xa2);
+    assert_eq!(gv11b.power_limit_mw, 15_000);
+
+    let gv100 = GpuFacts::new(0x1400_00a1, 0x1db5_10de, 0x1249_10de, 0xa1);
+    assert_eq!(gv100.power_limit_mw, 300_000);
+}

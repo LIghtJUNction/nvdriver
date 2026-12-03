@@ -599,6 +599,46 @@ pub extern "C" fn nv_rs_nvkms_validate_free_device(
     }
 }
 
+/// FFI entry point for `nvidia_rs_modeset.ko`: validates `NVKMS_IOCTL_QUERY_DISP`.
+#[unsafe(no_mangle)]
+pub extern "C" fn nv_rs_nvkms_validate_query_disp(
+    address: u64,
+    size: u32,
+    device_exists: u8,
+    disp_handle: u32,
+    num_disps: u32,
+) -> i32 {
+    match nv_rs_core::nvkms::validate_query_disp(
+        address,
+        size,
+        device_exists != 0,
+        disp_handle,
+        num_disps,
+    ) {
+        Ok(()) => 0,
+        Err(e) => e,
+    }
+}
+
+/// FFI entry point for `nvidia_rs_modeset.ko`: validates `NVKMS_IOCTL_QUERY_FRAMELOCK`.
+#[unsafe(no_mangle)]
+pub extern "C" fn nv_rs_nvkms_validate_query_framelock(
+    address: u64,
+    size: u32,
+    framelock_handle: u32,
+    num_framelocks: u32,
+) -> i32 {
+    match nv_rs_core::nvkms::validate_query_framelock(
+        address,
+        size,
+        framelock_handle,
+        num_framelocks,
+    ) {
+        Ok(()) => 0,
+        Err(e) => e,
+    }
+}
+
 /// FFI entry point for `nvidia_rs_modeset.ko`: validates `NVKMS_IOCTL_GET_NEXT_EVENT`.
 #[unsafe(no_mangle)]
 pub extern "C" fn nv_rs_nvkms_validate_get_next_event(address: u64, size: u32) -> i32 {

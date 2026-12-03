@@ -43,6 +43,7 @@ pub mod crashcat;
 pub mod ctxsw_dump;
 pub mod display;
 pub mod display_kms;
+pub mod display_outputs;
 pub mod dp_aux;
 pub mod drm_peermem;
 pub mod ecc_poison;
@@ -641,4 +642,5 @@ pub mod registers;
 
 pub mod gpu_arch;
 pub mod gv100;
+pub mod gv11b_bringup;
 pub mod gv11b_fw;
