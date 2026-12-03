@@ -53,6 +53,35 @@ pub const fn validate_alloc_device(
     Ok(())
 }
 
+/// Validates `NVKMS_IOCTL_FREE_DEVICE` (`cmd = 1`, 8 bytes) request parameters.
+pub const fn validate_free_device(address: u64, size: u32, device_handle: u32) -> Result<(), i32> {
+    if address == 0 || size < 4 || size > 65536 || device_handle == 0 {
+        return Err(EINVAL);
+    }
+    Ok(())
+}
+
+/// Validates `NVKMS_IOCTL_GET_NEXT_EVENT` (`cmd = 32`, 48 bytes) request parameters.
+pub const fn validate_get_next_event(address: u64, size: u32) -> Result<(), i32> {
+    if address == 0 || size != 48 {
+        return Err(EINVAL);
+    }
+    Ok(())
+}
+
+/// Validates `NVKMS_IOCTL_FREE_SWAP_GROUP` (`cmd = 47`, 12 bytes) request parameters.
+pub const fn validate_free_swap_group(
+    address: u64,
+    size: u32,
+    device_handle: u32,
+    swap_group_handle: u32,
+) -> Result<(), i32> {
+    if address == 0 || size != 12 || device_handle == 0 || swap_group_handle == 0 {
+        return Err(EINVAL);
+    }
+    Ok(())
+}
+
 /// Validates `NVKMS_IOCTL_DECLARE_EVENT_INTEREST` (`cmd = 33`) request parameters.
 pub const fn validate_event_interest(address: u64, size: u32, mask: u32) -> Result<(), i32> {
     if address == 0 || size != 8 {
@@ -174,6 +203,19 @@ impl OwnershipTable {
         slot.in_use && slot.owner_file_id == file_id && slot.owner_device_handle == device_handle
     }
 
+    pub fn release_device(&mut self, file_id: u64, device_handle: u32) {
+        for slot in &mut self.entries {
+            if slot.in_use
+                && slot.owner_file_id == file_id
+                && slot.owner_device_handle == device_handle
+            {
+                slot.in_use = false;
+                slot.owner_file_id = 0;
+                slot.owner_device_handle = 0;
+            }
+        }
+    }
+
     pub fn release_all_for_file(&mut self, file_id: u64) {
         for slot in &mut self.entries {
             if slot.in_use && slot.owner_file_id == file_id {
@@ -249,25 +291,53 @@ mod tests {
     }
 
     #[test]
-    fn exclusive_ownership_table_matches_stock_semantics() {
+    fn test_free_device() {
+        assert_eq!(validate_free_device(0, 8, 1), Err(EINVAL));
+        assert_eq!(validate_free_device(0x1000, 2, 1), Err(EINVAL));
+        assert_eq!(validate_free_device(0x1000, 8, 0), Err(EINVAL));
+        assert_eq!(validate_free_device(0x1000, 8, 1), Ok(()));
+    }
+
+    #[test]
+    fn test_get_next_event() {
+        assert_eq!(validate_get_next_event(0, 48), Err(EINVAL));
+        assert_eq!(validate_get_next_event(0x1000, 40), Err(EINVAL));
+        assert_eq!(validate_get_next_event(0x1000, 48), Ok(()));
+    }
+
+    #[test]
+    fn test_free_swap_group() {
+        assert_eq!(validate_free_swap_group(0, 12, 1, 1), Err(EINVAL));
+        assert_eq!(validate_free_swap_group(0x1000, 40, 1, 1), Err(EINVAL));
+        assert_eq!(validate_free_swap_group(0x1000, 12, 0, 1), Err(EINVAL));
+        assert_eq!(validate_free_swap_group(0x1000, 12, 1, 0), Err(EINVAL));
+        assert_eq!(validate_free_swap_group(0x1000, 12, 1, 2), Ok(()));
+    }
+
+    #[test]
+    fn test_grab_ownership() {
         let mut tbl = OwnershipTable::new();
-        // File 1 grabs device 0 (handle 1)
+        assert_eq!(tbl.grab(32, 1, 1), Err(EINVAL));
+        assert_eq!(tbl.grab(0, 1, 0), Err(EINVAL));
         assert_eq!(tbl.grab(0, 1, 1), Ok(()));
         assert!(tbl.is_owner(0, 1, 1));
-        // Repeated grab by current owner succeeds idempotently
         assert_eq!(tbl.grab(0, 1, 1), Ok(()));
-        // Competing file 2 is rejected with -EBUSY
         assert_eq!(tbl.grab(0, 2, 1), Err(EBUSY));
-        // Non-owner release is rejected with -EPERM and preserves file 1 ownership
+    }
+
+    #[test]
+    fn test_release_ownership() {
+        let mut tbl = OwnershipTable::new();
+        assert_eq!(tbl.grab(0, 1, 1), Ok(()));
         assert_eq!(tbl.release(0, 2, 1), Err(EPERM));
         assert!(tbl.is_owner(0, 1, 1));
-        // Owner release succeeds and allows file 2 to grab
         assert_eq!(tbl.release(0, 1, 1), Ok(()));
         assert!(!tbl.is_owner(0, 1, 1));
         assert_eq!(tbl.grab(0, 2, 7), Ok(()));
-        assert!(tbl.is_owner(0, 2, 7));
-        // File close releases all devices owned by file 2
-        tbl.release_all_for_file(2);
+        tbl.release_device(2, 7);
         assert!(!tbl.is_owner(0, 2, 7));
+        assert_eq!(tbl.grab(0, 2, 9), Ok(()));
+        tbl.release_all_for_file(2);
+        assert!(!tbl.is_owner(0, 2, 9));
     }
 }

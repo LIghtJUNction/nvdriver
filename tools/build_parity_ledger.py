@@ -577,8 +577,13 @@ def audit_nvkms(stock_dir: pathlib.Path, open_gpu_root: pathlib.Path) -> list[di
     # Rust FFI symbol AND the corresponding dedicated unit test exists in nvkms/mod.rs.
     verified_ffi_tests: dict[int, tuple[str, str]] = {
         0: ("nv_rs_nvkms_validate_alloc_device(", "test_alloc_device"),
+        1: ("nv_rs_nvkms_validate_free_device(", "test_free_device"),
+        32: ("nv_rs_nvkms_validate_get_next_event(", "test_get_next_event"),
         33: ("nv_rs_nvkms_validate_event_interest(", "test_declare_event_interest"),
+        38: ("nv_rs_nvkms_ownership_grab(", "test_grab_ownership"),
+        39: ("nv_rs_nvkms_ownership_release(", "test_release_ownership"),
         46: ("nv_rs_nvkms_validate_alloc_swap_group(", "test_alloc_swap_group"),
+        47: ("nv_rs_nvkms_validate_free_swap_group(", "test_free_swap_group"),
         65: ("nv_rs_nvkms_validate_fbcon_disabled_userspace(", "test_fbcon_disabled_userspace"),
     }
 
