@@ -145,11 +145,27 @@ impl Objects {
     }
 }
 
+#[derive(Clone, Copy)]
+struct BootId(Option<nv_rs_core::gpu::chip_arch::ArchFamily>);
+
+impl BootId {
+    fn arch_family(self) -> Option<nv_rs_core::gpu::chip_arch::ArchFamily> {
+        self.0
+    }
+}
+
 struct Ga10xGpu {
+    boot_id: BootId,
     mem: Memory,
     objs: Objects,
     runlist: Vec<u8>,
     runlist_valid: Vec<bool>,
+}
+
+impl Ga10xGpu {
+    fn boot_id(&self) -> BootId {
+        self.boot_id
+    }
 }
 
 struct Fixture {
@@ -169,6 +185,7 @@ impl Fixture {
         }));
         let pointer = &*io as *const RefCell<Io>;
         let gpu = Ga10xGpu {
+            boot_id: BootId(None),
             mem: Memory { regs: Registers(pointer) },
             objs: Objects {
                 chan: vec![Chan {
@@ -373,6 +390,18 @@ mod tests {
     }
 
     #[test]
+    fn gb20x_adds_the_doorbell_bit_and_preserves_token_field_widths() {
+        let mut fixture = Fixture::new();
+        fixture.gpu.boot_id = BootId(Some(nv_rs_core::gpu::chip_arch::ArchFamily::Blackwell2));
+        fixture.gpu.runlist[1] = 0xb5;
+        fixture.gpu.objs.chan[0].chid = 0x1abc;
+        let token = 0x4035_0abc;
+        assert_eq!(fixture.token(), Some((token, 0)));
+        let expected = writes(token, TIME_HIGH, TIME_LOW);
+        assert_eq!(fixture.io.borrow().notifier, expected_image(&expected, 5));
+    }
+
+    #[test]
     fn grouped_and_standalone_channels_select_their_runlist() {
         for grouped in [true, false] {
             for (engine, token) in [(0, TOKEN), (2, 0x0026_0abc)] {
@@ -460,7 +489,9 @@ def make_harness(objects: str, route: str, channel_image: str, gsp: str) -> str:
         "// Generated from production work-submit, PTIMER, notification and control sources.\n"
         + FIXTURE
         + "\nimpl Objects {\n" + channel_engine + "\n}\n"
-        + "\nmod nv_rs_core { pub mod rmapi {\n"
+        + "\nmod nv_rs_core {\n"
+        + "pub mod gpu { pub mod chip_arch { #[derive(Clone, Copy, PartialEq, Eq)] pub enum ArchFamily { Blackwell2 } } }\n"
+        + "pub mod rmapi {\n"
         + "pub mod status { pub struct Status(pub u32); pub const INVALID_STATE: Status = Status(0x40); }\n"
         + "pub mod channel_image {\n" + function(channel_image, "notification") + "\n}\n}}\n"
         + "mod objs { use super::*;\n" + function(objects, "ptimer") + "\n"

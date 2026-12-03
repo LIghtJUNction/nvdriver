@@ -1552,6 +1552,7 @@ u32 nv_rs_rmapi_os_add_context(s32 descriptor, u32 protection, u64 token, u64 pa
                                u32 caching);
 u32 nv_rs_rmapi_os_map_register(u32 gpu_id, u64 offset, u64 length, bool write_only,
                                 s32 descriptor, u64 *address);
+u32 nv_rs_rmapi_os_map_doorbell(u32 gpu_id, u64 offset, u64 length, s32 descriptor, u64 *address);
 u32 nv_rs_rmapi_os_map_video(u32 gpu_id, u64 offset, u64 length, s32 descriptor,
                              u64 *address);
 u32 nv_rs_rmapi_os_kernel_write(u64 token, u64 offset, const u8 *bytes, size_t length);
@@ -2099,14 +2100,13 @@ static bool nv_rs_rmapi_context_on_gpu(const struct nv_rs_rmapi_file *context, u
     return node->live && node->gpu_id == gpu_id;
 }
 
-/* Attaches a BAR0 IO mapping context (0xc361 VOLTA_USERMODE_A or 0x90e6
- * GF100_SUBDEVICE_MASTER) to a device-node file and returns BAR0 + offset. */
-u32 nv_rs_rmapi_os_map_register(u32 gpu_id, u64 offset, u64 length, bool write_only,
-                                s32 descriptor, u64 *address)
+/* An uncached IO mapping of registers in BAR0 or BAR1 for a device-node file. */
+static u32 nv_rs_rmapi_map_io(u32 gpu_id, bool bar1, u64 offset, u64 length, bool write_only,
+                              s32 descriptor, u64 *address)
 {
     struct file *target;
     struct nv_rs_rmapi_file *context;
-    u64 io_phys = 0;
+    u64 io_phys = 0, user_addr;
     u32 status = 0;
     if (!address || !length || ((offset | length) & ~PAGE_MASK))
         return NV_RS_STATUS_INVALID_ARGUMENT;
@@ -2119,8 +2119,10 @@ u32 nv_rs_rmapi_os_map_register(u32 gpu_id, u64 offset, u64 length, bool write_o
         status = NV_RS_STATUS_INVALID_ARGUMENT;
     } else if (!nv_rs_rmapi_context_on_gpu(context, gpu_id)) {
         status = NV_RS_STATUS_INVALID_ARGUMENT;
-    } else if (!nv_rs_gpu_slot_validate_bar0((u32)context->gpu, context->generation,
-                                             offset, length, &io_phys)) {
+    } else if (bar1 ? !nv_rs_gpu_slot_validate_bar1((u32)context->gpu, context->generation, offset,
+                                                    length, offset, &io_phys, &user_addr)
+                    : !nv_rs_gpu_slot_validate_bar0((u32)context->gpu, context->generation, offset,
+                                                    length, &io_phys)) {
         status = NV_RS_STATUS_INVALID_ARGUMENT;
     } else {
         int rc;
@@ -2137,6 +2139,20 @@ u32 nv_rs_rmapi_os_map_register(u32 gpu_id, u64 offset, u64 length, bool write_o
     }
     fput(target);
     return status;
+}
+
+/* Attaches a BAR0 IO mapping context (0xc361 VOLTA_USERMODE_A or 0x90e6
+ * GF100_SUBDEVICE_MASTER) to a device-node file and returns BAR0 + offset. */
+u32 nv_rs_rmapi_os_map_register(u32 gpu_id, u64 offset, u64 length, bool write_only,
+                                s32 descriptor, u64 *address)
+{
+    return nv_rs_rmapi_map_io(gpu_id, false, offset, length, write_only, descriptor, address);
+}
+
+/* The same for the doorbell page in BAR1 (Hopper and later). */
+u32 nv_rs_rmapi_os_map_doorbell(u32 gpu_id, u64 offset, u64 length, s32 descriptor, u64 *address)
+{
+    return nv_rs_rmapi_map_io(gpu_id, true, offset, length, true, descriptor, address);
 }
 
 /* Attaches a BAR1 video-memory IO mapping context (0x40 video memory / USERD) to a

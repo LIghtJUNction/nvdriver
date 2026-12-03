@@ -4643,6 +4643,7 @@ impl<const N: usize, A: RmAlloc> Bound<'_, N, A> {
         offset: u64,
         bytes: u64,
         write_only: bool,
+        bar1: bool,
     ) -> NvStatus {
         let Some(device) = self.device_above(object) else {
             return status::INVALID_OBJECT_PARENT;
@@ -4669,6 +4670,7 @@ impl<const N: usize, A: RmAlloc> Bound<'_, N, A> {
                     offset,
                     bytes,
                     write_only,
+                    bar1,
                 },
                 p2p: 0,
                 duped: false,
@@ -5518,12 +5520,14 @@ impl<const N: usize, A: RmAlloc> Objects for Bound<'_, N, A> {
                 | 0xc9c0
                 | 0xcbc0
                 | 0xcdc0
+                | 0xcec0
                 | 0xc597
                 | 0xc697
                 | 0xc797
                 | 0xc997
                 | 0xcb97
                 | 0xcd97
+                | 0xce97
                 | 0xc5b5
                 | 0xc6b5
                 | 0xc7b5
@@ -5640,14 +5644,16 @@ impl<const N: usize, A: RmAlloc> Objects for Bound<'_, N, A> {
             // BAR0 offset is a GPU architecture property (0x81_0000 on Volta, 0xbb_0000 =
             // NV_VIRTUAL_FUNCTION + 0x30000 on Turing–Blackwell GSP-RM GPUs) regardless of
             // whether the client allocates VOLTA_USERMODE_A (0xc361), TURING_USERMODE_A (0xc461),
-            // AMPERE_USERMODE_A (0xc561), or HOPPER_USERMODE_A (0xc661).
-            memory::CLASS_USERMODE | 0xc461 | 0xc561 | 0xc661 => {
+            // AMPERE_USERMODE_A (0xc561), HOPPER_USERMODE_A (0xc661), or BLACKWELL_USERMODE_A (0xc761).
+            memory::CLASS_USERMODE | 0xc461 | 0xc561 | 0xc661 | 0xc761 => {
                 let is_gsp = self
                     .device_above(object)
                     .and_then(|d| self.gpus.facts_mut(d.gpu_id))
                     .is_some_and(|f| f.is_gsp_rm());
                 let base = if is_gsp { 0xbb_0000 } else { 0x81_0000 };
-                self.register_window(object, base, 0x1_0000, true)
+                // NV_HOPPER_USERMODE_A_PARAMS: bBar1Mapping, bPriv
+                let bar1 = object.class >= 0xc661 && params.first().is_some_and(|b| *b != 0);
+                self.register_window(object, base, 0x1_0000, true, bar1)
             }
             // `RM_USER_SHARED_DATA` (`0xde`): 16 KiB shared-data sysmem buffer.
             0xde => {
@@ -5663,9 +5669,9 @@ impl<const N: usize, A: RmAlloc> Objects for Bound<'_, N, A> {
                 if !scope.caller.admin {
                     return status::INSUFFICIENT_PERMISSIONS;
                 }
-                self.register_window(object, 0, 0x100_0000, false)
+                self.register_window(object, 0, 0x100_0000, false, false)
             }
-            memory::CLASS_SUBDEVICE_MASTER => self.register_window(object, 0, 0x1000, false),
+            memory::CLASS_SUBDEVICE_MASTER => self.register_window(object, 0, 0x1000, false, false),
             channel::CLASS_GROUP => self.channel_group(object, params, scope),
             channel::CLASS_SHARE => self.context_share(object, params),
             channel::CLASS_CHANNEL

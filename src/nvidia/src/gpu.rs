@@ -64,6 +64,7 @@ pub mod fecs_mailbox;
 pub mod firmware_pack;
 pub mod firmware_signature;
 pub mod firmware_unpack;
+pub mod fsp;
 pub mod ga10x_gsp;
 pub mod gddr5x_timings;
 pub mod gmcapi;

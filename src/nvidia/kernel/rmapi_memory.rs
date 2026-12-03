@@ -61,6 +61,13 @@ unsafe extern "C" {
         descriptor: i32,
         address: *mut u64,
     ) -> u32;
+    fn nv_rs_rmapi_os_map_doorbell(
+        gpu: u32,
+        offset: u64,
+        length: u64,
+        descriptor: i32,
+        address: *mut u64,
+    ) -> u32;
     fn nv_rs_rmapi_os_map_video(
         gpu_id: u32,
         offset: u64,
@@ -233,6 +240,13 @@ impl OsMemory for KernelOs {
         let bar1_offset = offset
             .checked_add(super::bar1_identity_base(gpu))
             .ok_or(status::INVALID_ADDRESS)?;
+        #[cfg(not(nv_rs_edu_guest))]
+        if crate::gsp_route::bar1_doorbell(gpu)
+            .is_some_and(|d| bar1_offset.checked_add(length).is_none_or(|end| end > d))
+        {
+            // The doorbell's slot of the window is not video memory.
+            return Err(status::INVALID_ADDRESS);
+        }
         #[cfg(nv_rs_edu_guest)]
         let bar1_offset = offset;
         // SAFETY: out pointer is a live local; node mutex is held. The C side refuses a
@@ -295,6 +309,24 @@ impl OsMemory for KernelOs {
         // descriptor whose device node is not `gpu`.
         match unsafe {
             nv_rs_rmapi_os_map_register(gpu, offset, length, write_only, descriptor, &mut address)
+        } {
+            0 => Ok(address),
+            error => Err(NvStatus(error)),
+        }
+    }
+    #[cfg(not(nv_rs_edu_guest))]
+    fn map_doorbell(
+        &mut self,
+        gpu: u32,
+        offset: u64,
+        length: u64,
+        descriptor: i32,
+    ) -> Result<u64, NvStatus> {
+        let base = crate::gsp_route::bar1_doorbell(gpu).ok_or(status::NOT_SUPPORTED)?;
+        let mut address = 0u64;
+        // SAFETY: as in `map_register`.
+        match unsafe {
+            nv_rs_rmapi_os_map_doorbell(gpu, base + offset, length, descriptor, &mut address)
         } {
             0 => Ok(address),
             error => Err(NvStatus(error)),
