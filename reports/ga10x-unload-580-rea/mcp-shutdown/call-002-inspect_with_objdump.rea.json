@@ -1,0 +1,65 @@
+{
+  "evidence_id": "ev_875b16f602b450aab76354aecb9318c56794da0a9a3e4efabb847c02014293db",
+  "evidence_format": 2,
+  "subject": {
+    "identity": {
+      "kind": "file",
+      "sha256": "5269a23ffba19a17fe16f076463e7ad4151254659441d1711bee6c6221ff6f4b",
+      "selection": null,
+      "format": "unknown",
+      "architecture": null
+    },
+    "name": "nv-kernel.o_binary",
+    "local_path": "/workspace/scratch/7b7432f87390/rea580-readonly/driver-580.178.04/kernel/nvidia/nv-kernel.o_binary"
+  },
+  "provider": {
+    "id": "objdump.command",
+    "name": "objdump command",
+    "version": null
+  },
+  "analysis_profile": null,
+  "predicate_type": "rea.reverse-engineering.command-observation",
+  "operation": "inspect_with_objdump",
+  "parameters": {
+    "path": "/workspace/scratch/7b7432f87390/rea580-readonly/driver-580.178.04/kernel/nvidia/nv-kernel.o_binary",
+    "operation": "disassemble",
+    "follow_debug_links": false,
+    "symbol": "_nv041449rm",
+    "command_timeout_ms": 30000,
+    "provider_executable": "objdump",
+    "command_arguments": [
+      "--disassemble=_nv041449rm",
+      "/workspace/scratch/7b7432f87390/rea580-readonly/driver-580.178.04/kernel/nvidia/nv-kernel.o_binary"
+    ]
+  },
+  "raw_result": null,
+  "normalized_result": {
+    "stdout": "\n/workspace/scratch/7b7432f87390/rea580-readonly/driver-580.178.04/kernel/nvidia/nv-kernel.o_binary:     file format elf64-x86-64\n\n\nDisassembly of section .text:\n\n000000000071c310 <_nv041449rm>:\n  71c310:\tf3 0f 1e fa          \tendbr64\n  71c314:\t48 89 f1             \tmov    %rsi,%rcx\n  71c317:\t48 81 c7 08 1e 00 00 \tadd    $0x1e08,%rdi\n  71c31e:\t41 b8 0d 05 00 00    \tmov    $0x50d,%r8d\n  71c324:\t31 f6                \txor    %esi,%esi\n  71c326:\t48 c7 c2 00 00 00 00 \tmov    $0x0,%rdx\n  71c32d:\te9 00 00 00 00       \tjmp    71c332 <_nv041449rm+0x22>\n",
+    "stderr": "",
+    "exit_code": 0,
+    "signal": null,
+    "output_budget_bytes": 16777216,
+    "output_budget_source": "default",
+    "output_truncated": false,
+    "completion_status": "complete",
+    "artifact_sha256_after": "5269a23ffba19a17fe16f076463e7ad4151254659441d1711bee6c6221ff6f4b",
+    "artifact_changed": false
+  },
+  "confidence": "observed",
+  "authority": "shipped-artifact",
+  "environment": null,
+  "limitations": [
+    "The executable implementation, version and supported formats are unknown because no reliable identity probe was performed.",
+    "Disassembly is scoped to the caller-selected symbol using the provider's matching and symbol-boundary semantics; an empty match does not establish artifact-wide absence.",
+    "A non-zero process exit is preserved as an observed command result.",
+    "When both are available, pre-run and post-run digests detect artifact changes across the provider call but cannot prove the exact bytes consumed during the call."
+  ],
+  "relationship_coverage": null,
+  "locations": [
+    {
+      "kind": "artifact-path",
+      "path": "/workspace/scratch/7b7432f87390/rea580-readonly/driver-580.178.04/kernel/nvidia/nv-kernel.o_binary"
+    }
+  ],
+  "evidence_links": []
+}

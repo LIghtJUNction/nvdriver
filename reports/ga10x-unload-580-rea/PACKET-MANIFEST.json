@@ -1,0 +1,169 @@
+{
+  "format": "nvdriver-rea-evidence-packet-v1",
+  "scope": "Exact NVIDIA 580.178.04 static unload evidence; no live GPU acceptance",
+  "origin_directory": "/workspace/scratch/7b7432f87390/rea580-readonly",
+  "canonical_evidence_unchanged": true,
+  "note": "Absolute paths in original receipts identify the sandbox analysis. The files listed here are preserved relative to this directory. Driver binaries, tool packages, duplicate MCP response envelopes and unrelated analyses are intentionally omitted. Canonical *.rea.json files and session receipts retain evidence IDs and completion information. Supplemental *.relocations.objdump.txt files are ordinary objdump -dr output, not MCP output.",
+  "files": [
+    {
+      "path": "FINDINGS.json",
+      "bytes": 24741,
+      "sha256": "e3bf86dab5b98f64826a29348319bf9b201946d6dc9dac483ff3cf91f67addad"
+    },
+    {
+      "path": "FWSEC-SB-CONTRACT.json",
+      "bytes": 4701,
+      "sha256": "7e4749862451b6eb20592749f0b5e1369b2ec6a38a541e19d2ca287f06ac7b4c"
+    },
+    {
+      "path": "driver-extraction-receipt.json",
+      "bytes": 921,
+      "sha256": "2030adf80167132bb5d4ae5e9b923c856ccbc38a6bc98fc210f12f956f4e9b05"
+    },
+    {
+      "path": "known-function-relocations.json",
+      "bytes": 2021,
+      "sha256": "371bc3aad7a6ebfcf0fb84ddbcd697886e7f5f15275fa663d93c5d9e48561750"
+    },
+    {
+      "path": "wait-callback-relocations.json",
+      "bytes": 619,
+      "sha256": "25af239f30c5eae759be41e2f75be7e97ddfb58cbfe987e0e7f5253039538fcf"
+    },
+    {
+      "path": "open580-index/kernel_gsp_frts_tu102.c",
+      "bytes": 19996,
+      "sha256": "1d47cba56830bf8cf341e08851ccf5f664d08133d5d06fc18376fc53edf7cd56"
+    },
+    {
+      "path": "mcp-shutdown/call-001-inspect_with_objdump.rea.json",
+      "bytes": 8665,
+      "sha256": "7762d09fb595a3cad233c8b1535ad85d7ba8fc4e1cb0bd4f20500fcc8d2a3bd6"
+    },
+    {
+      "path": "mcp-shutdown/call-002-inspect_with_objdump.rea.json",
+      "bytes": 3084,
+      "sha256": "dc33034aede3a292f417fe147e193f7bc538b470e37f57958aee3c3dd24d31a4"
+    },
+    {
+      "path": "mcp-shutdown/call-003-inspect_with_objdump.rea.json",
+      "bytes": 3358,
+      "sha256": "50058be2c45e3b927bd25dc4efb2f67b58a8cc3adc822739f0910fea28f9a6fe"
+    },
+    {
+      "path": "mcp-shutdown/call-004-inspect_with_objdump.rea.json",
+      "bytes": 8431,
+      "sha256": "f56a7f8cef4a47fc4b0eb40adf4f33c088a88e9dcfba54b417683ecfb97f4e45"
+    },
+    {
+      "path": "mcp-shutdown/call-005-inspect_with_objdump.rea.json",
+      "bytes": 9393,
+      "sha256": "ba9130f505912f55a19cebc6165aa37390a8ba864b0165bcae63ff35054bd7c0"
+    },
+    {
+      "path": "mcp-shutdown/call-006-inspect_with_objdump.rea.json",
+      "bytes": 5871,
+      "sha256": "813a0da62369e76f3f4de96ca2d53a15f80bc45ab1ff7c06b7814d5950a10640"
+    },
+    {
+      "path": "mcp-shutdown/call-007-inspect_with_objdump.rea.json",
+      "bytes": 87787,
+      "sha256": "ba2460d92755a3043f73f4bdcacc0148048d824a957c9d5067cbd00518361972"
+    },
+    {
+      "path": "mcp-shutdown/call-008-inspect_with_objdump.rea.json",
+      "bytes": 10885,
+      "sha256": "8148e1686c3757a89df0d47bb94d30eea70a6a44cdc65244968a32055bca59d1"
+    },
+    {
+      "path": "mcp-shutdown/call-009-inspect_analysis_view.rea.json",
+      "bytes": 4526,
+      "sha256": "3b10e1a1fe65898b8cec7aee59bbd0549eead7785837ac95bed880353c90fd08"
+    },
+    {
+      "path": "mcp-shutdown/session-receipt.json",
+      "bytes": 10457,
+      "sha256": "63c896d511d4bce006aab4331bfe77bd1a9815dd233f7932c402a0401afcfa5d"
+    },
+    {
+      "path": "mcp-boundaries/call-001-inspect_with_objdump.rea.json",
+      "bytes": 9843,
+      "sha256": "0d137cd1ec09503e9ec8486510be6efaf41380e76d093db0b37b956ad3704fc5"
+    },
+    {
+      "path": "mcp-boundaries/call-002-inspect_with_objdump.rea.json",
+      "bytes": 7603,
+      "sha256": "398c5bdf66538fedfebfe5e74b0308037c833e998887903a6eaf5b60e0ac7a8e"
+    },
+    {
+      "path": "mcp-boundaries/call-003-inspect_with_objdump.rea.json",
+      "bytes": 3328,
+      "sha256": "d9ee5b9bf856c6b510e2daa20c210e2e4b102168203eceb03df2bb9ae579a53f"
+    },
+    {
+      "path": "mcp-boundaries/session-receipt.json",
+      "bytes": 5700,
+      "sha256": "029c00bab61950580d7ee164076fed3e5f4e037a7aeb3080aae81a3cf760ff74"
+    },
+    {
+      "path": "mcp-fwsec/call-001-inspect_with_objdump.rea.json",
+      "bytes": 12873,
+      "sha256": "98f63df2d6011770d0b01e3dc9416c4107fcf98d82c6ba6ce782d72c8a798cdc"
+    },
+    {
+      "path": "mcp-fwsec/session-receipt.json",
+      "bytes": 4097,
+      "sha256": "35861aa3ef5b451b1cf7b3070529d556bc9b140933ed2bc4106fdaf0ee453b78"
+    },
+    {
+      "path": "_nv013976rm.relocations.objdump.txt",
+      "bytes": 903,
+      "sha256": "47952879c1e64d055d16bc164eb64b0ae80a3475b9fcb64dfb9b88acce3d8e80"
+    },
+    {
+      "path": "_nv031035rm.relocations.objdump.txt",
+      "bytes": 8542,
+      "sha256": "4d7b5bbb8f04d44674d7f39efcea4b2e44b6b01bd511561fb8fff2d719b1bdca"
+    },
+    {
+      "path": "_nv031209rm.relocations.objdump.txt",
+      "bytes": 7794,
+      "sha256": "5883bc6bf9ac8ee580c0c255503cc62a9c1fc909f16f9c6135db440a1f93f311"
+    },
+    {
+      "path": "_nv041251rm.relocations.objdump.txt",
+      "bytes": 7110,
+      "sha256": "fd4a4b630dc561bd8bb6bb9571245c622f4d78b26fdd0e72e7a1dffcdc4dde45"
+    },
+    {
+      "path": "_nv041381rm.relocations.objdump.txt",
+      "bytes": 820,
+      "sha256": "6a927f255b5874cda445612d58ad67a1d854b97a292d9a1921d32d391562d2a7"
+    },
+    {
+      "path": "_nv041438rm.relocations.objdump.txt",
+      "bytes": 6362,
+      "sha256": "2397ac83f4ff0aaeaae538d87d37a500ea5bf6ed69ed81c294c978bb924e3c3a"
+    },
+    {
+      "path": "_nv041439rm.relocations.objdump.txt",
+      "bytes": 6371,
+      "sha256": "a70685f9a1d1a24c68c369d124d46d6c0e4cc5a3341c37fd44f6ff73858dd37b"
+    },
+    {
+      "path": "_nv041449rm.relocations.objdump.txt",
+      "bytes": 630,
+      "sha256": "eba6cd399e50cb2660ff12189f9e9b8548d418ef0e659ed66d9b47579287cfb3"
+    },
+    {
+      "path": "_nv054924rm.relocations.objdump.txt",
+      "bytes": 3379,
+      "sha256": "3ee27c6846fd97b9e7a70dd9012aa5e8db5f09e38f846161874b3789218a1eb7"
+    },
+    {
+      "path": "_nv055383rm.relocations.objdump.txt",
+      "bytes": 5236,
+      "sha256": "ddc867194ae6f8ac742604d0f55df6c385ed7e31c5338e9ca47aacf8b83726af"
+    }
+  ]
+}

@@ -1,0 +1,65 @@
+{
+  "evidence_id": "ev_d24e063701088870cef2c8522033885b0df268ad9393bcace04ec7e6ae8ca92f",
+  "evidence_format": 2,
+  "subject": {
+    "identity": {
+      "kind": "file",
+      "sha256": "5269a23ffba19a17fe16f076463e7ad4151254659441d1711bee6c6221ff6f4b",
+      "selection": null,
+      "format": "unknown",
+      "architecture": null
+    },
+    "name": "nv-kernel.o_binary",
+    "local_path": "/workspace/scratch/7b7432f87390/rea580-readonly/driver-580.178.04/kernel/nvidia/nv-kernel.o_binary"
+  },
+  "provider": {
+    "id": "objdump.command",
+    "name": "objdump command",
+    "version": null
+  },
+  "analysis_profile": null,
+  "predicate_type": "rea.reverse-engineering.command-observation",
+  "operation": "inspect_with_objdump",
+  "parameters": {
+    "path": "/workspace/scratch/7b7432f87390/rea580-readonly/driver-580.178.04/kernel/nvidia/nv-kernel.o_binary",
+    "operation": "disassemble",
+    "follow_debug_links": false,
+    "symbol": "_nv041253rm",
+    "command_timeout_ms": 30000,
+    "provider_executable": "objdump",
+    "command_arguments": [
+      "--disassemble=_nv041253rm",
+      "/workspace/scratch/7b7432f87390/rea580-readonly/driver-580.178.04/kernel/nvidia/nv-kernel.o_binary"
+    ]
+  },
+  "raw_result": null,
+  "normalized_result": {
+    "stdout": "\n/workspace/scratch/7b7432f87390/rea580-readonly/driver-580.178.04/kernel/nvidia/nv-kernel.o_binary:     file format elf64-x86-64\n\n\nDisassembly of section .text:\n\n000000000071dc10 <_nv041253rm>:\n  71dc10:\tf3 0f 1e fa          \tendbr64\n  71dc14:\t41 56                \tpush   %r14\n  71dc16:\t41 55                \tpush   %r13\n  71dc18:\t49 89 d5             \tmov    %rdx,%r13\n  71dc1b:\t41 54                \tpush   %r12\n  71dc1d:\t80 bf 00 0e 00 00 00 \tcmpb   $0x0,0xe00(%rdi)\n  71dc24:\t49 89 fc             \tmov    %rdi,%r12\n  71dc27:\t0f 85 73 01 00 00    \tjne    71dda0 <_nv041253rm+0x190>\n  71dc2d:\t80 bf 01 0e 00 00 00 \tcmpb   $0x0,0xe01(%rdi)\n  71dc34:\t0f 84 96 01 00 00    \tje     71ddd0 <_nv041253rm+0x1c0>\n  71dc3a:\t48 85 d2             \ttest   %rdx,%rdx\n  71dc3d:\t0f 84 bd 01 00 00    \tje     71de00 <_nv041253rm+0x1f0>\n  71dc43:\t80 bf 17 09 00 00 00 \tcmpb   $0x0,0x917(%rdi)\n  71dc4a:\t41 be 10 00 00 00    \tmov    $0x10,%r14d\n  71dc50:\t0f 85 c1 00 00 00    \tjne    71dd17 <_nv041253rm+0x107>\n  71dc56:\t66 83 bf 18 09 00 00 \tcmpw   $0x0,0x918(%rdi)\n  71dc5d:\t00 \n  71dc5e:\t0f 85 b3 00 00 00    \tjne    71dd17 <_nv041253rm+0x107>\n  71dc64:\t80 bf 26 09 00 00 00 \tcmpb   $0x0,0x926(%rdi)\n  71dc6b:\t0f 85 a6 00 00 00    \tjne    71dd17 <_nv041253rm+0x107>\n  71dc71:\t31 c9                \txor    %ecx,%ecx\n  71dc73:\t48 85 f6             \ttest   %rsi,%rsi\n  71dc76:\t74 07                \tje     71dc7f <_nv041253rm+0x6f>\n  71dc78:\t48 8b 8e 70 07 00 00 \tmov    0x770(%rsi),%rcx\n  71dc7f:\t48 8b 86 c8 08 00 00 \tmov    0x8c8(%rsi),%rax\n  71dc86:\t45 31 c9             \txor    %r9d,%r9d\n  71dc89:\t45 31 c0             \txor    %r8d,%r8d\n  71dc8c:\t4c 89 e7             \tmov    %r12,%rdi\n  71dc8f:\t49 8b 55 00          \tmov    0x0(%r13),%rdx\n  71dc93:\te8 00 00 00 00       \tcall   71dc98 <_nv041253rm+0x88>\n  71dc98:\t41 89 c6             \tmov    %eax,%r14d\n  71dc9b:\t85 c0                \ttest   %eax,%eax\n  71dc9d:\t0f 85 8d 01 00 00    \tjne    71de30 <_nv041253rm+0x220>\n  71dca3:\t49 81 c4 20 41 00 00 \tadd    $0x4120,%r12\n  71dcaa:\t45 31 c0             \txor    %r8d,%r8d\n  71dcad:\t41 83 7d 08 15       \tcmpl   $0x15,0x8(%r13)\n  71dcb2:\t74 74                \tje     71dd28 <_nv041253rm+0x118>\n  71dcb4:\t31 d2                \txor    %edx,%edx\n  71dcb6:\t31 f6                \txor    %esi,%esi\n  71dcb8:\tb9 28 81 11 00       \tmov    $0x118128,%ecx\n  71dcbd:\t4c 89 e7             \tmov    %r12,%rdi\n  71dcc0:\te8 00 00 00 00       \tcall   71dcc5 <_nv041253rm+0xb5>\n  71dcc5:\ta8 01                \ttest   $0x1,%al\n  71dcc7:\t0f 84 83 01 00 00    \tje     71de50 <_nv041253rm+0x240>\n  71dccd:\t45 31 c0             \txor    %r8d,%r8d\n  71dcd0:\tb9 34 82 11 00       \tmov    $0x118234,%ecx\n  71dcd5:\t31 d2                \txor    %edx,%edx\n  71dcd7:\t31 f6                \txor    %esi,%esi\n  71dcd9:\t4c 89 e7             \tmov    %r12,%rdi\n  71dcdc:\te8 00 00 00 00       \tcall   71dce1 <_nv041253rm+0xd1>\n  71dce1:\t0f b6 c0             \tmovzbl %al,%eax\n  71dce4:\t3d ff 00 00 00       \tcmp    $0xff,%eax\n  71dce9:\t0f 84 81 01 00 00    \tje     71de70 <_nv041253rm+0x260>\n  71dcef:\tbe 00 00 33 02       \tmov    $0x2330000,%esi\n  71dcf4:\tbf de df c2 0e       \tmov    $0xec2dfde,%edi\n  71dcf9:\t31 c0                \txor    %eax,%eax\n  71dcfb:\t41 be ff ff 00 00    \tmov    $0xffff,%r14d\n  71dd01:\te8 00 00 00 00       \tcall   71dd06 <_nv041253rm+0xf6>\n  71dd06:\tbe 00 00 45 02       \tmov    $0x2450000,%esi\n  71dd0b:\tbf de df c2 0e       \tmov    $0xec2dfde,%edi\n  71dd10:\t31 c0                \txor    %eax,%eax\n  71dd12:\te8 00 00 00 00       \tcall   71dd17 <_nv041253rm+0x107>\n  71dd17:\t44 89 f0             \tmov    %r14d,%eax\n  71dd1a:\t41 5c                \tpop    %r12\n  71dd1c:\t41 5d                \tpop    %r13\n  71dd1e:\t41 5e                \tpop    %r14\n  71dd20:\tc3                   \tret\n  71dd21:\t0f 1f 80 00 00 00 00 \tnopl   0x0(%rax)\n  71dd28:\t31 d2                \txor    %edx,%edx\n  71dd2a:\t31 f6                \txor    %esi,%esi\n  71dd2c:\tb9 38 14 00 00       \tmov    $0x1438,%ecx\n  71dd31:\t4c 89 e7             \tmov    %r12,%rdi\n  71dd34:\te8 00 00 00 00       \tcall   71dd39 <_nv041253rm+0x129>\n  71dd39:\tc1 e8 10             \tshr    $0x10,%eax\n  71dd3c:\t0f 85 8e 01 00 00    \tjne    71ded0 <_nv041253rm+0x2c0>\n  71dd42:\t45 31 c0             \txor    %r8d,%r8d\n  71dd45:\t31 d2                \txor    %edx,%edx\n  71dd47:\t31 f6                \txor    %esi,%esi\n  71dd49:\tb9 28 a8 1f 00       \tmov    $0x1fa828,%ecx\n  71dd4e:\t4c 89 e7             \tmov    %r12,%rdi\n  71dd51:\te8 00 00 00 00       \tcall   71dd56 <_nv041253rm+0x146>\n  71dd56:\tc1 e8 04             \tshr    $0x4,%eax\n  71dd59:\t0f 84 51 01 00 00    \tje     71deb0 <_nv041253rm+0x2a0>\n  71dd5f:\tb9 24 a8 1f 00       \tmov    $0x1fa824,%ecx\n  71dd64:\t45 31 c0             \txor    %r8d,%r8d\n  71dd67:\t31 d2                \txor    %edx,%edx\n  71dd69:\t31 f6                \txor    %esi,%esi\n  71dd6b:\t4c 89 e7             \tmov    %r12,%rdi\n  71dd6e:\te8 00 00 00 00       \tcall   71dd73 <_nv041253rm+0x163>\n  71dd73:\t49 8b 4d 10          \tmov    0x10(%r13),%rcx\n  71dd77:\tc1 e8 04             \tshr    $0x4,%eax\n  71dd7a:\t48 c1 e9 0c          \tshr    $0xc,%rcx\n  71dd7e:\t39 c8                \tcmp    %ecx,%eax\n  71dd80:\t74 95                \tje     71dd17 <_nv041253rm+0x107>\n  71dd82:\t89 c2                \tmov    %eax,%edx\n  71dd84:\tbe 00 11 1c 02       \tmov    $0x21c1100,%esi\n  71dd89:\t31 c0                \txor    %eax,%eax\n  71dd8b:\tbf de df c2 0e       \tmov    $0xec2dfde,%edi\n  71dd90:\te8 00 00 00 00       \tcall   71dd95 <_nv041253rm+0x185>\n  71dd95:\t41 be ff ff 00 00    \tmov    $0xffff,%r14d\n  71dd9b:\te9 66 ff ff ff       \tjmp    71dd06 <_nv041253rm+0xf6>\n  71dda0:\tbe 00 00 ec 01       \tmov    $0x1ec0000,%esi\n  71dda5:\tbf de df c2 0e       \tmov    $0xec2dfde,%edi\n  71ddaa:\t31 c0                \txor    %eax,%eax\n  71ddac:\t41 be 56 00 00 00    \tmov    $0x56,%r14d\n  71ddb2:\te8 00 00 00 00       \tcall   71ddb7 <_nv041253rm+0x1a7>\n  71ddb7:\tbf ec 01 00 00       \tmov    $0x1ec,%edi\n  71ddbc:\te8 00 00 00 00       \tcall   71ddc1 <_nv041253rm+0x1b1>\n  71ddc1:\t44 89 f0             \tmov    %r14d,%eax\n  71ddc4:\t41 5c                \tpop    %r12\n  71ddc6:\t41 5d                \tpop    %r13\n  71ddc8:\t41 5e                \tpop    %r14\n  71ddca:\tc3                   \tret\n  71ddcb:\t0f 1f 44 00 00       \tnopl   0x0(%rax,%rax,1)\n  71ddd0:\tbe 00 00 ed 01       \tmov    $0x1ed0000,%esi\n  71ddd5:\tbf de df c2 0e       \tmov    $0xec2dfde,%edi\n  71ddda:\t31 c0                \txor    %eax,%eax\n  71dddc:\t41 be 56 00 00 00    \tmov    $0x56,%r14d\n  71dde2:\te8 00 00 00 00       \tcall   71dde7 <_nv041253rm+0x1d7>\n  71dde7:\tbf ed 01 00 00       \tmov    $0x1ed,%edi\n  71ddec:\te8 00 00 00 00       \tcall   71ddf1 <_nv041253rm+0x1e1>\n  71ddf1:\te9 21 ff ff ff       \tjmp    71dd17 <_nv041253rm+0x107>\n  71ddf6:\t66 2e 0f 1f 84 00 00 \tcs nopw 0x0(%rax,%rax,1)\n  71ddfd:\t00 00 00 \n  71de00:\tbe 00 00 ef 01       \tmov    $0x1ef0000,%esi\n  71de05:\tbf de df c2 0e       \tmov    $0xec2dfde,%edi\n  71de0a:\t31 c0                \txor    %eax,%eax\n  71de0c:\t41 be 1f 00 00 00    \tmov    $0x1f,%r14d\n  71de12:\te8 00 00 00 00       \tcall   71de17 <_nv041253rm+0x207>\n  71de17:\tbf ef 01 00 00       \tmov    $0x1ef,%edi\n  71de1c:\te8 00 00 00 00       \tcall   71de21 <_nv041253rm+0x211>\n  71de21:\te9 f1 fe ff ff       \tjmp    71dd17 <_nv041253rm+0x107>\n  71de26:\t66 2e 0f 1f 84 00 00 \tcs nopw 0x0(%rax,%rax,1)\n  71de2d:\t00 00 00 \n  71de30:\t41 8b 55 08          \tmov    0x8(%r13),%edx\n  71de34:\t89 c1                \tmov    %eax,%ecx\n  71de36:\tbe 00 11 f9 01       \tmov    $0x1f91100,%esi\n  71de3b:\tbf de df c2 0e       \tmov    $0xec2dfde,%edi\n  71de40:\t31 c0                \txor    %eax,%eax\n  71de42:\te8 00 00 00 00       \tcall   71de47 <_nv041253rm+0x237>\n  71de47:\te9 ba fe ff ff       \tjmp    71dd06 <_nv041253rm+0xf6>\n  71de4c:\t0f 1f 40 00          \tnopl   0x0(%rax)\n  71de50:\tbe 00 00 2b 02       \tmov    $0x22b0000,%esi\n  71de55:\tbf de df c2 0e       \tmov    $0xec2dfde,%edi\n  71de5a:\t31 c0                \txor    %eax,%eax\n  71de5c:\t41 be ff ff 00 00    \tmov    $0xffff,%r14d\n  71de62:\te8 00 00 00 00       \tcall   71de67 <_nv041253rm+0x257>\n  71de67:\te9 9a fe ff ff       \tjmp    71dd06 <_nv041253rm+0xf6>\n  71de6c:\t0f 1f 40 00          \tnopl   0x0(%rax)\n  71de70:\t45 31 c0             \txor    %r8d,%r8d\n  71de73:\t31 d2                \txor    %edx,%edx\n  71de75:\t31 f6                \txor    %esi,%esi\n  71de77:\tb9 54 14 00 00       \tmov    $0x1454,%ecx\n  71de7c:\t4c 89 e7             \tmov    %r12,%rdi\n  71de7f:\te8 00 00 00 00       \tcall   71de84 <_nv041253rm+0x274>\n  71de84:\t25 ff ff 00 00       \tand    $0xffff,%eax\n  71de89:\t0f 84 88 fe ff ff    \tje     71dd17 <_nv041253rm+0x107>\n  71de8f:\t89 c2                \tmov    %eax,%edx\n  71de91:\tbe 00 10 3c 02       \tmov    $0x23c1000,%esi\n  71de96:\t31 c0                \txor    %eax,%eax\n  71de98:\tbf de df c2 0e       \tmov    $0xec2dfde,%edi\n  71de9d:\te8 00 00 00 00       \tcall   71dea2 <_nv041253rm+0x292>\n  71dea2:\t41 be ff ff 00 00    \tmov    $0xffff,%r14d\n  71dea8:\te9 59 fe ff ff       \tjmp    71dd06 <_nv041253rm+0xf6>\n  71dead:\t0f 1f 00             \tnopl   (%rax)\n  71deb0:\tbe 00 00 12 02       \tmov    $0x2120000,%esi\n  71deb5:\tbf de df c2 0e       \tmov    $0xec2dfde,%edi\n  71deba:\t31 c0                \txor    %eax,%eax\n  71debc:\t41 be ff ff 00 00    \tmov    $0xffff,%r14d\n  71dec2:\te8 00 00 00 00       \tcall   71dec7 <_nv041253rm+0x2b7>\n  71dec7:\te9 3a fe ff ff       \tjmp    71dd06 <_nv041253rm+0xf6>\n  71decc:\t0f 1f 40 00          \tnopl   0x0(%rax)\n  71ded0:\t89 c2                \tmov    %eax,%edx\n  71ded2:\tbe 00 10 09 02       \tmov    $0x2091000,%esi\n  71ded7:\t31 c0                \txor    %eax,%eax\n  71ded9:\tbf de df c2 0e       \tmov    $0xec2dfde,%edi\n  71dede:\te8 00 00 00 00       \tcall   71dee3 <_nv041253rm+0x2d3>\n  71dee3:\t41 be ff ff 00 00    \tmov    $0xffff,%r14d\n  71dee9:\te9 18 fe ff ff       \tjmp    71dd06 <_nv041253rm+0xf6>\n",
+    "stderr": "",
+    "exit_code": 0,
+    "signal": null,
+    "output_budget_bytes": 16777216,
+    "output_budget_source": "default",
+    "output_truncated": false,
+    "completion_status": "complete",
+    "artifact_sha256_after": "5269a23ffba19a17fe16f076463e7ad4151254659441d1711bee6c6221ff6f4b",
+    "artifact_changed": false
+  },
+  "confidence": "observed",
+  "authority": "shipped-artifact",
+  "environment": null,
+  "limitations": [
+    "The executable implementation, version and supported formats are unknown because no reliable identity probe was performed.",
+    "Disassembly is scoped to the caller-selected symbol using the provider's matching and symbol-boundary semantics; an empty match does not establish artifact-wide absence.",
+    "A non-zero process exit is preserved as an observed command result.",
+    "When both are available, pre-run and post-run digests detect artifact changes across the provider call but cannot prove the exact bytes consumed during the call."
+  ],
+  "relationship_coverage": null,
+  "locations": [
+    {
+      "kind": "artifact-path",
+      "path": "/workspace/scratch/7b7432f87390/rea580-readonly/driver-580.178.04/kernel/nvidia/nv-kernel.o_binary"
+    }
+  ],
+  "evidence_links": []
+}

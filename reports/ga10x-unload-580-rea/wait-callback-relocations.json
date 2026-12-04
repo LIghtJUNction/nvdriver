@@ -1,0 +1,36 @@
+[
+  {
+    "section": ".text",
+    "address": 7455529,
+    "type": 11,
+    "symbol": "",
+    "symbol_value": 0,
+    "symbol_section": 1,
+    "addend": 7448400,
+    "target": {
+      "name": "",
+      "type": 3,
+      "binding": 0,
+      "section": 7,
+      "value": 0,
+      "size": 0
+    }
+  },
+  {
+    "section": ".text",
+    "address": 7455534,
+    "type": 2,
+    "symbol": "_nv059506rm",
+    "symbol_value": 6181568,
+    "symbol_section": 1,
+    "addend": -4,
+    "target": {
+      "name": "_nv059506rm",
+      "type": 2,
+      "binding": 0,
+      "section": 1,
+      "value": 6181568,
+      "size": 179
+    }
+  }
+]

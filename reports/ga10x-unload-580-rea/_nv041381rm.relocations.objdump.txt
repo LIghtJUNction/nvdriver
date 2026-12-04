@@ -1,0 +1,20 @@
+
+/workspace/scratch/7b7432f87390/rea580-readonly/driver-580.178.04/kernel/nvidia/nv-kernel.o_binary:     file format elf64-x86-64
+
+
+Disassembly of section .text:
+
+000000000071c340 <_nv041381rm>:
+  71c340:	f3 0f 1e fa          	endbr64
+  71c344:	48 83 ec 08          	sub    $0x8,%rsp
+  71c348:	48 81 c7 20 41 00 00 	add    $0x4120,%rdi
+  71c34f:	45 31 c0             	xor    %r8d,%r8d
+  71c352:	31 d2                	xor    %edx,%edx
+  71c354:	31 f6                	xor    %esi,%esi
+  71c356:	b9 28 a8 1f 00       	mov    $0x1fa828,%ecx
+  71c35b:	e8 00 00 00 00       	call   71c360 <_nv041381rm+0x20>
+			71c35c: R_X86_64_PC32	_nv053907rm-0x4
+  71c360:	c1 e8 04             	shr    $0x4,%eax
+  71c363:	0f 95 c0             	setne  %al
+  71c366:	48 83 c4 08          	add    $0x8,%rsp
+  71c36a:	c3                   	ret
