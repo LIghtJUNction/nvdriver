@@ -1,7 +1,7 @@
 # Arch Linux packaging
 
-For the `nvdriver-git` AUR install, its R580 userspace dependency, and the
-post-reboot CUDA checks on AD107, see the [Arch CUDA milestone](../../docs/AD107_R580_MILESTONE.md).
+Install the AUR package with `yay -S nvdriver-git`. It targets NVIDIA R580
+userspace.
 
 ## GitHub release assets
 
