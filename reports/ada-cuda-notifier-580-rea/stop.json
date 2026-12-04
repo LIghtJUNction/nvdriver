@@ -1,0 +1,150 @@
+{
+  "schema": "nvdriver-cuda-context-rea580-v1",
+  "scope": "Static analysis of exact original 580.178.04. No GPU run or hardware acceptance is represented.",
+  "target_sha256": "5269a23ffba19a17fe16f076463e7ad4151254659441d1711bee6c6221ff6f4b",
+  "runfile_sha256": "1833c8c5c53481dfab46df442c3de26ec5d4c35084e03d94ad93746d29899750",
+  "records": [
+    {
+      "capture_file": "stop-contract-evidence/rm_gpu_ops_stop_channel.rea.json",
+      "capture_file_sha256": "e4110fb914727db0074c9807148793beef78ed3e4ba020440718eca77009c90d",
+      "canonical_structured_content": {
+        "evidence_id": "ev_5c45426a00920b752fecf0b9f5301e7a75041b84931f4c532549eb285f99d5e7",
+        "evidence_format": 2,
+        "subject": {
+          "identity": {
+            "kind": "file",
+            "sha256": "5269a23ffba19a17fe16f076463e7ad4151254659441d1711bee6c6221ff6f4b",
+            "selection": null,
+            "format": "unknown",
+            "architecture": null
+          },
+          "name": "nv-kernel.o_binary",
+          "local_path": "/workspace/scratch/d59917fb07fc/rea580/extracted/kernel/nvidia/nv-kernel.o_binary"
+        },
+        "provider": {
+          "id": "objdump.command",
+          "name": "objdump command",
+          "version": null
+        },
+        "analysis_profile": null,
+        "predicate_type": "rea.reverse-engineering.command-observation",
+        "operation": "inspect_with_objdump",
+        "parameters": {
+          "path": "/workspace/scratch/d59917fb07fc/rea580/extracted/kernel/nvidia/nv-kernel.o_binary",
+          "operation": "disassemble",
+          "follow_debug_links": false,
+          "symbol": "rm_gpu_ops_stop_channel",
+          "max_output_bytes": 1048576,
+          "provider_executable": "objdump",
+          "command_arguments": [
+            "--disassemble=rm_gpu_ops_stop_channel",
+            "/workspace/scratch/d59917fb07fc/rea580/extracted/kernel/nvidia/nv-kernel.o_binary"
+          ]
+        },
+        "raw_result": null,
+        "normalized_result": {
+          "stdout": "\n/workspace/scratch/d59917fb07fc/rea580/extracted/kernel/nvidia/nv-kernel.o_binary:     file format elf64-x86-64\n\n\nDisassembly of section .text:\n\n0000000000d78fe0 <rm_gpu_ops_stop_channel>:\n  d78fe0:\tf3 0f 1e fa          \tendbr64\n  d78fe4:\t41 54                \tpush   %r12\n  d78fe6:\t53                   \tpush   %rbx\n  d78fe7:\t48 89 fb             \tmov    %rdi,%rbx\n  d78fea:\t48 89 f7             \tmov    %rsi,%rdi\n  d78fed:\t48 83 ec 08          \tsub    $0x8,%rsp\n  d78ff1:\t49 89 ec             \tmov    %rbp,%r12\n  d78ff4:\t48 8b 43 08          \tmov    0x8(%rbx),%rax\n  d78ff8:\t48 89 c5             \tmov    %rax,%rbp\n  d78ffb:\t0f b6 f2             \tmovzbl %dl,%esi\n  d78ffe:\te8 00 00 00 00       \tcall   d79003 <rm_gpu_ops_stop_channel+0x23>\n  d79003:\t48 39 6b 08          \tcmp    %rbp,0x8(%rbx)\n  d79007:\t74 19                \tje     d79022 <rm_gpu_ops_stop_channel+0x42>\n  d79009:\t31 c0                \txor    %eax,%eax\n  d7900b:\t48 c7 c6 00 00 00 00 \tmov    $0x0,%rsi\n  d79012:\tbf 04 00 00 00       \tmov    $0x4,%edi\n  d79017:\te8 00 00 00 00       \tcall   d7901c <rm_gpu_ops_stop_channel+0x3c>\n  d7901c:\t48 3b 6b 08          \tcmp    0x8(%rbx),%rbp\n  d79020:\t75 0e                \tjne    d79030 <rm_gpu_ops_stop_channel+0x50>\n  d79022:\t4c 89 e5             \tmov    %r12,%rbp\n  d79025:\t48 83 c4 08          \tadd    $0x8,%rsp\n  d79029:\t5b                   \tpop    %rbx\n  d7902a:\t41 5c                \tpop    %r12\n  d7902c:\tc3                   \tret\n  d7902d:\t0f 1f 00             \tnopl   (%rax)\n  d79030:\tbf 0c 03 00 00       \tmov    $0x30c,%edi\n  d79035:\te8 00 00 00 00       \tcall   d7903a <rm_gpu_ops_stop_channel+0x5a>\n  d7903a:\teb e6                \tjmp    d79022 <rm_gpu_ops_stop_channel+0x42>\n",
+          "stderr": "",
+          "exit_code": 0,
+          "signal": null,
+          "output_budget_bytes": 1048576,
+          "output_budget_source": "request",
+          "output_truncated": false,
+          "completion_status": "complete",
+          "artifact_sha256_after": "5269a23ffba19a17fe16f076463e7ad4151254659441d1711bee6c6221ff6f4b",
+          "artifact_changed": false
+        },
+        "confidence": "observed",
+        "authority": "shipped-artifact",
+        "environment": null,
+        "limitations": [
+          "The executable implementation, version and supported formats are unknown because no reliable identity probe was performed.",
+          "Disassembly is scoped to the caller-selected symbol using the provider's matching and symbol-boundary semantics; an empty match does not establish artifact-wide absence.",
+          "A non-zero process exit is preserved as an observed command result.",
+          "When both are available, pre-run and post-run digests detect artifact changes across the provider call but cannot prove the exact bytes consumed during the call."
+        ],
+        "relationship_coverage": null,
+        "locations": [
+          {
+            "kind": "artifact-path",
+            "path": "/workspace/scratch/d59917fb07fc/rea580/extracted/kernel/nvidia/nv-kernel.o_binary"
+          }
+        ],
+        "evidence_links": []
+      }
+    },
+    {
+      "capture_file": "stop-contract-evidence/_nv046863rm.rea.json",
+      "capture_file_sha256": "10c25464bcb01c8ad271694f09024a66dba42b307bc426a4650c0d18bd477e68",
+      "canonical_structured_content": {
+        "evidence_id": "ev_66fb86d0897ed5738b0a1e295c0fd6ec88299c1ef39f9fcc6cc333cb815d16b4",
+        "evidence_format": 2,
+        "subject": {
+          "identity": {
+            "kind": "file",
+            "sha256": "5269a23ffba19a17fe16f076463e7ad4151254659441d1711bee6c6221ff6f4b",
+            "selection": null,
+            "format": "unknown",
+            "architecture": null
+          },
+          "name": "nv-kernel.o_binary",
+          "local_path": "/workspace/scratch/d59917fb07fc/rea580/extracted/kernel/nvidia/nv-kernel.o_binary"
+        },
+        "provider": {
+          "id": "objdump.command",
+          "name": "objdump command",
+          "version": null
+        },
+        "analysis_profile": null,
+        "predicate_type": "rea.reverse-engineering.command-observation",
+        "operation": "inspect_with_objdump",
+        "parameters": {
+          "path": "/workspace/scratch/d59917fb07fc/rea580/extracted/kernel/nvidia/nv-kernel.o_binary",
+          "operation": "disassemble",
+          "follow_debug_links": false,
+          "symbol": "_nv046863rm",
+          "max_output_bytes": 1048576,
+          "provider_executable": "objdump",
+          "command_arguments": [
+            "--disassemble=_nv046863rm",
+            "/workspace/scratch/d59917fb07fc/rea580/extracted/kernel/nvidia/nv-kernel.o_binary"
+          ]
+        },
+        "raw_result": null,
+        "normalized_result": {
+          "stdout": "\n/workspace/scratch/d59917fb07fc/rea580/extracted/kernel/nvidia/nv-kernel.o_binary:     file format elf64-x86-64\n\n\nDisassembly of section .text:\n\n00000000000bdc00 <_nv046863rm>:\n   bdc00:\tf3 0f 1e fa          \tendbr64\n   bdc04:\t41 56                \tpush   %r14\n   bdc06:\t41 55                \tpush   %r13\n   bdc08:\t41 89 f5             \tmov    %esi,%r13d\n   bdc0b:\t41 54                \tpush   %r12\n   bdc0d:\t53                   \tpush   %rbx\n   bdc0e:\t48 89 fb             \tmov    %rdi,%rbx\n   bdc11:\tbf 04 00 00 00       \tmov    $0x4,%edi\n   bdc16:\t48 83 ec 08          \tsub    $0x8,%rsp\n   bdc1a:\t48 81 ed f0 00 00 00 \tsub    $0xf0,%rbp\n   bdc21:\t48 c7 45 10 00 00 00 \tmovq   $0x0,0x10(%rbp)\n   bdc28:\t00 \n   bdc29:\t4c 8d 75 38          \tlea    0x38(%rbp),%r14\n   bdc2d:\te8 00 00 00 00       \tcall   bdc32 <_nv046863rm+0x32>\n   bdc32:\t31 f6                \txor    %esi,%esi\n   bdc34:\t48 8d 7d 50          \tlea    0x50(%rbp),%rdi\n   bdc38:\tc6 45 0f 00          \tmovb   $0x0,0xf(%rbp)\n   bdc3c:\t49 89 c4             \tmov    %rax,%r12\n   bdc3f:\te8 00 00 00 00       \tcall   bdc44 <_nv046863rm+0x44>\n   bdc44:\t48 8b 43 18          \tmov    0x18(%rbx),%rax\n   bdc48:\t41 56                \tpush   %r14\n   bdc4a:\t31 c9                \txor    %ecx,%ecx\n   bdc4c:\t6a 00                \tpush   $0x0\n   bdc4e:\t45 31 c9             \txor    %r9d,%r9d\n   bdc51:\t41 b8 03 00 00 00    \tmov    $0x3,%r8d\n   bdc57:\tbe 01 00 00 00       \tmov    $0x1,%esi\n   bdc5c:\t8b 10                \tmov    (%rax),%edx\n   bdc5e:\tbf 02 00 00 00       \tmov    $0x2,%edi\n   bdc63:\te8 00 00 00 00       \tcall   bdc68 <_nv046863rm+0x68>\n   bdc68:\t5a                   \tpop    %rdx\n   bdc69:\t59                   \tpop    %rcx\n   bdc6a:\t85 c0                \ttest   %eax,%eax\n   bdc6c:\t0f 85 ae 00 00 00    \tjne    bdd20 <_nv046863rm+0x120>\n   bdc72:\t48 8d 75 10          \tlea    0x10(%rbp),%rsi\n   bdc76:\t48 89 df             \tmov    %rbx,%rdi\n   bdc79:\te8 00 00 00 00       \tcall   bdc7e <_nv046863rm+0x7e>\n   bdc7e:\t85 c0                \ttest   %eax,%eax\n   bdc80:\t0f 85 92 00 00 00    \tjne    bdd18 <_nv046863rm+0x118>\n   bdc86:\t48 8b 45 10          \tmov    0x10(%rbp),%rax\n   bdc8a:\t48 85 c0             \ttest   %rax,%rax\n   bdc8d:\t0f 84 00 00 00 00    \tje     bdc93 <_nv046863rm+0x93>\n   bdc93:\t48 8b 80 40 01 00 00 \tmov    0x140(%rax),%rax\n   bdc9a:\t48 8d 55 18          \tlea    0x18(%rbp),%rdx\n   bdc9e:\t48 8b 40 48          \tmov    0x48(%rax),%rax\n   bdca2:\t8b 70 10             \tmov    0x10(%rax),%esi\n   bdca5:\t48 8b 00             \tmov    (%rax),%rax\n   bdca8:\t8b 78 48             \tmov    0x48(%rax),%edi\n   bdcab:\te8 00 00 00 00       \tcall   bdcb0 <_nv046863rm+0xb0>\n   bdcb0:\t85 c0                \ttest   %eax,%eax\n   bdcb2:\t0f 85 28 01 00 00    \tjne    bdde0 <_nv046863rm+0x1e0>\n   bdcb8:\t48 8b 45 10          \tmov    0x10(%rbp),%rax\n   bdcbc:\t44 88 6d 0f          \tmov    %r13b,0xf(%rbp)\n   bdcc0:\t48 85 c0             \ttest   %rax,%rax\n   bdcc3:\t0f 84 00 00 00 00    \tje     bdcc9 <_nv046863rm+0xc9>\n   bdcc9:\t48 8b 80 40 01 00 00 \tmov    0x140(%rax),%rax\n   bdcd0:\t41 b9 01 00 00 00    \tmov    $0x1,%r9d\n   bdcd6:\t4c 8d 45 0f          \tlea    0xf(%rbp),%r8\n   bdcda:\t4c 89 e7             \tmov    %r12,%rdi\n   bdcdd:\tb9 12 01 6f a0       \tmov    $0xa06f0112,%ecx\n   bdce2:\t48 8b 40 48          \tmov    0x48(%rax),%rax\n   bdce6:\t8b 50 10             \tmov    0x10(%rax),%edx\n   bdce9:\t48 8b 00             \tmov    (%rax),%rax\n   bdcec:\t8b 70 48             \tmov    0x48(%rax),%esi\n   bdcef:\t49 8b 44 24 38       \tmov    0x38(%r12),%rax\n   bdcf4:\te8 00 00 00 00       \tcall   bdcf9 <_nv046863rm+0xf9>\n   bdcf9:\t41 89 c5             \tmov    %eax,%r13d\n   bdcfc:\t85 c0                \ttest   %eax,%eax\n   bdcfe:\t0f 85 0c 01 00 00    \tjne    bde10 <_nv046863rm+0x210>\n   bdd04:\t48 8b 45 10          \tmov    0x10(%rbp),%rax\n   bdd08:\tc6 80 8e 02 00 00 00 \tmovb   $0x0,0x28e(%rax)\n   bdd0f:\t83 bb 98 00 00 00 01 \tcmpl   $0x1,0x98(%rbx)\n   bdd16:\t74 28                \tje     bdd40 <_nv046863rm+0x140>\n   bdd18:\t4c 89 f7             \tmov    %r14,%rdi\n   bdd1b:\te8 00 00 00 00       \tcall   bdd20 <_nv046863rm+0x120>\n   bdd20:\t48 8d 7d 50          \tlea    0x50(%rbp),%rdi\n   bdd24:\t31 f6                \txor    %esi,%esi\n   bdd26:\te8 00 00 00 00       \tcall   bdd2b <_nv046863rm+0x12b>\n   bdd2b:\t48 83 c4 08          \tadd    $0x8,%rsp\n   bdd2f:\t5b                   \tpop    %rbx\n   bdd30:\t41 5c                \tpop    %r12\n   bdd32:\t41 5d                \tpop    %r13\n   bdd34:\t41 5e                \tpop    %r14\n   bdd36:\t48 81 c5 f0 00 00 00 \tadd    $0xf0,%rbp\n   bdd3d:\tc3                   \tret\n   bdd3e:\t66 90                \txchg   %ax,%ax\n   bdd40:\tba 14 00 00 00       \tmov    $0x14,%edx\n   bdd45:\t31 f6                \txor    %esi,%esi\n   bdd47:\t48 8d 7d 24          \tlea    0x24(%rbp),%rdi\n   bdd4b:\te8 00 00 00 00       \tcall   bdd50 <_nv046863rm+0x150>\n   bdd50:\t48 8b 43 18          \tmov    0x18(%rbx),%rax\n   bdd54:\tc7 45 24 01 00 00 00 \tmovl   $0x1,0x24(%rbp)\n   bdd5b:\t8b 10                \tmov    (%rax),%edx\n   bdd5d:\t89 55 28             \tmov    %edx,0x28(%rbp)\n   bdd60:\t48 8b 55 10          \tmov    0x10(%rbp),%rdx\n   bdd64:\t48 85 d2             \ttest   %rdx,%rdx\n   bdd67:\t0f 84 00 00 00 00    \tje     bdd6d <_nv046863rm+0x16d>\n   bdd6d:\t48 8b 92 40 01 00 00 \tmov    0x140(%rdx),%rdx\n   bdd74:\t4d 8b 54 24 38       \tmov    0x38(%r12),%r10\n   bdd79:\t4c 89 e7             \tmov    %r12,%rdi\n   bdd7c:\t41 b9 14 00 00 00    \tmov    $0x14,%r9d\n   bdd82:\t4c 8d 45 24          \tlea    0x24(%rbp),%r8\n   bdd86:\t48 8b 52 48          \tmov    0x48(%rdx),%rdx\n   bdd8a:\t48 8b 0a             \tmov    (%rdx),%rcx\n   bdd8d:\t8b 52 10             \tmov    0x10(%rdx),%edx\n   bdd90:\t8b 49 48             \tmov    0x48(%rcx),%ecx\n   bdd93:\t89 55 34             \tmov    %edx,0x34(%rbp)\n   bdd96:\t48 8b 53 10          \tmov    0x10(%rbx),%rdx\n   bdd9a:\t89 4d 30             \tmov    %ecx,0x30(%rbp)\n   bdd9d:\tb9 2c 01 80 20       \tmov    $0x2080012c,%ecx\n   bdda2:\t8b 30                \tmov    (%rax),%esi\n   bdda4:\t8b 52 38             \tmov    0x38(%rdx),%edx\n   bdda7:\te8 00 00 00 00       \tcall   bddac <_nv046863rm+0x1ac>\n   bddac:\t41 89 c4             \tmov    %eax,%r12d\n   bddaf:\t85 c0                \ttest   %eax,%eax\n   bddb1:\t0f 84 61 ff ff ff    \tje     bdd18 <_nv046863rm+0x118>\n   bddb7:\t89 c2                \tmov    %eax,%edx\n   bddb9:\tbe 00 10 f8 2b       \tmov    $0x2bf81000,%esi\n   bddbe:\tbf 53 67 7c 0e       \tmov    $0xe7c6753,%edi\n   bddc3:\t31 c0                \txor    %eax,%eax\n   bddc5:\te8 00 00 00 00       \tcall   bddca <_nv046863rm+0x1ca>\n   bddca:\tbe f8 2b 00 00       \tmov    $0x2bf8,%esi\n   bddcf:\t44 89 e7             \tmov    %r12d,%edi\n   bddd2:\te8 00 00 00 00       \tcall   bddd7 <_nv046863rm+0x1d7>\n   bddd7:\te9 3c ff ff ff       \tjmp    bdd18 <_nv046863rm+0x118>\n   bdddc:\t0f 1f 40 00          \tnopl   0x0(%rax)\n   bdde0:\tbe 00 00 dd 2b       \tmov    $0x2bdd0000,%esi\n   bdde5:\tbf 53 67 7c 0e       \tmov    $0xe7c6753,%edi\n   bddea:\t31 c0                \txor    %eax,%eax\n   bddec:\te8 00 00 00 00       \tcall   bddf1 <_nv046863rm+0x1f1>\n   bddf1:\tbf dd 2b 00 00       \tmov    $0x2bdd,%edi\n   bddf6:\te8 00 00 00 00       \tcall   bddfb <_nv046863rm+0x1fb>\n   bddfb:\t4c 89 f7             \tmov    %r14,%rdi\n   bddfe:\te8 00 00 00 00       \tcall   bde03 <_nv046863rm+0x203>\n   bde03:\te9 18 ff ff ff       \tjmp    bdd20 <_nv046863rm+0x120>\n   bde08:\t0f 1f 84 00 00 00 00 \tnopl   0x0(%rax,%rax,1)\n   bde0f:\t00 \n   bde10:\t89 c2                \tmov    %eax,%edx\n   bde12:\tbe 00 10 e4 2b       \tmov    $0x2be41000,%esi\n   bde17:\tbf 53 67 7c 0e       \tmov    $0xe7c6753,%edi\n   bde1c:\t31 c0                \txor    %eax,%eax\n   bde1e:\te8 00 00 00 00       \tcall   bde23 <_nv046863rm+0x223>\n   bde23:\tbe e4 2b 00 00       \tmov    $0x2be4,%esi\n   bde28:\t44 89 ef             \tmov    %r13d,%edi\n   bde2b:\te8 00 00 00 00       \tcall   bde30 <_nv046863rm+0x230>\n   bde30:\te9 cf fe ff ff       \tjmp    bdd04 <_nv046863rm+0x104>\n",
+          "stderr": "",
+          "exit_code": 0,
+          "signal": null,
+          "output_budget_bytes": 1048576,
+          "output_budget_source": "request",
+          "output_truncated": false,
+          "completion_status": "complete",
+          "artifact_sha256_after": "5269a23ffba19a17fe16f076463e7ad4151254659441d1711bee6c6221ff6f4b",
+          "artifact_changed": false
+        },
+        "confidence": "observed",
+        "authority": "shipped-artifact",
+        "environment": null,
+        "limitations": [
+          "The executable implementation, version and supported formats are unknown because no reliable identity probe was performed.",
+          "Disassembly is scoped to the caller-selected symbol using the provider's matching and symbol-boundary semantics; an empty match does not establish artifact-wide absence.",
+          "A non-zero process exit is preserved as an observed command result.",
+          "When both are available, pre-run and post-run digests detect artifact changes across the provider call but cannot prove the exact bytes consumed during the call."
+        ],
+        "relationship_coverage": null,
+        "locations": [
+          {
+            "kind": "artifact-path",
+            "path": "/workspace/scratch/d59917fb07fc/rea580/extracted/kernel/nvidia/nv-kernel.o_binary"
+          }
+        ],
+        "evidence_links": []
+      }
+    }
+  ],
+  "relocation_supplements": {
+    "stop-contract-evidence/rm_gpu_ops_stop_channel.relocations.objdump.txt": "\n/workspace/scratch/d59917fb07fc/rea580/extracted/kernel/nvidia/nv-kernel.o_binary:     file format elf64-x86-64\n\n\nDisassembly of section .text:\n\n0000000000d78fe0 <rm_gpu_ops_stop_channel>:\n  d78fe0:\tf3 0f 1e fa          \tendbr64\n  d78fe4:\t41 54                \tpush   %r12\n  d78fe6:\t53                   \tpush   %rbx\n  d78fe7:\t48 89 fb             \tmov    %rdi,%rbx\n  d78fea:\t48 89 f7             \tmov    %rsi,%rdi\n  d78fed:\t48 83 ec 08          \tsub    $0x8,%rsp\n  d78ff1:\t49 89 ec             \tmov    %rbp,%r12\n  d78ff4:\t48 8b 43 08          \tmov    0x8(%rbx),%rax\n  d78ff8:\t48 89 c5             \tmov    %rax,%rbp\n  d78ffb:\t0f b6 f2             \tmovzbl %dl,%esi\n  d78ffe:\te8 00 00 00 00       \tcall   d79003 <rm_gpu_ops_stop_channel+0x23>\n\t\t\td78fff: R_X86_64_PC32\t_nv046863rm-0x4\n  d79003:\t48 39 6b 08          \tcmp    %rbp,0x8(%rbx)\n  d79007:\t74 19                \tje     d79022 <rm_gpu_ops_stop_channel+0x42>\n  d79009:\t31 c0                \txor    %eax,%eax\n  d7900b:\t48 c7 c6 00 00 00 00 \tmov    $0x0,%rsi\n\t\t\td7900e: R_X86_64_32S\t.rodata+0x4e0b4c0\n  d79012:\tbf 04 00 00 00       \tmov    $0x4,%edi\n  d79017:\te8 00 00 00 00       \tcall   d7901c <rm_gpu_ops_stop_channel+0x3c>\n\t\t\td79018: R_X86_64_PC32\tnv_printf-0x4\n  d7901c:\t48 3b 6b 08          \tcmp    0x8(%rbx),%rbp\n  d79020:\t75 0e                \tjne    d79030 <rm_gpu_ops_stop_channel+0x50>\n  d79022:\t4c 89 e5             \tmov    %r12,%rbp\n  d79025:\t48 83 c4 08          \tadd    $0x8,%rsp\n  d79029:\t5b                   \tpop    %rbx\n  d7902a:\t41 5c                \tpop    %r12\n  d7902c:\tc3                   \tret\n  d7902d:\t0f 1f 00             \tnopl   (%rax)\n  d79030:\tbf 0c 03 00 00       \tmov    $0x30c,%edi\n  d79035:\te8 00 00 00 00       \tcall   d7903a <rm_gpu_ops_stop_channel+0x5a>\n\t\t\td79036: R_X86_64_PC32\t_nv046744rm-0x4\n  d7903a:\teb e6                \tjmp    d79022 <rm_gpu_ops_stop_channel+0x42>\n",
+    "stop-contract-evidence/_nv046863rm.relocations.objdump.txt": "\n/workspace/scratch/d59917fb07fc/rea580/extracted/kernel/nvidia/nv-kernel.o_binary:     file format elf64-x86-64\n\n\nDisassembly of section .text:\n\n00000000000bdc00 <_nv046863rm>:\n   bdc00:\tf3 0f 1e fa          \tendbr64\n   bdc04:\t41 56                \tpush   %r14\n   bdc06:\t41 55                \tpush   %r13\n   bdc08:\t41 89 f5             \tmov    %esi,%r13d\n   bdc0b:\t41 54                \tpush   %r12\n   bdc0d:\t53                   \tpush   %rbx\n   bdc0e:\t48 89 fb             \tmov    %rdi,%rbx\n   bdc11:\tbf 04 00 00 00       \tmov    $0x4,%edi\n   bdc16:\t48 83 ec 08          \tsub    $0x8,%rsp\n   bdc1a:\t48 81 ed f0 00 00 00 \tsub    $0xf0,%rbp\n   bdc21:\t48 c7 45 10 00 00 00 \tmovq   $0x0,0x10(%rbp)\n   bdc28:\t00 \n   bdc29:\t4c 8d 75 38          \tlea    0x38(%rbp),%r14\n   bdc2d:\te8 00 00 00 00       \tcall   bdc32 <_nv046863rm+0x32>\n\t\t\tbdc2e: R_X86_64_PC32\t_nv054239rm-0x4\n   bdc32:\t31 f6                \txor    %esi,%esi\n   bdc34:\t48 8d 7d 50          \tlea    0x50(%rbp),%rdi\n   bdc38:\tc6 45 0f 00          \tmovb   $0x0,0xf(%rbp)\n   bdc3c:\t49 89 c4             \tmov    %rax,%r12\n   bdc3f:\te8 00 00 00 00       \tcall   bdc44 <_nv046863rm+0x44>\n\t\t\tbdc40: R_X86_64_PC32\t_nv059482rm-0x4\n   bdc44:\t48 8b 43 18          \tmov    0x18(%rbx),%rax\n   bdc48:\t41 56                \tpush   %r14\n   bdc4a:\t31 c9                \txor    %ecx,%ecx\n   bdc4c:\t6a 00                \tpush   $0x0\n   bdc4e:\t45 31 c9             \txor    %r9d,%r9d\n   bdc51:\t41 b8 03 00 00 00    \tmov    $0x3,%r8d\n   bdc57:\tbe 01 00 00 00       \tmov    $0x1,%esi\n   bdc5c:\t8b 10                \tmov    (%rax),%edx\n   bdc5e:\tbf 02 00 00 00       \tmov    $0x2,%edi\n   bdc63:\te8 00 00 00 00       \tcall   bdc68 <_nv046863rm+0x68>\n\t\t\tbdc64: R_X86_64_PC32\t.text+0xb05dc\n   bdc68:\t5a                   \tpop    %rdx\n   bdc69:\t59                   \tpop    %rcx\n   bdc6a:\t85 c0                \ttest   %eax,%eax\n   bdc6c:\t0f 85 ae 00 00 00    \tjne    bdd20 <_nv046863rm+0x120>\n   bdc72:\t48 8d 75 10          \tlea    0x10(%rbp),%rsi\n   bdc76:\t48 89 df             \tmov    %rbx,%rdi\n   bdc79:\te8 00 00 00 00       \tcall   bdc7e <_nv046863rm+0x7e>\n\t\t\tbdc7a: R_X86_64_PC32\t.text+0xaf0fc\n   bdc7e:\t85 c0                \ttest   %eax,%eax\n   bdc80:\t0f 85 92 00 00 00    \tjne    bdd18 <_nv046863rm+0x118>\n   bdc86:\t48 8b 45 10          \tmov    0x10(%rbp),%rax\n   bdc8a:\t48 85 c0             \ttest   %rax,%rax\n   bdc8d:\t0f 84 00 00 00 00    \tje     bdc93 <_nv046863rm+0x93>\n\t\t\tbdc8f: R_X86_64_PC32\t.text+0xbdbd2\n   bdc93:\t48 8b 80 40 01 00 00 \tmov    0x140(%rax),%rax\n   bdc9a:\t48 8d 55 18          \tlea    0x18(%rbp),%rdx\n   bdc9e:\t48 8b 40 48          \tmov    0x48(%rax),%rax\n   bdca2:\t8b 70 10             \tmov    0x10(%rax),%esi\n   bdca5:\t48 8b 00             \tmov    (%rax),%rax\n   bdca8:\t8b 78 48             \tmov    0x48(%rax),%edi\n   bdcab:\te8 00 00 00 00       \tcall   bdcb0 <_nv046863rm+0xb0>\n\t\t\tbdcac: R_X86_64_PC32\t_nv056387rm-0x4\n   bdcb0:\t85 c0                \ttest   %eax,%eax\n   bdcb2:\t0f 85 28 01 00 00    \tjne    bdde0 <_nv046863rm+0x1e0>\n   bdcb8:\t48 8b 45 10          \tmov    0x10(%rbp),%rax\n   bdcbc:\t44 88 6d 0f          \tmov    %r13b,0xf(%rbp)\n   bdcc0:\t48 85 c0             \ttest   %rax,%rax\n   bdcc3:\t0f 84 00 00 00 00    \tje     bdcc9 <_nv046863rm+0xc9>\n\t\t\tbdcc5: R_X86_64_PC32\t.text+0xbdbe6\n   bdcc9:\t48 8b 80 40 01 00 00 \tmov    0x140(%rax),%rax\n   bdcd0:\t41 b9 01 00 00 00    \tmov    $0x1,%r9d\n   bdcd6:\t4c 8d 45 0f          \tlea    0xf(%rbp),%r8\n   bdcda:\t4c 89 e7             \tmov    %r12,%rdi\n   bdcdd:\tb9 12 01 6f a0       \tmov    $0xa06f0112,%ecx\n   bdce2:\t48 8b 40 48          \tmov    0x48(%rax),%rax\n   bdce6:\t8b 50 10             \tmov    0x10(%rax),%edx\n   bdce9:\t48 8b 00             \tmov    (%rax),%rax\n   bdcec:\t8b 70 48             \tmov    0x48(%rax),%esi\n   bdcef:\t49 8b 44 24 38       \tmov    0x38(%r12),%rax\n   bdcf4:\te8 00 00 00 00       \tcall   bdcf9 <_nv046863rm+0xf9>\n\t\t\tbdcf5: R_X86_64_PC32\t__x86_indirect_thunk_rax-0x4\n   bdcf9:\t41 89 c5             \tmov    %eax,%r13d\n   bdcfc:\t85 c0                \ttest   %eax,%eax\n   bdcfe:\t0f 85 0c 01 00 00    \tjne    bde10 <_nv046863rm+0x210>\n   bdd04:\t48 8b 45 10          \tmov    0x10(%rbp),%rax\n   bdd08:\tc6 80 8e 02 00 00 00 \tmovb   $0x0,0x28e(%rax)\n   bdd0f:\t83 bb 98 00 00 00 01 \tcmpl   $0x1,0x98(%rbx)\n   bdd16:\t74 28                \tje     bdd40 <_nv046863rm+0x140>\n   bdd18:\t4c 89 f7             \tmov    %r14,%rdi\n   bdd1b:\te8 00 00 00 00       \tcall   bdd20 <_nv046863rm+0x120>\n\t\t\tbdd1c: R_X86_64_PC32\t.text+0xaed7c\n   bdd20:\t48 8d 7d 50          \tlea    0x50(%rbp),%rdi\n   bdd24:\t31 f6                \txor    %esi,%esi\n   bdd26:\te8 00 00 00 00       \tcall   bdd2b <_nv046863rm+0x12b>\n\t\t\tbdd27: R_X86_64_PC32\t_nv059473rm-0x4\n   bdd2b:\t48 83 c4 08          \tadd    $0x8,%rsp\n   bdd2f:\t5b                   \tpop    %rbx\n   bdd30:\t41 5c                \tpop    %r12\n   bdd32:\t41 5d                \tpop    %r13\n   bdd34:\t41 5e                \tpop    %r14\n   bdd36:\t48 81 c5 f0 00 00 00 \tadd    $0xf0,%rbp\n   bdd3d:\tc3                   \tret\n   bdd3e:\t66 90                \txchg   %ax,%ax\n   bdd40:\tba 14 00 00 00       \tmov    $0x14,%edx\n   bdd45:\t31 f6                \txor    %esi,%esi\n   bdd47:\t48 8d 7d 24          \tlea    0x24(%rbp),%rdi\n   bdd4b:\te8 00 00 00 00       \tcall   bdd50 <_nv046863rm+0x150>\n\t\t\tbdd4c: R_X86_64_PC32\t_nv052705rm-0x4\n   bdd50:\t48 8b 43 18          \tmov    0x18(%rbx),%rax\n   bdd54:\tc7 45 24 01 00 00 00 \tmovl   $0x1,0x24(%rbp)\n   bdd5b:\t8b 10                \tmov    (%rax),%edx\n   bdd5d:\t89 55 28             \tmov    %edx,0x28(%rbp)\n   bdd60:\t48 8b 55 10          \tmov    0x10(%rbp),%rdx\n   bdd64:\t48 85 d2             \ttest   %rdx,%rdx\n   bdd67:\t0f 84 00 00 00 00    \tje     bdd6d <_nv046863rm+0x16d>\n\t\t\tbdd69: R_X86_64_PC32\t.text+0xbdbdc\n   bdd6d:\t48 8b 92 40 01 00 00 \tmov    0x140(%rdx),%rdx\n   bdd74:\t4d 8b 54 24 38       \tmov    0x38(%r12),%r10\n   bdd79:\t4c 89 e7             \tmov    %r12,%rdi\n   bdd7c:\t41 b9 14 00 00 00    \tmov    $0x14,%r9d\n   bdd82:\t4c 8d 45 24          \tlea    0x24(%rbp),%r8\n   bdd86:\t48 8b 52 48          \tmov    0x48(%rdx),%rdx\n   bdd8a:\t48 8b 0a             \tmov    (%rdx),%rcx\n   bdd8d:\t8b 52 10             \tmov    0x10(%rdx),%edx\n   bdd90:\t8b 49 48             \tmov    0x48(%rcx),%ecx\n   bdd93:\t89 55 34             \tmov    %edx,0x34(%rbp)\n   bdd96:\t48 8b 53 10          \tmov    0x10(%rbx),%rdx\n   bdd9a:\t89 4d 30             \tmov    %ecx,0x30(%rbp)\n   bdd9d:\tb9 2c 01 80 20       \tmov    $0x2080012c,%ecx\n   bdda2:\t8b 30                \tmov    (%rax),%esi\n   bdda4:\t8b 52 38             \tmov    0x38(%rdx),%edx\n   bdda7:\te8 00 00 00 00       \tcall   bddac <_nv046863rm+0x1ac>\n\t\t\tbdda8: R_X86_64_PC32\t__x86_indirect_thunk_r10-0x4\n   bddac:\t41 89 c4             \tmov    %eax,%r12d\n   bddaf:\t85 c0                \ttest   %eax,%eax\n   bddb1:\t0f 84 61 ff ff ff    \tje     bdd18 <_nv046863rm+0x118>\n   bddb7:\t89 c2                \tmov    %eax,%edx\n   bddb9:\tbe 00 10 f8 2b       \tmov    $0x2bf81000,%esi\n   bddbe:\tbf 53 67 7c 0e       \tmov    $0xe7c6753,%edi\n   bddc3:\t31 c0                \txor    %eax,%eax\n   bddc5:\te8 00 00 00 00       \tcall   bddca <_nv046863rm+0x1ca>\n\t\t\tbddc6: R_X86_64_PC32\t_nv047869rm-0x4\n   bddca:\tbe f8 2b 00 00       \tmov    $0x2bf8,%esi\n   bddcf:\t44 89 e7             \tmov    %r12d,%edi\n   bddd2:\te8 00 00 00 00       \tcall   bddd7 <_nv046863rm+0x1d7>\n\t\t\tbddd3: R_X86_64_PC32\t_nv046747rm-0x4\n   bddd7:\te9 3c ff ff ff       \tjmp    bdd18 <_nv046863rm+0x118>\n   bdddc:\t0f 1f 40 00          \tnopl   0x0(%rax)\n   bdde0:\tbe 00 00 dd 2b       \tmov    $0x2bdd0000,%esi\n   bdde5:\tbf 53 67 7c 0e       \tmov    $0xe7c6753,%edi\n   bddea:\t31 c0                \txor    %eax,%eax\n   bddec:\te8 00 00 00 00       \tcall   bddf1 <_nv046863rm+0x1f1>\n\t\t\tbdded: R_X86_64_PC32\t_nv047869rm-0x4\n   bddf1:\tbf dd 2b 00 00       \tmov    $0x2bdd,%edi\n   bddf6:\te8 00 00 00 00       \tcall   bddfb <_nv046863rm+0x1fb>\n\t\t\tbddf7: R_X86_64_PC32\t_nv046745rm-0x4\n   bddfb:\t4c 89 f7             \tmov    %r14,%rdi\n   bddfe:\te8 00 00 00 00       \tcall   bde03 <_nv046863rm+0x203>\n\t\t\tbddff: R_X86_64_PC32\t.text+0xaed7c\n   bde03:\te9 18 ff ff ff       \tjmp    bdd20 <_nv046863rm+0x120>\n   bde08:\t0f 1f 84 00 00 00 00 \tnopl   0x0(%rax,%rax,1)\n   bde0f:\t00 \n   bde10:\t89 c2                \tmov    %eax,%edx\n   bde12:\tbe 00 10 e4 2b       \tmov    $0x2be41000,%esi\n   bde17:\tbf 53 67 7c 0e       \tmov    $0xe7c6753,%edi\n   bde1c:\t31 c0                \txor    %eax,%eax\n   bde1e:\te8 00 00 00 00       \tcall   bde23 <_nv046863rm+0x223>\n\t\t\tbde1f: R_X86_64_PC32\t_nv047869rm-0x4\n   bde23:\tbe e4 2b 00 00       \tmov    $0x2be4,%esi\n   bde28:\t44 89 ef             \tmov    %r13d,%edi\n   bde2b:\te8 00 00 00 00       \tcall   bde30 <_nv046863rm+0x230>\n\t\t\tbde2c: R_X86_64_PC32\t_nv046747rm-0x4\n   bde30:\te9 cf fe ff ff       \tjmp    bdd04 <_nv046863rm+0x104>\n"
+  }
+}

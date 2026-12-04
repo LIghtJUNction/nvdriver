@@ -1,0 +1,279 @@
+{
+  "schema": "nvdriver-r580-readiness-v1",
+  "recorded_at": "2026-12-02T15:18:29.537903+00:00",
+  "full_gate": {
+    "started_at": "2026-12-02T15:08:50.673297+00:00",
+    "log": "target/cuda-r580-readiness-validate-all.log",
+    "archive": "target/validation-archive/2026-12-02-before-health-userspace",
+    "state": "completed",
+    "exit_code": 0,
+    "host_gpu_test": false,
+    "environment": {
+      "NV_RS_LIVE_CONTROL_GUEST": "1",
+      "RUST_TEST_THREADS": "1",
+      "CARGO_BUILD_JOBS": "1",
+      "CARGO_PROFILE_DEV_DEBUG": "0",
+      "CARGO_PROFILE_TEST_DEBUG": "0",
+      "CARGO_TARGET_DIR": "target/validate-cargo"
+    },
+    "completed_at": "2026-12-02T15:11:42.066330+00:00",
+    "steps": [
+      "PASS fmt",
+      "PASS clippy",
+      "PASS test",
+      "PASS dev_reload_gate",
+      "PASS dev_health_userspace",
+      "PASS cuda_preflight",
+      "PASS cuda_replay_preflight",
+      "PASS capture_restore_preflight",
+      "PASS ga10x_work_submit",
+      "PASS ga10x_dma_retirement",
+      "PASS ga10x_prepare_handler",
+      "PASS test_device_software",
+      "PASS test_software_manager",
+      "PASS test_timeout_runtime",
+      "PASS test_pf_software",
+      "PASS test_dma_bridge",
+      "PASS test_clock_store",
+      "PASS test_file_cleanup",
+      "PASS test_gpu_arch_codegen",
+      "PASS test_gpu_registry",
+      "PASS test_pci_bridge",
+      "PASS test_registry_bridge",
+      "PASS test_rom_capture_bridge",
+      "PASS test_system_memory_bridge",
+      "PASS test_thread_state_bridge",
+      "PASS test_wpr_shadow_owner",
+      "SKIP test_native_compute (see target/validate-logs/test_native_compute.log)",
+      "PASS test_kernel_module_gate",
+      "PASS test_kernel_archive",
+      "PASS test_gpu_firmware_owner",
+      "PASS test_lsf_image_owner",
+      "PASS modules",
+      "PASS audit",
+      "PASS native_codegen",
+      "SKIP gsp_620_headers (see target/validate-logs/gsp_620_headers.log)",
+      "PASS guest_build",
+      "PASS initramfs",
+      "PASS guest",
+      "PASS guest_iommu",
+      "PASS result_gate",
+      "PASS live"
+    ],
+    "counts": {
+      "PASS": 39,
+      "FAIL": 0,
+      "SKIP": 2
+    },
+    "rust_tests_passed": 1007,
+    "receipt_sha256": "e6a6ec49c1a5149ad640c8b77295a2658b6a5d7721ae1bbdeb39c66ec8a4d321",
+    "log_sha256": "a5feda1d590f820b46656a426e6f499970115b122066412b77c3d02a4d08148b",
+    "rust_tests_ignored": 124,
+    "rust_summary_log": "target/validate-logs/test.log",
+    "rust_summary_log_sha256": "a3b28958abd33085398b854a698f2494d09af8553c382a710ed403c290b8ab48",
+    "ignored_scope": "124 tests were marked ignored by Cargo and were not executed."
+  },
+  "candidate": {
+    "path": "kernel-open/nvidia_rs.ko",
+    "sha256": "72092c6e11e2b06bf847f204f6ff740b0c2831d10a3b2bc41695e269c136b778",
+    "build_id": "608977a248baac452ab5bdb40511986746354b61"
+  },
+  "original_modules": {
+    "schema": "nvdriver-r580-stock-build-v1",
+    "started_at": "2026-12-02T15:06:17.966562+00:00",
+    "state": "built",
+    "input_manifest_sha256": "b4fc096c6331ec0f4c3d6ee3bfca4e36d2dd308970f7bafb9197f08ec858318e",
+    "source_core_sha256": "43d59d125312df2cfed9231deb1b77a4dd17fa142470a1f9e46e08eff9a046e5",
+    "system_installation": false,
+    "host_gpu_test": false,
+    "argv": [
+      "make",
+      "-C",
+      "/home/lightjunction/Documents/GITHUB/nvdriver/target/r580-stock-build/580.178.04/source",
+      "-j2",
+      "KERNEL_UNAME=7.3.6-arch1-1",
+      "SYSSRC=/usr/lib/modules/7.3.6-arch1-1/build",
+      "SYSOUT=/usr/lib/modules/7.3.6-arch1-1/build",
+      "ARCH=x86_64",
+      "NV_KERNEL_MODULES=nvidia nvidia-uvm",
+      "NV_VERBOSE=1",
+      "modules"
+    ],
+    "exit_code": 0,
+    "completed_at": "2026-12-02T15:07:30.811708+00:00",
+    "modules": [
+      {
+        "path": "target/r580-stock-build/580.178.04/source/nvidia.ko",
+        "sha256": "365e28c5bfb3235acf8a466e35a4bcbd3529ba2cc2c7184a186499b36e783762",
+        "name": "nvidia",
+        "name_exit_code": 0,
+        "version": "580.178.04",
+        "version_exit_code": 0,
+        "vermagic": "7.3.6-arch1-1 SMP preempt mod_unload",
+        "vermagic_exit_code": 0,
+        "build_id": "949d87f83221a4db31314644cfa09c988cc3e038"
+      },
+      {
+        "path": "target/r580-stock-build/580.178.04/source/nvidia-uvm.ko",
+        "sha256": "8db798d0d43f410ef44eb626353360be4b4a8bd0b2695ed74c840edddc8ade69",
+        "name": "nvidia_uvm",
+        "name_exit_code": 0,
+        "version": "580.178.04",
+        "version_exit_code": 0,
+        "vermagic": "7.3.6-arch1-1 SMP preempt mod_unload",
+        "vermagic_exit_code": 0,
+        "build_id": "5b081a4f5895b6dc0b8923e04fe53734c84fed32"
+      }
+    ]
+  },
+  "firmware": {
+    "path": "target/r580-stock/580.178.04/firmware/nvidia/580.178.04/gsp_ga10x.bin",
+    "sha256": "3b89a63f2e7a0b496113d6e727564e902456fd81017b21d35d3eaba76b24dab2",
+    "transfer_receipt": "target/r580-stock-range-run.json"
+  },
+  "userspace": {
+    "directory": "/home/lightjunction/Documents/GITHUB/nvdriver/target/r580-userspace/580.178.04",
+    "files": [
+      {
+        "file": "libcuda.so.580.178.04",
+        "bytes": 96284520,
+        "sha256": "dcdf334aeb177c95b3385b797c9b871d03a287895713c6d107f79096b0985aa9",
+        "matches": true
+      },
+      {
+        "file": "libnvidia-ml.so.580.178.04",
+        "bytes": 2291896,
+        "sha256": "451ad740fe549ed7023570fda15ba2762f6fb29ea50afe468b0eb5e74246a4c1",
+        "matches": true
+      },
+      {
+        "file": "nvidia-smi",
+        "bytes": 1244096,
+        "sha256": "b5f7f696f1d8b7ad033ebb4fedbda38afd58f9913ad8c31f0bf23066ec9dc62c",
+        "matches": true
+      },
+      {
+        "file": "libnvidia-pkcs11-openssl3.so.580.178.04",
+        "bytes": 14336,
+        "sha256": "4da03b7d3c0ab3c6dafd9818dce15741f8fe6a2bdd7bf9ed25e9036aca602f47",
+        "matches": true
+      }
+    ],
+    "links": [
+      {
+        "name": "libcuda.so",
+        "target": "libcuda.so.1",
+        "matches": true
+      },
+      {
+        "name": "libcuda.so.1",
+        "target": "libcuda.so.580.178.04",
+        "matches": true
+      },
+      {
+        "name": "libnvidia-ml.so",
+        "target": "libnvidia-ml.so.1",
+        "matches": true
+      },
+      {
+        "name": "libnvidia-ml.so.1",
+        "target": "libnvidia-ml.so.580.178.04",
+        "matches": true
+      }
+    ],
+    "manifest_sha256": "f36e1f9302a6f39e3fef803a3a78da4238e0d9564c057c20fbd5b2d3f8942a07"
+  },
+  "installed_markers": [
+    {
+      "name": "nvidia",
+      "path": "/lib/modules/7.3.6-arch1-1/extramodules/nvidia.ko.zst",
+      "sha256": "8e13875650215773fd1f55c3d205c6c289d68a8e5a7865d78e788d63052a9202",
+      "description": "sysfs presence marker for nvidia_rs; no hardware access"
+    },
+    {
+      "name": "nvidia_uvm",
+      "path": "/lib/modules/7.3.6-arch1-1/extramodules/nvidia_uvm.ko.zst",
+      "sha256": "57a3edf3b937d025d908f90ef25b1af7176c868e739fc7a22d2f0341e33e2b99",
+      "description": "sysfs presence marker for nvidia_rs UVM; no hardware access"
+    }
+  ],
+  "neutral_boot": {
+    "staged_config": "target/r580-transition/nvdriver.conf",
+    "config_sha256": "69ed2f270fc05c05528950021a7657a22fa39660b18ebe273f098ee1ebb558e7",
+    "vendor_config": "/usr/lib/modprobe.d/nvdriver.conf",
+    "vendor_sha256": "c233a70ab36550a1f3e0c6ac2dbafc1cc4157ec91c34623c7ed00ef0bf08b2e6",
+    "existing_etc_override": false,
+    "uki": "/efi/EFI/Linux/omarchy_linux.efi",
+    "listed_nvidia_modules": [
+      "usr/lib/modules/7.3.6-arch1-1/kernel/drivers/gpu/drm/nouveau/",
+      "usr/lib/modules/7.3.6-arch1-1/kernel/drivers/gpu/drm/nouveau/nouveau.ko.zst",
+      "usr/lib/modules/7.3.6-arch1-1/kernel/drivers/hid/hid-nvidia-shield.ko.zst",
+      "usr/lib/modules/7.3.6-arch1-1/updates/dkms/tuxedo_nb02_nvidia_power_ctrl.ko.zst"
+    ],
+    "modprobe_dry_run": "insmod /lib/modules/7.3.6-arch1-1/extramodules/nvidia.ko.zst NVreg_PreserveVideoMemoryAllocations=1 NVreg_TemporaryFilePath=/var/tmp NVreg_InitializeSystemMemoryAllocations=0 NVreg_PreserveVideoMemoryAllocations=1 \ninsmod /lib/modules/7.3.6-arch1-1/extramodules/nvidia_uvm.ko.zst \ninsmod /lib/modules/7.3.6-arch1-1/updates/nvidia_rs.ko pci_target=\"\" runtime_engines=0 \n"
+  },
+  "approval": {
+    "state": "approved",
+    "system_files_applied": true,
+    "hardware_acceptance": "pending genuine stock580 golden and candidate comparison",
+    "automatic_reboot_authorized": false,
+    "question_id": "question_3dd8271bed787886b6b230906cb407b0",
+    "observed_at": "2026-12-02T16:01:53.322595+00:00",
+    "answer_actor": {
+      "origin": "human"
+    },
+    "answer_revision": 1,
+    "answered_at_ms": 1796226734381,
+    "manual_reboot_pending": true
+  },
+  "independent_review": {
+    "agent": "nvdriver-continuity",
+    "scope": "read-only receipt/log/hash/boot-plan review; no hardware operations",
+    "finding": "no new proven blocker; record ignored test count",
+    "reviewed_prior_receipt_sha256": "f2bcb58864e461e1aebd42331521d893d0d58d0d340d7f6513815eedb9ac7d8f"
+  },
+  "procedure_review": {
+    "recorded_at": "2026-12-02T15:44:12.471306+00:00",
+    "evidence": "target/r580-transition/node-rule-inventory.json",
+    "sha256": "b1d423b0ef6dfb3c06c5b2970d9b53913641b610d70848eca3d1054955ced9fd",
+    "scope": "read-only review and runbook clarification; no system or GPU change",
+    "findings": [
+      "unbound custom module skips firmware shutdown hook",
+      "bounded udev settle required after unload-only",
+      "remove only verified stale stock standard nodes before candidate insertion",
+      "installed UVM rule requires free destination; use udev aliases with marker modules",
+      "stock580 capture explicitly selects ABI580, paired userspace and normalized workload names"
+    ],
+    "code_changed": false,
+    "validation_rerun_required": false
+  },
+  "system_application": {
+    "receipt": "target/r580-transition/apply-run.json",
+    "sha256": "ce36386d77c529472715b87429a9a2a52b5fe9e4cd36aa386dba7752ff64ce75",
+    "verified_at": "2026-12-02T16:01:53.322595+00:00",
+    "files": [
+      {
+        "path": "/usr/lib/firmware/nvidia/580.178.04/gsp_ga10x.bin",
+        "created": true,
+        "sha256": "3b89a63f2e7a0b496113d6e727564e902456fd81017b21d35d3eaba76b24dab2",
+        "size": 75028464,
+        "uid": 0,
+        "gid": 0,
+        "mode": "0644"
+      },
+      {
+        "path": "/etc/modprobe.d/nvdriver.conf",
+        "created": true,
+        "sha256": "69ed2f270fc05c05528950021a7657a22fa39660b18ebe273f098ee1ebb558e7",
+        "size": 171,
+        "uid": 0,
+        "gid": 0,
+        "mode": "0644"
+      }
+    ],
+    "boot_id_before_reboot": "2a899068-4a42-4d4d-9619-fffee354f5ff",
+    "running_module_unchanged": true,
+    "automatic_reboot": false,
+    "gpu_operations": false
+  }
+}

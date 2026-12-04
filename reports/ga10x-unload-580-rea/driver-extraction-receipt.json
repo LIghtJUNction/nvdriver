@@ -1,0 +1,27 @@
+{
+  "source_url": "https://download.nvidia.com/XFree86/Linux-x86_64/580.178.04/NVIDIA-Linux-x86_64-580.178.04-no-compat32.run",
+  "source_sha256": "1833c8c5c53481dfab46df442c3de26ec5d4c35084e03d94ad93746d29899750",
+  "archive_payload_byte_offset": 160286,
+  "extraction": "Python zstandard + tarfile; no executable archive code run",
+  "matching_members": [
+    {
+      "member": "kernel/nvidia/nv-kernel.o_binary",
+      "size": 112677456,
+      "type": "b'0'"
+    },
+    {
+      "member": "kernel-open/nvidia/nv-kernel.o_binary",
+      "size": 17319944,
+      "type": "b'0'"
+    }
+  ],
+  "extracted": [
+    {
+      "member": "kernel/nvidia/nv-kernel.o_binary",
+      "path": "/workspace/scratch/7b7432f87390/rea580-readonly/driver-580.178.04/kernel/nvidia/nv-kernel.o_binary",
+      "bytes": 112677456,
+      "sha256": "5269a23ffba19a17fe16f076463e7ad4151254659441d1711bee6c6221ff6f4b"
+    }
+  ],
+  "elapsed_s": 2.49
+}

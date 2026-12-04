@@ -1,0 +1,121 @@
+{
+  "schema": "nvdriver-static-review-v1",
+  "topic": "580.178.04 FWSEC-SB success contract",
+  "created_at_utc": "2026-12-02T11:32:37.435480+00:00",
+  "scope": "Static same-version official source and original closed-driver MCP disassembly; no GPU, driver, kernel code or Ghidra was executed.",
+  "closed_artifact_sha256": "5269a23ffba19a17fe16f076463e7ad4151254659441d1711bee6c6221ff6f4b",
+  "closed_symbol": {
+    "name": "_nv041253rm",
+    "start": "0x71dc10",
+    "size_bytes": 734,
+    "semantic_mapping": "kgspExecuteFwsec_TU102",
+    "mapping_basis": "Same-version named open-object control flow, three distinctive register constants and identical branch masks; official source identifies the named checks."
+  },
+  "mcp": {
+    "server": "rea 7.0.0",
+    "method": "tools/call",
+    "tool": "inspect_with_objdump",
+    "evidence_id": "ev_d24e063701088870cef2c8522033885b0df268ad9393bcace04ec7e6ae8ca92f",
+    "canonical_evidence_path": "/workspace/scratch/7b7432f87390/rea580-readonly/mcp-fwsec/call-001-inspect_with_objdump.rea.json",
+    "canonical_evidence_sha256": "98f63df2d6011770d0b01e3dc9416c4107fcf98d82c6ba6ce782d72c8a798cdc",
+    "raw_response_path": "/workspace/scratch/7b7432f87390/rea580-readonly/mcp-fwsec/call-001-inspect_with_objdump.response.json",
+    "session_receipt_path": "/workspace/scratch/7b7432f87390/rea580-readonly/mcp-fwsec/session-receipt.json",
+    "isError": false,
+    "exit_code": 0,
+    "completion_status": "complete",
+    "output_truncated": false,
+    "artifact_changed": false
+  },
+  "official_source": {
+    "url": "https://raw.githubusercontent.com/NVIDIA/open-gpu-kernel-modules/580.178.04/src/nvidia/src/kernel/gpu/gsp/arch/turing/kernel_gsp_frts_tu102.c",
+    "path": "/workspace/scratch/7b7432f87390/rea580-readonly/open580-index/kernel_gsp_frts_tu102.c",
+    "sha256": "1d47cba56830bf8cf341e08851ccf5f664d08133d5d06fc18376fc53edf7cd56",
+    "function_lines": [
+      463,
+      565
+    ],
+    "sb_check_lines": [
+      532,
+      555
+    ]
+  },
+  "precondition": {
+    "contract": "kgspExecuteHsFalcon_HAL must return NV_OK before post-execution checks; failure preserves its status.",
+    "source_lines": [
+      480,
+      487
+    ],
+    "closed_addresses": [
+      "0x71dc93",
+      "0x71dc98",
+      "0x71dc9b",
+      "0x71dc9d",
+      "0x71de30"
+    ]
+  },
+  "sb_success_checks_in_order": [
+    {
+      "register": "0x118128",
+      "mask": "0x00000001",
+      "expected": "0x00000001",
+      "meaning": "NV_PGC6_AON_SECURE_SCRATCH_GROUP_05_PRIV_LEVEL_MASK.READ_PROTECTION_LEVEL0 == ENABLE (GFW PLM lowered)",
+      "source_lines": [
+        532,
+        538
+      ],
+      "closed_read_address": "0x71dcb8",
+      "closed_test_address": "0x71dcc5"
+    },
+    {
+      "register": "0x118234",
+      "mask": "0x000000ff",
+      "expected": "0x000000ff",
+      "meaning": "NV_PGC6_AON_SECURE_SCRATCH_GROUP_05_0_GFW_BOOT.PROGRESS == COMPLETED",
+      "source_lines": [
+        540,
+        546
+      ],
+      "closed_read_address": "0x71dcd0",
+      "closed_test_address": "0x71dce4"
+    },
+    {
+      "register": "0x1454",
+      "mask": "0x0000ffff",
+      "expected": "0x00000000",
+      "meaning": "NV_PBUS_VBIOS_SCRATCH(NV_VBIOS_FWSECLIC_SCRATCH_INDEX_15).SB_ERR_CODE == NONE; address is 0x1400 + 0x15 * 4",
+      "source_lines": [
+        548,
+        555
+      ],
+      "closed_read_address": "0x71de77",
+      "closed_test_address": "0x71de84"
+    }
+  ],
+  "check_failure_status": {
+    "name": "NV_ERR_GENERIC",
+    "value": "0x0000ffff",
+    "closed_assignment_addresses": [
+      "0x71de5c",
+      "0x71dcfb",
+      "0x71dea2"
+    ]
+  },
+  "separate_frts_branch": {
+    "command": "0x15",
+    "source_lines": [
+      489,
+      525
+    ],
+    "closed_branch_address": "0x71dcad",
+    "checks": "0x1438 high 16 bits are zero; WPR2 HI >> 4 is nonzero; WPR2 LO >> 4 matches prepared FRTS address >> 12. These checks are not the SB success contract."
+  },
+  "implementation_guidance": [
+    "After local FWSEC-SB HS execution succeeds, require all three SB checks before moving to BooterUnload or retiring DMA.",
+    "Do not substitute an invented mailbox0==0 contract for the documented FWSEC-SB postconditions.",
+    "The project strict prepare_reload gate may stop on any failed condition. Original ordinary kgspTeardown logs/asserts FWSEC failure and continues toward BooterUnload; describe early stopping as a local lifecycle safety policy."
+  ],
+  "limits": [
+    "Static execution paths only; no assertion that a device completed firmware shutdown or that outstanding DMA was quiescent.",
+    "The obfuscated closed symbol semantic name is an analyst mapping; the original symbol, bytes and addresses are directly observed."
+  ]
+}

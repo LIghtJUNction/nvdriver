@@ -1,0 +1,273 @@
+{
+  "observed_at": "2026-12-02T20:05:16.566392+08:00",
+  "steps": [
+    "PASS fmt",
+    "PASS clippy",
+    "PASS test",
+    "PASS dev_reload_gate",
+    "PASS cuda_replay_preflight",
+    "PASS ga10x_dma_retirement",
+    "PASS ga10x_prepare_handler",
+    "PASS test_device_software",
+    "PASS test_software_manager",
+    "PASS test_timeout_runtime",
+    "PASS test_pf_software",
+    "PASS test_dma_bridge",
+    "PASS test_clock_store",
+    "PASS test_file_cleanup",
+    "PASS test_gpu_arch_codegen",
+    "PASS test_gpu_registry",
+    "PASS test_pci_bridge",
+    "PASS test_registry_bridge",
+    "PASS test_rom_capture_bridge",
+    "PASS test_system_memory_bridge",
+    "PASS test_thread_state_bridge",
+    "PASS test_wpr_shadow_owner",
+    "SKIP test_native_compute (see target/validate-logs/test_native_compute.log)",
+    "PASS test_kernel_module_gate",
+    "PASS test_kernel_archive",
+    "PASS test_gpu_firmware_owner",
+    "PASS test_lsf_image_owner",
+    "PASS modules",
+    "PASS audit",
+    "PASS native_codegen",
+    "SKIP gsp_620_headers (see target/validate-logs/gsp_620_headers.log)",
+    "PASS guest_build",
+    "PASS initramfs",
+    "PASS guest",
+    "PASS guest_iommu",
+    "PASS result_gate",
+    "PASS live"
+  ],
+  "counts": {
+    "PASS": 35,
+    "FAIL": 0,
+    "SKIP": 2
+  },
+  "test_summary": [
+    "tests passed 1007 failed 0"
+  ],
+  "reports": {
+    "kernel-module-codegen-validation.json": {
+      "passed": true,
+      "largest_stack": 1000,
+      "guest_results": null,
+      "validation_errors": null,
+      "inputs": null
+    },
+    "vm-rust-object-validation.json": {
+      "passed": true,
+      "largest_stack": 984,
+      "guest_results": null,
+      "validation_errors": null,
+      "inputs": null
+    },
+    "vm-adapter-validation.json": {
+      "passed": true,
+      "largest_stack": null,
+      "guest_results": [
+        {
+          "checks": 144,
+          "rust_backing_checks": 35,
+          "gpu_cleanup_retries": 1,
+          "gpu_register_checks": 11,
+          "gpu_operation_checks": 22,
+          "dma_poll_reads": 36,
+          "host_os_checks": 9,
+          "host_irq_checks": 8,
+          "thread_state_checks": 12,
+          "nano_timer_checks": 29,
+          "os_event_checks": 32,
+          "device_software_checks": 16,
+          "gpu_registry_checks": 16,
+          "native_memory_checks": 24,
+          "gpu_registry_cleanup_retries": 1,
+          "rom_cpu_checks": 5,
+          "fault_word_checks": 45,
+          "rom_fw_checks": 947,
+          "rom_fw_uc_pages": 133,
+          "rom_fw_cached_pages": 2,
+          "rom_fw_wb_pages": 135,
+          "rom_fw_wb_retries": 1,
+          "rom_fw_dma_bytes": 12305,
+          "rom_fw_removed": 1,
+          "dma_roundtrip_bytes": 64,
+          "irq_mode": 2,
+          "iommu_dma_domain": false,
+          "gpu_parity": false
+        },
+        {
+          "checks": 144,
+          "rust_backing_checks": 35,
+          "gpu_cleanup_retries": 1,
+          "gpu_register_checks": 11,
+          "gpu_operation_checks": 22,
+          "dma_poll_reads": 36,
+          "host_os_checks": 9,
+          "host_irq_checks": 8,
+          "thread_state_checks": 12,
+          "nano_timer_checks": 29,
+          "os_event_checks": 32,
+          "device_software_checks": 16,
+          "gpu_registry_checks": 16,
+          "native_memory_checks": 24,
+          "gpu_registry_cleanup_retries": 1,
+          "rom_cpu_checks": 5,
+          "fault_word_checks": 45,
+          "rom_fw_checks": 947,
+          "rom_fw_uc_pages": 133,
+          "rom_fw_cached_pages": 2,
+          "rom_fw_wb_pages": 135,
+          "rom_fw_wb_retries": 1,
+          "rom_fw_dma_bytes": 12305,
+          "rom_fw_removed": 1,
+          "dma_roundtrip_bytes": 64,
+          "irq_mode": 4,
+          "iommu_dma_domain": false,
+          "gpu_parity": false
+        }
+      ],
+      "validation_errors": [],
+      "inputs": {
+        "target/vm/vmlinuz": "a9276f97f7c61c575953f325d8beb7fdecbf04d88eda78fe527bab6ba40a112a",
+        "target/vm/initramfs.cpio.gz": "50b756e632b52725d2218526254161ff04192d2b8f8cea37023783fd791f434f",
+        "target/vm-module/nv_rs_edu_test.ko": "98d780a96ef752e79bc137c287c26ff2b2b673ac991a38c475607d7aebe90f2c"
+      }
+    },
+    "vm-adapter-iommu-validation.json": {
+      "passed": true,
+      "largest_stack": null,
+      "guest_results": [
+        {
+          "checks": 144,
+          "rust_backing_checks": 35,
+          "gpu_cleanup_retries": 1,
+          "gpu_register_checks": 11,
+          "gpu_operation_checks": 22,
+          "dma_poll_reads": 36,
+          "host_os_checks": 9,
+          "host_irq_checks": 8,
+          "thread_state_checks": 12,
+          "nano_timer_checks": 29,
+          "os_event_checks": 32,
+          "device_software_checks": 16,
+          "gpu_registry_checks": 16,
+          "native_memory_checks": 24,
+          "gpu_registry_cleanup_retries": 1,
+          "rom_cpu_checks": 5,
+          "fault_word_checks": 45,
+          "rom_fw_checks": 947,
+          "rom_fw_uc_pages": 133,
+          "rom_fw_cached_pages": 2,
+          "rom_fw_wb_pages": 135,
+          "rom_fw_wb_retries": 1,
+          "rom_fw_dma_bytes": 12305,
+          "rom_fw_removed": 1,
+          "dma_roundtrip_bytes": 64,
+          "irq_mode": 2,
+          "iommu_dma_domain": true,
+          "gpu_parity": false
+        },
+        {
+          "checks": 144,
+          "rust_backing_checks": 35,
+          "gpu_cleanup_retries": 1,
+          "gpu_register_checks": 11,
+          "gpu_operation_checks": 22,
+          "dma_poll_reads": 36,
+          "host_os_checks": 9,
+          "host_irq_checks": 8,
+          "thread_state_checks": 12,
+          "nano_timer_checks": 29,
+          "os_event_checks": 32,
+          "device_software_checks": 16,
+          "gpu_registry_checks": 16,
+          "native_memory_checks": 24,
+          "gpu_registry_cleanup_retries": 1,
+          "rom_cpu_checks": 5,
+          "fault_word_checks": 45,
+          "rom_fw_checks": 947,
+          "rom_fw_uc_pages": 133,
+          "rom_fw_cached_pages": 2,
+          "rom_fw_wb_pages": 135,
+          "rom_fw_wb_retries": 1,
+          "rom_fw_dma_bytes": 12305,
+          "rom_fw_removed": 1,
+          "dma_roundtrip_bytes": 64,
+          "irq_mode": 4,
+          "iommu_dma_domain": true,
+          "gpu_parity": false
+        }
+      ],
+      "validation_errors": [],
+      "inputs": {
+        "target/vm/vmlinuz": "a9276f97f7c61c575953f325d8beb7fdecbf04d88eda78fe527bab6ba40a112a",
+        "target/vm/initramfs.cpio.gz": "50b756e632b52725d2218526254161ff04192d2b8f8cea37023783fd791f434f",
+        "target/vm-module/nv_rs_edu_test.ko": "98d780a96ef752e79bc137c287c26ff2b2b673ac991a38c475607d7aebe90f2c"
+      }
+    }
+  },
+  "hashes": {
+    "kernel-open/nvidia_rs.ko": "c91ab2169593218deee51a73101afbe9215bb6d77067278608ad795e6bc92284",
+    "target/vm-module/nv_rs_edu_test.ko": "98d780a96ef752e79bc137c287c26ff2b2b673ac991a38c475607d7aebe90f2c"
+  },
+  "schema": "nvdriver-unified-ada-validation-v1",
+  "job": {
+    "exit_code": 0,
+    "job_id": "06445d3f7be3e0ca0ff17ff89f85e36d-d1",
+    "memory_limit_exceeded": false,
+    "running": false,
+    "state": "completed",
+    "timed_out": false
+  },
+  "git": {
+    "branch": "master",
+    "head": "7853379",
+    "working_tree_changes_preserved": true,
+    "stash0": "3738986",
+    "commit_created": false
+  },
+  "environment": {
+    "NV_RS_LIVE_CONTROL_GUEST": "1",
+    "RUST_TEST_THREADS": "1",
+    "CARGO_BUILD_JOBS": "1",
+    "CARGO_PROFILE_DEV_DEBUG": "0",
+    "CARGO_PROFILE_TEST_DEBUG": "0",
+    "CARGO_TARGET_DIR": "target/validate-cargo"
+  },
+  "host_health": {
+    "exit_code": 1,
+    "output": "FAIL: stuck nvidia tasks:\n 325650 D    rmmod\nFAIL: nvidia_rs is not live (kernel module state: going)\n",
+    "boot_id": "a1603f3d-beac-4aa6-8a35-b8a77f216615",
+    "gpu_hardware_acceptance": false
+  },
+  "focused_tests": {
+    "shutdown_state_machine": {
+      "passed": 8,
+      "included_in_cargo_total": true
+    },
+    "reload_shell": {
+      "passed": 6
+    },
+    "cuda_replay_preflight": {
+      "passed": 9
+    },
+    "production_dma_retirement": {
+      "passed": 6
+    },
+    "production_c_prepare": {
+      "passed": 34
+    }
+  },
+  "skips": {
+    "test_native_compute": "OPEN_GPU_DOC_COMPUTE headers unavailable at configured reference path",
+    "gsp_620_headers": "R620 source tree unavailable at configured reference path"
+  },
+  "logs": {
+    "final": "target/unified-reload-validate-all.log",
+    "steps": "target/validate-logs/",
+    "first_failure": "target/unified-reload-validate-all-first-failed.log",
+    "second_failure": "target/unified-reload-validate-all-second-failed.log"
+  },
+  "scope": "Offline/unit/codegen and QEMU EDU/control-module only. No Ada GPU passthrough, firmware stop acceptance or CUDA context success claimed."
+}

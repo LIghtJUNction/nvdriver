@@ -1,0 +1,65 @@
+{
+  "evidence_id": "ev_d27ea492da528707ef99684c1e8bc84228f64d67a32c11b2250ea486f87802bb",
+  "evidence_format": 2,
+  "subject": {
+    "identity": {
+      "kind": "file",
+      "sha256": "5269a23ffba19a17fe16f076463e7ad4151254659441d1711bee6c6221ff6f4b",
+      "selection": null,
+      "format": "unknown",
+      "architecture": null
+    },
+    "name": "nv-kernel.o_binary",
+    "local_path": "/workspace/scratch/7b7432f87390/rea580-readonly/driver-580.178.04/kernel/nvidia/nv-kernel.o_binary"
+  },
+  "provider": {
+    "id": "objdump.command",
+    "name": "objdump command",
+    "version": null
+  },
+  "analysis_profile": null,
+  "predicate_type": "rea.reverse-engineering.command-observation",
+  "operation": "inspect_with_objdump",
+  "parameters": {
+    "path": "/workspace/scratch/7b7432f87390/rea580-readonly/driver-580.178.04/kernel/nvidia/nv-kernel.o_binary",
+    "operation": "disassemble",
+    "follow_debug_links": false,
+    "symbol": "_nv031035rm",
+    "command_timeout_ms": 30000,
+    "provider_executable": "objdump",
+    "command_arguments": [
+      "--disassemble=_nv031035rm",
+      "/workspace/scratch/7b7432f87390/rea580-readonly/driver-580.178.04/kernel/nvidia/nv-kernel.o_binary"
+    ]
+  },
+  "raw_result": null,
+  "normalized_result": {
+    "stdout": "\n/workspace/scratch/7b7432f87390/rea580-readonly/driver-580.178.04/kernel/nvidia/nv-kernel.o_binary:     file format elf64-x86-64\n\n\nDisassembly of section .text:\n\n00000000005e42b0 <_nv031035rm>:\n  5e42b0:\t41 57                \tpush   %r15\n  5e42b2:\t41 56                \tpush   %r14\n  5e42b4:\t41 55                \tpush   %r13\n  5e42b6:\t41 89 f5             \tmov    %esi,%r13d\n  5e42b9:\t41 54                \tpush   %r12\n  5e42bb:\t49 89 fc             \tmov    %rdi,%r12\n  5e42be:\t53                   \tpush   %rbx\n  5e42bf:\t48 83 ed 10          \tsub    $0x10,%rbp\n  5e42c3:\t48 8b 87 d0 1e 00 00 \tmov    0x1ed0(%rdi),%rax\n  5e42ca:\t80 bf 01 0e 00 00 00 \tcmpb   $0x0,0xe01(%rdi)\n  5e42d1:\t4c 8b b7 a0 1f 00 00 \tmov    0x1fa0(%rdi),%r14\n  5e42d8:\tc7 87 dc 0c 00 00 01 \tmovl   $0x1,0xcdc(%rdi)\n  5e42df:\t00 00 00 \n  5e42e2:\t48 89 45 08          \tmov    %rax,0x8(%rbp)\n  5e42e6:\t74 40                \tje     5e4328 <_nv031035rm+0x78>\n  5e42e8:\t83 bf e4 69 00 00 01 \tcmpl   $0x1,0x69e4(%rdi)\n  5e42ef:\t0f 84 0b 01 00 00    \tje     5e4400 <_nv031035rm+0x150>\n  5e42f5:\t49 8b 86 d8 08 00 00 \tmov    0x8d8(%r14),%rax\n  5e42fc:\t4c 89 f6             \tmov    %r14,%rsi\n  5e42ff:\tbb 01 00 00 00       \tmov    $0x1,%ebx\n  5e4304:\te8 00 00 00 00       \tcall   5e4309 <_nv031035rm+0x59>\n  5e4309:\t41 89 c7             \tmov    %eax,%r15d\n  5e430c:\t85 c0                \ttest   %eax,%eax\n  5e430e:\t0f 85 fc 00 00 00    \tjne    5e4410 <_nv031035rm+0x160>\n  5e4314:\t41 c7 84 24 dc 0c 00 \tmovl   $0x2,0xcdc(%r12)\n  5e431b:\t00 02 00 00 00 \n  5e4320:\teb 0b                \tjmp    5e432d <_nv031035rm+0x7d>\n  5e4322:\t66 0f 1f 44 00 00    \tnopw   0x0(%rax,%rax,1)\n  5e4328:\tbb 01 00 00 00       \tmov    $0x1,%ebx\n  5e432d:\t49 8b 84 24 d8 00 00 \tmov    0xd8(%r12),%rax\n  5e4334:\t00 \n  5e4335:\t4c 89 e7             \tmov    %r12,%rdi\n  5e4338:\te8 00 00 00 00       \tcall   5e433d <_nv031035rm+0x8d>\n  5e433d:\t41 89 c7             \tmov    %eax,%r15d\n  5e4340:\t85 c0                \ttest   %eax,%eax\n  5e4342:\t0f 85 f0 00 00 00    \tjne    5e4438 <_nv031035rm+0x188>\n  5e4348:\tb8 05 00 00 00       \tmov    $0x5,%eax\n  5e434d:\tbe 25 00 00 00       \tmov    $0x25,%esi\n  5e4352:\t4c 89 e7             \tmov    %r12,%rdi\n  5e4355:\t41 83 bc 24 e4 69 00 \tcmpl   $0x1,0x69e4(%r12)\n  5e435c:\t00 01 \n  5e435e:\t0f 45 f0             \tcmovne %eax,%esi\n  5e4361:\te8 00 00 00 00       \tcall   5e4366 <_nv031035rm+0xb6>\n  5e4366:\t41 89 c7             \tmov    %eax,%r15d\n  5e4369:\t85 c0                \ttest   %eax,%eax\n  5e436b:\t0f 85 0f 01 00 00    \tjne    5e4480 <_nv031035rm+0x1d0>\n  5e4371:\t41 c6 84 24 6f 09 00 \tmovb   $0x1,0x96f(%r12)\n  5e4378:\t00 01 \n  5e437a:\t49 8b 84 24 e0 00 00 \tmov    0xe0(%r12),%rax\n  5e4381:\t00 \n  5e4382:\t44 89 ee             \tmov    %r13d,%esi\n  5e4385:\t4c 89 e7             \tmov    %r12,%rdi\n  5e4388:\t41 c7 84 24 dc 0c 00 \tmovl   $0x3,0xcdc(%r12)\n  5e438f:\t00 03 00 00 00 \n  5e4394:\te8 00 00 00 00       \tcall   5e4399 <_nv031035rm+0xe9>\n  5e4399:\t41 89 c7             \tmov    %eax,%r15d\n  5e439c:\t85 c0                \ttest   %eax,%eax\n  5e439e:\t0f 85 04 01 00 00    \tjne    5e44a8 <_nv031035rm+0x1f8>\n  5e43a4:\t41 80 bc 24 01 0e 00 \tcmpb   $0x0,0xe01(%r12)\n  5e43ab:\t00 00 \n  5e43ad:\t75 11                \tjne    5e43c0 <_nv031035rm+0x110>\n  5e43af:\t5b                   \tpop    %rbx\n  5e43b0:\t44 89 f8             \tmov    %r15d,%eax\n  5e43b3:\t41 5c                \tpop    %r12\n  5e43b5:\t41 5d                \tpop    %r13\n  5e43b7:\t41 5e                \tpop    %r14\n  5e43b9:\t41 5f                \tpop    %r15\n  5e43bb:\t48 83 c5 10          \tadd    $0x10,%rbp\n  5e43bf:\tc3                   \tret\n  5e43c0:\t4c 89 f6             \tmov    %r14,%rsi\n  5e43c3:\t44 89 e9             \tmov    %r13d,%ecx\n  5e43c6:\t89 da                \tmov    %ebx,%edx\n  5e43c8:\t4c 89 e7             \tmov    %r12,%rdi\n  5e43cb:\te8 00 00 00 00       \tcall   5e43d0 <_nv031035rm+0x120>\n  5e43d0:\t41 89 c6             \tmov    %eax,%r14d\n  5e43d3:\t85 c0                \ttest   %eax,%eax\n  5e43d5:\t0f 85 f5 00 00 00    \tjne    5e44d0 <_nv031035rm+0x220>\n  5e43db:\t41 83 bc 24 e4 69 00 \tcmpl   $0x1,0x69e4(%r12)\n  5e43e2:\t00 01 \n  5e43e4:\t74 c9                \tje     5e43af <_nv031035rm+0xff>\n  5e43e6:\t49 8b b4 24 28 21 00 \tmov    0x2128(%r12),%rsi\n  5e43ed:\t00 \n  5e43ee:\t4c 89 e7             \tmov    %r12,%rdi\n  5e43f1:\te8 00 00 00 00       \tcall   5e43f6 <_nv031035rm+0x146>\n  5e43f6:\teb b7                \tjmp    5e43af <_nv031035rm+0xff>\n  5e43f8:\t0f 1f 84 00 00 00 00 \tnopl   0x0(%rax,%rax,1)\n  5e43ff:\t00 \n  5e4400:\tbb 02 00 00 00       \tmov    $0x2,%ebx\n  5e4405:\te9 0a ff ff ff       \tjmp    5e4314 <_nv031035rm+0x64>\n  5e440a:\t66 0f 1f 44 00 00    \tnopw   0x0(%rax,%rax,1)\n  5e4410:\t41 8b 94 24 90 69 00 \tmov    0x6990(%r12),%edx\n  5e4417:\t00 \n  5e4418:\t85 d2                \ttest   %edx,%edx\n  5e441a:\t75 93                \tjne    5e43af <_nv031035rm+0xff>\n  5e441c:\t41 c7 84 24 90 69 00 \tmovl   $0x17,0x6990(%r12)\n  5e4423:\t00 17 00 00 00 \n  5e4428:\t41 89 84 24 94 69 00 \tmov    %eax,0x6994(%r12)\n  5e442f:\t00 \n  5e4430:\te9 7a ff ff ff       \tjmp    5e43af <_nv031035rm+0xff>\n  5e4435:\t0f 1f 00             \tnopl   (%rax)\n  5e4438:\t89 c2                \tmov    %eax,%edx\n  5e443a:\tbe 00 10 7b 00       \tmov    $0x7b1000,%esi\n  5e443f:\tbf cc fc 5c 0e       \tmov    $0xe5cfccc,%edi\n  5e4444:\t31 c0                \txor    %eax,%eax\n  5e4446:\te8 00 00 00 00       \tcall   5e444b <_nv031035rm+0x19b>\n  5e444b:\tbe 7b 00 00 00       \tmov    $0x7b,%esi\n  5e4450:\t44 89 ff             \tmov    %r15d,%edi\n  5e4453:\te8 00 00 00 00       \tcall   5e4458 <_nv031035rm+0x1a8>\n  5e4458:\t41 83 bc 24 e4 69 00 \tcmpl   $0x1,0x69e4(%r12)\n  5e445f:\t00 01 \n  5e4461:\t0f 84 48 ff ff ff    \tje     5e43af <_nv031035rm+0xff>\n  5e4467:\t48 8b 75 08          \tmov    0x8(%rbp),%rsi\n  5e446b:\t4c 89 e7             \tmov    %r12,%rdi\n  5e446e:\te8 00 00 00 00       \tcall   5e4473 <_nv031035rm+0x1c3>\n  5e4473:\te9 37 ff ff ff       \tjmp    5e43af <_nv031035rm+0xff>\n  5e4478:\t0f 1f 84 00 00 00 00 \tnopl   0x0(%rax,%rax,1)\n  5e447f:\t00 \n  5e4480:\t89 c2                \tmov    %eax,%edx\n  5e4482:\tbe 00 10 7d 00       \tmov    $0x7d1000,%esi\n  5e4487:\tbf cc fc 5c 0e       \tmov    $0xe5cfccc,%edi\n  5e448c:\t31 c0                \txor    %eax,%eax\n  5e448e:\te8 00 00 00 00       \tcall   5e4493 <_nv031035rm+0x1e3>\n  5e4493:\tbe 7d 00 00 00       \tmov    $0x7d,%esi\n  5e4498:\t44 89 ff             \tmov    %r15d,%edi\n  5e449b:\te8 00 00 00 00       \tcall   5e44a0 <_nv031035rm+0x1f0>\n  5e44a0:\teb b6                \tjmp    5e4458 <_nv031035rm+0x1a8>\n  5e44a2:\t66 0f 1f 44 00 00    \tnopw   0x0(%rax,%rax,1)\n  5e44a8:\t89 c2                \tmov    %eax,%edx\n  5e44aa:\tbe 00 10 86 00       \tmov    $0x861000,%esi\n  5e44af:\tbf cc fc 5c 0e       \tmov    $0xe5cfccc,%edi\n  5e44b4:\t31 c0                \txor    %eax,%eax\n  5e44b6:\te8 00 00 00 00       \tcall   5e44bb <_nv031035rm+0x20b>\n  5e44bb:\tbe 86 00 00 00       \tmov    $0x86,%esi\n  5e44c0:\t44 89 ff             \tmov    %r15d,%edi\n  5e44c3:\te8 00 00 00 00       \tcall   5e44c8 <_nv031035rm+0x218>\n  5e44c8:\teb 8e                \tjmp    5e4458 <_nv031035rm+0x1a8>\n  5e44ca:\t66 0f 1f 44 00 00    \tnopw   0x0(%rax,%rax,1)\n  5e44d0:\t41 89 c0             \tmov    %eax,%r8d\n  5e44d3:\t44 89 e9             \tmov    %r13d,%ecx\n  5e44d6:\t89 da                \tmov    %ebx,%edx\n  5e44d8:\tbe 10 11 8e 00       \tmov    $0x8e1110,%esi\n  5e44dd:\tbf cc fc 5c 0e       \tmov    $0xe5cfccc,%edi\n  5e44e2:\t31 c0                \txor    %eax,%eax\n  5e44e4:\t45 89 f7             \tmov    %r14d,%r15d\n  5e44e7:\te8 00 00 00 00       \tcall   5e44ec <_nv031035rm+0x23c>\n  5e44ec:\t41 8b 84 24 90 69 00 \tmov    0x6990(%r12),%eax\n  5e44f3:\t00 \n  5e44f4:\t85 c0                \ttest   %eax,%eax\n  5e44f6:\t0f 85 5c ff ff ff    \tjne    5e4458 <_nv031035rm+0x1a8>\n  5e44fc:\t41 c7 84 24 90 69 00 \tmovl   $0x20,0x6990(%r12)\n  5e4503:\t00 20 00 00 00 \n  5e4508:\t45 89 b4 24 94 69 00 \tmov    %r14d,0x6994(%r12)\n  5e450f:\t00 \n  5e4510:\te9 43 ff ff ff       \tjmp    5e4458 <_nv031035rm+0x1a8>\n",
+    "stderr": "",
+    "exit_code": 0,
+    "signal": null,
+    "output_budget_bytes": 16777216,
+    "output_budget_source": "default",
+    "output_truncated": false,
+    "completion_status": "complete",
+    "artifact_sha256_after": "5269a23ffba19a17fe16f076463e7ad4151254659441d1711bee6c6221ff6f4b",
+    "artifact_changed": false
+  },
+  "confidence": "observed",
+  "authority": "shipped-artifact",
+  "environment": null,
+  "limitations": [
+    "The executable implementation, version and supported formats are unknown because no reliable identity probe was performed.",
+    "Disassembly is scoped to the caller-selected symbol using the provider's matching and symbol-boundary semantics; an empty match does not establish artifact-wide absence.",
+    "A non-zero process exit is preserved as an observed command result.",
+    "When both are available, pre-run and post-run digests detect artifact changes across the provider call but cannot prove the exact bytes consumed during the call."
+  ],
+  "relationship_coverage": null,
+  "locations": [
+    {
+      "kind": "artifact-path",
+      "path": "/workspace/scratch/7b7432f87390/rea580-readonly/driver-580.178.04/kernel/nvidia/nv-kernel.o_binary"
+    }
+  ],
+  "evidence_links": []
+}

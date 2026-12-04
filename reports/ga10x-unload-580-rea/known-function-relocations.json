@@ -1,0 +1,104 @@
+[
+  {
+    "section": ".text",
+    "address": 6067502,
+    "type": 2,
+    "symbol": "_nv041439rm",
+    "symbol_value": 7419152,
+    "symbol_section": 1,
+    "addend": -4,
+    "enclosing_function": {
+      "name": "_nv057784rm",
+      "type": 2,
+      "binding": 0,
+      "section": 1,
+      "value": 6067456,
+      "size": 71
+    }
+  },
+  {
+    "section": ".text",
+    "address": 6121359,
+    "type": 2,
+    "symbol": "_nv041439rm",
+    "symbol_value": 7419152,
+    "symbol_section": 1,
+    "addend": -4,
+    "enclosing_function": {
+      "name": "_nv031209rm",
+      "type": 2,
+      "binding": 0,
+      "section": 1,
+      "value": 6120832,
+      "size": 555
+    }
+  },
+  {
+    "section": ".text",
+    "address": 6177740,
+    "type": 2,
+    "symbol": "_nv041439rm",
+    "symbol_value": 7419152,
+    "symbol_section": 1,
+    "addend": -4,
+    "enclosing_function": {
+      "name": "_nv031035rm",
+      "type": 2,
+      "binding": 0,
+      "section": 1,
+      "value": 6177456,
+      "size": 613
+    }
+  },
+  {
+    "section": ".text",
+    "address": 12773340,
+    "type": 11,
+    "symbol": "_nv041449rm",
+    "symbol_value": 7455504,
+    "symbol_section": 1,
+    "addend": 0,
+    "enclosing_function": {
+      "name": "_nv005920rm",
+      "type": 2,
+      "binding": 0,
+      "section": 1,
+      "value": 12770992,
+      "size": 7890
+    }
+  },
+  {
+    "section": ".text",
+    "address": 12776215,
+    "type": 11,
+    "symbol": "_nv041449rm",
+    "symbol_value": 7455504,
+    "symbol_section": 1,
+    "addend": 0,
+    "enclosing_function": {
+      "name": "_nv005920rm",
+      "type": 2,
+      "binding": 0,
+      "section": 1,
+      "value": 12770992,
+      "size": 7890
+    }
+  },
+  {
+    "section": ".text",
+    "address": 12776663,
+    "type": 11,
+    "symbol": "_nv041449rm",
+    "symbol_value": 7455504,
+    "symbol_section": 1,
+    "addend": 0,
+    "enclosing_function": {
+      "name": "_nv005920rm",
+      "type": 2,
+      "binding": 0,
+      "section": 1,
+      "value": 12770992,
+      "size": 7890
+    }
+  }
+]

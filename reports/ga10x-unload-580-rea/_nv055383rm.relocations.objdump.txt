@@ -1,0 +1,104 @@
+
+/workspace/scratch/7b7432f87390/rea580-readonly/driver-580.178.04/kernel/nvidia/nv-kernel.o_binary:     file format elf64-x86-64
+
+
+Disassembly of section .text:
+
+000000000071c7c0 <_nv055383rm>:
+  71c7c0:	41 57                	push   %r15
+  71c7c2:	45 89 cf             	mov    %r9d,%r15d
+  71c7c5:	41 56                	push   %r14
+  71c7c7:	49 89 d6             	mov    %rdx,%r14
+  71c7ca:	41 55                	push   %r13
+  71c7cc:	49 89 fd             	mov    %rdi,%r13
+  71c7cf:	41 54                	push   %r12
+  71c7d1:	49 89 cc             	mov    %rcx,%r12
+  71c7d4:	53                   	push   %rbx
+  71c7d5:	48 83 ed 20          	sub    $0x20,%rbp
+  71c7d9:	48 89 f3             	mov    %rsi,%rbx
+  71c7dc:	48 85 d2             	test   %rdx,%rdx
+  71c7df:	0f 84 bb 00 00 00    	je     71c8a0 <_nv055383rm+0xe0>
+  71c7e5:	48 85 c9             	test   %rcx,%rcx
+  71c7e8:	0f 84 da 00 00 00    	je     71c8c8 <_nv055383rm+0x108>
+  71c7ee:	48 89 ce             	mov    %rcx,%rsi
+  71c7f1:	44 89 45 0c          	mov    %r8d,0xc(%rbp)
+  71c7f5:	ba 40 00 00 00       	mov    $0x40,%edx
+  71c7fa:	48 8b 81 c0 04 00 00 	mov    0x4c0(%rcx),%rax
+  71c801:	e8 00 00 00 00       	call   71c806 <_nv055383rm+0x46>
+			71c802: R_X86_64_PC32	__x86_indirect_thunk_rax-0x4
+  71c806:	4c 89 e6             	mov    %r12,%rsi
+  71c809:	ba 44 00 00 00       	mov    $0x44,%edx
+  71c80e:	4c 89 ef             	mov    %r13,%rdi
+  71c811:	89 45 18             	mov    %eax,0x18(%rbp)
+  71c814:	49 8b 84 24 c0 04 00 	mov    0x4c0(%r12),%rax
+  71c81b:	00 
+  71c81c:	e8 00 00 00 00       	call   71c821 <_nv055383rm+0x61>
+			71c81d: R_X86_64_PC32	__x86_indirect_thunk_rax-0x4
+  71c821:	44 8b 45 0c          	mov    0xc(%rbp),%r8d
+  71c825:	4c 89 e1             	mov    %r12,%rcx
+  71c828:	44 89 7d 1c          	mov    %r15d,0x1c(%rbp)
+  71c82c:	c6 83 10 d1 05 00 00 	movb   $0x0,0x5d110(%rbx)
+  71c833:	4c 89 f2             	mov    %r14,%rdx
+  71c836:	48 89 de             	mov    %rbx,%rsi
+  71c839:	4c 89 ef             	mov    %r13,%rdi
+  71c83c:	44 89 45 18          	mov    %r8d,0x18(%rbp)
+  71c840:	48 8b 83 c8 08 00 00 	mov    0x8c8(%rbx),%rax
+  71c847:	4c 8d 4d 1c          	lea    0x1c(%rbp),%r9
+  71c84b:	4c 8d 45 18          	lea    0x18(%rbp),%r8
+  71c84f:	e8 00 00 00 00       	call   71c854 <_nv055383rm+0x94>
+			71c850: R_X86_64_PC32	__x86_indirect_thunk_rax-0x4
+  71c854:	c6 83 10 d1 05 00 01 	movb   $0x1,0x5d110(%rbx)
+  71c85b:	41 89 c4             	mov    %eax,%r12d
+  71c85e:	85 c0                	test   %eax,%eax
+  71c860:	75 1e                	jne    71c880 <_nv055383rm+0xc0>
+  71c862:	44 8b 65 18          	mov    0x18(%rbp),%r12d
+  71c866:	45 85 e4             	test   %r12d,%r12d
+  71c869:	0f 85 81 00 00 00    	jne    71c8f0 <_nv055383rm+0x130>
+  71c86f:	5b                   	pop    %rbx
+  71c870:	44 89 e0             	mov    %r12d,%eax
+  71c873:	41 5c                	pop    %r12
+  71c875:	41 5d                	pop    %r13
+  71c877:	41 5e                	pop    %r14
+  71c879:	41 5f                	pop    %r15
+  71c87b:	48 83 c5 20          	add    $0x20,%rbp
+  71c87f:	c3                   	ret
+  71c880:	8b 4d 18             	mov    0x18(%rbp),%ecx
+  71c883:	89 c2                	mov    %eax,%edx
+  71c885:	be 00 11 48 00       	mov    $0x481100,%esi
+  71c88a:	bf 18 58 22 0e       	mov    $0xe225818,%edi
+  71c88f:	31 c0                	xor    %eax,%eax
+  71c891:	e8 00 00 00 00       	call   71c896 <_nv055383rm+0xd6>
+			71c892: R_X86_64_PC32	_nv047869rm-0x4
+  71c896:	eb d7                	jmp    71c86f <_nv055383rm+0xaf>
+  71c898:	0f 1f 84 00 00 00 00 	nopl   0x0(%rax,%rax,1)
+  71c89f:	00 
+  71c8a0:	be 00 00 2f 00       	mov    $0x2f0000,%esi
+  71c8a5:	bf 18 58 22 0e       	mov    $0xe225818,%edi
+  71c8aa:	31 c0                	xor    %eax,%eax
+  71c8ac:	41 bc 1f 00 00 00    	mov    $0x1f,%r12d
+  71c8b2:	e8 00 00 00 00       	call   71c8b7 <_nv055383rm+0xf7>
+			71c8b3: R_X86_64_PC32	_nv047869rm-0x4
+  71c8b7:	bf 2f 00 00 00       	mov    $0x2f,%edi
+  71c8bc:	e8 00 00 00 00       	call   71c8c1 <_nv055383rm+0x101>
+			71c8bd: R_X86_64_PC32	_nv046745rm-0x4
+  71c8c1:	eb ac                	jmp    71c86f <_nv055383rm+0xaf>
+  71c8c3:	0f 1f 44 00 00       	nopl   0x0(%rax,%rax,1)
+  71c8c8:	be 00 00 30 00       	mov    $0x300000,%esi
+  71c8cd:	bf 18 58 22 0e       	mov    $0xe225818,%edi
+  71c8d2:	31 c0                	xor    %eax,%eax
+  71c8d4:	41 bc 40 00 00 00    	mov    $0x40,%r12d
+  71c8da:	e8 00 00 00 00       	call   71c8df <_nv055383rm+0x11f>
+			71c8db: R_X86_64_PC32	_nv047869rm-0x4
+  71c8df:	bf 30 00 00 00       	mov    $0x30,%edi
+  71c8e4:	e8 00 00 00 00       	call   71c8e9 <_nv055383rm+0x129>
+			71c8e5: R_X86_64_PC32	_nv046745rm-0x4
+  71c8e9:	eb 84                	jmp    71c86f <_nv055383rm+0xaf>
+  71c8eb:	0f 1f 44 00 00       	nopl   0x0(%rax,%rax,1)
+  71c8f0:	44 89 e2             	mov    %r12d,%edx
+  71c8f3:	be 00 10 4e 00       	mov    $0x4e1000,%esi
+  71c8f8:	bf 18 58 22 0e       	mov    $0xe225818,%edi
+  71c8fd:	31 c0                	xor    %eax,%eax
+  71c8ff:	e8 00 00 00 00       	call   71c904 <_nv055383rm+0x144>
+			71c900: R_X86_64_PC32	_nv047869rm-0x4
+  71c904:	41 bc ff ff 00 00    	mov    $0xffff,%r12d
+  71c90a:	e9 60 ff ff ff       	jmp    71c86f <_nv055383rm+0xaf>

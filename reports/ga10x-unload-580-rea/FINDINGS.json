@@ -1,0 +1,477 @@
+{
+  "title": "NVIDIA 580.178.04 closed-object GSP unload observations via real REA MCP stdio",
+  "scope": "Static sandbox-only analysis; no GPU operations; no runfile execution; no Ghidra; no models; no agent registration; no changes to user machine/project.",
+  "artifact_identity": {
+    "source_url": "https://download.nvidia.com/XFree86/Linux-x86_64/580.178.04/NVIDIA-Linux-x86_64-580.178.04-no-compat32.run",
+    "source_sha256": "1833c8c5c53481dfab46df442c3de26ec5d4c35084e03d94ad93746d29899750",
+    "archive_payload_byte_offset": 160286,
+    "extraction": "Python zstandard + tarfile; no executable archive code run",
+    "matching_members": [
+      {
+        "member": "kernel/nvidia/nv-kernel.o_binary",
+        "size": 112677456,
+        "type": "b'0'"
+      },
+      {
+        "member": "kernel-open/nvidia/nv-kernel.o_binary",
+        "size": 17319944,
+        "type": "b'0'"
+      }
+    ],
+    "extracted": [
+      {
+        "member": "kernel/nvidia/nv-kernel.o_binary",
+        "path": "/workspace/scratch/7b7432f87390/rea580-readonly/driver-580.178.04/kernel/nvidia/nv-kernel.o_binary",
+        "bytes": 112677456,
+        "sha256": "5269a23ffba19a17fe16f076463e7ad4151254659441d1711bee6c6221ff6f4b"
+      }
+    ],
+    "elapsed_s": 2.49
+  },
+  "rea": {
+    "name": "rea-agents",
+    "version": "7.0.0",
+    "official_source": "https://github.com/morluto/rea",
+    "npm_tarball_url": "https://registry.npmjs.org/rea-agents/-/rea-agents-7.0.0.tgz",
+    "compressed_bytes": 49411442,
+    "unpacked_bytes": 202449311,
+    "bundled_runtime_dependencies": 44,
+    "sha512_integrity": "sha512-aIQx6EVG94lYF0B6CR9LZY0Su+rfhekljIgEdCrAvB/YwIeL9heJYgDDXvKn/2XIbuggNLAs512JmWmAodGMng==",
+    "node_requirement": "^22.23.4 || ^24.22.1 || >=26.12.1",
+    "tested_node": "v24.22.3",
+    "tested_npm": "11.19.1",
+    "tested_objdump": "GNU Binutils for Debian 2.44",
+    "entry_script": "/workspace/scratch/7b7432f87390/rea580-readonly/rea/package/scripts/rea.mjs",
+    "acquisition": "Downloaded and statically extracted verified npm tarball; bundled runtime invoked directly; no npm install or setup."
+  },
+  "functions": {
+    "_nv041439rm": {
+      "evidence_id": "ev_6a8141ec14b1016ca57d3bc8ef0b668b948a069abde6aab040257dc6edd4d266",
+      "evidence_file": "/workspace/scratch/7b7432f87390/rea580-readonly/mcp-shutdown/call-001-inspect_with_objdump.rea.json",
+      "response_file": "/workspace/scratch/7b7432f87390/rea580-readonly/mcp-shutdown/call-001-inspect_with_objdump.response.json",
+      "subject_sha256": "5269a23ffba19a17fe16f076463e7ad4151254659441d1711bee6c6221ff6f4b",
+      "completion_status": "complete",
+      "truncated": false,
+      "changed": false,
+      "address": "0x713510",
+      "semantic_name": "kgspUnloadRm_IMPL",
+      "mapping_basis": "same-version open-object control-flow match and virtual-slot bindings",
+      "mapping_kind": "analyst structural correspondence; closed symbol itself remains authoritative"
+    },
+    "_nv041449rm": {
+      "evidence_id": "ev_875b16f602b450aab76354aecb9318c56794da0a9a3e4efabb847c02014293db",
+      "evidence_file": "/workspace/scratch/7b7432f87390/rea580-readonly/mcp-shutdown/call-002-inspect_with_objdump.rea.json",
+      "response_file": "/workspace/scratch/7b7432f87390/rea580-readonly/mcp-shutdown/call-002-inspect_with_objdump.response.json",
+      "subject_sha256": "5269a23ffba19a17fe16f076463e7ad4151254659441d1711bee6c6221ff6f4b",
+      "completion_status": "complete",
+      "truncated": false,
+      "changed": false,
+      "address": "0x71c310",
+      "semantic_name": "kgspWaitForProcessorSuspend_TU102",
+      "mapping_basis": "unique instruction shape plus KernelGsp slot 0x8d0 relocation",
+      "mapping_kind": "analyst structural correspondence; closed symbol itself remains authoritative"
+    },
+    "_nv013976rm": {
+      "evidence_id": "ev_0fc356721799952332cb2047384ad2f801e48aa129135aa57fd1ef6e2c5fd01e",
+      "evidence_file": "/workspace/scratch/7b7432f87390/rea580-readonly/mcp-shutdown/call-003-inspect_with_objdump.rea.json",
+      "response_file": "/workspace/scratch/7b7432f87390/rea580-readonly/mcp-shutdown/call-003-inspect_with_objdump.response.json",
+      "subject_sha256": "5269a23ffba19a17fe16f076463e7ad4151254659441d1711bee6c6221ff6f4b",
+      "completion_status": "complete",
+      "truncated": false,
+      "changed": false,
+      "address": "0x71a750",
+      "semantic_name": "_kgspIsProcessorSuspended",
+      "mapping_basis": "relocation target of wait wrapper and exact MAILBOX0 comparison",
+      "mapping_kind": "analyst structural correspondence; closed symbol itself remains authoritative"
+    },
+    "_nv041438rm": {
+      "evidence_id": "ev_16b3326f7e05e29ef959ba2772b65d93cf6d581c47a2c3d0b7f2d4c7b28b78c4",
+      "evidence_file": "/workspace/scratch/7b7432f87390/rea580-readonly/mcp-shutdown/call-004-inspect_with_objdump.rea.json",
+      "response_file": "/workspace/scratch/7b7432f87390/rea580-readonly/mcp-shutdown/call-004-inspect_with_objdump.response.json",
+      "subject_sha256": "5269a23ffba19a17fe16f076463e7ad4151254659441d1711bee6c6221ff6f4b",
+      "completion_status": "complete",
+      "truncated": false,
+      "changed": false,
+      "address": "0x71b4e0",
+      "semantic_name": "kgspTeardown_TU102",
+      "mapping_basis": "same-version open-object control-flow match plus slot 0x7c0 relocation",
+      "mapping_kind": "analyst structural correspondence; closed symbol itself remains authoritative"
+    },
+    "_nv041251rm": {
+      "evidence_id": "ev_8a0c48e61751add0187ef6b603536769aa79c31b201a0fa48a9c66ca2aa2a0f2",
+      "evidence_file": "/workspace/scratch/7b7432f87390/rea580-readonly/mcp-shutdown/call-005-inspect_with_objdump.rea.json",
+      "response_file": "/workspace/scratch/7b7432f87390/rea580-readonly/mcp-shutdown/call-005-inspect_with_objdump.response.json",
+      "subject_sha256": "5269a23ffba19a17fe16f076463e7ad4151254659441d1711bee6c6221ff6f4b",
+      "completion_status": "complete",
+      "truncated": false,
+      "changed": false,
+      "address": "0x71ca40",
+      "semantic_name": "kgspExecuteBooterUnloadIfNeeded_TU102",
+      "mapping_basis": "same-version open-object control-flow/constants plus slot 0x8c0 relocation",
+      "mapping_kind": "analyst structural correspondence; closed symbol itself remains authoritative"
+    },
+    "_nv054924rm": {
+      "evidence_id": "ev_f31b4026160991bf2d1acaa0a260e72a6f4fde265b61579ae609f244f7153a41",
+      "evidence_file": "/workspace/scratch/7b7432f87390/rea580-readonly/mcp-shutdown/call-006-inspect_with_objdump.rea.json",
+      "response_file": "/workspace/scratch/7b7432f87390/rea580-readonly/mcp-shutdown/call-006-inspect_with_objdump.response.json",
+      "subject_sha256": "5269a23ffba19a17fe16f076463e7ad4151254659441d1711bee6c6221ff6f4b",
+      "completion_status": "complete",
+      "truncated": false,
+      "changed": false,
+      "address": "0xab6580",
+      "semantic_name": "rpcUnloadingGuestDriver_v1F_07",
+      "mapping_basis": "unique RPC 0x2f / length 8 sequence and member stores at payload offsets 0,1,4",
+      "mapping_kind": "analyst structural correspondence; closed symbol itself remains authoritative"
+    },
+    "_nv005920rm": {
+      "evidence_id": "ev_fc9e6a21d7b5d7255b7ad0d226928ad7165f82fc6b3a45b1272dfe3e9c8c8daa",
+      "evidence_file": "/workspace/scratch/7b7432f87390/rea580-readonly/mcp-shutdown/call-007-inspect_with_objdump.rea.json",
+      "response_file": "/workspace/scratch/7b7432f87390/rea580-readonly/mcp-shutdown/call-007-inspect_with_objdump.response.json",
+      "subject_sha256": "5269a23ffba19a17fe16f076463e7ad4151254659441d1711bee6c6221ff6f4b",
+      "completion_status": "complete",
+      "truncated": false,
+      "changed": false
+    },
+    "_nv031035rm": {
+      "evidence_id": "ev_d27ea492da528707ef99684c1e8bc84228f64d67a32c11b2250ea486f87802bb",
+      "evidence_file": "/workspace/scratch/7b7432f87390/rea580-readonly/mcp-shutdown/call-008-inspect_with_objdump.rea.json",
+      "response_file": "/workspace/scratch/7b7432f87390/rea580-readonly/mcp-shutdown/call-008-inspect_with_objdump.response.json",
+      "subject_sha256": "5269a23ffba19a17fe16f076463e7ad4151254659441d1711bee6c6221ff6f4b",
+      "completion_status": "complete",
+      "truncated": false,
+      "changed": false
+    },
+    "_nv031209rm": {
+      "evidence_id": "ev_b8f1dd5d5a2b5d6ee940f8aa32965e1444049c11628d2b178dadde9be59b0410",
+      "evidence_file": "/workspace/scratch/7b7432f87390/rea580-readonly/mcp-boundaries/call-001-inspect_with_objdump.rea.json",
+      "response_file": "/workspace/scratch/7b7432f87390/rea580-readonly/mcp-boundaries/call-001-inspect_with_objdump.response.json",
+      "subject_sha256": "5269a23ffba19a17fe16f076463e7ad4151254659441d1711bee6c6221ff6f4b",
+      "completion_status": "complete",
+      "truncated": false,
+      "changed": false,
+      "address": "0x5d6580",
+      "semantic_name": "gpuStateDestroy_IMPL",
+      "mapping_basis": "same-version open-object structure and direct unload call with mode=0,newLevel=0",
+      "mapping_kind": "analyst structural correspondence; closed symbol itself remains authoritative"
+    },
+    "_nv055383rm": {
+      "evidence_id": "ev_1f062460d2eec52fccb7fd2f99b2f4b867445dd89b179490fa275b1089345b1f",
+      "evidence_file": "/workspace/scratch/7b7432f87390/rea580-readonly/mcp-boundaries/call-002-inspect_with_objdump.rea.json",
+      "response_file": "/workspace/scratch/7b7432f87390/rea580-readonly/mcp-boundaries/call-002-inspect_with_objdump.response.json",
+      "subject_sha256": "5269a23ffba19a17fe16f076463e7ad4151254659441d1711bee6c6221ff6f4b",
+      "completion_status": "complete",
+      "truncated": false,
+      "changed": false,
+      "address": "0x71c7c0",
+      "semantic_name": "s_executeBooterUcode_TU102",
+      "mapping_basis": "BooterUnload direct-call relocation and HS status/mailbox control flow",
+      "mapping_kind": "analyst structural correspondence; closed symbol itself remains authoritative"
+    },
+    "_nv041381rm": {
+      "evidence_id": "ev_b391ded9cd7d4dd66b083a4d4750d41344284d2047dc488311500de83cd24634",
+      "evidence_file": "/workspace/scratch/7b7432f87390/rea580-readonly/mcp-boundaries/call-003-inspect_with_objdump.rea.json",
+      "response_file": "/workspace/scratch/7b7432f87390/rea580-readonly/mcp-boundaries/call-003-inspect_with_objdump.response.json",
+      "subject_sha256": "5269a23ffba19a17fe16f076463e7ad4151254659441d1711bee6c6221ff6f4b",
+      "completion_status": "complete",
+      "truncated": false,
+      "changed": false,
+      "address": "0x71c340",
+      "semantic_name": "kgspIsWpr2Up_TU102",
+      "mapping_basis": "KernelGsp slot 0x870 relocation; literal read 0x1fa828 then shift-right 4",
+      "mapping_kind": "analyst structural correspondence; closed symbol itself remains authoritative"
+    },
+    "_nv041253rm": {
+      "evidence_id": "ev_d24e063701088870cef2c8522033885b0df268ad9393bcace04ec7e6ae8ca92f",
+      "evidence_file": "/workspace/scratch/7b7432f87390/rea580-readonly/mcp-fwsec/call-001-inspect_with_objdump.rea.json",
+      "response_file": "/workspace/scratch/7b7432f87390/rea580-readonly/mcp-fwsec/call-001-inspect_with_objdump.response.json",
+      "subject_sha256": "5269a23ffba19a17fe16f076463e7ad4151254659441d1711bee6c6221ff6f4b",
+      "completion_status": "complete",
+      "truncated": false,
+      "changed": false,
+      "address": "0x71dc10",
+      "semantic_name": "kgspExecuteFwsec_TU102",
+      "mapping_basis": "Same-version named open-object control flow, three distinctive register constants and identical branch masks; official source identifies the named checks.",
+      "mapping_kind": "analyst structural correspondence; closed symbol itself remains authoritative"
+    }
+  },
+  "observations": [
+    {
+      "id": "unload-order-and-priority",
+      "symbol": "_nv041439rm",
+      "addresses": [
+        "0x71356c",
+        "0x71359a",
+        "0x7135a4",
+        "0x7135b9",
+        "0x713612",
+        "0x713615"
+      ],
+      "finding": "RPC status is saved in r14d; suspend wait return eax is not tested; log and teardown calls follow; final cmovne chooses nonzero RPC status over teardown status. A successful return does not prove the suspend wait succeeded."
+    },
+    {
+      "id": "suspend-mailbox",
+      "symbol": "_nv013976rm",
+      "addresses": [
+        "0x71a768",
+        "0x71a779"
+      ],
+      "finding": "Reads Falcon MAILBOX0 at offset 0x40 and returns true only for 0x80000000."
+    },
+    {
+      "id": "teardown-order",
+      "symbol": "_nv041438rm",
+      "addresses": [
+        "0x71b4fa",
+        "0x71b51e",
+        "0x71b546",
+        "0x71b561",
+        "0x71b58e",
+        "0x71b5a4"
+      ],
+      "finding": "Outside GC6 mode=2, GSP reset precedes FWSEC-SB prepare and execute. Reset/prepare/execute failure branches log/assert then converge on BooterUnload dispatch. This function does not gate reset/FWSEC on the earlier WPR2 state or booter pointer."
+    },
+    {
+      "id": "booter-boundaries",
+      "symbol": "_nv041251rm",
+      "addresses": [
+        "0x71caa2",
+        "0x71cab6",
+        "0x71cae3",
+        "0x71cb0f",
+        "0x71cb2e",
+        "0x71cbf8"
+      ],
+      "finding": "Checks WPR2 first; already-disabled WPR2 returns success without executing BooterUnload. Enabled WPR2 with missing unload ucode returns 0x40. SEC2 reset errors are logged/asserted and execution continues. HS/booter execution errors return; normal post-execution WPR2-still-enabled returns 0xffff. GC6 instead requires WPR2 to remain enabled."
+    },
+    {
+      "id": "booter-hs-mailbox",
+      "symbol": "_nv055383rm",
+      "addresses": [
+        "0x71c84f",
+        "0x71c85e",
+        "0x71c862",
+        "0x71c904"
+      ],
+      "finding": "HS execution result must be zero and returned mailbox0 must be zero; a nonzero mailbox0 with successful execution produces 0xffff."
+    },
+    {
+      "id": "wpr2-check",
+      "symbol": "_nv041381rm",
+      "addresses": [
+        "0x71c356",
+        "0x71c360",
+        "0x71c363"
+      ],
+      "finding": "Reads register 0x1fa828, shifts result right by 4, and treats any remaining nonzero bit as WPR2 up."
+    },
+    {
+      "id": "rpc-wire-layout",
+      "symbol": "_nv054924rm",
+      "addresses": [
+        "0xab65a7",
+        "0xab65ac",
+        "0xab65d6",
+        "0xab65e2",
+        "0xab65ee"
+      ],
+      "finding": "RPC function ID is 0x2f; payload size is 8. Writes bInPMTransition to byte 0, bGc6Entering to byte 1, newLevel to bytes 4..7. Bytes 2..3 are padding; this function does not itself assign them."
+    },
+    {
+      "id": "normal-zero-fields-and-cleanup",
+      "symbol": "_nv031209rm",
+      "addresses": [
+        "0x5d6787",
+        "0x5d6789",
+        "0x5d678e",
+        "0x5d6793",
+        "0x5d6796",
+        "0x5d6675"
+      ],
+      "finding": "Normal state destruction calls unload with mode=0 and newLevel=0, so both booleans and newLevel are zero. It retains the returned error in r14d and then jumps back to continue object/resource cleanup before returning that error. This is not a per-step quiescence gate."
+    },
+    {
+      "id": "fwsec-sb-success-contract",
+      "symbol": "_nv041253rm",
+      "addresses": [
+        "0x71dc93",
+        "0x71dc9d",
+        "0x71dcad",
+        "0x71dcb8",
+        "0x71dcc5",
+        "0x71dcd0",
+        "0x71dce4",
+        "0x71de77",
+        "0x71de84"
+      ],
+      "finding": "After kgspExecuteHsFalcon succeeds, FWSEC-SB requires (read32(0x118128) & 1) == 1, (read32(0x118234) & 0xff) == 0xff, and (read32(0x1454) & 0xffff) == 0, in that order. Any failed postcondition returns NV_ERR_GENERIC (0xffff). Their meanings are GFW PLM lowered (READ_PROTECTION_LEVEL0 enabled), GFW_BOOT progress completed, and FWSECLIC SB error code NONE. The command==0x15 FRTS branch checks 0x1438 high16 and WPR2 state instead. HALT alone is insufficient; do not invent a FWSEC mailbox0==0 postcondition."
+    }
+  ],
+  "fast_unload": {
+    "release_notes_url": "https://docs.nvidia.com/datacenter/tesla/tesla-release-notes-580-178-04/index.html",
+    "release_note_scope": "Text says GSP unload changed to fast unload and skips channel stop/teardown that may hang/crash; the individual bullet does not state a CC/GPU/caller restriction. It does not expose firmware dispatch conditions.",
+    "host_flag": {
+      "name": "GPU_STATE_FLAGS_FAST_UNLOAD",
+      "value_hex": "0x40",
+      "definition_url": "https://raw.githubusercontent.com/NVIDIA/open-gpu-kernel-modules/580.178.04/src/nvidia/generated/g_gpu_nvoc.h",
+      "definition_line": 692,
+      "comment_scope": "Windows restart; skip stateDestroy",
+      "caller_url": "https://raw.githubusercontent.com/NVIDIA/open-gpu-kernel-modules/580.178.04/src/nvidia/src/kernel/gpu/gpu.c",
+      "caller": "gpuEnterShutdown_IMPL",
+      "call_line": 3661,
+      "newLevel_hex": "0x40"
+    },
+    "normal_call": "gpuStateDestroy_IMPL uses mode=0,newLevel=0, confirmed by closed _nv031209rm. Thus all three valid payload fields zero is an original normal-destruction path.",
+    "conclusion": "No evidence establishes that eight zero bytes cause the old slow firmware path or the CUDA context hang. There is no separate fast/full payload field, but newLevel is used for the fast flag by another host caller. Do not erase this distinction."
+  },
+  "evidence_file_projection": {
+    "test": "Real MCP tools/call inspect_analysis_view read call-001-inspect_with_objdump.rea.json directly as a standalone canonical Evidence file, view kind=summary.",
+    "result": "isError=false; provider-free completed-evidence projection",
+    "receipt": {
+      "evidence_id": "ev_fd6bf0ba155686c299197b7de34c907a5b6a42e317debc1b40f1d55f5c0bf581",
+      "file": "/workspace/scratch/7b7432f87390/rea580-readonly/mcp-shutdown/call-009-inspect_analysis_view.rea.json"
+    }
+  },
+  "local_policy_distinction": {
+    "ordinary_original": "Continues selected hardware teardown despite RPC/wait/reset/FWSEC errors and prioritizes RPC error at final return; some earlier statuses are dropped. Normal caller continues later cleanup before returning error.",
+    "strict_prepare_policy": "A local prepare_reload gate may require explicit successful acknowledgments before reset/unmap/DMA retirement, preserve a timed-out RPC sequence for retry, reject nonzero firmware status, and retain ownership on failure. Those are additional lifecycle safety requirements, not a claim of identical original ordinary-unload behavior.",
+    "not_proven": "These static observations do not prove global DMA quiescence, all upstream cleanup paths, live-device health, or a cause of CUDA context creation stalls."
+  },
+  "limitations": [
+    "Closed semantic function names are analytical mappings from same-version open source/open object, exact constants, control-flow, and relocation-backed virtual-slot correspondence; the original closed symbols and raw bytes are preserved.",
+    "REA objdump disassembly does not include ELF relocations. Supplemental objdump -dr text from the same verified object supplies those call/slot associations; it is labeled separately from MCP output.",
+    "REA reports provider version null because it does not identify the external executable; GNU objdump 2.44 was verified separately.",
+    "No Ghidra pseudocode, live GPU testing, or firmware-internal fast/full dispatch analysis was performed."
+  ],
+  "sources": [
+    "https://raw.githubusercontent.com/NVIDIA/open-gpu-kernel-modules/580.178.04/src/nvidia/src/kernel/gpu/gsp/kernel_gsp.c",
+    "https://raw.githubusercontent.com/NVIDIA/open-gpu-kernel-modules/580.178.04/src/nvidia/src/kernel/gpu/gsp/arch/turing/kernel_gsp_tu102.c",
+    "https://raw.githubusercontent.com/NVIDIA/open-gpu-kernel-modules/580.178.04/src/nvidia/src/kernel/gpu/gsp/arch/turing/kernel_gsp_booter_tu102.c",
+    "https://raw.githubusercontent.com/NVIDIA/open-gpu-kernel-modules/580.178.04/src/nvidia/generated/g_rpc-structures.h",
+    "https://raw.githubusercontent.com/NVIDIA/open-gpu-kernel-modules/580.178.04/src/nvidia/src/kernel/vgpu/rpc.c",
+    "https://raw.githubusercontent.com/NVIDIA/open-gpu-kernel-modules/580.178.04/src/nvidia/src/kernel/gpu/gsp/arch/turing/kernel_gsp_frts_tu102.c"
+  ],
+  "raw_sessions": [
+    "/workspace/scratch/7b7432f87390/rea580-readonly/mcp-shutdown/session-receipt.json",
+    "/workspace/scratch/7b7432f87390/rea580-readonly/mcp-boundaries/session-receipt.json",
+    "/workspace/scratch/7b7432f87390/rea580-readonly/mcp-fwsec/session-receipt.json"
+  ],
+  "fwsec_sb_contract": {
+    "summary_path": "/workspace/scratch/7b7432f87390/rea580-readonly/FWSEC-SB-CONTRACT.json",
+    "official_source": {
+      "url": "https://raw.githubusercontent.com/NVIDIA/open-gpu-kernel-modules/580.178.04/src/nvidia/src/kernel/gpu/gsp/arch/turing/kernel_gsp_frts_tu102.c",
+      "path": "/workspace/scratch/7b7432f87390/rea580-readonly/open580-index/kernel_gsp_frts_tu102.c",
+      "sha256": "1d47cba56830bf8cf341e08851ccf5f664d08133d5d06fc18376fc53edf7cd56",
+      "function_lines": [
+        463,
+        565
+      ],
+      "sb_check_lines": [
+        532,
+        555
+      ]
+    },
+    "precondition": {
+      "contract": "kgspExecuteHsFalcon_HAL must return NV_OK before post-execution checks; failure preserves its status.",
+      "source_lines": [
+        480,
+        487
+      ],
+      "closed_addresses": [
+        "0x71dc93",
+        "0x71dc98",
+        "0x71dc9b",
+        "0x71dc9d",
+        "0x71de30"
+      ]
+    },
+    "checks": [
+      {
+        "register": "0x118128",
+        "mask": "0x00000001",
+        "expected": "0x00000001",
+        "meaning": "NV_PGC6_AON_SECURE_SCRATCH_GROUP_05_PRIV_LEVEL_MASK.READ_PROTECTION_LEVEL0 == ENABLE (GFW PLM lowered)",
+        "source_lines": [
+          532,
+          538
+        ],
+        "closed_read_address": "0x71dcb8",
+        "closed_test_address": "0x71dcc5"
+      },
+      {
+        "register": "0x118234",
+        "mask": "0x000000ff",
+        "expected": "0x000000ff",
+        "meaning": "NV_PGC6_AON_SECURE_SCRATCH_GROUP_05_0_GFW_BOOT.PROGRESS == COMPLETED",
+        "source_lines": [
+          540,
+          546
+        ],
+        "closed_read_address": "0x71dcd0",
+        "closed_test_address": "0x71dce4"
+      },
+      {
+        "register": "0x1454",
+        "mask": "0x0000ffff",
+        "expected": "0x00000000",
+        "meaning": "NV_PBUS_VBIOS_SCRATCH(NV_VBIOS_FWSECLIC_SCRATCH_INDEX_15).SB_ERR_CODE == NONE; address is 0x1400 + 0x15 * 4",
+        "source_lines": [
+          548,
+          555
+        ],
+        "closed_read_address": "0x71de77",
+        "closed_test_address": "0x71de84"
+      }
+    ],
+    "failure_status": {
+      "name": "NV_ERR_GENERIC",
+      "value": "0x0000ffff",
+      "closed_assignment_addresses": [
+        "0x71de5c",
+        "0x71dcfb",
+        "0x71dea2"
+      ]
+    },
+    "separate_frts_branch": {
+      "command": "0x15",
+      "source_lines": [
+        489,
+        525
+      ],
+      "closed_branch_address": "0x71dcad",
+      "checks": "0x1438 high 16 bits are zero; WPR2 HI >> 4 is nonzero; WPR2 LO >> 4 matches prepared FRTS address >> 12. These checks are not the SB success contract."
+    },
+    "policy_distinction": "The project strict prepare_reload gate may stop on any failed condition. Original ordinary kgspTeardown logs/asserts FWSEC failure and continues toward BooterUnload; describe early stopping as a local lifecycle safety policy."
+  },
+  "small_followup_evidence": [
+    {
+      "path": "/workspace/scratch/7b7432f87390/rea580-readonly/FWSEC-SB-CONTRACT.json",
+      "bytes": 4701,
+      "sha256": "7e4749862451b6eb20592749f0b5e1369b2ec6a38a541e19d2ca287f06ac7b4c"
+    },
+    {
+      "path": "/workspace/scratch/7b7432f87390/rea580-readonly/mcp-fwsec/call-001-inspect_with_objdump.request.json",
+      "bytes": 383,
+      "sha256": "af73f824068e8fafa6178a2735c5c51f4dc3a53bdc1449f5815482d384075c79"
+    },
+    {
+      "path": "/workspace/scratch/7b7432f87390/rea580-readonly/mcp-fwsec/call-001-inspect_with_objdump.response.json",
+      "bytes": 26643,
+      "sha256": "1bfd00702e473b8313824ae4af603f77e8f1239f12096f32e7f7915fcc0e63dd"
+    },
+    {
+      "path": "/workspace/scratch/7b7432f87390/rea580-readonly/mcp-fwsec/call-001-inspect_with_objdump.rea.json",
+      "bytes": 12873,
+      "sha256": "98f63df2d6011770d0b01e3dc9416c4107fcf98d82c6ba6ce782d72c8a798cdc"
+    },
+    {
+      "path": "/workspace/scratch/7b7432f87390/rea580-readonly/mcp-fwsec/session-receipt.json",
+      "bytes": 4097,
+      "sha256": "35861aa3ef5b451b1cf7b3070529d556bc9b140933ed2bc4106fdaf0ee453b78"
+    },
+    {
+      "path": "/workspace/scratch/7b7432f87390/rea580-readonly/open580-index/kernel_gsp_frts_tu102.c",
+      "bytes": 19996,
+      "sha256": "1d47cba56830bf8cf341e08851ccf5f664d08133d5d06fc18376fc53edf7cd56"
+    }
+  ]
+}

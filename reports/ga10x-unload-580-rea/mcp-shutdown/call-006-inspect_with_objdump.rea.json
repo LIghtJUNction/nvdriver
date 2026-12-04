@@ -1,0 +1,65 @@
+{
+  "evidence_id": "ev_f31b4026160991bf2d1acaa0a260e72a6f4fde265b61579ae609f244f7153a41",
+  "evidence_format": 2,
+  "subject": {
+    "identity": {
+      "kind": "file",
+      "sha256": "5269a23ffba19a17fe16f076463e7ad4151254659441d1711bee6c6221ff6f4b",
+      "selection": null,
+      "format": "unknown",
+      "architecture": null
+    },
+    "name": "nv-kernel.o_binary",
+    "local_path": "/workspace/scratch/7b7432f87390/rea580-readonly/driver-580.178.04/kernel/nvidia/nv-kernel.o_binary"
+  },
+  "provider": {
+    "id": "objdump.command",
+    "name": "objdump command",
+    "version": null
+  },
+  "analysis_profile": null,
+  "predicate_type": "rea.reverse-engineering.command-observation",
+  "operation": "inspect_with_objdump",
+  "parameters": {
+    "path": "/workspace/scratch/7b7432f87390/rea580-readonly/driver-580.178.04/kernel/nvidia/nv-kernel.o_binary",
+    "operation": "disassemble",
+    "follow_debug_links": false,
+    "symbol": "_nv054924rm",
+    "command_timeout_ms": 30000,
+    "provider_executable": "objdump",
+    "command_arguments": [
+      "--disassemble=_nv054924rm",
+      "/workspace/scratch/7b7432f87390/rea580-readonly/driver-580.178.04/kernel/nvidia/nv-kernel.o_binary"
+    ]
+  },
+  "raw_result": null,
+  "normalized_result": {
+    "stdout": "\n/workspace/scratch/7b7432f87390/rea580-readonly/driver-580.178.04/kernel/nvidia/nv-kernel.o_binary:     file format elf64-x86-64\n\n\nDisassembly of section .text:\n\n0000000000ab6580 <_nv054924rm>:\n  ab6580:\tf3 0f 1e fa          \tendbr64\n  ab6584:\t41 57                \tpush   %r15\n  ab6586:\t41 89 d7             \tmov    %edx,%r15d\n  ab6589:\t41 56                \tpush   %r14\n  ab658b:\t41 89 ce             \tmov    %ecx,%r14d\n  ab658e:\t41 55                \tpush   %r13\n  ab6590:\t49 89 fd             \tmov    %rdi,%r13\n  ab6593:\t41 54                \tpush   %r12\n  ab6595:\t49 89 f4             \tmov    %rsi,%r12\n  ab6598:\t53                   \tpush   %rbx\n  ab6599:\t8b 8e c0 06 00 00    \tmov    0x6c0(%rsi),%ecx\n  ab659f:\t44 89 c3             \tmov    %r8d,%ebx\n  ab65a2:\t83 f9 27             \tcmp    $0x27,%ecx\n  ab65a5:\t76 59                \tjbe    ab6600 <_nv054924rm+0x80>\n  ab65a7:\tb9 08 00 00 00       \tmov    $0x8,%ecx\n  ab65ac:\tba 2f 00 00 00       \tmov    $0x2f,%edx\n  ab65b1:\te8 00 00 00 00       \tcall   ab65b6 <_nv054924rm+0x36>\n  ab65b6:\t85 c0                \ttest   %eax,%eax\n  ab65b8:\t74 0e                \tje     ab65c8 <_nv054924rm+0x48>\n  ab65ba:\t5b                   \tpop    %rbx\n  ab65bb:\t41 5c                \tpop    %r12\n  ab65bd:\t41 5d                \tpop    %r13\n  ab65bf:\t41 5e                \tpop    %r14\n  ab65c1:\t41 5f                \tpop    %r15\n  ab65c3:\tc3                   \tret\n  ab65c4:\t0f 1f 40 00          \tnopl   0x0(%rax)\n  ab65c8:\t49 8b 84 24 a8 06 00 \tmov    0x6a8(%r12),%rax\n  ab65cf:\t00 \n  ab65d0:\t4c 89 e6             \tmov    %r12,%rsi\n  ab65d3:\t4c 89 ef             \tmov    %r13,%rdi\n  ab65d6:\t44 88 78 20          \tmov    %r15b,0x20(%rax)\n  ab65da:\t49 8b 84 24 a8 06 00 \tmov    0x6a8(%r12),%rax\n  ab65e1:\t00 \n  ab65e2:\t44 88 70 21          \tmov    %r14b,0x21(%rax)\n  ab65e6:\t49 8b 84 24 a8 06 00 \tmov    0x6a8(%r12),%rax\n  ab65ed:\t00 \n  ab65ee:\t89 58 24             \tmov    %ebx,0x24(%rax)\n  ab65f1:\t5b                   \tpop    %rbx\n  ab65f2:\t41 5c                \tpop    %r12\n  ab65f4:\t41 5d                \tpop    %r13\n  ab65f6:\t41 5e                \tpop    %r14\n  ab65f8:\t41 5f                \tpop    %r15\n  ab65fa:\te9 00 00 00 00       \tjmp    ab65ff <_nv054924rm+0x7f>\n  ab65ff:\t90                   \tnop\n  ab6600:\tba 28 00 00 00       \tmov    $0x28,%edx\n  ab6605:\tbe 00 11 92 3c       \tmov    $0x3c921100,%esi\n  ab660a:\tbf 30 98 e2 0e       \tmov    $0xee29830,%edi\n  ab660f:\t31 c0                \txor    %eax,%eax\n  ab6611:\te8 00 00 00 00       \tcall   ab6616 <_nv054924rm+0x96>\n  ab6616:\tbe 00 00 96 3c       \tmov    $0x3c960000,%esi\n  ab661b:\tbf 30 98 e2 0e       \tmov    $0xee29830,%edi\n  ab6620:\t31 c0                \txor    %eax,%eax\n  ab6622:\te8 00 00 00 00       \tcall   ab6627 <_nv054924rm+0xa7>\n  ab6627:\tbf 96 3c 00 00       \tmov    $0x3c96,%edi\n  ab662c:\te8 00 00 00 00       \tcall   ab6631 <_nv054924rm+0xb1>\n  ab6631:\t5b                   \tpop    %rbx\n  ab6632:\tb8 1a 00 00 00       \tmov    $0x1a,%eax\n  ab6637:\t41 5c                \tpop    %r12\n  ab6639:\t41 5d                \tpop    %r13\n  ab663b:\t41 5e                \tpop    %r14\n  ab663d:\t41 5f                \tpop    %r15\n  ab663f:\tc3                   \tret\n",
+    "stderr": "",
+    "exit_code": 0,
+    "signal": null,
+    "output_budget_bytes": 16777216,
+    "output_budget_source": "default",
+    "output_truncated": false,
+    "completion_status": "complete",
+    "artifact_sha256_after": "5269a23ffba19a17fe16f076463e7ad4151254659441d1711bee6c6221ff6f4b",
+    "artifact_changed": false
+  },
+  "confidence": "observed",
+  "authority": "shipped-artifact",
+  "environment": null,
+  "limitations": [
+    "The executable implementation, version and supported formats are unknown because no reliable identity probe was performed.",
+    "Disassembly is scoped to the caller-selected symbol using the provider's matching and symbol-boundary semantics; an empty match does not establish artifact-wide absence.",
+    "A non-zero process exit is preserved as an observed command result.",
+    "When both are available, pre-run and post-run digests detect artifact changes across the provider call but cannot prove the exact bytes consumed during the call."
+  ],
+  "relationship_coverage": null,
+  "locations": [
+    {
+      "kind": "artifact-path",
+      "path": "/workspace/scratch/7b7432f87390/rea580-readonly/driver-580.178.04/kernel/nvidia/nv-kernel.o_binary"
+    }
+  ],
+  "evidence_links": []
+}
