@@ -30,7 +30,7 @@ struct nv_rs_gpu_owner {
     struct nv_rs_gpu_key key;
     struct miscdevice open_device;
     bool open_registered;
-    bool open_requires_rmapi;
+    enum nv_rs_gpu_open_mode open_mode;
     bool registered,owns_pci;
     struct mutex runtime_lock;
     struct completion runtime_ready;
@@ -52,6 +52,7 @@ struct nv_rs_gpu_owner {
     u32 runtime_hshub_cfg[4];
     int runtime_hshub_rc;
     int runtime_error;
+    int runtime_stop_error;
 };
 static DEFINE_SPINLOCK(registry_lock);
 static DEFINE_MUTEX(rm_api);
@@ -635,7 +636,7 @@ u64 nv_rs_pci_dsn(struct nv_rs_pci *pci)
 static int runtime_kthread_fn(void *data)
 {
     struct nv_rs_gpu_owner *owner = data;
-    int err = nv_rs_gpu_first_open(&owner->key);
+    int err = nv_rs_gpu_first_open(&owner->key, false);
     int i;
     if (!owner->runtime_parked) {
         owner->runtime_error = err ? err : -EIO;
@@ -650,7 +651,8 @@ static int runtime_kthread_fn(void *data)
     }
     mutex_unlock(&runtime_owner_lock);
     WRITE_ONCE(owner->runtime_task, NULL);
-    complete(&owner->runtime_stopped);
+    owner->runtime_stop_error = err;
+    complete_all(&owner->runtime_stopped);
     return 0;
 }
 
@@ -801,8 +803,8 @@ int nv_rs_gpu_owner_runtime_start(struct nv_rs_gpu_owner *owner)
         return err;
     }
     mutex_lock(&owner->runtime_lock);
-    if (READ_ONCE(owner->runtime_started)) {
-        err = owner->runtime_error;
+    if (owner->runtime_started || owner->runtime_stopping) {
+        err = owner->runtime_stopping ? -EBUSY : owner->runtime_error;
         mutex_unlock(&owner->runtime_lock);
         nv_rs_pci_power_put(pci);
         nv_rs_pci_put(pci);
@@ -818,12 +820,12 @@ int nv_rs_gpu_owner_runtime_start(struct nv_rs_gpu_owner *owner)
     init_waitqueue_head(&owner->runtime_wq);
     owner->runtime_parked = false;
     owner->runtime_stop_req = false;
-    WRITE_ONCE(owner->runtime_stopping, false);
     owner->runtime_gr_reset_req = false;
     owner->runtime_gr_reset_rc = 0;
     owner->runtime_hshub_req = false;
     owner->runtime_hshub_rc = 0;
     owner->runtime_error = 0;
+    owner->runtime_stop_error = 0;
     mutex_lock(&runtime_owner_lock);
     for (i = 0; i < NV_RS_MAX_RUNTIME_OWNERS; i++) {
         if (nv_rs_runtime_owners[i] == owner) {
@@ -879,17 +881,18 @@ bool nv_rs_gpu_owner_runtime_active(struct nv_rs_gpu_owner *owner)
     /* Lockless read so PM runtime suspend callbacks never block on runtime_lock
      * while startup holds it waiting for the worker's power reference. */
     return smp_load_acquire(&owner->runtime_started) ||
+           smp_load_acquire(&owner->runtime_stopping) ||
            atomic_read(&owner->runtime_starting) > 0;
 }
 
-void nv_rs_gpu_owner_runtime_stop(struct nv_rs_gpu_owner *owner)
+int nv_rs_gpu_owner_runtime_stop(struct nv_rs_gpu_owner *owner)
 {
-    if (!owner)
-        return;
-    mutex_lock(&owner->runtime_lock);
-    if (READ_ONCE(owner->runtime_started)) {
-        bool stopped;
+    int error = 0;
 
+    if (!owner)
+        return 0;
+    mutex_lock(&owner->runtime_lock);
+    if (owner->runtime_started) {
         /* Mark teardown in progress and drop runtime_started before waking the
          * worker so concurrent diagnostic open_gpu calls see -EBUSY rather than
          * reusing a dying session or racing into first-open before retirement. */
@@ -898,18 +901,22 @@ void nv_rs_gpu_owner_runtime_stop(struct nv_rs_gpu_owner *owner)
         WRITE_ONCE(owner->runtime_stop_req, true);
         wake_up(&owner->runtime_wq);
         complete(&owner->runtime_stop);
-        stopped = wait_for_completion_timeout(&owner->runtime_stopped,
-                                              msecs_to_jiffies(10000)) != 0;
-        if (!stopped) {
+    }
+    if (owner->runtime_stopping) {
+        if (wait_for_completion_timeout(&owner->runtime_stopped, msecs_to_jiffies(10000))) {
+            error = owner->runtime_stop_error;
+            owner->runtime_parked = false;
+            /* An unsuccessful shutdown keeps runtime admission closed until removal. */
+            if (!error)
+                smp_store_release(&owner->runtime_stopping, false);
+        } else {
             dev_warn(nv_rs_pci_device(owner->pci),
-                     "nvidia_rs: runtime stop timed out after 10s; continuing teardown\n");
+                     "nvidia_rs: runtime stop timed out after 10s\n");
+            error = -ETIMEDOUT;
         }
-        owner->runtime_parked = false;
-        /* Only lift the admission veto once the worker has actually retired. */
-        if (stopped)
-            smp_store_release(&owner->runtime_stopping, false);
     }
     mutex_unlock(&owner->runtime_lock);
+    return error;
 }
 
 void nv_rs_gpu_owner_set_aer_recovering(struct nv_rs_gpu_owner *owner, bool recovering)
@@ -1098,7 +1105,7 @@ static int open_gpu(struct inode *inode, struct file *file)
 
     /* Count this open against the same freeze gate as the RM device open.
      * misc_open retains the registration until this callback returns. */
-    if (owner->open_requires_rmapi) {
+    if (owner->open_mode == NV_RS_GPU_OPEN_RMAPI) {
         minor = nv_rs_rmapi_owner_open_begin(owner);
         if (minor < 0)
             return minor;
@@ -1120,7 +1127,8 @@ static int open_gpu(struct inode *inode, struct file *file)
                smp_load_acquire(&owner->aer_recovering)) {
         result = -EBUSY;
     } else {
-        result = nv_rs_gpu_first_open(&owner->key);
+        result = nv_rs_gpu_first_open(&owner->key,
+                                      owner->open_mode == NV_RS_GPU_OPEN_INVENTORY);
     }
     if (minor >= 0)
         nv_rs_rmapi_owner_open_end(minor);
@@ -1133,7 +1141,7 @@ static const struct file_operations gpu_open_operations = {
     /* Match stock 580.178.04 nvidia_fops: omit .llseek (NULL -> -ESPIPE on all kernels). */
 };
 
-int nv_rs_gpu_owner_register_open(struct nv_rs_gpu_owner *owner, bool requires_rmapi)
+int nv_rs_gpu_owner_register_open(struct nv_rs_gpu_owner *owner, enum nv_rs_gpu_open_mode mode)
 {
     struct device *device;
     int error;
@@ -1152,7 +1160,7 @@ int nv_rs_gpu_owner_register_open(struct nv_rs_gpu_owner *owner, bool requires_r
     owner->open_device.minor = MISC_DYNAMIC_MINOR;
     owner->open_device.mode = 0600;
     owner->open_device.fops = &gpu_open_operations;
-    owner->open_requires_rmapi = requires_rmapi;
+    owner->open_mode = mode;
     error = misc_register(&owner->open_device);
     if (!error) {
         owner->open_registered = true;
