@@ -3969,10 +3969,24 @@ static long nv_rs_rmapi_ioctl(struct file *file, unsigned int command, unsigned 
         if (request.command == 0x2b && request.size >= 0x20) {
             u32 hclass = *(u32 *)(top + 12);
             u32 st = request.size >= 0x30 ? *(u32 *)(top + 40) : *(u32 *)(top + 28);
-            if (st != 0)
+            if (hclass == 0x40 && st == 0x51 && length >= 80) {
+                u32 flags, attr;
+                u64 bytes, alignment;
+
+                /* NV_MEMORY_ALLOCATION_PARAMS, matching rmapi::memory::Params. */
+                memcpy(&flags, params + 8, sizeof(flags));
+                memcpy(&attr, params + 24, sizeof(attr));
+                memcpy(&bytes, params + 64, sizeof(bytes));
+                memcpy(&alignment, params + 72, sizeof(alignment));
+                pr_info_ratelimited("nvidia_rs: rt RM_ALLOC class=0x%x status=0x%x pid=%d comm=%s parent=0x%x bytes=%llu alignment=%llu flags=0x%x attr=0x%x\n",
+                                    hclass, st, task_tgid_nr(current), current->comm,
+                                    *(u32 *)(top + 4), (unsigned long long)bytes,
+                                    (unsigned long long)alignment, flags, attr);
+            } else if (st != 0) {
                 pr_info_ratelimited("nvidia_rs: rt RM_ALLOC class=0x%x status=0x%x pid=%d comm=%s parent=0x%x\n",
                                     hclass, st, task_tgid_nr(current), current->comm,
                                     *(u32 *)(top + 4));
+            }
         } else if (request.command == 0x2a && request.size >= 0x20) {
             u32 cmd = *(u32 *)(top + 8);
             u32 st = *(u32 *)(top + 28);
