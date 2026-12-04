@@ -6444,6 +6444,10 @@ impl<const N: usize, A: RmAlloc> Objects for Bound<'_, N, A> {
                 }
                 status::OK
             }
+            // The R580 open kernel's non-VF host handler
+            // (subdeviceCtrlCmdGpuQueryEccStatus_92bfc3) returns 0x56 without a payload.
+            // A successful GSP reply is already handled before this local fallback.
+            CMD_GPU_ECC_STATUS if gpu.is_gsp_rm() && !gpu.props.is_virtual => status::NOT_SUPPORTED,
             CMD_GPU_ECC_STATUS => {
                 clear(params);
                 if gpu.ecc_enabled && params.len() >= 0xf4 {
