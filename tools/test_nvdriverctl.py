@@ -206,6 +206,13 @@ class InstalledCliTests(unittest.TestCase):
         self.assertEqual(result.returncode, 2)
         self.assertIn("expected a PCI address", result.stderr)
 
+    def test_reload_check_delegates_without_dropping_the_module(self):
+        module = self.root / "candidate.ko"
+        module.touch()
+        result = self.run_cli("dev", "reload", "--check", "--bdf", "0000:01:00.0", "--module", module.name)
+        self.assertEqual(result.returncode, 17, result.stderr)
+        self.assertEqual(result.stdout.splitlines(), ["0000:01:00.0", "", "--check", str(module)])
+
 
 if __name__ == "__main__":
     unittest.main()

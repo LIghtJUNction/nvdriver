@@ -1,8 +1,8 @@
 #!/bin/sh
 # Replaces the loaded nvidia_rs with a fresh build, without a reboot.
 #
-#   NV_RS_DEV_RELOAD_BDF=0000:01:00.0 sh tools/dev_reload.sh [path/to/nvidia_rs.ko] [extra module parameters...]
-#   NV_RS_DEV_RELOAD_BDF=0000:01:00.0 sh tools/dev_reload.sh --unload-only
+#   NV_RS_DEV_RELOAD_BDF=0000:01:00.0 sh tools/dev_reload.sh [--check] [path/to/nvidia_rs.ko] [extra module parameters...]
+#   NV_RS_DEV_RELOAD_BDF=0000:01:00.0 sh tools/dev_reload.sh [--check] --unload-only
 #
 # NV_RS_DEV_RELOAD_BDF is required and names the only GPU this script may unbind; it also becomes
 # pci_target. Nothing else is bound or reset. Extra parameters are passed to insmod as given
@@ -29,6 +29,11 @@ for d in "$DRIVER"/*:*:*.*; do
     [ "${d##*/}" = "$NV_RS_DEV_RELOAD_BDF" ] || { echo "refusing: nvidia_rs is also bound to ${d##*/}; only $NV_RS_DEV_RELOAD_BDF is allowed"; exit 2; }
 done
 KO=kernel-open/nvidia_rs.ko
+CHECK_ONLY=0
+if [ "${1:-}" = "--check" ]; then
+    CHECK_ONLY=1
+    shift
+fi
 UNLOAD_ONLY=0
 if [ "${1:-}" = "--unload-only" ]; then
     [ "$#" -eq 1 ] || { echo "--unload-only takes no other arguments" >&2; exit 2; }
@@ -58,9 +63,11 @@ sh tools/dev_health.sh pre || { echo "health check failed: no reload attempted";
 
 holders() {
     for p in /proc/[0-9]*; do
-        if sudo ls -l "$p/fd" 2>/dev/null | grep -Eq 'nvidia-rs|/dev/nvidia(ctl|[0-9]|-uvm|-modeset)'; then
-            echo "  ${p#/proc/} $(cat "$p/comm" 2>/dev/null)"
-        fi
+        devices=$(sudo -n ls -l "$p/fd" 2>/dev/null |
+            sed -n 's/^.* -> //p' |
+            grep -E 'nvidia-rs|/dev/nvidia(ctl|[0-9]|-uvm|-modeset)')
+        [ -n "$devices" ] || continue
+        printf '  %s %s\n%s\n' "${p#/proc/}" "$(cat "$p/comm" 2>/dev/null)" "$devices"
     done
 }
 
@@ -75,7 +82,9 @@ module_step() {
     return "$result"
 }
 
+LOADED=0
 if [ -e /sys/module/nvidia_rs ]; then
+    LOADED=1
     prepare=
     if [ -e "$DRIVER/$NV_RS_DEV_RELOAD_BDF" ]; then
         ada_param=/sys/module/nvidia_rs/parameters/experimental_r620_ada
@@ -95,6 +104,24 @@ if [ -e /sys/module/nvidia_rs ]; then
             prepare=$attribute
         fi
     fi
+    if [ "$CHECK_ONLY" -eq 1 ]; then
+        H=$(holders)
+        if [ -n "$H" ]; then
+            printf 'Processes with NVIDIA device nodes open:\n%s\n' "$H"
+            exit 1
+        fi
+    fi
+fi
+
+if [ "$CHECK_ONLY" -eq 1 ]; then
+    if [ "$UNLOAD_ONLY" -eq 0 ]; then
+        printf 'Candidate %s matches kernel release %s.\n' "$KO" "${vermagic%% *}"
+    fi
+    printf 'Reload preflight passed for %s.\n' "$NV_RS_DEV_RELOAD_BDF"
+    exit 0
+fi
+
+if [ "$LOADED" -eq 1 ]; then
     PERSISTED=0
     systemctl is-active --quiet nvidia-persistenced 2>/dev/null && PERSISTED=1
     service_state=$(systemctl show -p LoadState --value nvidia-persistenced) || exit "$?"

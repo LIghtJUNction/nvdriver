@@ -60,6 +60,9 @@ static const struct uvm_layout uvm_layouts[] = {
 
 static struct uvm_layout uvm_layout_for(unsigned long request)
 {
+    /* R580 UVM_CREATE_RANGE_GROUP and UVM_DESTROY_RANGE_GROUP. */
+    if (uvm_580 && (request == 0x17 || request == 0x18))
+        return (struct uvm_layout){request, 16, 8};
     if (uvm_580 && request == 0x1c)
         return (struct uvm_layout){request, 28, 24};
     if (uvm_580 && request == 0x22)

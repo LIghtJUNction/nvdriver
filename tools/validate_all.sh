@@ -50,6 +50,7 @@ step dev_reload_gate python3 tools/test_dev_reload_gate.py
 step dev_health_userspace python3 tools/test_dev_health_userspace.py
 step cuda_preflight python3 tools/test_cuda_preflight.py
 step cuda_replay_preflight python3 tools/test_cuda_replay_preflight.py
+step ioctl_capture python3 tests/offline/test_ioctl_capture.py
 step capture_restore_preflight python3 tools/test_capture_restore_preflight.py
 step ga10x_work_submit python3 tools/test_ga10x_work_submit.py
 step ga10x_dma_retirement python3 tools/test_ga10x_dma_retirement.py

@@ -1,5 +1,5 @@
-//! Offline cross-check of the RM controls the stock 620.73.04 driver actually served
-//! (captures/golden/controls.tsv, recorded by tools/ioctl_capture) against our tables.
+//! Offline cross-check of RM controls served by stock drivers in captures/golden
+//! against our tables.
 //!
 //! For every control that succeeded on the stock driver: the command must be a known
 //! export and the parameter size the stock userspace sent must equal our table size.
@@ -26,17 +26,14 @@ fn hex(s: &str) -> u32 {
     u32::from_str_radix(s.trim_start_matches("0x"), 16).unwrap()
 }
 
-#[test]
-fn stock_controls_are_known_with_matching_sizes() {
-    let known: BTreeSet<String> = rows("known-gaps.tsv")
-        .into_iter()
-        .map(|r| r[0].clone())
-        .collect();
+fn check_stock_controls(table: &str, known: BTreeSet<String>) {
     let mut found = BTreeSet::new();
-    for r in rows("controls.tsv") {
+    let mut successful = 0;
+    for r in rows(table) {
         if hex(&r[2]) != 0 {
             continue;
         }
+        successful += 1;
         let (cmd, size): (u32, u32) = (hex(&r[0]), r[1].parse().unwrap());
         let problem = if control_size_matches(cmd, size) {
             None
@@ -54,16 +51,28 @@ fn stock_controls_are_known_with_matching_sizes() {
             eprintln!("{problem}");
         }
     }
+    assert!(successful > 0, "{table} has no successful controls");
     let new: Vec<_> = found.difference(&known).collect();
     let stale: Vec<_> = known.difference(&found).collect();
-    assert!(
-        new.is_empty(),
-        "new deviations from the stock transcript: {new:?}"
-    );
+    assert!(new.is_empty(), "new deviations from {table}: {new:?}");
     assert!(
         stale.is_empty(),
         "known-gaps.tsv lists fixed entries, remove them: {stale:?}"
     );
+}
+
+#[test]
+fn stock_controls_are_known_with_matching_sizes() {
+    let known = rows("known-gaps.tsv")
+        .into_iter()
+        .map(|row| row[0].clone())
+        .collect();
+    check_stock_controls("controls.tsv", known);
+}
+
+#[test]
+fn ad107_stock_580_controls_match_the_server_tables() {
+    check_stock_controls("controls-580.178.04.tsv", BTreeSet::new());
 }
 
 #[test]

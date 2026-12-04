@@ -242,6 +242,9 @@ script and health checks. Reload uses `insmod`, so pass `--profile` to apply
 one of the version profiles to that invocation. The paired userspace selected
 with `--libdir` is used for both pre-unbind and post-load NVML checks. Keep it
 compatible with the loaded module and the candidate when doing a live reload.
+Add `--check` to `dev reload` to check the candidate module, the firmware
+shutdown interface and current NVIDIA device holders before attempting a reload.
+The check leaves services and the loaded module running.
 
 ### Live `/sys/class/hwmon` Telemetry & Runtime Clock Tuning
 Every GPU exposes a Linux `hwmon` sensor node (`name = nvdriver`) readable by `lm-sensors`, `btop`, `nvtop`, and Prometheus `node_exporter`. GV100 clocks can be adjusted live without reloading `nvidia_rs.ko`:

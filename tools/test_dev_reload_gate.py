@@ -181,15 +181,15 @@ class ReloadGateTests(unittest.TestCase):
         for name in ("sudo", "timeout", "systemctl", "mountpoint", "journalctl", "rmmod", "fixture-step"):
             (self.root / "bin" / name).symlink_to(fixture)
         # Only explicit, nonprivileged shell/read utilities reach the host.
-        for name in ("sh", "dirname", "date", "grep", "cat", "ls", "tail"):
+        for name in ("sh", "dirname", "date", "grep", "cat", "ls", "sed", "tail"):
             command = shutil.which(name)
             if command is None:
                 self.fail(f"required utility unavailable: {name}")
             (self.root / "bin" / name).symlink_to(command)
 
-    def run_case(self, case: str) -> tuple[subprocess.CompletedProcess[str], list[str]]:
+    def run_case(self, case: str, *options: str) -> tuple[subprocess.CompletedProcess[str], list[str]]:
         result = subprocess.run(
-            [str(self.root / "bin/sh"), "tools/dev_reload.sh", "--unload-only"],
+            [str(self.root / "bin/sh"), "tools/dev_reload.sh", *options, "--unload-only"],
             cwd=self.root,
             env={
                 "PATH": str(self.root / "bin"),
@@ -268,6 +268,25 @@ class ReloadGateTests(unittest.TestCase):
         self.assertIn("cuda-holder", result.stdout + result.stderr)
         self.assertEqual(events, ["health_pre", "service_stop", "service_start"])
         self.assert_bound(events)
+
+    def test_check_passes_without_stopping_the_service(self) -> None:
+        result, events = self.run_case("check", "--check")
+        self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
+        self.assertIn("Reload preflight passed", result.stdout)
+        self.assertEqual(events, ["health_pre"])
+        self.assert_bound(events)
+        self.assertEqual((self.device / "prepare_reload").read_text(), "")
+
+    def test_check_reports_current_device_holder_without_stopping_the_service(self) -> None:
+        node = self.root / "dev/nvidiactl"
+        (self.root / "proc/123/fd/7").symlink_to(node)
+        result, events = self.run_case("check", "--check")
+        self.assertEqual(result.returncode, 1, result.stdout + result.stderr)
+        self.assertIn("123 cuda-holder", result.stdout)
+        self.assertIn(str(node), result.stdout)
+        self.assertEqual(events, ["health_pre"])
+        self.assert_bound(events)
+        self.assertEqual((self.device / "prepare_reload").read_text(), "")
 
     def test_failed_preflight_does_not_prepare_or_stop_service(self) -> None:
         result, events = self.run_case("health_failure")
