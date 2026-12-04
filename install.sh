@@ -332,33 +332,16 @@ EOF
   # generated CDI spec includes a read-only /dev/char bind mount so NVML inside
   # containers can resolve misc-major nvidia_rs nodes (#159).
   if systemctl list-unit-files nvidia-cdi-refresh.service 2>/dev/null | grep -q nvidia-cdi-refresh; then
-    sudo tee /usr/local/sbin/nvdriver-cdi-patch >/dev/null <<'EOF'
-#!/bin/sh
-set -eu
-CDI="${1:-/var/run/cdi/nvidia.yaml}"
-[ -f "$CDI" ] || exit 0
-grep -q 'containerPath: /dev/char' "$CDI" && exit 0
-python3 - "$CDI" <<'PY'
-import sys, pathlib
-p = pathlib.Path(sys.argv[1])
-txt = p.read_text()
-entry = "        - hostPath: /dev/char\n          containerPath: /dev/char\n          options:\n            - ro\n            - nosuid\n            - rbind\n"
-if "    mounts:\n" in txt:
-    txt = txt.replace("    mounts:\n", "    mounts:\n" + entry, 1)
-elif "containerEdits:\n" in txt:
-    txt = txt.replace("containerEdits:\n", "containerEdits:\n    mounts:\n" + entry, 1)
-else:
-    txt += "\ncontainerEdits:\n    mounts:\n" + entry
-p.write_text(txt)
-PY
-EOF
-    sudo chmod 0755 /usr/local/sbin/nvdriver-cdi-patch
+    if ! python3 -c 'import yaml' >/dev/null 2>&1; then
+      echo "WARN: NVIDIA CDI integration requires PyYAML for python3. Install it and restart nvidia-cdi-refresh.service." >&2
+    fi
+    sudo install -m 0755 tools/patch_cdi.py /usr/local/sbin/nvdriver-cdi-patch
     sudo install -d -m 0755 /etc/systemd/system/nvidia-cdi-refresh.service.d
     sudo tee /etc/systemd/system/nvidia-cdi-refresh.service.d/10-nvdriver-dev-char.conf >/dev/null <<'EOF'
 [Unit]
 After=nvdriver-devnodes.service
 [Service]
-ExecStartPost=/usr/local/sbin/nvdriver-cdi-patch /var/run/cdi/nvidia.yaml
+ExecStartPost=-/usr/local/sbin/nvdriver-cdi-patch /var/run/cdi/nvidia.yaml
 EOF
     sudo systemctl daemon-reload 2>/dev/null || true
   fi

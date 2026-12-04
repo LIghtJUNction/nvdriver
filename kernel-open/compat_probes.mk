@@ -46,3 +46,16 @@ NV_RS_DRM_DRV_H := $(srctree)/include/drm/drm_drv.h
 ifeq ($(shell grep -Eq '(const[[:space:]]+)?char[[:space:]]+\*date;' $(NV_RS_DRM_DRV_H) 2>/dev/null && echo y),y)
 ccflags-y += -DNV_RS_HAVE_DRM_DRIVER_DATE
 endif
+
+NV_RS_DMA_RESV_H := $(srctree)/include/linux/dma-resv.h
+ifeq ($(shell grep -q 'dma_resv_reserve_fences' $(NV_RS_DMA_RESV_H) 2>/dev/null && echo y),y)
+ccflags-y += -DNV_RS_HAVE_DMA_RESV_RESERVE_FENCES
+endif
+ifeq ($(shell grep -q 'dma_resv_add_fence' $(NV_RS_DMA_RESV_H) 2>/dev/null && echo y),y)
+ccflags-y += -DNV_RS_HAVE_DMA_RESV_ADD_FENCE
+endif
+
+NV_RS_DMA_FENCE_H := $(srctree)/include/linux/dma-fence.h
+ifeq ($(shell grep -q 'dma_fence_init64' $(NV_RS_DMA_FENCE_H) 2>/dev/null && echo y),y)
+ccflags-y += -DNV_RS_HAVE_DMA_FENCE_INIT64
+endif

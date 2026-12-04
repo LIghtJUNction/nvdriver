@@ -3030,6 +3030,8 @@ pub fn gpu_name_string(gpu: &GpuFacts, params: &mut [u8]) -> NvStatus {
                 0x130 => b"Tesla P100",
                 0x131..=0x13f => b"NVIDIA Pascal GP10x",
                 0x140..=0x14f => b"Tesla V100",
+                0x15b => b"NVIDIA Jetson AGX Xavier (GV11B)",
+                0x150..=0x15f => b"NVIDIA Volta Integrated GPU",
                 0x160..=0x16f => b"NVIDIA Turing GPU",
                 0x170 => b"NVIDIA A100",
                 0x171..=0x17f => b"NVIDIA Ampere GA10x",
@@ -3074,6 +3076,8 @@ pub fn gpu_short_name_string(boot0: u32, params: &mut [u8]) -> NvStatus {
         0x130 => b"GP100",
         0x131..=0x13f => b"GP10x",
         0x140..=0x14f => b"GV100GL-A",
+        0x15b => b"GV11B",
+        0x150..=0x15f => b"GV11x",
         0x160..=0x16f => b"TU10x",
         0x170 => b"GA100",
         0x171..=0x17f => b"GA10x",
@@ -3497,11 +3501,12 @@ pub fn gpu_gid_info(gpu_id: u32, gpu: &GpuFacts, params: &mut [u8]) -> NvStatus 
 /// Returns `(sms_per_tpc, sm_version)` for pre-GSP architectures (Maxwell/Pascal/Volta).
 pub const fn gr_arch_sm_params(arch: [u32; 3]) -> (u32, u32) {
     match (arch[0], arch[1]) {
-        (0x110, _) => (1, 0x500), // GM10x (SM 5.0)
-        (0x120, _) => (1, 0x502), // GM20x (SM 5.2)
-        (0x130, 0) => (1, 0x600), // GP100 (SM 6.0)
-        (0x130, _) => (1, 0x601), // GP102..GP108 (SM 6.1)
-        _ => (2, 0x700),          // GV100 (SM 7.0)
+        (0x110, _) => (1, 0x500),   // GM10x (SM 5.0)
+        (0x120, _) => (1, 0x502),   // GM20x (SM 5.2)
+        (0x130, 0) => (1, 0x600),   // GP100 (SM 6.0)
+        (0x130, _) => (1, 0x601),   // GP102..GP108 (SM 6.1)
+        (0x150, 0xb) => (2, 0x702), // GV11B (Xavier, SM 7.2)
+        _ => (2, 0x700),            // GV100 (SM 7.0)
     }
 }
 
@@ -3772,6 +3777,37 @@ pub fn ce_all_caps_for_arch(
                             }
                         }
                     }
+                };
+                if 2 * lce + 1 < params.len() {
+                    params[2 * lce] = (cap & 0xff) as u8;
+                    params[2 * lce + 1] = (cap >> 8) as u8;
+                }
+            }
+            if params.len() >= 0x84 {
+                params[0x80] = present as u8;
+            }
+            status::OK
+        }
+        0x150 => {
+            clear(params);
+            let mut present = (!mapping.stubbed()) & 0x0f;
+            if present == 0 {
+                present = 0x0f;
+            }
+            for lce in 0..4usize {
+                if (present >> lce) & 1 == 0 {
+                    continue;
+                }
+                let cap: u16 = match lce {
+                    0 | 1 => {
+                        if mapping.grce_shared(lce) {
+                            0x01e3
+                        } else {
+                            0x01e1
+                        }
+                    }
+                    2 => 0x03e4,
+                    _ => 0x03e8,
                 };
                 if 2 * lce + 1 < params.len() {
                     params[2 * lce] = (cap & 0xff) as u8;
@@ -5686,6 +5722,8 @@ impl<const N: usize, A: RmAlloc> Objects for Bound<'_, N, A> {
             | channel::CLASS_COMPUTE_MAXWELL_B
             | channel::CLASS_COMPUTE_PASCAL_A
             | channel::CLASS_COMPUTE_PASCAL_B
+            | channel::CLASS_3D_VOLTA
+            | channel::CLASS_TWOD
             | channel::CLASS_COPY
             | channel::CLASS_COPY_MAXWELL
             | channel::CLASS_COPY_PASCAL_A

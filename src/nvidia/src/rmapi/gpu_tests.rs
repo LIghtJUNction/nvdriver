@@ -5877,6 +5877,93 @@ fn first_subdevice_for_gpu_matches_gpu_id_zero_exactly() {
 }
 
 #[test]
+fn gv11b_sm72_identity_and_ce_caps_match_xavier() {
+    use crate::rmapi::gpu::{
+        ce_all_caps_for_arch, gpu_name_string, gpu_short_name_string, gr_arch_sm_params,
+        gr_global_sm_order_for_arch, gr_info_for_arch,
+    };
+    use crate::rmapi::providers::kernel_ce::{CeMapping, GRCE_COUNT, PCE_COUNT};
+
+    let arch = [0x150, 0xb, 0xa2];
+    assert_eq!(gr_arch_sm_params(arch), (2, 0x702));
+
+    let fs = GrFloorsweeping {
+        gpc_mask: 0x1,
+        tpc_masks: [0xf, 0, 0, 0, 0, 0, 0, 0],
+    };
+    let mut params = [0u8; 16];
+    params[0..4].copy_from_slice(&4u32.to_le_bytes());
+    params[8..16].copy_from_slice(&0x1000u64.to_le_bytes());
+    let mut nested = [0u8; 32];
+    for (i, idx) in [0x07u32, 0x08, 0x09, 0x0c].into_iter().enumerate() {
+        nested[8 * i..8 * i + 4].copy_from_slice(&idx.to_le_bytes());
+    }
+    assert_eq!(
+        gr_info_for_arch(arch, &fs, &params, &mut nested),
+        status::OK
+    );
+    let got: [u32; 4] =
+        [0, 1, 2, 3].map(|i| u32::from_le_bytes(nested[8 * i + 4..8 * i + 8].try_into().unwrap()));
+    assert_eq!(got, [1, 8, 4, 0x702]);
+
+    let mut sm_order = [0u8; 9240];
+    assert_eq!(
+        gr_global_sm_order_for_arch(arch, &fs, &mut sm_order),
+        status::OK
+    );
+    assert_eq!(u16::from_le_bytes([sm_order[0x2400], sm_order[0x2401]]), 8);
+    assert_eq!(u16::from_le_bytes([sm_order[0x2402], sm_order[0x2403]]), 4);
+
+    let facts = GpuFacts::new(0x15b0_00a2, 0x15b0_10de, 0x15b0_10de, 0xa2);
+    let mut name_params = [0u8; 132];
+    assert_eq!(gpu_name_string(&facts, &mut name_params), status::OK);
+    let nul = name_params[4..].iter().position(|&b| b == 0).unwrap();
+    assert_eq!(
+        &name_params[4..4 + nul],
+        b"NVIDIA Jetson AGX Xavier (GV11B)"
+    );
+
+    let mut short = [0u8; 64];
+    assert_eq!(gpu_short_name_string(facts.boot0, &mut short), status::OK);
+    let snul = short.iter().position(|&b| b == 0).unwrap();
+    assert_eq!(&short[..snul], b"GV11B");
+
+    let mut regs = [0xbadf_1000u32; PCE_COUNT + GRCE_COUNT];
+    regs[0] = 2;
+    regs[1] = 3;
+    regs[9] = 0x4000_0002;
+    regs[10] = 0x4000_0003;
+    let ce = CeMapping::from_registers_for_arch(arch, &regs).unwrap();
+    assert_eq!((!ce.stubbed()) & 0x1ff, 0x0f);
+    let mut ce_caps = [0u8; 136];
+    assert_eq!(
+        ce_all_caps_for_arch(arch, 0xff, &ce, &mut ce_caps),
+        status::OK
+    );
+    assert_eq!(ce_caps[0x80], 0x0f);
+
+    let mut partial = [0xbadf_1000u32; PCE_COUNT + GRCE_COUNT];
+    partial[0] = 2;
+    partial[1] = 3;
+    let partial_ce = CeMapping::from_registers_for_arch(arch, &partial).unwrap();
+    let mut partial_caps = [0u8; 136];
+    assert_eq!(
+        ce_all_caps_for_arch(arch, 0, &partial_ce, &mut partial_caps),
+        status::OK
+    );
+    assert_eq!(partial_caps[0x80], 0x0c);
+    assert_eq!(&partial_caps[0..4], &[0, 0, 0, 0]);
+    assert_eq!(
+        u16::from_le_bytes([partial_caps[4], partial_caps[5]]),
+        0x03e4
+    );
+    assert_eq!(
+        u16::from_le_bytes([partial_caps[6], partial_caps[7]]),
+        0x03e8
+    );
+}
+
+#[test]
 fn gv11b_facts_initialize_xavier_15w_power_limit_default() {
     let gv11b = GpuFacts::new(0x15b0_00a2, 0x15b0_10de, 0x15b0_10de, 0xa2);
     assert_eq!(gv11b.power_limit_mw, 15_000);

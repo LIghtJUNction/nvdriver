@@ -720,6 +720,163 @@ pub unsafe extern "C" fn nv_rs_nvkms_ownership_release_file(file_id: u64) {
     tbl.release_all_for_file(file_id);
 }
 
+static mut NVKMS_SURFACES: nv_rs_core::nvkms::SurfaceRegistry =
+    nv_rs_core::nvkms::SurfaceRegistry::new();
+
+/// FFI entry point for `nvidia_rs_modeset.ko`: registers a surface (`NVKMS_IOCTL_REGISTER_SURFACE`).
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn nv_rs_nvkms_surface_register(
+    file_id: u64,
+    device_handle: u32,
+    rm_device_id: u32,
+    use_fd: u8,
+    plane0_fd: i32,
+    plane0_offset: u64,
+    plane0_pitch: u32,
+    plane0_size: u64,
+    width: u32,
+    height: u32,
+    layout: u32,
+    format: u32,
+    backing_token: u64,
+    out_surface_handle: *mut u32,
+) -> i32 {
+    let reg = unsafe { &mut *core::ptr::addr_of_mut!(NVKMS_SURFACES) };
+    match reg.register_with_backing(
+        file_id,
+        device_handle,
+        rm_device_id,
+        use_fd != 0,
+        plane0_fd,
+        plane0_offset,
+        plane0_pitch,
+        plane0_size,
+        width,
+        height,
+        layout,
+        format,
+        backing_token,
+    ) {
+        Ok(h) => {
+            if !out_surface_handle.is_null() {
+                unsafe { *out_surface_handle = h };
+            }
+            0
+        }
+        Err(e) => e,
+    }
+}
+
+/// FFI entry point for `nvidia_rs_modeset.ko`: unregisters a surface (`NVKMS_IOCTL_UNREGISTER_SURFACE`).
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn nv_rs_nvkms_surface_unregister(
+    file_id: u64,
+    device_handle: u32,
+    surface_handle: u32,
+    skip_sync: u8,
+) -> i32 {
+    let reg = unsafe { &mut *core::ptr::addr_of_mut!(NVKMS_SURFACES) };
+    match reg.unregister(file_id, device_handle, surface_handle, skip_sync != 0) {
+        Ok(()) => 0,
+        Err(e) => e,
+    }
+}
+
+/// FFI entry point for `nvidia_rs_modeset.ko`: binds a surface grant fd (`NVKMS_IOCTL_GRANT_SURFACE`).
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn nv_rs_nvkms_surface_grant(
+    owner_file_id: u64,
+    device_handle: u32,
+    surface_handle: u32,
+    grant_file_id: u64,
+) -> i32 {
+    let reg = unsafe { &mut *core::ptr::addr_of_mut!(NVKMS_SURFACES) };
+    match reg.grant(owner_file_id, device_handle, surface_handle, grant_file_id) {
+        Ok(()) => 0,
+        Err(e) => e,
+    }
+}
+
+/// FFI entry point for `nvidia_rs_modeset.ko`: queries the `rm_device_id` of a grant fd.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn nv_rs_nvkms_surface_grant_rm_device(
+    grant_file_id: u64,
+    out_rm_device_id: *mut u32,
+) -> i32 {
+    let reg = unsafe { &*core::ptr::addr_of!(NVKMS_SURFACES) };
+    match reg.grant_target_rm_device_id(grant_file_id) {
+        Some(rm_id) => {
+            if !out_rm_device_id.is_null() {
+                unsafe { *out_rm_device_id = rm_id };
+            }
+            0
+        }
+        None => nv_rs_core::nvkms::EINVAL,
+    }
+}
+
+/// FFI entry point for `nvidia_rs_modeset.ko`: acquires a granted surface (`NVKMS_IOCTL_ACQUIRE_SURFACE`).
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn nv_rs_nvkms_surface_acquire(
+    acquirer_file_id: u64,
+    acquirer_device_handle: u32,
+    acquirer_rm_device_id: u32,
+    grant_file_id: u64,
+    out_surface_handle: *mut u32,
+) -> i32 {
+    let reg = unsafe { &mut *core::ptr::addr_of_mut!(NVKMS_SURFACES) };
+    match reg.acquire(
+        acquirer_file_id,
+        acquirer_device_handle,
+        acquirer_rm_device_id,
+        grant_file_id,
+    ) {
+        Ok(h) => {
+            if !out_surface_handle.is_null() {
+                unsafe { *out_surface_handle = h };
+            }
+            0
+        }
+        Err(e) => e,
+    }
+}
+
+/// FFI entry point for `nvidia_rs_modeset.ko`: releases an acquired surface (`NVKMS_IOCTL_RELEASE_SURFACE`).
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn nv_rs_nvkms_surface_release(
+    acquirer_file_id: u64,
+    device_handle: u32,
+    surface_handle: u32,
+) -> i32 {
+    let reg = unsafe { &mut *core::ptr::addr_of_mut!(NVKMS_SURFACES) };
+    match reg.release(acquirer_file_id, device_handle, surface_handle) {
+        Ok(()) => 0,
+        Err(e) => e,
+    }
+}
+
+/// FFI entry point for `nvidia_rs_modeset.ko`: releases all surfaces for one device handle.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn nv_rs_nvkms_surface_release_device(file_id: u64, device_handle: u32) {
+    let reg = unsafe { &mut *core::ptr::addr_of_mut!(NVKMS_SURFACES) };
+    reg.release_device(file_id, device_handle);
+}
+
+/// FFI entry point for `nvidia_rs_modeset.ko`: releases all surfaces/grants/acquires for a closed file.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn nv_rs_nvkms_surface_release_file(file_id: u64) {
+    let reg = unsafe { &mut *core::ptr::addr_of_mut!(NVKMS_SURFACES) };
+    reg.release_file(file_id);
+}
+
+/// FFI entry point for `nvidia_rs_modeset.ko`: pops the next backing token for a
+/// fully reaped surface (0 when none remain).
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn nv_rs_nvkms_surface_pop_reaped_backing() -> u64 {
+    let reg = unsafe { &mut *core::ptr::addr_of_mut!(NVKMS_SURFACES) };
+    reg.pop_reaped_backing()
+}
+
 /// FFI entry point for `nvidia_rs_modeset.ko`: validates `NVKMS_IOCTL_FRAMEBUFFER_CONSOLE_DISABLED`.
 #[unsafe(no_mangle)]
 pub extern "C" fn nv_rs_nvkms_validate_fbcon_disabled_userspace(
@@ -734,16 +891,23 @@ pub extern "C" fn nv_rs_nvkms_validate_fbcon_disabled_userspace(
 }
 
 /// FFI entry point for `nvidia_rs_drm.ko`: validates `DRM_IOCTL_NVIDIA_GEM_ALLOC_NVKMS_MEMORY`
-/// via the unit-tested `nv_rs_core::drm::validate_gem_alloc_nvkms` implementation.
+/// via the unit-tested `nv_rs_core::drm::validate_gem_alloc_nvkms_with_page_size` implementation.
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn nv_rs_drm_validate_gem_alloc_nvkms(
     modeset_enabled: u8,
     pad0: u16,
     pad1: u32,
     memory_size: u64,
+    page_size: u64,
     out_aligned_size: *mut u64,
 ) -> i32 {
-    match nv_rs_core::drm::validate_gem_alloc_nvkms(modeset_enabled != 0, pad0, pad1, memory_size) {
+    match nv_rs_core::drm::validate_gem_alloc_nvkms_with_page_size(
+        modeset_enabled != 0,
+        pad0,
+        pad1,
+        memory_size,
+        page_size,
+    ) {
         Ok(aligned) => {
             if !out_aligned_size.is_null() {
                 unsafe { *out_aligned_size = aligned };
@@ -770,6 +934,204 @@ pub unsafe extern "C" fn nv_rs_drm_validate_gem_import_userspace(
             }
             0
         }
+        Err(err) => err,
+    }
+}
+
+fn gem_type_from_u32(v: u32) -> Option<nv_rs_core::drm::GemObjectType> {
+    match v {
+        0 => Some(nv_rs_core::drm::GemObjectType::NvkmsMemory),
+        1 => Some(nv_rs_core::drm::GemObjectType::DmaBuf),
+        2 => Some(nv_rs_core::drm::GemObjectType::UserMemory),
+        3 => Some(nv_rs_core::drm::GemObjectType::SemSurf),
+        4 => Some(nv_rs_core::drm::GemObjectType::PrimeFenceCtx),
+        _ => None,
+    }
+}
+
+/// FFI entry point for `nvidia_rs_drm.ko`: validates `DRM_IOCTL_NVIDIA_SEMSURF_FENCE_CTX_CREATE`.
+#[unsafe(no_mangle)]
+pub extern "C" fn nv_rs_drm_validate_semsurf_fence_ctx_create(
+    modeset_enabled: u8,
+    pad: u32,
+    nvkms_params_ptr: u64,
+    nvkms_params_size: u64,
+) -> i32 {
+    match nv_rs_core::drm::validate_semsurf_fence_ctx_create(
+        modeset_enabled != 0,
+        pad,
+        nvkms_params_ptr,
+        nvkms_params_size,
+    ) {
+        Ok(()) => 0,
+        Err(err) => err,
+    }
+}
+
+/// FFI entry point for `nvidia_rs_drm.ko`: validates `DRM_IOCTL_NVIDIA_SEMSURF_FENCE_CREATE`.
+#[unsafe(no_mangle)]
+pub extern "C" fn nv_rs_drm_validate_semsurf_fence_create(
+    modeset_enabled: u8,
+    pad: u32,
+    ctx_type: u32,
+) -> i32 {
+    match nv_rs_core::drm::validate_semsurf_fence_create(
+        modeset_enabled != 0,
+        pad,
+        gem_type_from_u32(ctx_type),
+    ) {
+        Ok(()) => 0,
+        Err(err) => err,
+    }
+}
+
+/// FFI entry point for `nvidia_rs_drm.ko`: validates `DRM_IOCTL_NVIDIA_SEMSURF_FENCE_WAIT`.
+#[unsafe(no_mangle)]
+pub extern "C" fn nv_rs_drm_validate_semsurf_fence_wait(
+    modeset_enabled: u8,
+    fd: i32,
+    pre_wait_value: u64,
+    post_wait_value: u64,
+    ctx_type: u32,
+) -> i32 {
+    match nv_rs_core::drm::validate_semsurf_fence_wait(
+        modeset_enabled != 0,
+        fd,
+        pre_wait_value,
+        post_wait_value,
+        gem_type_from_u32(ctx_type),
+    ) {
+        Ok(()) => 0,
+        Err(err) => err,
+    }
+}
+
+/// FFI entry point for `nvidia_rs_drm.ko`: validates `DRM_IOCTL_NVIDIA_SEMSURF_FENCE_ATTACH`.
+#[unsafe(no_mangle)]
+pub extern "C" fn nv_rs_drm_validate_semsurf_fence_attach(
+    modeset_enabled: u8,
+    target_present: u8,
+    ctx_type: u32,
+) -> i32 {
+    match nv_rs_core::drm::validate_semsurf_fence_attach(
+        modeset_enabled != 0,
+        target_present != 0,
+        gem_type_from_u32(ctx_type),
+    ) {
+        Ok(()) => 0,
+        Err(err) => err,
+    }
+}
+
+/// FFI entry point for `nvidia_rs_drm.ko`: validates `DRM_IOCTL_NVIDIA_GEM_IMPORT_NVKMS_MEMORY`.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn nv_rs_drm_validate_gem_import_nvkms(
+    modeset_enabled: u8,
+    mem_size: u64,
+    nvkms_params_ptr: u64,
+    nvkms_params_size: u64,
+    page_size: u64,
+    out_aligned_size: *mut u64,
+) -> i32 {
+    match nv_rs_core::drm::validate_gem_import_nvkms_with_page_size(
+        modeset_enabled != 0,
+        mem_size,
+        nvkms_params_ptr,
+        nvkms_params_size,
+        page_size,
+    ) {
+        Ok(aligned) => {
+            if !out_aligned_size.is_null() {
+                unsafe { *out_aligned_size = aligned };
+            }
+            0
+        }
+        Err(err) => err,
+    }
+}
+
+/// FFI entry point for `nvidia_rs_drm.ko`: validates `DRM_IOCTL_NVIDIA_GEM_EXPORT_NVKMS_MEMORY`.
+#[unsafe(no_mangle)]
+pub extern "C" fn nv_rs_drm_validate_gem_export_nvkms(
+    modeset_enabled: u8,
+    pad: u32,
+    obj_type: u32,
+    nvkms_params_ptr: u64,
+    nvkms_params_size: u64,
+) -> i32 {
+    match nv_rs_core::drm::validate_gem_export_nvkms(
+        modeset_enabled != 0,
+        pad,
+        gem_type_from_u32(obj_type),
+        nvkms_params_ptr,
+        nvkms_params_size,
+    ) {
+        Ok(()) => 0,
+        Err(err) => err,
+    }
+}
+
+/// FFI entry point for `nvidia_rs_drm.ko`: validates `DRM_IOCTL_NVIDIA_GEM_EXPORT_DMABUF_MEMORY`.
+#[unsafe(no_mangle)]
+pub extern "C" fn nv_rs_drm_validate_gem_export_dmabuf(
+    modeset_enabled: u8,
+    pad: u32,
+    obj_type: u32,
+    nvkms_params_ptr: u64,
+    nvkms_params_size: u64,
+) -> i32 {
+    match nv_rs_core::drm::validate_gem_export_dmabuf(
+        modeset_enabled != 0,
+        pad,
+        gem_type_from_u32(obj_type),
+        nvkms_params_ptr,
+        nvkms_params_size,
+    ) {
+        Ok(()) => 0,
+        Err(err) => err,
+    }
+}
+
+/// FFI entry point for `nvidia_rs_drm.ko`: validates `DRM_IOCTL_NVIDIA_PRIME_FENCE_CONTEXT_CREATE`.
+#[unsafe(no_mangle)]
+pub extern "C" fn nv_rs_drm_validate_prime_fence_ctx_create(
+    modeset_enabled: u8,
+    index: u32,
+    size: u64,
+    import_ptr: u64,
+    import_size: u64,
+    event_ptr: u64,
+    event_size: u64,
+) -> i32 {
+    match nv_rs_core::drm::validate_prime_fence_ctx_create_with_index(
+        modeset_enabled != 0,
+        index,
+        size,
+        import_ptr,
+        import_size,
+        event_ptr,
+        event_size,
+    ) {
+        Ok(()) => 0,
+        Err(err) => err,
+    }
+}
+
+/// FFI entry point for `nvidia_rs_drm.ko`: validates `DRM_IOCTL_NVIDIA_GEM_PRIME_FENCE_ATTACH`.
+#[unsafe(no_mangle)]
+pub extern "C" fn nv_rs_drm_validate_gem_prime_fence_attach(
+    modeset_enabled: u8,
+    pad: u32,
+    target_present: u8,
+    ctx_type: u32,
+) -> i32 {
+    match nv_rs_core::drm::validate_gem_prime_fence_attach(
+        modeset_enabled != 0,
+        pad,
+        target_present != 0,
+        gem_type_from_u32(ctx_type),
+    ) {
+        Ok(()) => 0,
         Err(err) => err,
     }
 }

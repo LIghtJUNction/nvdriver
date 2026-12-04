@@ -290,6 +290,18 @@ Stock `libnvidia-ml.so` and `libcuda.so` check `/sys/module/nvidia/initstate == 
      --bdf 0=0000:01:00.0 -- nvidia-smi
    ```
 
+### NVIDIA CDI refresh requires PyYAML
+
+For NVIDIA Container Toolkit installations, nvdriver's CDI refresh hook adds a
+read-only `/dev/char` mount so NVML can resolve nvdriver device nodes inside
+containers. Install the PyYAML package for your system Python
+(`python3-yaml` on Debian/Ubuntu, `python3-pyyaml` on Fedora/RHEL,
+or `python-yaml` on Arch), then regenerate the spec:
+
+```sh
+sudo systemctl restart nvidia-cdi-refresh.service
+```
+
 ### Bridge build fails with `modprobe: FATAL: could not get modversions ... No data available`
 
 Some custom kernels (such as CachyOS or custom Gentoo kernels) disable `CONFIG_MODVERSIONS`. Update to the latest `master` (or pass `BUILD_BRIDGES=0 ./install.sh` to use `nvidia_rs.ko`'s built-in UVM).

@@ -35,11 +35,49 @@ extern int nv_rs_nvkms_ownership_release(u32 rm_device_id, u64 file_id, u32 devi
 extern u8 nv_rs_nvkms_ownership_is_owner(u32 rm_device_id, u64 file_id, u32 device_handle);
 extern void nv_rs_nvkms_ownership_release_device(u64 file_id, u32 device_handle);
 extern void nv_rs_nvkms_ownership_release_file(u64 file_id);
+extern int nv_rs_nvkms_surface_register(u64 file_id, u32 device_handle, u32 rm_device_id,
+                                        u8 use_fd, s32 plane0_fd, u64 plane0_offset,
+                                        u32 plane0_pitch, u64 plane0_size, u32 width,
+                                        u32 height, u32 layout, u32 format,
+                                        u64 backing_token, u32 *out_surface_handle);
+extern int nv_rs_nvkms_surface_unregister(u64 file_id, u32 device_handle, u32 surface_handle,
+                                          u8 skip_sync);
+extern int nv_rs_nvkms_surface_grant(u64 owner_file_id, u32 device_handle, u32 surface_handle,
+                                     u64 grant_file_id);
+extern int nv_rs_nvkms_surface_grant_rm_device(u64 grant_file_id, u32 *out_rm_device_id);
+extern int nv_rs_nvkms_surface_acquire(u64 acquirer_file_id, u32 acquirer_device_handle,
+                                       u32 acquirer_rm_device_id, u64 grant_file_id,
+                                       u32 *out_surface_handle);
+extern int nv_rs_nvkms_surface_release(u64 acquirer_file_id, u32 device_handle, u32 surface_handle);
+extern void nv_rs_nvkms_surface_release_device(u64 file_id, u32 device_handle);
+extern void nv_rs_nvkms_surface_release_file(u64 file_id);
+extern u64 nv_rs_nvkms_surface_pop_reaped_backing(void);
 extern int nv_rs_nvkms_validate_fbcon_disabled_userspace(u64 address, u32 size, u8 device_exists);
 extern int nv_rs_drm_validate_gem_alloc_nvkms(u8 modeset_enabled, u16 pad0, u32 pad1,
-                                              u64 memory_size, u64 *out_aligned_size);
+                                              u64 memory_size, u64 page_size,
+                                              u64 *out_aligned_size);
 extern int nv_rs_drm_validate_gem_import_userspace(u64 address, u64 size, u64 page_size,
                                                    u64 *out_pages_count);
+extern int nv_rs_drm_validate_semsurf_fence_ctx_create(u8 modeset_enabled, u32 pad,
+                                                       u64 nvkms_params_ptr,
+                                                       u64 nvkms_params_size);
+extern int nv_rs_drm_validate_semsurf_fence_create(u8 modeset_enabled, u32 pad, u32 ctx_type);
+extern int nv_rs_drm_validate_semsurf_fence_wait(u8 modeset_enabled, s32 fd, u64 pre_wait_value,
+                                                 u64 post_wait_value, u32 ctx_type);
+extern int nv_rs_drm_validate_semsurf_fence_attach(u8 modeset_enabled, u8 target_present,
+                                                   u32 ctx_type);
+extern int nv_rs_drm_validate_gem_import_nvkms(u8 modeset_enabled, u64 mem_size,
+                                               u64 nvkms_params_ptr, u64 nvkms_params_size,
+                                               u64 page_size, u64 *out_aligned_size);
+extern int nv_rs_drm_validate_gem_export_nvkms(u8 modeset_enabled, u32 pad, u32 obj_type,
+                                               u64 nvkms_params_ptr, u64 nvkms_params_size);
+extern int nv_rs_drm_validate_gem_export_dmabuf(u8 modeset_enabled, u32 pad, u32 obj_type,
+                                                u64 nvkms_params_ptr, u64 nvkms_params_size);
+extern int nv_rs_drm_validate_prime_fence_ctx_create(u8 modeset_enabled, u32 index, u64 size,
+                                                     u64 import_ptr, u64 import_size,
+                                                     u64 event_ptr, u64 event_size);
+extern int nv_rs_drm_validate_gem_prime_fence_attach(u8 modeset_enabled, u32 pad,
+                                                     u8 target_present, u32 ctx_type);
 
 EXPORT_SYMBOL(nv_rs_modeset_get_rm_ops);
 EXPORT_SYMBOL(nv_rs_modeset_alloc_stack);
@@ -63,6 +101,24 @@ EXPORT_SYMBOL(nv_rs_nvkms_ownership_release);
 EXPORT_SYMBOL(nv_rs_nvkms_ownership_is_owner);
 EXPORT_SYMBOL(nv_rs_nvkms_ownership_release_device);
 EXPORT_SYMBOL(nv_rs_nvkms_ownership_release_file);
+EXPORT_SYMBOL(nv_rs_nvkms_surface_register);
+EXPORT_SYMBOL(nv_rs_nvkms_surface_unregister);
+EXPORT_SYMBOL(nv_rs_nvkms_surface_grant);
+EXPORT_SYMBOL(nv_rs_nvkms_surface_grant_rm_device);
+EXPORT_SYMBOL(nv_rs_nvkms_surface_acquire);
+EXPORT_SYMBOL(nv_rs_nvkms_surface_release);
+EXPORT_SYMBOL(nv_rs_nvkms_surface_release_device);
+EXPORT_SYMBOL(nv_rs_nvkms_surface_release_file);
+EXPORT_SYMBOL(nv_rs_nvkms_surface_pop_reaped_backing);
 EXPORT_SYMBOL(nv_rs_nvkms_validate_fbcon_disabled_userspace);
 EXPORT_SYMBOL(nv_rs_drm_validate_gem_alloc_nvkms);
 EXPORT_SYMBOL(nv_rs_drm_validate_gem_import_userspace);
+EXPORT_SYMBOL(nv_rs_drm_validate_semsurf_fence_ctx_create);
+EXPORT_SYMBOL(nv_rs_drm_validate_semsurf_fence_create);
+EXPORT_SYMBOL(nv_rs_drm_validate_semsurf_fence_wait);
+EXPORT_SYMBOL(nv_rs_drm_validate_semsurf_fence_attach);
+EXPORT_SYMBOL(nv_rs_drm_validate_gem_import_nvkms);
+EXPORT_SYMBOL(nv_rs_drm_validate_gem_export_nvkms);
+EXPORT_SYMBOL(nv_rs_drm_validate_gem_export_dmabuf);
+EXPORT_SYMBOL(nv_rs_drm_validate_prime_fence_ctx_create);
+EXPORT_SYMBOL(nv_rs_drm_validate_gem_prime_fence_attach);

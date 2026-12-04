@@ -4913,6 +4913,86 @@ fn gv11b_channel_and_engine_lifecycle_succeeds() {
 }
 
 #[test]
+fn gv11b_3d_and_twod_gr_classes_share_group_lifecycle() {
+    let mut node = Box::new(Node::new());
+    node.gpus.add(gv11b()).unwrap();
+    node.gpu_open(0).unwrap();
+    let mut world = World {
+        node,
+        engine: RecordingEngine::default(),
+        os: TestOs::default(),
+        who: Caller {
+            owner: 0x1000,
+            pid: 0,
+            admin: false,
+            gpu_access: 1,
+            pinned: false,
+        },
+        client: 0,
+    };
+    world.client = world.root(0x1000);
+    let client = world.client;
+    world.populate(client);
+    world.engine.kernel.channel_blocks = 0b11;
+
+    world.compute_group(TSG, SHARE);
+    assert_eq!(
+        world
+            .channel(TSG, CH0, &ChannelParams::workload(0, NOTIFIER, SHARE))
+            .0,
+        0
+    );
+    assert_eq!(
+        world
+            .channel(TSG, CH1, &ChannelParams::workload(1, 0, SHARE))
+            .0,
+        0
+    );
+
+    let obj_3d = 0x5c00_0060;
+    let obj_2d = 0x5c00_0061;
+    let obj_comp = 0x5c00_0062;
+    let obj_bad = 0x5c00_0063;
+    assert_eq!(world.alloc(CH0, obj_3d, channel::CLASS_3D_VOLTA, &[]).0, 0);
+    assert_eq!(world.alloc(CH0, obj_2d, channel::CLASS_TWOD, &[]).0, 0);
+    assert_eq!(
+        world
+            .alloc(CH1, obj_comp, channel::CLASS_COMPUTE, &[0; 16])
+            .0,
+        0
+    );
+    assert_eq!(
+        world.alloc(CH0, obj_bad, 0xc097, &[]).0,
+        status::NOT_SUPPORTED.0
+    );
+
+    let gr_allocs: Vec<bool> = world
+        .engine
+        .take()
+        .into_iter()
+        .filter(|s| s.starts_with("gr-alloc "))
+        .map(|s| s.ends_with("first=1"))
+        .collect();
+    assert_eq!(gr_allocs, vec![true, false, false]);
+
+    assert_eq!(world.free(obj_3d), 0);
+    assert_eq!(world.free(obj_2d), 0);
+    assert_eq!(world.free(obj_comp), 0);
+    let gr_frees: Vec<bool> = world
+        .engine
+        .take()
+        .into_iter()
+        .filter(|s| s.starts_with("gr-free "))
+        .map(|s| s.ends_with("last=1"))
+        .collect();
+    assert_eq!(gr_frees, vec![false, false, true]);
+
+    assert_eq!(world.free(CH1), 0);
+    assert_eq!(world.free(CH0), 0);
+    assert_eq!(world.free(TSG), 0);
+}
+
+#[test]
 fn gv11b_sysmem_userd_channel_lifecycle_succeeds() {
     let mut gpu = gv11b();
     gpu.card.fb_size = 0;
