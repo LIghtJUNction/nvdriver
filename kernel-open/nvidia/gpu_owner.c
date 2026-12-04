@@ -687,11 +687,12 @@ int nv_rs_runtime_park_wait(struct nv_rs_pci *pci)
         nv_rs_rm_api_unlock();
         complete(&owner->runtime_ready);
     }
-    wait_event_timeout(owner->runtime_wq,
-                       READ_ONCE(owner->runtime_stop_req) ||
-                           READ_ONCE(owner->runtime_gr_reset_req) ||
-                           READ_ONCE(owner->runtime_hshub_req),
-                       msecs_to_jiffies(1000));
+    /* A parked runtime worker owns a session but has no work until signaled. */
+    wait_event_idle_timeout(owner->runtime_wq,
+                            READ_ONCE(owner->runtime_stop_req) ||
+                                READ_ONCE(owner->runtime_gr_reset_req) ||
+                                READ_ONCE(owner->runtime_hshub_req),
+                            msecs_to_jiffies(1000));
     if (READ_ONCE(owner->runtime_gr_reset_req) && !READ_ONCE(owner->runtime_stop_req)) {
         WRITE_ONCE(owner->runtime_gr_reset_req, false);
         return 1;
