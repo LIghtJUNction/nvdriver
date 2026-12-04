@@ -53,8 +53,8 @@ unbind_one() {
 
 case "$MODE" in
     --bind)
-        if [ -d /sys/bus/pci/drivers/nvidia ]; then
-            echo "ABORT: stock NVIDIA PCI driver is registered; refusing to overwrite /dev/nvidia*." >&2
+        if [ -d /sys/bus/pci/drivers/nvidia ] || [ -d /sys/module/nvidia_drm ]; then
+            echo "ABORT: stock NVIDIA PCI or DRM driver is active; refusing to overwrite /dev/nvidia*." >&2
             exit 1
         fi
         if [ ! -c /dev/nvidia-rs-rmapi-ctl ]; then
