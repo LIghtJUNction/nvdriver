@@ -1842,6 +1842,19 @@ impl Ga10xGsp {
                 self.error(b"GSP-RM: MMU fault queued\0", 0, 0, 0, 0)
             }
             function::EVENT_POST_EVENT => {
+                if unsafe { nv_rs_ga10x_route_trace() } {
+                    use nv_rs_core::gpu::gsp_rpc::PostEvent;
+                    match PostEvent::decode(p) {
+                        Ok(event) => self.note(
+                            b"GSP POST_EVENT (client, event, notify index, status)\0",
+                            u64::from(event.client),
+                            u64::from(event.event),
+                            u64::from(event.notify_index),
+                            u64::from(event.status.0),
+                        ),
+                        Err(_) => self.note(b"malformed GSP POST_EVENT (length)\0", n as u64, 0, 0, 0),
+                    }
+                }
                 // Exact `rpc_post_event_v17_00` (`_kgspRpcDrainEvents` 0x21c760, 580.178.04):
                 // +0x00 hClient, +0x04 hEvent, +0x08 notifyIndex, +0x0c data,
                 // +0x10 info16 (u16), +0x14 status, +0x18 eventDataSize,
@@ -1887,22 +1900,6 @@ impl Ga10xGsp {
                         0,
                         0,
                     );
-                }
-            }
-            function::EVENT_POST_EVENT => {
-                if !unsafe { nv_rs_ga10x_route_trace() } {
-                    return Ok(());
-                }
-                use nv_rs_core::gpu::gsp_rpc::PostEvent;
-                match PostEvent::decode(p) {
-                    Ok(event) => self.note(
-                        b"GSP POST_EVENT (client, event, notify index, status)\0",
-                        u64::from(event.client),
-                        u64::from(event.event),
-                        u64::from(event.notify_index),
-                        u64::from(event.status.0),
-                    ),
-                    Err(_) => self.note(b"malformed GSP POST_EVENT (length)\0", n as u64, 0, 0, 0),
                 }
             }
             function::EVENT_GSP_POST_NOCAT_RECORD

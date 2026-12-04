@@ -432,9 +432,13 @@ int nv_rs_pci_raise_link_speed(struct nv_rs_pci *pci, u32 requested)
     }
     if (current_gen == target) {
         /* Firmware can train fast before leaving a lower target in LNKCTL2. */
-        pci_info(pdev, "PCIe upstream target raised to Gen%u on the existing x%u link\n",
-                 target, width >> PCI_EXP_LNKSTA_NLW_SHIFT);
-        goto out;
+        ret = nv_rs_pcie_wait_link(port, target, width, &after);
+        if (!ret) {
+            pci_info(pdev, "PCIe upstream target raised to Gen%u on the existing x%u link\n",
+                     target, width >> PCI_EXP_LNKSTA_NLW_SHIFT);
+            goto out;
+        }
+        goto restore_target;
     }
 
     /* Training may have started while the target was being changed. */
@@ -452,6 +456,7 @@ int nv_rs_pci_raise_link_speed(struct nv_rs_pci *pci, u32 requested)
         goto out;
     }
 
+restore_target:
     restore = nv_rs_pcie_set_target(port, original);
     if (!restore) {
         restore = nv_rs_pcie_wait_link(port, 0, 0, &status);

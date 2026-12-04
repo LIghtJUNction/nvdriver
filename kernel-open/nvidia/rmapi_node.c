@@ -4806,7 +4806,7 @@ static void nv_rs_rmapi_retry_removed_gpus(struct work_struct *work)
         /* Serialize with PCI unbind and any subsequent probe. Only the
          * retained lease may touch a still-present, unbound function. */
         device_lock(&pdev->dev);
-        if (!pdev->driver && device_is_registered(&pdev->dev) &&
+        if (!pdev->dev.driver && device_is_registered(&pdev->dev) &&
             !pci_dev_is_disconnected(pdev) &&
             !nv_rs_rmapi_node_gpu_remove(pdev))
             nv_rs_gpu_owner_remove(owner);

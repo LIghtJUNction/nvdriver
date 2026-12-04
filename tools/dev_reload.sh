@@ -185,15 +185,15 @@ if [ "$LOADED" -eq 1 ]; then
     fi
     if [ "$RELOAD_MODESET" -ne 0 ]; then
         module_step 'rmmod nvidia_rs_modeset' rmmod nvidia_rs_modeset || {
-            result=$?
-            if [ "$result" -ne 124 ] && [ "$result" -ne 137 ]; then
+            modeset_error=$?
+            if [ "$modeset_error" -ne 124 ] && [ "$modeset_error" -ne 137 ]; then
                 if [ "$RELOAD_DRM" -ne 0 ] && [ -e /sys/module/nvidia_rs_modeset ] && [ -f "$DRM_KO" ]; then
                     # shellcheck disable=SC2086
-                    module_step "restore $DRM_KO" insmod "$DRM_KO" $DRM_ARGS || exit "$result"
+                    module_step "restore $DRM_KO" insmod "$DRM_KO" $DRM_ARGS || exit "$modeset_error"
                 fi
                 [ "$PERSISTED" -eq 0 ] || sudo systemctl start nvidia-persistenced
             fi
-            exit "$result"
+            exit "$modeset_error"
         }
     fi
     if [ -e "$DRIVER/$NV_RS_DEV_RELOAD_BDF" ]; then

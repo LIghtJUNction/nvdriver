@@ -699,18 +699,16 @@ fn validate(
     Ok(())
 }
 
-fn visible_pid(node: &Node, client: u32) -> u32 {
-    node.server
-        .client_process(client)
-        .map_or(0, |(tgid, start)| unsafe {
-            nv_rs_os_pid_in_namespace(tgid, start)
-        })
+fn visible_pid(process: Option<(u32, u64)>) -> u32 {
+    process.map_or(0, |(tgid, start)| unsafe {
+        nv_rs_os_pid_in_namespace(tgid, start)
+    })
 }
 
 /// The R580 GPU process queries run in kernel RM on Ada. GSP mirrors have
 /// synthetic PIDs and cannot see the host's client VRAM allocator.
 #[inline(never)]
-fn ada_process_control(node: &Node, gpu: u32, cmd: u32, params: &mut [u8]) -> Option<u32> {
+fn ada_process_control(node: &mut Node, gpu: u32, cmd: u32, params: &mut [u8]) -> Option<u32> {
     match cmd {
         nvml_ctrl::CMD_GPU_GET_PIDS if rd(params, 0) != 1 => {
             let class = rd(params, 4);
@@ -721,7 +719,7 @@ fn ada_process_control(node: &Node, gpu: u32, cmd: u32, params: &mut [u8]) -> Op
             let pids = table()
                 .iter()
                 .filter(|mirror| mirror.used && mirror.gpu == gpu && mirror.class == class)
-                .map(|mirror| visible_pid(node, mirror.client));
+                .map(|mirror| visible_pid(node.server.client_process(mirror.client)));
             Some(nvml_ctrl::gpu_get_class_pids(params, pids).0)
         }
         nvml_ctrl::CMD_GPU_GET_PID_INFO => {
@@ -729,16 +727,17 @@ fn ada_process_control(node: &Node, gpu: u32, cmd: u32, params: &mut [u8]) -> Op
                 Ok(usage) => usage,
                 Err(status) => return Some(status.0),
             };
-            node.classes.memory.visit_video_usage(
+            let server = &node.server;
+            let result = node.classes.memory.visit_video_usage(
                 gpu,
                 &mut usage,
                 |usage, client| {
-                    let pid = visible_pid(node, client);
+                    let pid = visible_pid(server.client_process(client));
                     usage.contains(pid).then_some(pid)
                 },
                 nvml_ctrl::PidInfoUsage::account,
             );
-            Some(0)
+            Some(result.map_or_else(|status| status.0, |()| 0))
         }
         _ => None,
     }

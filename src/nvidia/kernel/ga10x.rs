@@ -1510,10 +1510,10 @@ pub(crate) fn open(pci: *mut c_void, level: u32) -> Result<(), i32> {
 #[inline(never)]
 pub(crate) fn prepare_reload(gpu_id: u32) -> Result<(), i32> {
     for s in SLOTS.iter() {
-        if s.gpu_id.load(Ordering::Relaxed) != gpu_id {
+        let state = s.state.load(Ordering::Acquire);
+        if state == FREE || s.gpu_id.load(Ordering::Relaxed) != gpu_id {
             continue;
         }
-        let state = s.state.load(Ordering::Acquire);
         if state == BOOTING {
             return Err(EBUSY);
         }
