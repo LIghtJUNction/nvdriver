@@ -1,7 +1,15 @@
 # Replay testing against the stock driver
 
-Real ioctl transcripts of the stock NVIDIA 620.73.04 open modules, recorded on the RTX 4060 Laptop
-(AD107), compared with what `nvidia_rs` does for the same workloads. Three layers:
+The committed transcripts record stock NVIDIA open modules on the RTX 4060 Laptop
+(AD107). The offline table tests check successful RM controls from both
+620.73.04 and [580.178.04](../captures/golden/stock-580.178.04.json). The R580
+transcript also provides the live comparison baseline for the unified R580
+candidate. Stock R580 passed NVML and the CUDA context and memory-copy
+workload. Candidate acceptance on AD107 is tracked in [the handoff](../HANDOFF.md).
+
+Compare existing JSONL recordings with either golden using
+`replay_diff.py diff`. This comparison reads files only. To exercise the
+loaded driver again, use the live gate.
 
 | Layer | Needs hardware | Command | Catches |
 |---|---|---|---|
@@ -9,23 +17,84 @@ Real ioctl transcripts of the stock NVIDIA 620.73.04 open modules, recorded on t
 | Live replay gate | yes (nvidia_rs loaded) | `sh tools/ioctl_capture/replay_live.sh` | any new divergence from the stock transcript: status, missing or extra steps |
 | Re-record | yes, swaps drivers | `tools/ioctl_capture/capture_stock.sh swap / run / restore` | refreshes `captures/stock/` and the golden after a driver or firmware bump |
 
+## Unified R580 preparation and metadata gate
+
+Prepare the exact original userspace, stock build inputs and GA10x firmware in ignored
+`target/` directories:
+
+```sh
+python3 tools/prepare_r580_userspace.py
+python3 tools/prepare_r580_stock.py
+```
+
+These commands verify pinned downloads and extracted files. They do not install a system
+driver, load NVIDIA libraries, run a GPU workload, or produce a golden. The stock-input
+helper prints a build command for kernel `7.3.6-arch1-1`; recheck the running kernel before
+using it. Its cache supports explicit resume after an interrupted bounded download.
+
+The userspace directory is `target/r580-userspace/580.178.04`. It contains matched
+`libcuda.so.1`, `libnvidia-ml.so.1` and `nvidia-smi`. To inspect a prepared candidate
+without opening a GPU:
+
+```sh
+python3 tools/cuda_preflight.py \
+  --module kernel-open/nvidia_rs.ko \
+  --libdir "$PWD/target/r580-userspace/580.178.04" \
+  --golden captures/golden/stock-580.178.04.json
+```
+
+The golden path above must contain a real successful original-driver capture. A missing
+golden correctly blocks this check. Renaming or changing the driver string in the R620
+golden does not establish R580 provenance.
+
+The gate compares loaded and candidate srcversion **and GNU build ID**, exact R580
+client/library versions, and the selected golden. Equal srcversion alone is insufficient:
+two Rust builds observed in this checkout have the same srcversion but different build IDs.
+The gate only reads metadata. It reports next-boot installation/options mismatches but does
+not inspect or update initramfs contents, and a pass does not establish hardware health.
+
+After an authorized R580 transition, select `NV_RS_REPLAY_GOLDEN` explicitly for live replay.
+Set `NV_RS_CUDA_LIBDIR` to the absolute isolated directory and, when needed,
+`NV_RS_REPLAY_MODULE` to the validated candidate. The replay wrapper uses the paired
+`nvidia-smi` and passes `NV_CAPTURE_LIBRARY_PATH` to the capture process after sudo.
+Only no arguments, one `--update`, or a help option are accepted; invalid or extra arguments
+stop before device checks. A capture timeout stops the remaining workload sequence.
+
+`--update` updates the accepted candidate divergence baseline; it does not turn a candidate
+capture into an original-driver golden.
+
 ## Files
 
 - `tools/ioctl_capture/nv_ioctl_capture.c`: `LD_PRELOAD` shim; records each `/dev/nvidia*` ioctl
   (top struct before/after, and the RM_CONTROL/RM_ALLOC parameter buffer) as JSONL. It only reads
-  memory. Nested pointers inside parameter buffers are not followed.
+  memory. Nested pointers inside parameter buffers are not followed. For the CUDA workload's
+  known UVM requests, it records the layout-sized parameter block and the embedded `rm_status`
+  even when the Linux ioctl returns 0. This includes the R580 range-group create
+  and destroy calls. Older recordings of these calls contain only the Linux
+  result. The capture wrapper selects the loaded module's
+  `rm_api`, or 620 for the stock workflow. Set `NV_CAPTURE_UVM_ABI` explicitly to override.
+  For Event and OS Event allocations, it also captures the 24-byte class parameter block
+  when the caller leaves `paramsSize` at zero.
 - `tools/ioctl_capture/capture_stock.sh`: `swap` (nvidia_rs → stock modules), `run NAME -- CMD`
   (record into `captures/NAME.jsonl`), `restore` (stock → nvidia_rs through `dev_reload.sh`).
   `CAPTURE_SUDO=sudo` is needed against nvidia_rs when dev mode makes the nodes root-only.
 - `tools/ioctl_capture/replay_diff.py`: `golden` reduces raw captures to a handle-free transcript;
-  `diff` aligns a candidate with it step by step and gates on a baseline.
+  `diff` aligns a candidate by command or class and parameter size. For InfoROM version
+  queries it also aligns by the three-byte object type when both traces record the input.
+  It compares UVM `rm_status` when the stock capture included it.
 - `captures/stock/*.jsonl`: raw stock recordings (evidence, category `[O]`). Not committed: they embed the GPU UUID. Re-record locally with `capture_stock.sh`.
 - `captures/golden/stock-620.73.04.json`, `controls.tsv`: normalised transcript and the control set.
+- `captures/golden/controls-580.178.04.tsv` is generated from the committed
+  R580 transcript. To regenerate it after an intentional transcript update,
+  use `replay_diff.py controls`. The capture tests compare the generated table
+  against the transcript, and the Rust table test checks the recorded control sizes.
 - `captures/golden/known-gaps.tsv`: controls the stock driver served that our 580-derived table does
   not match. The offline test fails on a new entry and on a stale one.
 - `captures/baseline/*.json`: divergences of the candidate driver you accept, written locally by
-  `replay_live.sh --update` (not committed; the live gate fails on a new divergence and reports
-  fixed ones, so a baseline only shrinks).
+  `replay_live.sh --update`. The ordinary live gate fails on new divergences and reports fixed
+  ones, counting repeated occurrences. Review an existing baseline with the new comparator
+  before updating it, since divergence descriptions now include parameter sizes and InfoROM
+  object types. The offline `diff` command can update it from an existing recording.
 - Workloads: `nvidia-smi -L`, `nvidia-smi`, `tools/ioctl_capture/cuda_basic.py` (cuInit, context,
   alloc, H2D, D2H, free, destroy). Add a workload by recording it with `run` and listing it in
   `replay_live.sh` and `replay_diff.py golden`.
@@ -34,12 +103,53 @@ Real ioctl transcripts of the stock NVIDIA 620.73.04 open modules, recorded on t
 
 The swap unloads `nvidia_rs` and loads the stock modules built for the running kernel
 (`STOCK_SRC`, default `../nvidia-open-620.73.04/kernel-open`, from the NVIDIA tag
-`620.73.04`, `make modules SYSSRC=/usr/lib/modules/$(uname -r)/build`). It is opt-in: set
-`NV_RS_CAPTURE_BDF=<bdf>` to the one GPU it may unbind; it refuses if `nvidia_rs` is bound to any
-other device, so it cannot touch a multi-GPU host by accident. Never reset the GPU or
-reboot from the script. After `swap`, run `sudo nvidia-modprobe -c0 -u -m` if the nodes are missing.
+`620.73.04`, `make modules SYSSRC=/usr/lib/modules/$(uname -r)/build`). Set
+`NV_RS_DEV_RELOAD_BDF` for both `swap` and `restore`. The stock workflow requires that
+BDF to be the only NVIDIA display GPU, since the stock module probes devices at load.
+`NV_RS_CAPTURE_BDF` is accepted as a fallback. `swap` delegates unloading to
+`dev_reload.sh`, which requires firmware shutdown confirmation before unbinding Ada.
+The current candidate provides the preparation hook, but the old R620 module still loaded
+on the laptop at the latest checkpoint lacks it. That loaded module cannot use this hot-swap
+path; the script stops before unbind.
+After a successful `swap`, run `sudo nvidia-modprobe -c0 -u -m` if the nodes are missing.
 `restore` drops caches and compacts memory first: after the stock driver ran, DMA32 order-7
-allocations fail with `runtime initialization failed: -12` otherwise.
+allocations can fail with `runtime initialization failed: -12`. It restores the R620 client
+and firmware defaults for this capture workflow. Additional module parameters can follow
+`restore`.
+
+This is a legacy R620 swap/restore path. Before any unload, cache change or node mutation,
+both entry points require the candidate to advertise `experimental_r620_ada`. A unified
+R580 candidate lacks that parameter and is rejected. This guard does not implement an
+automatic R580 transition or verify that the legacy restore will succeed. A legacy caller
+must still supply any required experimental enable parameter explicitly.
+
+For a separately authorized stock 580 capture, use the exact 580 userspace and set
+`NV_CAPTURE_UVM_ABI=580` explicitly: when the custom module is absent the capture wrapper's
+historical default is 620. For example, once the original 580 modules are loaded and their
+health has been established:
+
+```sh
+mkdir -p captures/stock/r580
+export NV_CAPTURE_UVM_ABI=580
+export NV_CAPTURE_LIBRARY_PATH="$PWD/target/r580-userspace/580.178.04"
+export CAPTURE_SUDO='sudo -n'
+smi="$NV_CAPTURE_LIBRARY_PATH/nvidia-smi"
+sh tools/ioctl_capture/capture_stock.sh run stock/r580/nvidia-smi-L -- "$smi" -L
+sh tools/ioctl_capture/capture_stock.sh run stock/r580/nvidia-smi -- "$smi"
+sh tools/ioctl_capture/capture_stock.sh run stock/r580/cuda-basic -- \
+  python3 tools/ioctl_capture/cuda_basic.py
+python3 tools/ioctl_capture/replay_diff.py golden \
+  --driver 'stock 580.178.04 open, AD107 RTX 4060 Laptop' \
+  --output captures/golden/stock-580.178.04.json \
+  captures/stock/r580/nvidia-smi-L.jsonl \
+  captures/stock/r580/nvidia-smi.jsonl \
+  captures/stock/r580/cuda-basic.jsonl
+```
+
+Retain the original module, firmware and userspace hashes, successful workload output, raw
+capture and normalized golden together. Capture permission does not authorize forced
+unload, reset or reboot. The current loaded old module needs a separately reviewed startup
+transition before this procedure.
 
 ## What the golden transcript shows (stock 620.73.04)
 

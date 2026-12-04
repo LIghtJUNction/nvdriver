@@ -1,8 +1,341 @@
 # Rust NVIDIA driver reconstruction: handoff
 
+## AD107 Arch package passes CUDA after reboot — 2026-12-03 01:11 +08:00
+
+The Arch `nvdriver-git` package `0.1.3.ad107.r267.gad6e09f9e6-1` loaded
+automatically on kernel `7.3.6-arch1-1`. The running build ID
+`48d4b6c0b8a02fcba3faffd3999738afcaef5b95` matched the installed package
+module. With the system `580.196.07` libraries, a regular user passed NVML,
+CUDA context and memory-copy tests, and a PTX kernel launch with result
+`0x51a7cafe`. Both nvdriver and NVIDIA persistence services were active.
+See the [Arch CUDA milestone](docs/AD107_R580_MILESTONE.md) for installation
+and reproduction commands.
+
+## AD107 R580 candidate passes CUDA — 2026-12-03 00:55 +08:00
+
+Commit `c10723f` changed GSP-RM staging to match the stock Radix3 allocation
+shape. After a huge-page allocation failure, it can back the page tables and
+the image with regular pages and write their actual DMA addresses into both
+PDEs and PTEs. Partial allocation cleanup and cross-page writes were tested
+against the production C adapter. The full offline and isolated QEMU gate
+passed 39 checks, with 2 optional skips and 1,007 Rust tests passing.
+
+The validated module was loaded on the physical RTX 4060 Laptop with
+`rm_api=580 gsp_abi=580`. `nvidia-smi -L` and `nvidia-smi` enumerated the card.
+The matching 580.178.04 userspace passed context creation, allocation,
+host-to-device and device-to-host copies with a byte match, synchronization,
+free and context destruction. The CUDA capture contained 575 ioctls.
+This acceptance used an explicit module load and the isolated userspace.
+
+## AD107 R580 physical comparison — 2026-12-03 00:40 +08:00
+
+After the user rebooted into neutral mode, stock 580.178.04 bound the RTX 4060
+Laptop on kernel `7.3.6-arch1-1`. Both NVML workloads passed. CUDA created a
+context, allocated memory, verified a host/device data round trip, and destroyed
+the context. The [stock golden](captures/golden/stock-580.178.04.json) contains
+40, 98, and 576 ioctl records. Raw captures are under
+`target/r580-transition/stock-580/`.
+
+Stock unloaded cleanly and the validated `nvidia_rs` candidate bound the card
+with `rm_api=580 gsp_abi=580`. Its paired `nvidia-smi -L` reported no devices.
+The kernel logged `-ENOENT` for `nvidia/ad102/gsp/booter_load-580.bin` during
+GSP start. The health gate stopped the run before candidate CUDA replay. The
+candidate was left loaded and bound. The local candidate log is `target/r580-transition/candidate-firmware-errors.log`.
+
+All four AD10x R580 boot components were extracted from the manifest-verified
+stock 580.178.04 object and installed under `/usr/lib/firmware/nvidia/ad102/gsp/`.
+The next probe reached GSP-RM staging. `Ga10xGsp::gsprm_copy` failed to allocate
+an order-9 DMA32 block (`-ENOMEM`) before firmware startup. Reclaiming clean
+caches and compacting memory made order-9 blocks available, but the bounded retry
+failed in the same allocation path. The candidate remains loaded and bound. Its
+CUDA context has not been reached, and no CUDA-capable Arch package default was
+validated for this card.
+
+## Current Ada notifier and R580 readiness — 2026-12-02 23:11 +08:00
+
+The final full gate passed **39 PASS, 0 FAIL, 2 optional SKIP**, including **1007 passing Rust
+tests (124 ignored)**, exact build-identity and replay CLI gates, paired-userspace health checks,
+EDU IRQ/IOMMU checks, and the isolated production control guest. Candidate SHA-256:
+`72092c6e11e2b06bf847f204f6ff740b0c2831d10a3b2bc41695e269c136b778`;
+GNU build ID `608977a248baac452ab5bdb40511986746354b61`.
+
+Original 580.178.04 nvidia/nvidia-uvm modules now build for kernel 7.3.6-arch1-1 without
+source patches. Original GA10x firmware and the four userspace payloads are prepared
+and verified. The human-approved neutral boot override and original GA10x firmware
+have now been installed and read back successfully. The running driver remains unchanged;
+the user must perform the next reboot. See the
+local application receipt `target/r580-transition/apply-run.json`.
+
+**Physical AD107 CUDA context creation remains unverified.** The healthy current boot
+still runs the old R620 module without a shutdown gate. Its empty pci_target behavior,
+the installed no-hardware marker modules, actual Limine/UKI path and neutral modprobe
+override have been checked. The transition and rollback plan has explicit human approval.
+Both file changes are complete; original/candidate GPU acceptance starts only after the
+user-performed reboot and the recorded neutral-boot checks.
+
+The transition runbook now includes bounded udev event draining and verification of stale
+stock device nodes before candidate insertion. The installed UVM rule requires its alias
+path to be free; marker modules also prevent use of the separate bind-mount helper.
+This is a documented execution detail, with no driver code or system-file change.
+
+Read the [current readiness receipt](reports/ada-cuda-r580-readiness-2026-12-02.json) and
+[approved transition](reports/ada-cuda-r580-transition-2026-12-02.md).
+The [notifier findings](reports/ada-cuda-notifier-handoff-2026-12-02.md) and
+[original 580 contract](reports/ada-cuda-notifier-580-rea/contract.json) explain the code
+change. STOP's upper void interface remains unchanged. POST_EVENT/user wakeup and
+the cause of the earlier hang still require runtime evidence.
+
+## Earlier unified Ada candidate — 2026-12-02 20:05 +08:00
+
+The candidate on `master` / `7853379` has a verified offline acceptance run:
+**35 PASS, 0 FAIL, 2 optional SKIP**, with **1007 Rust tests passing**. QEMU EDU
+passed with and without IOMMU, using both MSI and INTx; the production control
+module also passed in an isolated guest. The guest build now inherits the
+production kernel hardening flags after an IBT failure exposed the old script's
+configuration gap.
+
+The candidate adds a retryable shutdown-before-unbind gate, retains DMA/owner
+state on failed stop or release, accounts for external DMA holders, and rejects
+R620 client/replay configuration for the R580 unified GSP runtime. Production
+module SHA-256:
+`c91ab2169593218deee51a73101afbe9215bb6d77067278608ad795e6bc92284`.
+
+**Real AD107 CUDA context creation remains unverified.** The old host module is
+still `going`, with `rmmod` PID 325650 in D state and no driver bound to
+`0000:01:00.0`. No host reboot, forced unload/reset, rebind or host GPU probe was
+attempted. Existing edits and `stash@{0}` were preserved; this takeover did not
+commit or push.
+
+Read the [current findings, five-fix audit and next acceptance steps](reports/ada-cuda-unified-handoff-2026-12-02.md),
+[verified validation receipt](reports/ada-cuda-unified-validation-2026-12-02.json),
+and [exact 580.178.04 REA evidence](reports/ga10x-unload-580-rea/README.md).
+The older fork-runtime hardware observations and hashes below do not establish
+hardware success for this candidate.
+
+## Earlier handoff records
+
 Written 2026-11-23 UTC for an agent taking over; updated **2026-11-24 07:00 UTC** below. The previous handoff, with the full dated history
 of every step, is preserved unchanged as `reports/HANDOFF-history-through-2026-11-20.md`. This
 file is the current entry point; go to the history file for detail on any item.
+
+## Laptop AD107 results before the upstream runtime merge
+
+These observations and module hashes refer to the previous fork runtime.
+The upstream-based build needs its own validation.
+
+### AD107 hot reload on light (2026-12-02)
+
+- The full validation gate passed 33 steps with `NV_RS_LIVE_CONTROL_GUEST=1` and a
+  repository-local Cargo target directory. The same production module passed all four
+  control probes and unloaded cleanly in a QEMU guest without a passed-through GPU.
+- The old module unloaded and `6746de7` (build ID
+  `a4092eb09c21b85529db21e8b1d808c3aa22a201`) loaded on `0000:01:00.0` without a
+  reboot. First open failed staging contiguous DMA32 boot buffers with `-ENOMEM`.
+  Compaction alone was insufficient. Releasing the clean file cache and compacting
+  allowed the already-bound module to boot GSP-RM on the next open.
+- The replacement passed both NVML workloads. CUDA replay returned from `cuInit`
+  and `cuDeviceGet`, then reached 330 ioctl records before `cuCtxCreate_v2`
+  timed out. The last 29 records are successful `0x20801702` calls. The stock
+  620.73.04 source at `src/nvidia/src/kernel/gpu/intr/intr.c`,
+  `subdeviceCtrlCmdMcServiceInterrupts_IMPL`, forwards this control to
+  GSP-RM. The replacement's Ada worker currently takes a local USERD logging path.
+  Across all 29 calls, GR0 channel IDs 3–8 stayed at GP_GET/GP_PUT 0/1;
+  GR0 channels 0 and 2 and all eight logged copy channels were at 1/1.
+  Static 580.178.04 evidence: the shipped object's `_nv058224rm` at
+  `0x79c0c0` has a remote control path at `0x79c230` and only enters the
+  local interrupt-list processing after successful remote status. Trace
+  payload for all 29 calls was `engines = 0xffffffff`. The R620 source also
+  handles GSP `POST_EVENT` via `_kgspRpcPostEvent`; the replacement currently
+  logs it. No `POST_EVENT` was observed in the timeout interval.
+  This is a static implementation difference. It is still unclear which interrupt,
+  event, or hardware completion CUDA is waiting for. Stop live GPU work after the timeout.
+- Logs are under `target/validate-6746de7/` and the captured ioctl stream is
+  `captures/ours/cuda-basic.jsonl`. The stock baseline was preserved.
+
+### Interrupt forwarding and second hot reload
+
+- The candidate forwards Ada `0x20801702` via RM control with an input-only
+  four-byte engine mask and returns the firmware status. It also sends a
+  one-byte `bImmediate` argument to `0xa06f0112`. Stock 580's
+  `rm_gpu_ops_stop_channel` calls `_nv046863rm`, whose control call at
+  `0xbdcdd` has parameter length 1. R620's generated KernelChannel table
+  references the same one-byte structure. The previous cleanup reported
+  `0x1f` repeatedly without distinguishing stop and eviction, so the candidate
+  logs their statuses separately.
+- The complete 33-step gate passed with `RUST_TEST_THREADS=1` and
+  `NV_RS_LIVE_CONTROL_GUEST=1`. The parallel Rust run exposed an unrelated
+  test race through the process-global driver-version override. Candidate
+  SHA-256: `6c9fbfe3af842293870878982c636bda1480e0d8228dee0e5748d723fb8c3e9b`.
+- In the second live swap the old driver passed the NVML preflight and PCI
+  unbind returned, but its GSP shutdown note `47530005 ffffff92` reported
+  `-ETIMEDOUT`. It retained the GPU owner and `rmmod` blocked in
+  `nv_rs_gpu_owner_queue_destroy`; the module state was `going` and no driver
+  remained bound to the GPU. The candidate did not load. Boot ID and taint
+  remained unchanged. No further GPU operations were attempted.
+- The next candidate adds the write-only PCI attribute `prepare_reload`.
+  It rejects open and in-progress RM GPU users, closes admission to new users,
+  and calls the existing Ada stop and DMA retirement sequence while the PCI
+  function is still bound. The caller receives the result from the runtime
+  worker, with a bounded wait. A failed stop keeps admission closed and pins
+  retained DMA. The reload script requires this attribute on experimental Ada
+  before removing aliases or unbinding.
+- The full 33-step gate passed for candidate SHA-256
+  `47c305cf3d8c7ce96bd37830db8cdb0697bc0f9c06e4f9b3be0099061636fabe`.
+  Shell simulations covered missing attribute, failure, timeout and confirmed
+  stop. The host still has the old module in `going`, and the physical Ada
+  shutdown-before-unbind flow is unverified.
+
+### Context-share allocation follow-up
+
+- Ada now uses the existing `kctxshareInitCommon` allocation policy. Stock
+  580's `_nv040055rm` at `0x50e9c0` selects the full flag value, reserves
+  VEID 0 for SYNC, distinguishes descending ASYNC from ascending
+  ASYNC_PREFER_LOWER, and uses the explicit index for SPECIFIED. The R620
+  `kernel_ctxshare.c` implementation confirms the same ordering.
+- The Ada proxy derives its occupied ids from successful GSP share replies
+  for the matching client and group. A share or parent-group FREE releases
+  those reservations only after GSP acknowledges it. The caller's R620
+  ASYNC_PREFER_LOWER result bit is kept separate from the VEID.
+- The complete 33-step gate passed for module SHA-256
+  `93cf3757a5357f9bb315374c17f6c8eb89608047993f105269075b12a92d2be2`.
+- The 580.178.04 Unicorn replay matched 735 allocations, 272 frees, 221
+  controls, 49,811 events and 498 state lines in the 11 compared channel
+  scenarios, including the full share allocation case. The separate CUDA
+  capture input was unavailable, and the Rust replay parser does not handle
+  the standalone OS-event case. See `veid-oracle-replay.log`.
+- The old host module still blocks unloading, so the change has no AD107
+  hardware result.
+
+### Resume a timed-out reload preparation
+
+- The Ada runtime worker now handles reload preparation while the PCI
+  function is still bound. An expired sysfs wait leaves the same worker
+  request pending. After a firmware suspend timeout, a later write can
+  wait for the same GSP acknowledgement while keeping DMA available.
+- Preparation closes the runtime request gate and services already queued
+  requests before taking the RM API lock for the existing shutdown sequence.
+  It reports success only after DMA retirement. The worker stays parked
+  until PCI remove, which then joins it without a second firmware stop.
+- The local module remains in `going`. The health preflight finds PID
+  325650 in `nv_rs_gpu_owner_queue_destroy`, and AD107 has no bound driver.
+  The new flow cannot run in that already-unloading module.
+- All 33 validation steps and all 1,020 workspace tests passed. The QEMU
+  firmware model covered suspend timeout and acknowledgement of the same
+  request on retry. The production PCI sysfs-to-unbind path still needs
+  an AD107 hardware test. Candidate SHA-256
+  `bd129ec9323bc27b3aab4b1691728a3f2398394b2ccd3111b91796be7652e2ff`.
+
+- The EDU guest now calls the same PCI `prepare_reload` sysfs handler as the
+  production driver. With synthetic firmware results it rejects a busy GPU,
+  leaves it bound on a timeout, blocks new RM opens during preparation,
+  accepts the retry, and returns the cached result on repeat. Real guest PCI
+  unbind joins the worker after exactly two attempts, followed by clean
+  module unload. Passed in MSI and INTx, with and without IOMMU.
+- The host reload preflight now also rejects a non-live module directly from
+  sysfs. The actual reload command stopped at preflight because the old module
+  was still `going`. The boot ID and unbound AD107 were unchanged.
+- The EDU test now holds the first worker attempt until userspace reaches
+  the actual 20-second sysfs deadline. A subsequent write retrieves that
+  attempt's result, the next write retries preparation, and a repeat
+  after success is cached. Both guest IRQ modes and IOMMU configurations
+  pass with exactly two worker attempts. The full 33-step gate passed
+  again. See `target/validate-6746de7/reload-caller-timeout.log`.
+
+### R620 UVM teardown ABI
+
+- The saved 620.73.04 CUDA run issued 16 `UVM_UNREGISTER_CHANNEL` and 27
+  `UVM_FREE` requests. Comparing its 15 distinct UVM commands against the
+  620.73.04 headers found two size/status-offset differences from the
+  R580 table. The 620 channel unregister takes client, channel and status at
+  offsets 0/4/8 (12 bytes). The 620 free takes base and status at offsets
+  0/8 (16 bytes), with no input length. R580 keeps the layouts recorded in
+  `analysis/closed-driver-580/uvm.json`.
+- Both the kernel copy sizes and the Rust handlers select these layouts
+  from `rm_api`. R620 free derives the extent from the registered range and
+  requires its exact base, as in stock `uvm_va_range.c:812`. Channel unregister
+  still stops the matched channel before detaching it.
+- Both ABI modes passed a QEMU userspace probe against the production UVM
+  character device, placing each request at the end of a writable page.
+  See `target/validate-6746de7/uvm-r620-guard-pages.log`. These ioctls
+  occur during cleanup. The observed AD107 creation stall still precedes them.
+- All 33 gate steps and 1,022 workspace tests passed. The latest module
+  SHA-256 is `2e37335b3d3d767d3f394d6a1948a68d44571b4c16e138bd8b9523b0b5614f10`.
+
+### Capture the result before the Ada CUDA stall
+
+- Stock steps 96–301 and candidate steps 95–300 have the same ioctl
+  keys. The last shared request is UVM `0x21`
+  (`UVM_MAP_EXTERNAL_ALLOCATION`). Candidate steps 301–329 are
+  `0x20801702` interrupt polls. The stock workload continued to
+  an RM memory allocation and then the UVM semaphore-pool setup.
+- The saved candidate trace had only the first 512 bytes of UVM
+  `0x21`. It proves Linux returned 0, while the UVM result at
+  offset 9,260 was outside the capture. The shim now captures
+  the complete known UVM blocks and emits `rm_status` for replay.
+  The committed golden predates that field and was preserved.
+- The production module in QEMU returned Linux success and UVM
+  `NV_ERR_INVALID_ADDRESS` (30) for an invalid external map in both ABI
+  modes. The new shim recorded all 9,264 output bytes and status 30.
+  See `target/validate-6746de7/uvm-capture-status-guest.log`.
+- Stock 620 `uvm_map_external.c:241–247` writes PTEs and then
+  queues a UVM channel invalidate. `uvm_ampere_host.c:209` encodes the
+  selected page directory and aperture in the push. The Ada replacement
+  uses the direct all-PDB invalidate in `rm_tlb_invalidate_locked` and the
+  caller only checks whether the worker served the request. This is a
+  static difference. There is no timeout or causal evidence for the
+  original CUDA stall in the available capture.
+- The current Ada caller now records worker dispatch errors as note
+  `47530032` (Linux errno) and invalidate errors as `47530033`
+  (RM status). A device-specific request goes only to the matching Ada
+  PCI function. The request carries no RM client, so it bypasses client
+  mirroring. The existing register sequence and UVM ABI remain unchanged.
+  All 33 validation steps and 1,022 workspace tests passed. The production
+  module contains both diagnostic codes. See
+  `target/validate-6746de7/ada-tlb-routing.log`.
+
+### Ada scheduling and OS event
+
+- The real candidate trace issued three `0xa06c0101` enables, at records
+  218, 255 and 292, each with bytes `01 00 00`. The saved host kernel
+  journal for 17:08–17:10 reports three forwarded controls and zero GSP
+  status after each. The stock R620 GSP client uses the physical RM generic
+  control path after local schedulability/runlist checks
+  (`kernel_channel_group_api.c:1094–1218`, `rpc.h:218`).
+- Candidate records 294–295 then register an OS descriptor and allocate
+  event `0x5c000056` on subdevice `0x5c000003`. Stock R620 sends
+  subdevice events through physical RM allocation using
+  `NV01_EVENT_CLIENT_RM` and a zero data field
+  (`event_api.c:92–170,655–679`, `rpc.h:339–356`). The current candidate
+  keeps successful event allocations local, and the R620 event queue
+  logs incoming events. The journal has no recorded GSP `POST_EVENT`
+  during the stall, which does not establish what arrived on the queue.
+- The old shim omitted the event parameter block when the top-level
+  `paramsSize` was zero. The new shim captures the fixed 24-byte
+  `NV0005_ALLOC_PARAMETERS` for classes `0x05` and `0x79`. A production
+  module QEMU probe verified both zero-size encodings and that an explicit
+  length takes precedence. See
+  `target/validate-6746de7/event-allocation-capture.log`.
+- R620 now decodes `rpc_post_event_v17_00` on the same status queue used
+  for idle events and events interleaved with synchronous RPC replies.
+  The C SDK struct confirms the list flag at 28, flexible data at 29
+  and total C header size 32. The decoder checks the declared data length
+  and the log records the handles, index, status, list flag and byte count.
+  This records the incoming protocol. Event mirroring and OS event file
+  delivery are still pending. A callback cannot acquire the node mutex
+  synchronously while that mutex is held by an ioctl waiting for the RPC.
+  The 33-step validation gate and 1,023 workspace tests passed. See
+  `target/validate-6746de7/ada-post-event-decode.log`.
+
+### Stock capture swap safety
+
+- `capture_stock.sh swap` uses `dev_reload.sh --unload-only` for the
+  selected laptop GPU, so a missing Ada shutdown attribute or failed
+  firmware/DMA preparation blocks any unbind or stock module insertion.
+  A second NVIDIA display GPU also blocks the swap because the stock module
+  probes devices at load. The shell simulation verified both refusals and
+  the success-path operation order. See
+  `target/validate-6746de7/stock-swap-gate-mock.log`.
+
 
 ## 0. Latest status (2026-12-01 19:46 UTC)
 
