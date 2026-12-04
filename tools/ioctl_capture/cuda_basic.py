@@ -28,7 +28,7 @@ def _bind_cuda(cuda):
 
 def ok(name, rc):
     print(f"{name}: {rc}", flush=True)
-    if rc != 0 and name != "cuCtxDestroy_v2":
+    if rc != 0:
         sys.exit(f"{name} failed with {rc}")
 
 

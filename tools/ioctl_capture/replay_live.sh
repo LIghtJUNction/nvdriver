@@ -1,59 +1,151 @@
 #!/bin/sh
 # Replays the recorded stock workloads against the loaded nvidia_rs and diffs the ioctl
-# transcript with the stock golden (captures/golden/stock-620.73.04.json).
+# transcript with NV_RS_REPLAY_GOLDEN (default: captures/golden/stock-620.73.04.json).
 #
 #   sh tools/ioctl_capture/replay_live.sh            # fail on a divergence not in captures/baseline/
-#   sh tools/ioctl_capture/replay_live.sh --update   # accept the current divergences as the baseline
+#   sh tools/ioctl_capture/replay_live.sh --update   # accept current divergences after a complete replay
 #
+# Unified ga10x requires a stock 580 golden selected explicitly; its captures and
+# comparison baselines go to ours-580 and baseline-580, preserving the R620 files.
+# NV_RS_REPLAY_MODULE selects the expected candidate (default kernel-open/nvidia_rs.ko).
+# NV_RS_CUDA_LIBDIR selects isolated R580 libraries and its paired nvidia-smi.
 # Needs nvidia_rs loaded and healthy (tools/dev_health.sh). It only opens the driver's nodes
 # like any CUDA program; it never swaps drivers.
 set -u
-cd "$(dirname "$0")/../.." || exit 2
-UPDATE=
+usage() {
+    cat <<'EOF'
+usage: replay_live.sh [--update]
+       replay_live.sh --help | -h
+
+Run bounded capture and comparison workloads against the loaded driver.
+--update records current divergences after a complete replay.
+
+Unified GA10x requires an explicit stock 580.178.04 golden:
+  NV_RS_REPLAY_GOLDEN   Golden JSON path.
+  NV_RS_REPLAY_MODULE   Validated candidate module (default kernel-open/nvidia_rs.ko).
+  NV_RS_CUDA_LIBDIR     Optional isolated libraries and paired nvidia-smi.
+EOF
+}
 case "$#" in
-0) ;;
-1)
-    if [ "$1" = "--update" ]; then
-        UPDATE=--update-baseline
-    else
-        echo "usage: $0 [--update]" >&2
-        exit 2
-    fi
-    ;;
-*)
-    echo "usage: $0 [--update]" >&2
-    exit 2
-    ;;
+    0) ;;
+    1)
+        case "$1" in
+            --update) ;;
+            --help|-h) usage; exit 0 ;;
+            *) echo "unrecognized argument: $1" >&2; usage >&2; exit 2 ;;
+        esac
+        ;;
+    *) echo "expected no arguments or one supported option" >&2; usage >&2; exit 2 ;;
 esac
-GOLDEN=captures/golden/stock-620.73.04.json
-[ -f "$GOLDEN" ] || { echo "missing golden capture: $GOLDEN" >&2; exit 2; }
-[ ! -f tools/dev_health.sh ] || sh tools/dev_health.sh pre >/dev/null 2>&1 || { echo "dev_health pre failed; not replaying"; exit 1; }
+cd "$(dirname "$0")/../.." || exit 2
 [ -d /sys/module/nvidia_rs ] || { echo "nvidia_rs is not loaded"; exit 1; }
-mkdir -p captures/ours captures/baseline
+GOLDEN=${NV_RS_REPLAY_GOLDEN:-captures/golden/stock-620.73.04.json}
+CAPTURE_DIR=ours
+BASELINE_DIR=baseline
+LIBDIR=
+SMI=nvidia-smi
+PARAMS=/sys/module/nvidia_rs/parameters
+ga10x=N
+if [ -f "$PARAMS/ga10x_gsp" ]; then
+    ga10x=$(cat "$PARAMS/ga10x_gsp") || exit 1
+fi
+case "$ga10x" in
+    Y|1)
+        rm_api=$(cat "$PARAMS/rm_api") || { echo "cannot read the loaded RM client ABI" >&2; exit 1; }
+        version=$(cat "$PARAMS/driver_version") || { echo "cannot read the reported driver version" >&2; exit 1; }
+        if [ -z "$version" ] || [ "$version" = '(null)' ]; then
+            case "$rm_api" in
+                580) version=580.178.04 ;;
+                620) version=620.73.04 ;;
+            esac
+        fi
+        case "$version" in 580.*) version_ok=1 ;; *) version_ok=0 ;; esac
+        if [ "$rm_api" != 580 ] || [ "$version_ok" -ne 1 ]; then
+            echo "refusing CUDA replay: unified ga10x requires rm_api=580 and 580.x userspace; loaded rm_api=$rm_api, reported driver_version=$version" >&2
+            exit 1
+        fi
+        if [ -z "${NV_RS_REPLAY_GOLDEN:-}" ]; then
+            echo "refusing CUDA replay: unified ga10x needs an explicit stock 580 baseline; set NV_RS_REPLAY_GOLDEN to its JSON file (the default baseline is stock 620)" >&2
+            exit 1
+        fi
+        if ! python3 - "$GOLDEN" <<'PY'
+import json
+import re
+import sys
+
+path = sys.argv[1]
+try:
+    with open(path, encoding="utf-8") as stream:
+        baseline = json.load(stream)
+except (OSError, UnicodeError, ValueError) as error:
+    sys.exit(f"refusing CUDA replay: cannot read baseline {path!r}: {error}")
+driver = baseline.get("driver") if isinstance(baseline, dict) else None
+if not isinstance(driver, str) or re.match(r"^stock 580\.178\.04(?:\s|$)", driver) is None:
+    sys.exit(f"refusing CUDA replay: baseline driver metadata must identify stock 580.178.04; got {driver!r} in {path!r}")
+print(f"replay baseline: {path!r}; driver metadata: {driver!r}")
+PY
+        then
+            exit 1
+        fi
+        expected_module=${NV_RS_REPLAY_MODULE:-kernel-open/nvidia_rs.ko}
+        LIBDIR=${NV_RS_CUDA_LIBDIR:-}
+        if [ -n "$LIBDIR" ]; then
+            case "$LIBDIR" in /*) ;; *) LIBDIR="$(pwd)/$LIBDIR" ;; esac
+            LIBDIR=$(CDPATH= cd "$LIBDIR" && pwd -P) || exit 1
+            python3 tools/cuda_preflight.py --module "$expected_module" --golden "$GOLDEN" --libdir "$LIBDIR" || exit "$?"
+            SMI=$LIBDIR/nvidia-smi
+            [ -x "$SMI" ] || { echo "refusing CUDA replay: isolated userspace needs its paired executable $SMI" >&2; exit 1; }
+            echo "replay userspace: libraries=$LIBDIR; nvidia-smi=$SMI"
+        else
+            # sudo clears LD_LIBRARY_PATH for capture; inspect that same default loader environment.
+            LD_LIBRARY_PATH= python3 tools/cuda_preflight.py --module "$expected_module" --golden "$GOLDEN" || exit "$?"
+        fi
+        CAPTURE_DIR=ours-580
+        BASELINE_DIR=baseline-580
+        ;;
+    *) echo "replay baseline: $GOLDEN" ;;
+esac
+[ ! -f tools/dev_health.sh ] || sh tools/dev_health.sh pre >/dev/null 2>&1 || { echo "dev_health pre failed; not replaying"; exit 1; }
+UPDATE=
+[ "${1:-}" = "--update" ] && UPDATE=--update-baseline
+mkdir -p "captures/$CAPTURE_DIR" "captures/$BASELINE_DIR"
 rc=0
-for w in nvidia-smi-L:"nvidia-smi -L" nvidia-smi:"nvidia-smi" cuda-basic:"python3 tools/ioctl_capture/cuda_basic.py"; do
-    name=${w%%:*}
-    cmd=${w#*:}
-    # Allow baselined failing workloads to be judged solely by replay_diff.py while
-    # skipping diff/baseline updates if capture_stock.sh fails or records zero ioctls,
-    # and stopping the loop immediately on timeout (exit 124).
-    # shellcheck disable=SC2086
-    CAPTURE_SUDO=sudo NV_CAPTURE_ALLOW_WORKLOAD_FAIL=1 sh tools/ioctl_capture/capture_stock.sh run "ours/$name" -- $cmd >/dev/null
-    cap_rc=$?
-    if [ "$cap_rc" -eq 124 ]; then
-        echo "capture timed out on $name (exit=124); stopping replay loop" >&2
-        exit 124
-    fi
-    if [ "$cap_rc" -ne 0 ]; then
+for name in nvidia-smi-L nvidia-smi cuda-basic; do
+    case "$name" in
+        nvidia-smi-L) set -- "$SMI" -L ;;
+        nvidia-smi) set -- "$SMI" ;;
+        cuda-basic) set -- python3 tools/ioctl_capture/cuda_basic.py ;;
+    esac
+    NV_CAPTURE_UVM_ABI="${rm_api:-${NV_CAPTURE_UVM_ABI:-}}" NV_CAPTURE_LIBRARY_PATH="$LIBDIR" CAPTURE_SUDO='sudo -n' \
+        sh tools/ioctl_capture/capture_stock.sh run "$CAPTURE_DIR/$name" -- "$@"
+    result=$?
+    case "$result" in
+        124|137)
+            echo "$name timed out or was killed (exit $result); stopping replay." >&2
+            exit "$result"
+            ;;
+        0) ;;
+        *) rc=1 ;;
+    esac
+    if [ ! -s "captures/$CAPTURE_DIR/$name.jsonl" ]; then
+        echo "$name produced no ioctl capture" >&2
         rc=1
-        continue
     fi
-    if [ ! -s "captures/ours/$name.jsonl" ]; then
-        echo "empty capture for $name despite exit=0; refusing to diff or update baseline" >&2
-        rc=1
-        continue
+done
+if [ "$rc" -ne 0 ]; then
+    UPDATE=
+fi
+for name in nvidia-smi-L nvidia-smi cuda-basic; do
+    [ -s "captures/$CAPTURE_DIR/$name.jsonl" ] || continue
+    baseline="captures/$BASELINE_DIR/$name.json"
+    set --
+    if [ -f "$baseline" ] || [ -n "$UPDATE" ]; then
+        set -- --baseline "$baseline"
+    fi
+    if [ -n "$UPDATE" ]; then
+        set -- "$@" "$UPDATE"
     fi
     python3 tools/ioctl_capture/replay_diff.py diff "$GOLDEN" "$name" \
-        "captures/ours/$name.jsonl" --baseline "captures/baseline/$name.json" $UPDATE || rc=1
+        "captures/$CAPTURE_DIR/$name.jsonl" "$@" || rc=1
 done
 exit $rc

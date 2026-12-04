@@ -45,6 +45,16 @@ optional_step() {
 step fmt cargo fmt --all -- --check
 step clippy cargo clippy --workspace --all-targets -- -D warnings
 step test cargo test --workspace
+step nvdriverctl python3 tools/test_nvdriverctl.py
+step dev_reload_gate python3 tools/test_dev_reload_gate.py
+step dev_health_userspace python3 tools/test_dev_health_userspace.py
+step cuda_preflight python3 tools/test_cuda_preflight.py
+step cuda_replay_preflight python3 tools/test_cuda_replay_preflight.py
+step ioctl_capture python3 tests/offline/test_ioctl_capture.py
+step capture_restore_preflight python3 tools/test_capture_restore_preflight.py
+step ga10x_work_submit python3 tools/test_ga10x_work_submit.py
+step ga10x_dma_retirement python3 tools/test_ga10x_dma_retirement.py
+step ga10x_prepare_handler python3 tools/test_ga10x_prepare_handler.py
 for t in device_software software_manager timeout_runtime pf_software dma_bridge clock_store file_cleanup gpu_arch_codegen gpu_registry pci_bridge registry_bridge rom_capture_bridge system_memory_bridge thread_state_bridge wpr_shadow_owner; do step test_$t sh tools/test_$t.sh; done
 optional_step test_native_compute sh tools/test_native_compute.sh
 step test_kernel_module_gate python3 tests/kernel-module-gate/test_gate_cases.py
@@ -79,7 +89,11 @@ if [ "$SKIP_LIVE" = "1" ]; then
     echo "SKIP live (--offline / NV_RS_SKIP_LIVE=1)"
 else
     [ -x target/compat32-rust-driver ] || python3 tools/build_compat32_probe.py --node /dev/nvidia-rsctl --out target/compat32-rust-driver >"$LOGS/compat32_build.log" 2>&1
-    step live sudo -n python3 tools/run_live_control.py
+    if [ "${NV_RS_LIVE_CONTROL_GUEST:-0}" = 1 ]; then
+        step live python3 tools/vm/run_live_control_guest.py
+    else
+        step live sudo -n python3 tools/run_live_control.py
+    fi
 fi
 grep -h "test result" "$LOGS/test.log" | awk '{p+=$4; f+=$6} END{print "tests passed",p,"failed",f}'
 MODINFO=$(command -v modinfo 2>/dev/null || ([ -x /sbin/modinfo ] && echo /sbin/modinfo) || ([ -x /usr/sbin/modinfo ] && echo /usr/sbin/modinfo) || true)
