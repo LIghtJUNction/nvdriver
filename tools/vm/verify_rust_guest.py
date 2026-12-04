@@ -15,25 +15,6 @@ def run(*args):
     return subprocess.check_output(args, text=True, env=dict(os.environ, LC_ALL="C"))
 
 
-def resolve_rustc():
-    rustc_env = os.environ.get("RUSTC")
-    if rustc_env:
-        candidate = Path(rustc_env)
-    else:
-        rustup_bin = shutil.which("rustup") or (
-            str(Path.home() / ".cargo/bin/rustup")
-            if (Path.home() / ".cargo/bin/rustup").exists()
-            else None
-        )
-        if rustup_bin:
-            candidate = Path(run(rustup_bin, "which", "rustc").strip())
-        else:
-            candidate = Path(shutil.which("rustc") or str(Path.home() / ".cargo/bin/rustc"))
-    if not candidate.is_file():
-        raise SystemExit(f"cannot find rustc binary at {candidate}")
-    return candidate
-
-
 def has_defined_symbol(nm_output, symbol):
     return any(
         len(parts) >= 3 and parts[-1] == symbol
@@ -80,18 +61,21 @@ def main():
         "no_dynamic_RSP_subtraction": not dynamic,
         "entrypoint_present": has_defined_symbol(nm_output, "vm_rust_backing"),
     }
-    compiler = resolve_rustc()
-    build_script = R / "tools/vm/build_guest_test.sh"
-    flags = next(
-        (
-            l.split("=", 1)[1].strip('"')
-            for l in build_script.read_text().splitlines()
-            if l.startswith("RUSTFLAGS=")
-        ),
-        None,
+    flags = (O / "rust-flags.txt").read_text().strip()
+    compiler_name = (O / "rust-compiler.txt").read_text().strip()
+    compiler = Path(shutil.which(compiler_name) or compiler_name).resolve()
+    config_path = Path(os.environ.get("KERNEL_OUTPUT", f"/lib/modules/{os.uname().release}/build")) / ".config"
+    config = config_path.read_text()
+    ibt = "CONFIG_X86_KERNEL_IBT=y" in config
+    rethunk = any(name + "=y" in config for name in ("CONFIG_MITIGATION_RETHUNK", "CONFIG_RETHUNK"))
+    retpoline = any(name + "=y" in config for name in ("CONFIG_MITIGATION_RETPOLINE", "CONFIG_RETPOLINE"))
+    checks["target_kernel_ibt_flags"] = not ibt or (
+        "-Z cf-protection=branch" in flags and "-C jump-tables=no" in flags
     )
-    if flags is None:
-        raise SystemExit(f"missing RUSTFLAGS= definition in {build_script}")
+    checks["no_naked_ret_under_rethunk"] = not rethunk or not re.search(r"\tretq?\b", assembly)
+    checks["no_bare_indirect_branch_under_retpoline"] = not retpoline or not re.search(
+        r"\t(?:callq?|jmpq?)\s+\*", assembly
+    )
     d = {
         "passed": all(checks.values()),
         "checks": checks,
