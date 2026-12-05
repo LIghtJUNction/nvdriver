@@ -24,6 +24,7 @@ FUNCTIONS = (
     ("void", "nv_rs_rmapi_owner_open_end"),
     ("int", "nv_rs_rmapi_gpu_open_file"),
     ("int", "nv_rs_rmapi_kernel_open_gpu"),
+    ("int", "nv_rs_rmapi_dmabuf_admit"),
     ("int", "nv_rs_rmapi_external_get"),
     ("void", "nv_rs_rmapi_external_put"),
 )
@@ -85,9 +86,9 @@ def extract(source: str) -> list[str]:
     masked = mask_c(source)
     output = []
     for result_type, name in FUNCTIONS:
-        # Production definitions begin in column zero. Counting all preceding
-        # braces fails on mutually exclusive #if/#else function bodies.
-        pattern = rf"^(?:static\s+)?{result_type}\s+{name}\s*\("
+        # Production definitions start at column zero. Counting braces over
+        # preceding #if/#else arms would count both forms of one statement.
+        pattern = rf"^(?:static[ \t]+)?{result_type}[ \t]+{name}[ \t]*\("
         definitions = []
         for match in re.finditer(pattern, masked, re.MULTILINE):
             end = block_end(masked, match.end() - 1, "(", ")")
@@ -131,7 +132,7 @@ struct device_attribute { int unused; };
 struct pci_bus { u32 domain; u8 number; };
 struct pci_dev { struct device dev; struct pci_bus *bus; u8 devfn; u16 device; };
 struct miscdevice { int unused; };
-struct inode { int major, minor; };
+struct inode { unsigned int major, minor; };
 struct file { void *private_data; };
 struct nv_rs_gpu_owner { int id; };
 struct nv_rs_rmapi_file { u32 generation; int gpu; };
@@ -150,6 +151,7 @@ struct nv_rs_rmapi_gpu_node {
 
 static struct nv_rs_rmapi_gpu_node nv_rs_rmapi_gpu_nodes[NV_RS_RMAPI_MAX_GPUS];
 static struct mutex nv_rs_rmapi_lock;
+static struct mutex nv_rs_rmapi_gpu_dev_lock;
 static int state_storage;
 static void *nv_rs_rmapi_state;
 static int nv_rs_rmapi_owner_wq;
@@ -157,6 +159,14 @@ static int nv_rs_rmapi_remove_work;
 static unsigned remove_retries;
 #define READ_ONCE(x) (x)
 #define WRITE_ONCE(x, value) ((x) = (value))
+#define spin_lock_irqsave(lock, flags) do { \
+    assert(!(lock)->held); \
+    (lock)->held = true; (flags) = 0; \
+} while (0)
+#define spin_unlock_irqrestore(lock, flags) do { \
+    assert((lock)->held && (flags) == 0); \
+    (lock)->held = false; \
+} while (0)
 static void schedule_delayed_work(int *work, unsigned long delay)
 {
     assert(work == &nv_rs_rmapi_remove_work && delay == 0);
@@ -181,6 +191,7 @@ static int scheduled_prepare_result;
 static bool dmabuf_busy, compat_node;
 static unsigned int dmabuf_checks;
 static unsigned int tests_run;
+int nv_rs_rmapi_dmabuf_admit(struct pci_dev *pdev);
 
 static ssize_t prepare_reload_store(struct device *, struct device_attribute *, const char *, size_t);
 
@@ -190,13 +201,14 @@ static u32 pci_domain_nr(struct pci_bus *value) { return value->domain; }
 static bool nv_rs_ga10x_gsp_enabled(void) { return ga10x_enabled; }
 static const char *nv_rs_client_version(void) { return reported_version; }
 static bool nv_rs_runtime_engines(void) { return runtime_enabled; }
-static int imajor(struct inode *inode) { return inode->major; }
-static int iminor(struct inode *inode) { return inode->minor; }
+static unsigned int imajor(struct inode *inode) { return inode->major; }
+static unsigned int iminor(struct inode *inode) { return inode->minor; }
 
 static bool nv_rs_dmabuf_pdev_busy(struct pci_dev *pdev)
 {
     assert(pdev == &card && card.dev.held && nv_rs_rmapi_lock.held);
     assert(node()->reload_frozen);
+    assert(nv_rs_rmapi_dmabuf_admit(pdev) == -EBUSY);
     dmabuf_checks++;
     return dmabuf_busy;
 }
@@ -408,7 +420,7 @@ static ssize_t prepare(const char *text)
 
 static void assert_unlocked(void)
 {
-    assert(!nv_rs_rmapi_lock.held && !card.dev.held);
+    assert(!nv_rs_rmapi_lock.held && !card.dev.held && !nv_rs_rmapi_gpu_dev_lock.held);
     assert(contexts_live == 0);
 }
 
@@ -501,10 +513,21 @@ static void busy_and_contention(void)
     node()->runtime_start_users.value = 0;
     assert_unlocked();
 
-    reset_case("external BAR1 dma-buf users block preparation without freezing");
+    reset_case("peer-memory page tables block preparation without freezing");
     node()->external_users = 1;
     assert(prepare("1") == -EBUSY);
     assert(node()->external_users == 1 && !node()->reload_frozen && !prepare_calls);
+    assert_unlocked();
+
+    reset_case("published DMA-BUFs or queued unpins block preparation");
+    assert(nv_rs_rmapi_dmabuf_admit(&card) == 0);
+    assert(nv_rs_rmapi_dmabuf_admit(&other_card) == -ENODEV);
+    dmabuf_busy = true;
+    assert(prepare("1") == -EBUSY);
+    assert(!prepare_calls && nv_rs_rmapi_dmabuf_admit(&card) == 0);
+    dmabuf_busy = false;
+    assert(prepare("1") == 1);
+    assert(prepare_calls == 1 && nv_rs_rmapi_dmabuf_admit(&card) == -EBUSY);
     assert_unlocked();
 
     reset_case("device lock contention returns EBUSY without stealing lock");
