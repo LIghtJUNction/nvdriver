@@ -427,8 +427,7 @@ def audit_drm(stock_dir: pathlib.Path) -> list[dict]:
         "nv_drm_revoke_permission_ioctl": "NVIDIA_REVOKE_PERMISSIONS",
     }
     drm_partial_pending_rm_bridge = {
-        "nv_drm_gem_export_nvkms_memory_ioctl": "UAPI + Rust FFI + RM fd validation wired in nvidia_rs_drm.c (returns -EOPNOTSUPP until RM EXPORT_OBJECT_TO_FD bridge)",
-        "nv_drm_gem_export_dmabuf_memory_ioctl": "UAPI + Rust FFI + sgt + RM fd validation wired in nvidia_rs_drm.c (returns -EOPNOTSUPP until RM EXPORT_OBJECT_TO_FD bridge)",
+        "nv_drm_gem_export_dmabuf_memory_ioctl": "UAPI + sgt + RM fd validation wired in nvidia_rs_drm.c (returns -EOPNOTSUPP until RM external DMA-BUF wrapper + attachment lifetime bridge)",
     }
     entries = []
     for sym in drm_ioctls:

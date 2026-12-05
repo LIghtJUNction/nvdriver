@@ -236,6 +236,90 @@ void nv_rs_hbm_clock_backoff_log(u32 from_khz, u32 to_khz, u32 from_ndiv, u32 to
             to_khz / 1000, (to_khz % 1000) / 100,
             from_ndiv, to_ndiv, lock_us, reasons);
 }
+/*
+ * Every GV100 HBM2 session outcome other than a verified unlock, which the two functions above
+ * report. outcome is HbmOutcome and fault_kind is HbmSurveyFaultKind from hbm_clock.rs; the
+ * fault triple is only meaningful for a failed survey. current_khz is 0 when the live clock is
+ * unknown.
+ */
+void nv_rs_hbm_clock_outcome_log(u32 outcome, u32 requested_ndiv, u32 current_khz,
+                                 u32 fault_kind, u32 fault_fbpa, u32 fault_value)
+{
+    char fault[80];
+    u32 mhz = current_khz / 1000, mhz_tenth = (current_khz % 1000) / 100;
+
+    switch (fault_kind) {
+    case 1:
+        scnprintf(fault, sizeof(fault), "PMC_BOOT_0 read 0x%08x, not GV100", fault_value);
+        break;
+    case 2:
+        scnprintf(fault, sizeof(fault), "FBPA %u PLL config unreadable (0x%08x)",
+                  fault_fbpa, fault_value);
+        break;
+    case 3:
+        scnprintf(fault, sizeof(fault), "FBPA %u PLL coefficient unreadable (0x%08x)",
+                  fault_fbpa, fault_value);
+        break;
+    case 4:
+        scnprintf(fault, sizeof(fault), "FBPA %u PLL not locked (config 0x%08x)",
+                  fault_fbpa, fault_value);
+        break;
+    case 5:
+        scnprintf(fault, sizeof(fault), "FBPA %u PLL coefficient 0x%08x differs from FBPA 0",
+                  fault_fbpa, fault_value);
+        break;
+    default:
+        scnprintf(fault, sizeof(fault), "unknown fault %u", fault_kind);
+        break;
+    }
+
+    switch (outcome) {
+    case 0:
+        pr_info("nvidia_rs: GV100 HBM2 clock: left at %u.%u MHz (v100_hbm_ndiv=0)\n",
+                mhz, mhz_tenth);
+        break;
+    case 1:
+        pr_warn("nvidia_rs: GV100 HBM2 clock: v100_hbm_ndiv=%u not applied, PLL is not at a stock coefficient; left at %u.%u MHz\n",
+                requested_ndiv, mhz, mhz_tenth);
+        break;
+    case 2:
+        pr_info("nvidia_rs: GV100 HBM2 clock: already at %u.%u MHz, v100_hbm_ndiv=%u needs no change\n",
+                mhz, mhz_tenth, requested_ndiv);
+        break;
+    case 4:
+        if (requested_ndiv)
+            pr_warn("nvidia_rs: GV100 HBM2 clock: survey failed (%s); target coefficient not written, v100_hbm_ndiv=%u ignored until the next bring-up\n",
+                    fault, requested_ndiv);
+        else
+            pr_info("nvidia_rs: GV100 HBM2 clock: survey failed (%s); target coefficient not written, v100_hbm_ndiv writes are ignored until the next bring-up\n",
+                    fault);
+        break;
+    case 5:
+        pr_warn("nvidia_rs: GV100 HBM2 clock: v100_hbm_ndiv=%u did not lock or read back; rolled back to %u.%u MHz, further changes ignored until the next bring-up\n",
+                requested_ndiv, mhz, mhz_tenth);
+        break;
+    case 6:
+        pr_err("nvidia_rs: GV100 HBM2 clock: v100_hbm_ndiv=%u failed and the rollback could not be verified; live HBM2 clock unknown, further changes ignored until the next bring-up\n",
+               requested_ndiv);
+        break;
+    case 7:
+        pr_warn("nvidia_rs: GV100 HBM2 clock: v100_hbm_ndiv=%u ignored, an earlier survey or lock failure disabled HBM2 clock changes until the next bring-up\n",
+                requested_ndiv);
+        break;
+    case 8:
+        pr_err("nvidia_rs: GV100 HBM2 clock: v100_hbm_ndiv=%u did not lock or read back and was rolled back, but the survey after the rollback failed (%s); live HBM2 clock unknown, further changes ignored until the next bring-up\n",
+               requested_ndiv, fault);
+        break;
+    case 9:
+        pr_warn("nvidia_rs: GV100 HBM2 clock: v100_hbm_ndiv=%u not applied (%s); left at %u.%u MHz\n",
+                requested_ndiv, fault, mhz, mhz_tenth);
+        break;
+    default:
+        pr_warn("nvidia_rs: GV100 HBM2 clock: unexpected outcome %u (v100_hbm_ndiv=%u)\n",
+                outcome, requested_ndiv);
+        break;
+    }
+}
 static unsigned int v100_p0_gpc_ndiv = 190;
 module_param(v100_p0_gpc_ndiv, uint, 0644);
 MODULE_PARM_DESC(v100_p0_gpc_ndiv, "Live GV100/V100 dynamic P0 NAFLL GPC NDIV target (runtime-writable via sysfs; default 190=1425MHz w/ PMU VOLT V/F scaling, auto-caps to 172=1290MHz if VOLT HS scaling unavailable; 204=1530MHz; 0=boot 555MHz)");
@@ -540,6 +624,13 @@ void nv_rs_p0_boost_log(u32 gpc_from_khz, u32 gpc_to_khz, u32 xbar_to_khz)
             gpc_from_khz / 1000, (gpc_from_khz % 1000) / 100,
             gpc_to_khz / 1000, (gpc_to_khz % 1000) / 100,
             xbar_to_khz / 1000, (xbar_to_khz % 1000) / 100);
+}
+void nv_rs_p0_gpc_clamp_log(u32 gpu_id, u32 req_ndiv, u32 req_khz, u32 applied_ndiv, u32 applied_khz)
+{
+    pr_info("nvidia_rs: GV100 P0 GPC NDIV request capped gpu=0x%08x: requested %u (%u.%u MHz), applied %u (%u.%u MHz); boot-voltage cap active (LOGIC rail raise not confirmed)\n",
+            gpu_id,
+            req_ndiv, req_khz / 1000, (req_khz % 1000) / 100,
+            applied_ndiv, applied_khz / 1000, (applied_khz % 1000) / 100);
 }
 void nv_rs_volt_scale_log(u32 gpu_id, u32 load_st, u32 get_st, u32 set_st,
                           u32 boot_uv, u32 target_uv, u32 pwm_before, u32 pwm_after)
