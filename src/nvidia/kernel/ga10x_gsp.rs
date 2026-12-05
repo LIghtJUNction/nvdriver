@@ -1199,17 +1199,17 @@ impl Ga10xGsp {
         Ok((data, size, handle))
     }
 
+    /// Builds an unpatched Booter image into an empty slot.
     #[inline(never)]
-    fn booter_build_from_blob(
-        &mut self,
+    fn booter_build_image(
+        dma: &mut LinuxDma,
+        h: &mut Hs,
         which: u8,
         blob: &[u8],
-        patch_now: bool,
     ) -> Result<(), i32> {
         let b = fw::parse_booter(blob).map_err(fw_errno)?;
         let data =
             fw::span(blob, b.data_off as usize, b.ucode.image_len as usize).map_err(fw_errno)?;
-        let (h, dma) = self.hs_and_dma(which);
         h.patched = false;
         h.sig_src = if which == 1 { 3 } else { 2 };
         h.sigs_off = b.sigs_off;
@@ -1219,19 +1219,59 @@ impl Ga10xGsp {
             h.buf.free(dma);
             return Err(e);
         }
+        Ok(())
+    }
+
+    #[inline(never)]
+    fn booter_build_from_blob(
+        &mut self,
+        which: u8,
+        blob: &[u8],
+        patch_now: bool,
+    ) -> Result<(), i32> {
+        let (h, dma) = self.hs_and_dma(which);
+        Self::booter_build_image(dma, h, which, blob)?;
         if patch_now {
-            let u = b.ucode;
+            let (u, sigs_off) = {
+                let h = self.hs(which);
+                (h.ucode, h.sigs_off)
+            };
             let reg = u.fuse_register().map_err(fw_errno)?;
             let fuse = self.rd(reg);
             let idx = u.signature_index(fuse).map_err(fw_errno)?;
             let size = u.sig_size as usize;
-            let at = b.sigs_off as usize + idx as usize * size;
+            let at = sigs_off as usize + idx as usize * size;
             let sig = fw::span(blob, at, size).map_err(fw_errno)?;
             let (h, dma) = self.hs_and_dma(which);
             h.buf.write(dma, u64::from(u.sig_base_img), sig)?;
             h.patched = true;
         }
         Ok(())
+    }
+
+    /// Replaces the bundled Booters only after both new images are ready.
+    #[inline(never)]
+    fn booter_rebuild_for_release(
+        &mut self,
+        release: nv_rs_core::gpu::gsp_image::GspFwRelease,
+    ) -> Result<(), i32> {
+        let (load, unload) = booters_for(self.fw_family, release).ok_or(EOPNOTSUPP)?;
+        // Safety: all-zero Hs and DmaBuf fields are valid. Keep the two images on
+        // the heap rather than introducing a large kernel-stack staging object.
+        let mut staging = unsafe { Heap::<[Hs; 2]>::zeroed() }.ok_or(ENOMEM)?;
+        let images = staging.get();
+        let result = Self::booter_build_image(&mut self.dma, &mut images[0], 0, load)
+            .and_then(|()| Self::booter_build_image(&mut self.dma, &mut images[1], 1, unload));
+        if result.is_ok() {
+            core::mem::swap(&mut self.booter_load, &mut images[0]);
+            core::mem::swap(&mut self.booter_unload, &mut images[1]);
+            self.release = release;
+        }
+        // On failure these are partial new images; on success they are the old
+        // pair. The live pair and its release stay intact until the commit above.
+        images[0].buf.free(&mut self.dma);
+        images[1].buf.free(&mut self.dma);
+        result
     }
 
     /// A ucode slot and the DMA context, borrowed together.
@@ -1324,16 +1364,13 @@ impl Ga10xGsp {
             return Err(err);
         };
         if active_release != self.release {
-            self.release = active_release;
             if self.fw_family == nv_rs_core::gpu::gsp_boot::GspFirmwareChipFamily::Ga10x {
-                self.booter_load.buf.free(&mut self.dma);
-                self.booter_load.patched = false;
-                self.booter_unload.buf.free(&mut self.dma);
-                self.booter_unload.patched = false;
-                if let Err(e) = self.booter_build(0).and_then(|_| self.booter_build(1)) {
+                if let Err(e) = self.booter_rebuild_for_release(active_release) {
                     unsafe { nv_rs_firmware_release(handle) };
                     return Err(e);
                 }
+            } else {
+                self.release = active_release;
             }
         }
         let r = self.gsprm_copy(unsafe { core::slice::from_raw_parts(data, size) });
