@@ -402,6 +402,7 @@ unsafe fn disp_engine_service() -> bool {
             let old_get = ptr::read_volatile(get_ptr);
             if put != old_get {
                 completed = true;
+                method_log_record(client, h_object, slot.mem_kva, old_get, put);
             }
             if old_get != get {
                 ptr::write_volatile(get_ptr, get);
@@ -417,31 +418,140 @@ unsafe fn disp_engine_service() -> bool {
         completed
     }
 }
-/// Invokes NVKMS's registered `0x7e` display-channel completion callbacks.
-/// The real RM calls them from its notifier interrupt; the emulation has no
-/// such IRQ, so the display tick delivers them after engine completion.
+/// Posts one display-completion notification per registered `0x7e` event into
+/// the GPU's kernel-callback ring. The real RM calls these from its notifier
+/// interrupt (`osEventNotificationWithInfo`, 0x10d130); the emulated engine has
+/// no such IRQ, so the tick posts after a channel completes and the existing
+/// REA-verified `dispatch_kernel_cbs` makes the call.
+///
+/// The event buffer is `NVOS01_EVENT_DATA` (2 words). `_nv000116kms`
+/// (modeset `.text+0x624e0`) reads word0 and hands it to the per-channel
+/// completion scan (`_nv000704kms` via `_nv002686kms`), which treats it as a
+/// host VA inside one of the channel's armed windows (`va - chan+0x40`
+/// arithmetic). A value of 0 matches no window (every VA is above 0), so the
+/// sweep returns with no completion and `_nv002687kms` ACKs via control
+/// `0x20802802` — harmless, and it proves the whole callback path runs. The
+/// real armed semaphore VA comes from `METHOD_LOG` observation of the
+/// completed method stream (next round).
+///
+/// # Safety
+/// Takes `nv_rs_rm_api_lock` only for the snapshot; callbacks execute via the
+/// ring drain outside every RM lock (`dispatch_kernel_cbs` contract).
 #[inline(never)]
-unsafe fn dispatch_display_event_callbacks() {
+unsafe fn post_display_completion_events() {
     unsafe {
-        let mut calls = [(0u64, 0u64, 0u32); 8];
-        let mut n = 0usize;
+        let mut posted = 0usize;
         {
             let _guard = LockGuard::acquire();
+            let gpu_id = ptr::read_volatile(ptr::addr_of!(DISP_GPU_ID));
+            let Some(g) = crate::ga10x::get(gpu_id) else {
+                return;
+            };
             let base = ptr::addr_of!(DISP_EVENT_CBS) as *const DispEventCb;
             let mut i = 0usize;
-            while i < DISP_EVENT_CBS_LEN && n < calls.len() {
+            while i < DISP_EVENT_CBS_LEN {
                 let cb = ptr::read(base.add(i));
                 if cb.active && disp_mut().owns_channel_object_for(cb.client, cb.source) {
-                    calls[n] = (cb.func, cb.arg, cb.handle);
-                    n += 1;
+                    let pending = crate::ga10x_events::PendingKernelCb {
+                        client: cb.client,
+                        class: nv_rs_core::rmapi::event::CLASS_KERNEL_CALLBACK_EX,
+                        h_event: cb.handle,
+                        data: 0,
+                        status: NV_OK,
+                        callback_fn: cb.func,
+                        callback_arg: cb.arg,
+                        ev_data: [0, 0],
+                        ev_data_words: 2,
+                    };
+                    if g.ev.queue_kernel_cb(pending) {
+                        posted += 1;
+                        ptr::write_volatile(
+                            ptr::addr_of_mut!(EVENT_POSTS),
+                            ptr::read_volatile(ptr::addr_of!(EVENT_POSTS)).wrapping_add(1),
+                        );
+                    }
                 }
                 i += 1;
             }
         }
-        if n > 0 {
-            let f: extern "C" fn(u64, u64, u32, u32, u32) =
-                core::mem::transmute(calls[0].0);
-            f(calls[0].1, 0, calls[0].2, 0x8000_0000, 0);
+        if posted > 0 {
+            let gpu_id = ptr::read_volatile(ptr::addr_of!(DISP_GPU_ID));
+            if let Some(g) = crate::ga10x::get(gpu_id) {
+                g.ev.dispatch_kernel_cbs();
+            }
+        }
+    }
+}
+
+/// Observation ring for completed method streams: the consumed bytes of a
+/// channel's push buffer at the moment GET catches up (method words, from the
+/// old GET). Read after a flip test to identify the semaphore/notification
+/// methods NVKMS pushed, i.e. the host VA the completion event must carry.
+#[repr(C)]
+#[derive(Clone, Copy)]
+struct MethodRec {
+    seq: u64,
+    client: u32,
+    chan: u32,
+    from_get: u32,
+    to_put: u32,
+    words: [u32; 8],
+}
+
+const METHOD_LOG_LEN: usize = 16;
+static mut METHOD_LOG: [MethodRec; METHOD_LOG_LEN] = [MethodRec {
+    seq: 0,
+    client: 0,
+    chan: 0,
+    from_get: 0,
+    to_put: 0,
+    words: [0; 8],
+}; METHOD_LOG_LEN];
+static mut METHOD_SEQ: u64 = 0;
+static mut EVENT_POSTS: u64 = 0;
+
+/// Records the first 8 words of the consumed region `[old_get, put)` of a
+/// channel push buffer. The method area starts at `mem_kva + 0x08` (page+0 is
+/// PUT, page+4 GET).
+///
+/// # Safety
+/// `base` must be the live CPU base of a channel with at least `put` bytes of
+/// method area; called under `nv_rs_rm_api_lock` from `disp_engine_service`.
+unsafe fn method_log_record(client: u32, chan: u32, base: u64, old_get: u32, put: u32) {
+    unsafe {
+        METHOD_SEQ = METHOD_SEQ.wrapping_add(1);
+        let seq = METHOD_SEQ;
+        let slot = &mut *((ptr::addr_of_mut!(METHOD_LOG) as *mut MethodRec)
+            .add((seq as usize) % METHOD_LOG_LEN));
+        slot.seq = seq;
+        slot.client = client;
+        slot.chan = chan;
+        slot.from_get = old_get;
+        slot.to_put = put;
+        let mut src = (base + 0x08 + u64::from(old_get)) as *const u32;
+        let room = u64::from(put.wrapping_sub(old_get));
+        let mut j = 0usize;
+        while j < 8 {
+            if ((j as u64) * 4) >= room {
+                slot.words[j] = 0;
+            } else {
+                slot.words[j] = ptr::read_volatile(src);
+            }
+            src = src.add(1);
+            j += 1;
+        }
+    }
+}
+
+/// Diagnostic: total completion posts made and total method records.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn nv_rs_modeset_diag_events(posts: *mut u64, seq: *mut u64) {
+    unsafe {
+        if !posts.is_null() {
+            *posts = ptr::read_volatile(ptr::addr_of!(EVENT_POSTS));
+        }
+        if !seq.is_null() {
+            *seq = ptr::read_volatile(ptr::addr_of!(METHOD_SEQ));
         }
     }
 }
@@ -898,7 +1008,7 @@ pub unsafe extern "C" fn nv_rs_modeset_display_tick() -> bool {
                 nv_rs_modeset_dispatch_irq(2, gpu_id, 0, 0);
             }
             if completed {
-                dispatch_display_event_callbacks();
+                post_display_completion_events();
             }
         }
         true
@@ -1489,17 +1599,14 @@ struct DispEventCb {
 /// notifier interrupt; the emulated engine has no such IRQ, so the tick calls
 /// them after completing a channel submission.
 const DISP_EVENT_CBS_LEN: usize = 8;
-static mut DISP_EVENT_CBS: [DispEventCb; DISP_EVENT_CBS_LEN] = [
-    DispEventCb {
-        active: false,
-        client: 0,
-        source: 0,
-        handle: 0,
-        func: 0,
-        arg: 0,
-    };
-    8
-];
+static mut DISP_EVENT_CBS: [DispEventCb; DISP_EVENT_CBS_LEN] = [DispEventCb {
+    active: false,
+    client: 0,
+    source: 0,
+    handle: 0,
+    func: 0,
+    arg: 0,
+}; 8];
 
 /// Records an `NV0005_ALLOC_PARAMETERS` kernel-callback-event allocation whose
 /// parent is a display channel. `data` (+0x10 in the params) points at
@@ -1800,110 +1907,114 @@ pub unsafe extern "C" fn nv_rs_modeset_op(
         // reports engine state.
         disp_engine_service();
         if !has_live_gsp_display() {
-        match RmKernelOp::from_u32(op_raw) {
-            Some(RmKernelOp::Control) => {
-                // NVOS54_PARAMETERS at ops_cmd + 8:
-                // +0x00 hClient, +0x04 hObject, +0x08 cmd, +0x0c flags,
-                // +0x10 params (u64), +0x18 paramsSize (u32), +0x1c status (u32)
-                let nvos54 = (ops_cmd as *mut u8).add(8);
-                let cmd = *(nvos54.add(0x08) as *const u32);
-                let params_ptr = *(nvos54.add(0x10) as *const u64) as *mut u8;
-                let params_size = *(nvos54.add(0x18) as *const u32);
-                if let Some(status) = try_handle_dev_classlist(cmd, params_ptr, params_size) {
-                    *(nvos54.add(0x1c) as *mut u32) = status;
-                    return;
-                }
-                if let Some(status) = try_handle_gpu_engines(cmd, params_ptr, params_size) {
-                    *(nvos54.add(0x1c) as *mut u32) = status;
-                    return;
-                }
-                if let Some(status) = try_handle_disp_probe(cmd, params_ptr, params_size) {
-                    *(nvos54.add(0x1c) as *mut u32) = status;
-                    return;
-                }
-                if let Some(status) = try_handle_disp_power(cmd, params_ptr, params_size) {
-                    *(nvos54.add(0x1c) as *mut u32) = status;
-                    return;
-                }
-                if let Some(status) = try_handle_base_display_class(cmd, params_ptr, params_size) {
-                    *(nvos54.add(0x1c) as *mut u32) = status;
-                    return;
-                }
-                if let Some(status) = try_handle_imp_is_mode_possible(cmd, params_ptr, params_size)
-                {
-                    *(nvos54.add(0x1c) as *mut u32) = status;
-                    return;
-                }
-                if let Some(status) = try_handle_ctxdma_notify(cmd, params_ptr, params_size) {
-                    *(nvos54.add(0x1c) as *mut u32) = status;
-                    return;
-                }
-                if let Some(status) = try_handle_display_caps(cmd, params_ptr, params_size) {
-                    *(nvos54.add(0x1c) as *mut u32) = status;
-                    return;
-                }
-                if let Some(status) = try_handle_display_available(cmd, params_ptr, params_size) {
-                    *(nvos54.add(0x1c) as *mut u32) = status;
-                    return;
-                }
-                if let Some(status) = try_handle_bus_info(cmd, params_ptr, params_size) {
-                    *(nvos54.add(0x1c) as *mut u32) = status;
-                    return;
-                }
-                if let Some(status) = try_handle_disp_channel_idle(cmd, params_ptr, params_size) {
-                    *(nvos54.add(0x1c) as *mut u32) = status;
-                    return;
-                }
-                if let Some(status) = try_handle_disp_ctrl(cmd, params_ptr, params_size) {
-                    *(nvos54.add(0x1c) as *mut u32) = status;
-                    return;
-                }
-            }
-            Some(RmKernelOp::Alloc) => {
-                let nvos21 = (ops_cmd as *mut u8).add(8);
-                if let Some(status) = try_handle_disp_alloc(nvos21) {
-                    *(nvos21.add(0x28) as *mut u32) = status;
-                    return;
-                }
-            }
-            Some(RmKernelOp::Free) => {
-                // NVOS00_PARAMETERS at ops_cmd + 8:
-                // +0x00 hRoot, +0x04 hObjectParent, +0x08 hObjectOld, +0x0c status
-                let nvos00 = (ops_cmd as *mut u8).add(8);
-                let h_client = *(nvos00 as *const u32);
-                let h_object_old = *(nvos00.add(0x08) as *const u32);
-                if let Some(slot) = disp_mut().detach_object_for(h_client, h_object_old) {
-                    if slot.mem_alloc != 0 {
-                        // The backing made in `try_handle_disp_alloc`; nothing else
-                        // holds the token.
-                        nv_rs_rmapi_os_free_pages(slot.mem_alloc);
+            match RmKernelOp::from_u32(op_raw) {
+                Some(RmKernelOp::Control) => {
+                    // NVOS54_PARAMETERS at ops_cmd + 8:
+                    // +0x00 hClient, +0x04 hObject, +0x08 cmd, +0x0c flags,
+                    // +0x10 params (u64), +0x18 paramsSize (u32), +0x1c status (u32)
+                    let nvos54 = (ops_cmd as *mut u8).add(8);
+                    let cmd = *(nvos54.add(0x08) as *const u32);
+                    let params_ptr = *(nvos54.add(0x10) as *const u64) as *mut u8;
+                    let params_size = *(nvos54.add(0x18) as *const u32);
+                    if let Some(status) = try_handle_dev_classlist(cmd, params_ptr, params_size) {
+                        *(nvos54.add(0x1c) as *mut u32) = status;
+                        return;
                     }
-                    *(nvos00.add(0x0c) as *mut u32) = NV_OK;
-                    return;
+                    if let Some(status) = try_handle_gpu_engines(cmd, params_ptr, params_size) {
+                        *(nvos54.add(0x1c) as *mut u32) = status;
+                        return;
+                    }
+                    if let Some(status) = try_handle_disp_probe(cmd, params_ptr, params_size) {
+                        *(nvos54.add(0x1c) as *mut u32) = status;
+                        return;
+                    }
+                    if let Some(status) = try_handle_disp_power(cmd, params_ptr, params_size) {
+                        *(nvos54.add(0x1c) as *mut u32) = status;
+                        return;
+                    }
+                    if let Some(status) =
+                        try_handle_base_display_class(cmd, params_ptr, params_size)
+                    {
+                        *(nvos54.add(0x1c) as *mut u32) = status;
+                        return;
+                    }
+                    if let Some(status) =
+                        try_handle_imp_is_mode_possible(cmd, params_ptr, params_size)
+                    {
+                        *(nvos54.add(0x1c) as *mut u32) = status;
+                        return;
+                    }
+                    if let Some(status) = try_handle_ctxdma_notify(cmd, params_ptr, params_size) {
+                        *(nvos54.add(0x1c) as *mut u32) = status;
+                        return;
+                    }
+                    if let Some(status) = try_handle_display_caps(cmd, params_ptr, params_size) {
+                        *(nvos54.add(0x1c) as *mut u32) = status;
+                        return;
+                    }
+                    if let Some(status) = try_handle_display_available(cmd, params_ptr, params_size)
+                    {
+                        *(nvos54.add(0x1c) as *mut u32) = status;
+                        return;
+                    }
+                    if let Some(status) = try_handle_bus_info(cmd, params_ptr, params_size) {
+                        *(nvos54.add(0x1c) as *mut u32) = status;
+                        return;
+                    }
+                    if let Some(status) = try_handle_disp_channel_idle(cmd, params_ptr, params_size)
+                    {
+                        *(nvos54.add(0x1c) as *mut u32) = status;
+                        return;
+                    }
+                    if let Some(status) = try_handle_disp_ctrl(cmd, params_ptr, params_size) {
+                        *(nvos54.add(0x1c) as *mut u32) = status;
+                        return;
+                    }
                 }
-            }
-            Some(RmKernelOp::MapMemory) => {
-                if try_handle_disp_map(ops_cmd as *mut u8).is_some() {
-                    return;
+                Some(RmKernelOp::Alloc) => {
+                    let nvos21 = (ops_cmd as *mut u8).add(8);
+                    if let Some(status) = try_handle_disp_alloc(nvos21) {
+                        *(nvos21.add(0x28) as *mut u32) = status;
+                        return;
+                    }
                 }
-            }
-            Some(RmKernelOp::UnmapMemory) => {
-                // Kernel NVOS34 at `ops_cmd + 8` (`_nv003180kms`):
-                // +0x00 hClient, +0x04 hDevice, +0x08 hMemory, +0x18 status.
-                // The address is the channel object's own page and stays reserved
-                // until the object is freed, so dropping the mapping only has to
-                // report success.
-                let nvos34 = (ops_cmd as *mut u8).add(8);
-                let h_client = *(nvos34 as *const u32);
-                let h_memory = *(nvos34.add(0x08) as *const u32);
-                if disp_mut().owns_channel_object_for(h_client, h_memory) {
-                    *(nvos34.add(0x18) as *mut u32) = NV_OK;
-                    return;
+                Some(RmKernelOp::Free) => {
+                    // NVOS00_PARAMETERS at ops_cmd + 8:
+                    // +0x00 hRoot, +0x04 hObjectParent, +0x08 hObjectOld, +0x0c status
+                    let nvos00 = (ops_cmd as *mut u8).add(8);
+                    let h_client = *(nvos00 as *const u32);
+                    let h_object_old = *(nvos00.add(0x08) as *const u32);
+                    if let Some(slot) = disp_mut().detach_object_for(h_client, h_object_old) {
+                        if slot.mem_alloc != 0 {
+                            // The backing made in `try_handle_disp_alloc`; nothing else
+                            // holds the token.
+                            nv_rs_rmapi_os_free_pages(slot.mem_alloc);
+                        }
+                        *(nvos00.add(0x0c) as *mut u32) = NV_OK;
+                        return;
+                    }
                 }
+                Some(RmKernelOp::MapMemory) => {
+                    if try_handle_disp_map(ops_cmd as *mut u8).is_some() {
+                        return;
+                    }
+                }
+                Some(RmKernelOp::UnmapMemory) => {
+                    // Kernel NVOS34 at `ops_cmd + 8` (`_nv003180kms`):
+                    // +0x00 hClient, +0x04 hDevice, +0x08 hMemory, +0x18 status.
+                    // The address is the channel object's own page and stays reserved
+                    // until the object is freed, so dropping the mapping only has to
+                    // report success.
+                    let nvos34 = (ops_cmd as *mut u8).add(8);
+                    let h_client = *(nvos34 as *const u32);
+                    let h_memory = *(nvos34.add(0x08) as *const u32);
+                    if disp_mut().owns_channel_object_for(h_client, h_memory) {
+                        *(nvos34.add(0x18) as *mut u32) = NV_OK;
+                        return;
+                    }
+                }
+                _ => {}
             }
-            _ => {}
-        }
-
         }
         // Strict lock order: nv_rs_rm_api_lock (`_guard`) -> nv_rs_rmapi_lock (`_node_guard`).
         let _node_guard = RmapiNodeLockGuard::acquire();
@@ -2870,8 +2981,14 @@ pub extern "C" fn nv_rs_nvkms_validate_grant_swap_group(
     swap_group_handle: u32,
     fd: i32,
 ) -> i32 {
-    nv_rs_core::nvkms::validate_grant_swap_group(address, size, device_handle, swap_group_handle, fd)
-        .map_or_else(|e| e, |()| 0)
+    nv_rs_core::nvkms::validate_grant_swap_group(
+        address,
+        size,
+        device_handle,
+        swap_group_handle,
+        fd,
+    )
+    .map_or_else(|e| e, |()| 0)
 }
 
 #[unsafe(no_mangle)]
