@@ -9,7 +9,9 @@ modules:
 	@test "$(NV_KERNEL_MODULES)" = "" -o "$(NV_KERNEL_MODULES)" = "nvidia_rs" || { echo "modules builds nvidia_rs only; use uvm-bridge or modeset-bridge for those bridges"; exit 2; }
 	$(MAKE) -C $(ROOT)/src/nvidia all
 	$(MAKE) -C $(KERNEL_OUTPUT) M=$(ROOT)/kernel-open NV_RS_BUILD_MARKER_SHIMS=$(NV_RS_BUILD_MARKER_SHIMS) modules
-	cd $(ROOT) && python3 tools/check_kernel_module.py
+	cd $(ROOT) && \
+		KERNEL_OUTPUT=$(call nv_rs_shell_quote,$(realpath $(KERNEL_OUTPUT))) \
+		python3 tools/check_kernel_module.py
 marker-shims:
 	$(MAKE) NV_RS_BUILD_MARKER_SHIMS=1 modules
 uvm-bridge: modules

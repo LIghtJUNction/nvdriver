@@ -1,8 +1,8 @@
 #!/bin/sh
 # Replaces the loaded nvidia_rs with a fresh build, without a reboot.
 #
-#   NV_RS_DEV_RELOAD_BDF=0000:01:00.0 sh tools/dev_reload.sh [path/to/nvidia_rs.ko] [extra module parameters...]
-#   NV_RS_DEV_RELOAD_BDF=0000:01:00.0 sh tools/dev_reload.sh --unload-only
+#   NV_RS_DEV_RELOAD_BDF=0000:01:00.0 sh tools/dev_reload.sh [--check] [path/to/nvidia_rs.ko] [extra module parameters...]
+#   NV_RS_DEV_RELOAD_BDF=0000:01:00.0 sh tools/dev_reload.sh [--check] --unload-only
 #
 # NV_RS_DEV_RELOAD_BDF is required and names the only GPU this script may unbind; it also becomes
 # pci_target. Nothing else is bound or reset. Extra parameters are passed to insmod as given
@@ -29,6 +29,11 @@ for d in "$DRIVER"/*:*:*.*; do
     [ "${d##*/}" = "$NV_RS_DEV_RELOAD_BDF" ] || { echo "refusing: nvidia_rs is also bound to ${d##*/}; only $NV_RS_DEV_RELOAD_BDF is allowed"; exit 2; }
 done
 KO=kernel-open/nvidia_rs.ko
+CHECK_ONLY=0
+if [ "${1:-}" = "--check" ]; then
+    CHECK_ONLY=1
+    shift
+fi
 UNLOAD_ONLY=0
 if [ "${1:-}" = "--unload-only" ]; then
     [ "$#" -eq 1 ] || { echo "--unload-only takes no other arguments" >&2; exit 2; }
@@ -54,13 +59,52 @@ if [ "$UNLOAD_ONLY" -eq 0 ]; then
         exit 2
     fi
 fi
+KO_DIR=$(dirname "$KO")
+MODESET_KO="$KO_DIR/nvidia_rs_modeset.ko"
+DRM_KO="$KO_DIR/nvidia_rs_drm.ko"
+RELOAD_MODESET=0
+RELOAD_DRM=0
+MODESET_ARGS=""
+DRM_ARGS=""
+
+read_bool_param() {
+    if [ -r "$1" ]; then
+        case "$(cat "$1" 2>/dev/null)" in
+            Y|y|1) echo 1 ;;
+            N|n|0) echo 0 ;;
+        esac
+    fi
+}
+
+if [ -e /sys/module/nvidia_rs_modeset ]; then
+    [ "$UNLOAD_ONLY" -ne 0 ] || [ -f "$MODESET_KO" ] || { echo "missing $MODESET_KO (needed to reload loaded nvidia_rs_modeset)"; exit 2; }
+    RELOAD_MODESET=1
+    v=$(read_bool_param /sys/module/nvidia_rs_modeset/parameters/virtual_display)
+    [ -n "$v" ] && MODESET_ARGS="$MODESET_ARGS virtual_display=$v"
+    if [ -r /sys/module/nvidia_rs_modeset/parameters/max_alloc_mb ]; then
+        v=$(cat /sys/module/nvidia_rs_modeset/parameters/max_alloc_mb 2>/dev/null)
+        case "$v" in ''|*[!0-9]*) ;; *) MODESET_ARGS="$MODESET_ARGS max_alloc_mb=$v" ;; esac
+    fi
+fi
+
+if [ -e /sys/module/nvidia_rs_drm ]; then
+    [ "$UNLOAD_ONLY" -ne 0 ] || [ -f "$DRM_KO" ] || { echo "missing $DRM_KO (needed to reload loaded nvidia_rs_drm)"; exit 2; }
+    RELOAD_DRM=1
+    for p in modeset fbdev compat_drm_name; do
+        v=$(read_bool_param "/sys/module/nvidia_rs_drm/parameters/$p")
+        [ -n "$v" ] && DRM_ARGS="$DRM_ARGS $p=$v"
+    done
+fi
+
 sh tools/dev_health.sh pre || { echo "health check failed: no reload attempted"; exit 1; }
 
 holders() {
     for p in /proc/[0-9]*; do
-        if sudo ls -l "$p/fd" 2>/dev/null | grep -Eq 'nvidia-rs|/dev/nvidia(ctl|[0-9]|-uvm|-modeset)'; then
-            echo "  ${p#/proc/} $(cat "$p/comm" 2>/dev/null)"
-        fi
+        devices=$(sudo -n ls -l "$p/fd" 2>/dev/null |
+            sed -n 's/^.* -> //p' |
+            grep -E 'nvidia-rs|/dev/nvidia(ctl|[0-9]|-uvm|-modeset)')
+        [ -n "$devices" ] || continue
+        printf '  %s %s\n%s\n' "${p#/proc/}" "$(cat "$p/comm" 2>/dev/null)" "$devices"
     done
 }
 
@@ -75,7 +119,9 @@ module_step() {
     return "$result"
 }
 
+LOADED=0
 if [ -e /sys/module/nvidia_rs ]; then
+    LOADED=1
     prepare=
     if [ -e "$DRIVER/$NV_RS_DEV_RELOAD_BDF" ]; then
         ada_param=/sys/module/nvidia_rs/parameters/experimental_r620_ada
@@ -95,6 +141,24 @@ if [ -e /sys/module/nvidia_rs ]; then
             prepare=$attribute
         fi
     fi
+    if [ "$CHECK_ONLY" -eq 1 ]; then
+        H=$(holders)
+        if [ -n "$H" ]; then
+            printf 'Processes with NVIDIA device nodes open:\n%s\n' "$H"
+            exit 1
+        fi
+    fi
+fi
+
+if [ "$CHECK_ONLY" -eq 1 ]; then
+    if [ "$UNLOAD_ONLY" -eq 0 ]; then
+        printf 'Candidate %s matches kernel release %s.\n' "$KO" "${vermagic%% *}"
+    fi
+    printf 'Reload preflight passed for %s.\n' "$NV_RS_DEV_RELOAD_BDF"
+    exit 0
+fi
+
+if [ "$LOADED" -eq 1 ]; then
     PERSISTED=0
     systemctl is-active --quiet nvidia-persistenced 2>/dev/null && PERSISTED=1
     service_state=$(systemctl show -p LoadState --value nvidia-persistenced) || exit "$?"
@@ -108,6 +172,29 @@ if [ -e /sys/module/nvidia_rs ]; then
         # Nothing was torn down yet: put the service back.
         [ "$PERSISTED" -eq 0 ] || sudo systemctl start nvidia-persistenced 2>/dev/null
         exit 1
+    fi
+    # Display modules must release their GPU state before the firmware shutdown gate.
+    if [ "$RELOAD_DRM" -ne 0 ]; then
+        module_step 'rmmod nvidia_rs_drm' rmmod nvidia_rs_drm || {
+            result=$?
+            if [ "$result" -ne 124 ] && [ "$result" -ne 137 ] && [ "$PERSISTED" -ne 0 ]; then
+                sudo systemctl start nvidia-persistenced
+            fi
+            exit "$result"
+        }
+    fi
+    if [ "$RELOAD_MODESET" -ne 0 ]; then
+        module_step 'rmmod nvidia_rs_modeset' rmmod nvidia_rs_modeset || {
+            modeset_error=$?
+            if [ "$modeset_error" -ne 124 ] && [ "$modeset_error" -ne 137 ]; then
+                if [ "$RELOAD_DRM" -ne 0 ] && [ -e /sys/module/nvidia_rs_modeset ] && [ -f "$DRM_KO" ]; then
+                    # shellcheck disable=SC2086
+                    module_step "restore $DRM_KO" insmod "$DRM_KO" $DRM_ARGS || exit "$modeset_error"
+                fi
+                [ "$PERSISTED" -eq 0 ] || sudo systemctl start nvidia-persistenced
+            fi
+            exit "$modeset_error"
+        }
     fi
     if [ -e "$DRIVER/$NV_RS_DEV_RELOAD_BDF" ]; then
         if [ -n "$prepare" ]; then
@@ -140,10 +227,22 @@ fi
 
 [ "$UNLOAD_ONLY" -eq 0 ] || exit 0
 module_step "insmod $KO" insmod "$KO" "$@" || exit "$?"
+if [ "$RELOAD_MODESET" -ne 0 ]; then
+    # shellcheck disable=SC2086
+    module_step "insmod $MODESET_KO" insmod "$MODESET_KO" $MODESET_ARGS || exit "$?"
+fi
+if [ "$RELOAD_DRM" -ne 0 ]; then
+    # shellcheck disable=SC2086
+    module_step "insmod $DRM_KO" insmod "$DRM_KO" $DRM_ARGS || exit "$?"
+fi
 sudo udevadm settle || exit 1
 if [ "$REBIND" -ne 0 ]; then
     sudo bash tools/bind_dev_nodes.sh --bind || exit 1
 fi
 sudo journalctl -k --no-pager --since "$STAMP" -g 'nvidia_rs' | grep -v 'TRACE' | tail -40
-ls -l /dev/nvidiactl /dev/nvidia0 /dev/nvidia-uvm 2>&1
+if [ -e /dev/nvidia-modeset ]; then
+    ls -l /dev/nvidiactl /dev/nvidia0 /dev/nvidia-uvm /dev/nvidia-modeset 2>&1
+else
+    ls -l /dev/nvidiactl /dev/nvidia0 /dev/nvidia-uvm 2>&1
+fi
 sh tools/dev_health.sh post

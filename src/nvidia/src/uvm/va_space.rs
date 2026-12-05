@@ -1080,10 +1080,7 @@ impl<const R: usize, const C: usize> VaSpace<R, C> {
             else {
                 continue;
             };
-            let stop = backend.stop_channel(channel, self.user_channel_stops_are_immediate)?;
-            if stop == ChannelStop::Unconfirmed {
-                self.hold_unstopped(backend, gpu)?;
-            }
+            self.stop_channel_with_hold(backend, gpu, channel)?;
         }
         let keep = self.unstopped_gpus >> gpu & 1 != 0;
         for index in 0..C {
@@ -1782,8 +1779,21 @@ impl<const R: usize, const C: usize> VaSpace<R, C> {
         Ok(())
     }
 
-    /// Records that a channel in the GPU VA space of `gpu` was not confirmed stopped
-    /// ([`ChannelStop::Unconfirmed`]), as soon as the stop returns: from then on the channels
+    fn stop_channel_with_hold(
+        &mut self,
+        backend: &mut impl Backend,
+        gpu: u8,
+        channel: u64,
+    ) -> Result<(), Unavailable> {
+        let stop = backend.stop_channel(channel, self.user_channel_stops_are_immediate);
+        if !matches!(stop, Ok(ChannelStop::Stopped)) {
+            self.hold_unstopped(backend, gpu)?;
+        }
+        stop.map(|_| ())
+    }
+
+    /// Records that a channel in the GPU VA space of `gpu` was not confirmed stopped.
+    /// From then on the channels
     /// of that GPU VA space stay registered and mapped (`unregister_channel`), the backend
     /// frees no memory a mapping in it may reach (`Backend::hold_gpu_va_space`), and when it
     /// goes it is kept whole (`remove_gpu_va_space`). A channel is registered only in a
@@ -1863,11 +1873,7 @@ impl<const R: usize, const C: usize> VaSpace<R, C> {
         };
         if let Some(channel) = self.channels[index].as_ref() {
             let gpu = channel.gpu;
-            let stop =
-                backend.stop_channel(channel.token, self.user_channel_stops_are_immediate)?;
-            if stop == ChannelStop::Unconfirmed {
-                self.hold_unstopped(backend, gpu)?;
-            }
+            self.stop_channel_with_hold(backend, gpu, channel.token)?;
             if self.unstopped_gpus >> gpu & 1 != 0 {
                 // The channel, or another one in this GPU VA space, may still run: it stays
                 // registered and mapped until the GPU VA space goes (`remove_gpu_va_space`).

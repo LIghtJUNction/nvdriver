@@ -129,6 +129,13 @@ def run(name, args):
             return result
         return refuse("shell payload " + repr(args))
     if name == "rmmod":
+        if args in (["nvidia_rs_drm"], ["nvidia_rs_modeset"]):
+            module = args[0]
+            record("rmmod_" + module)
+            if case == "drm_timeout" and module == "nvidia_rs_drm":
+                return 124
+            shutil.rmtree(root / "sys/module" / module)
+            return 0
         if args != ["nvidia_rs"] or device.exists():
             return refuse("rmmod before unbind or wrong module")
         record("rmmod")
@@ -181,15 +188,15 @@ class ReloadGateTests(unittest.TestCase):
         for name in ("sudo", "timeout", "systemctl", "mountpoint", "journalctl", "rmmod", "fixture-step"):
             (self.root / "bin" / name).symlink_to(fixture)
         # Only explicit, nonprivileged shell/read utilities reach the host.
-        for name in ("sh", "dirname", "date", "grep", "cat", "ls", "tail"):
+        for name in ("sh", "dirname", "date", "grep", "cat", "ls", "sed", "tail"):
             command = shutil.which(name)
             if command is None:
                 self.fail(f"required utility unavailable: {name}")
             (self.root / "bin" / name).symlink_to(command)
 
-    def run_case(self, case: str) -> tuple[subprocess.CompletedProcess[str], list[str]]:
+    def run_case(self, case: str, *options: str) -> tuple[subprocess.CompletedProcess[str], list[str]]:
         result = subprocess.run(
-            [str(self.root / "bin/sh"), "tools/dev_reload.sh", "--unload-only"],
+            [str(self.root / "bin/sh"), "tools/dev_reload.sh", *options, "--unload-only"],
             cwd=self.root,
             env={
                 "PATH": str(self.root / "bin"),
@@ -268,6 +275,44 @@ class ReloadGateTests(unittest.TestCase):
         self.assertIn("cuda-holder", result.stdout + result.stderr)
         self.assertEqual(events, ["health_pre", "service_stop", "service_start"])
         self.assert_bound(events)
+
+    def test_display_modules_stop_before_firmware_shutdown(self) -> None:
+        for module in ("nvidia_rs_drm", "nvidia_rs_modeset"):
+            (self.root / "sys/module" / module).mkdir()
+        result, events = self.run_case("display")
+        self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
+        self.assertEqual(
+            events,
+            ["health_pre", "service_stop", "rmmod_nvidia_rs_drm", "rmmod_nvidia_rs_modeset",
+             "prepare", "prepare_complete", "alias_unbind", "unbind", "rmmod"],
+        )
+
+    def test_display_unload_timeout_leaves_firmware_and_binding_in_place(self) -> None:
+        (self.root / "sys/module/nvidia_rs_drm").mkdir()
+        result, events = self.run_case("drm_timeout")
+        self.assertEqual(result.returncode, 124, result.stdout + result.stderr)
+        self.assertEqual(events, ["health_pre", "service_stop", "rmmod_nvidia_rs_drm"])
+        self.assert_bound(events)
+        self.assertEqual((self.device / "prepare_reload").read_text(), "")
+
+    def test_check_passes_without_stopping_the_service(self) -> None:
+        result, events = self.run_case("check", "--check")
+        self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
+        self.assertIn("Reload preflight passed", result.stdout)
+        self.assertEqual(events, ["health_pre"])
+        self.assert_bound(events)
+        self.assertEqual((self.device / "prepare_reload").read_text(), "")
+
+    def test_check_reports_current_device_holder_without_stopping_the_service(self) -> None:
+        node = self.root / "dev/nvidiactl"
+        (self.root / "proc/123/fd/7").symlink_to(node)
+        result, events = self.run_case("check", "--check")
+        self.assertEqual(result.returncode, 1, result.stdout + result.stderr)
+        self.assertIn("123 cuda-holder", result.stdout)
+        self.assertIn(str(node), result.stdout)
+        self.assertEqual(events, ["health_pre"])
+        self.assert_bound(events)
+        self.assertEqual((self.device / "prepare_reload").read_text(), "")
 
     def test_failed_preflight_does_not_prepare_or_stop_service(self) -> None:
         result, events = self.run_case("health_failure")

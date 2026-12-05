@@ -10,6 +10,7 @@
 #include <linux/mman.h>
 #include <linux/uaccess.h>
 #include <linux/slab.h>
+#include <linux/mm.h>
 #include <linux/kthread.h>
 #include <linux/fs.h>
 #include <linux/file.h>
@@ -36,6 +37,8 @@
 bool nv_rs_ga10x_gsp_enabled(void);
 bool nv_rs_ga10x_gsp_enabled(void) { return false; }
 void nv_rs_uvm_unmap_gpu_dev(struct device *dev) { (void)dev; }
+void *nv_rs_uvm_kvzalloc(size_t size);
+void nv_rs_uvm_kvfree(void *ptr);
 void *nv_rs_uvm_kvzalloc(size_t size) { return kvzalloc(size, GFP_KERNEL); }
 void nv_rs_uvm_kvfree(void *ptr) { kvfree(ptr); }
 extern size_t vm_rust_backing_size(void);
@@ -173,7 +176,7 @@ static void gpu_lifetime(struct nv_rs_pci *pci)
  nano_result=vm_nano_timer(lease);CHECK(nano_result==23);nano_timer_checks=nano_result;
  os_event_checks=vm_os_event(lease);CHECK(os_event_checks==32);
  CHECK(vm_first_open_cpu_state(lease)==0);
- CHECK(!nv_rs_gpu_owner_register_open(owner, false));
+ CHECK(!nv_rs_gpu_owner_register_open(owner, NV_RS_GPU_OPEN_STANDALONE));
  snprintf(node,sizeof(node),"/dev/nvidia-rs-%s",dev_name(nv_rs_pci_device(pci)));
  error=vm_pci_power_usage(pci);
  irq_before=pdev->irq;

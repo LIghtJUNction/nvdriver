@@ -142,7 +142,7 @@ def run_dev(args):
     elif args.action == "unload":
         script, command = "dev_reload.sh", ["--unload-only"]
     else:
-        script, command = "dev_reload.sh", []
+        script, command = "dev_reload.sh", ["--check"] if args.check else []
         module = args.module or prefix / "kernel-open" / "nvidia_rs.ko"
         if not module.is_file():
             raise ValueError("pass --module with a built nvidia_rs.ko for the running kernel")
@@ -193,6 +193,7 @@ def main():
     reload.add_argument("--module", type=Path, help="built nvidia_rs.ko (default in a checkout)")
     reload.add_argument("--profile", choices=PROFILES, help="pass this profile to insmod")
     reload.add_argument("--libdir", type=Path, help="directory containing matched NVIDIA userspace")
+    reload.add_argument("--check", action="store_true", help="check module compatibility and current device holders only")
     unload = actions.add_parser("unload", help="unload the development module for one GPU")
     unload.add_argument("--bdf", type=pci_address, required=True)
     unload.add_argument("--libdir", type=Path, help="directory containing matched NVIDIA userspace")

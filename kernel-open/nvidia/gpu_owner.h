@@ -14,10 +14,13 @@ int nv_rs_gpu_owner_queue_init(void);
 void nv_rs_gpu_owner_queue_destroy(void);
 /* Takes the caller's PCI lease only on success; engine/IRQ state is quiescent. */
 int nv_rs_gpu_owner_create(struct nv_rs_pci *, const struct nv_rs_probe_info *, struct nv_rs_gpu_owner **);
-/* Exclusive probe owns a newly published owner through registration. */
-/* Production PCI diagnostics share the RM node's admission gate.
- * A standalone adapter can use the diagnostic node without an RM inventory. */
-int nv_rs_gpu_owner_register_open(struct nv_rs_gpu_owner *, bool requires_rmapi);
+enum nv_rs_gpu_open_mode {
+    NV_RS_GPU_OPEN_RMAPI,
+    NV_RS_GPU_OPEN_INVENTORY,
+    NV_RS_GPU_OPEN_STANDALONE,
+};
+/* Exclusive probe selects the diagnostic mode before publishing the node. */
+int nv_rs_gpu_owner_register_open(struct nv_rs_gpu_owner *, enum nv_rs_gpu_open_mode);
 /* Process context only; retires the prepared registry key, then may sleep
  * waiting for a sequence mutex. Caller holds no lock a sequence needs.
  * No owner access after return. Hardware must already be quiescent. */
@@ -48,6 +51,8 @@ u32 nv_rs_v100_hbm_ndiv_map_gen(void);
 u32 nv_rs_v100_p0_gpc_ndiv(void);
 size_t nv_rs_v100_p0_gpc_ndiv_map_copy(u8 *out, size_t cap);
 u32 nv_rs_v100_p0_volt_uv(void);
+bool nv_rs_v100_pmu_power(void);
+void nv_rs_pmu_power_log(u32 gpu_id, u32 stage, u32 a, u32 b, u32 c);
 u32 nv_rs_force_pcie_gen(void);
 bool nv_rs_idle_pstate(void);
 u32 nv_rs_idle_pstate_delay_s(void);
@@ -64,7 +69,7 @@ void nv_rs_nvlink_boot_log(u32 gpu_id, bool booted, u32 status, u32 dlcmd_mask, 
 void nv_rs_nvlink_link_log(u32 gpu_a, u32 link_a, u32 gpu_b, u32 link_b, u32 state_a, u32 state_b);
 void nv_rs_nvlink_hshub_log(u32 gpu_id, u32 peer_id, u32 link_mask, u32 cfg0, u32 cfg1, u32 cfg2);
 int nv_rs_gpu_owner_runtime_start(struct nv_rs_gpu_owner *owner);
-void nv_rs_gpu_owner_runtime_stop(struct nv_rs_gpu_owner *owner);
+int nv_rs_gpu_owner_runtime_stop(struct nv_rs_gpu_owner *owner);
 bool nv_rs_gpu_owner_runtime_active(struct nv_rs_gpu_owner *owner);
 void nv_rs_gpu_owner_set_aer_recovering(struct nv_rs_gpu_owner *owner, bool recovering);
 void nv_rs_runtime_park(struct nv_rs_pci *pci);

@@ -540,7 +540,8 @@
 "kind": "control",
 "cmd": 545259851,
 "size": 5,
-"status": 0
+"status": 0,
+"inforom_object": "4f4244"
 },
 {
 "kind": "control",
@@ -552,25 +553,29 @@
 "kind": "control",
 "cmd": 545259851,
 "size": 5,
-"status": 87
+"status": 87,
+"inforom_object": "505752"
 },
 {
 "kind": "control",
 "cmd": 545259851,
 "size": 5,
-"status": 87
+"status": 87,
+"inforom_object": "434647"
 },
 {
 "kind": "control",
 "cmd": 545259851,
 "size": 5,
-"status": 0
+"status": 0,
+"inforom_object": "45454e"
 },
 {
 "kind": "control",
 "cmd": 545259851,
 "size": 5,
-"status": 87
+"status": 87,
+"inforom_object": "50424c"
 },
 {
 "kind": "control",

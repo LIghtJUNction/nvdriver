@@ -30,17 +30,26 @@ enable() {
     fi
 }
 
-migrate() {
-    if [ ! -e "$LEGACY_RULE" ] && [ ! -L "$LEGACY_RULE" ]; then
-        return 0
-    fi
-    if [ -L "$LEGACY_RULE" ] || [ ! -f "$LEGACY_RULE" ] ||
-        ! cmp -s "$LEGACY_RULE" - <<'LEGACY'
+known_legacy_rule() {
+    cmp -s "$LEGACY_RULE" - <<'LEGACY' && return 0
 # Development mode (tools/dev_mode.sh): root-only nvdriver nodes, so no desktop process
 # keeps nvidia_rs pinned and tools/dev_reload.sh can replace the module without a reboot.
 SUBSYSTEM=="misc", KERNEL=="nvidia-rs-rmapi-ctl|nvidia-rs-rmapi-gpu[0-9]*|nvidia-rs-uvm", GROUP:="root", MODE:="0600", TAG-="uaccess"
 LEGACY
-    then
+    cmp -s "$LEGACY_RULE" - <<'LEGACY'
+# Development mode (tools/dev_mode.sh): root-only nvdriver nodes, so no desktop process
+# keeps nvidia_rs (or standalone nvidia_rs_modeset / nvidia_rs_drm) pinned and
+# tools/dev_reload.sh can replace the modules without a reboot.
+SUBSYSTEM=="misc", KERNEL=="nvidia-rs-rmapi-ctl|nvidia-rs-rmapi-gpu[0-9]*|nvidia-rs-uvm|nvidia-rs-modeset", GROUP:="root", MODE:="0600", TAG-="uaccess"
+SUBSYSTEM=="drm", KERNEL=="card[0-9]*|renderD[0-9]*", DRIVERS=="nvidia_rs", GROUP:="root", MODE:="0600", TAG-="uaccess"
+LEGACY
+}
+
+migrate() {
+    if [ ! -e "$LEGACY_RULE" ] && [ ! -L "$LEGACY_RULE" ]; then
+        return 0
+    fi
+    if [ -L "$LEGACY_RULE" ] || [ ! -f "$LEGACY_RULE" ] || ! known_legacy_rule; then
         echo "preserving local udev override: $LEGACY_RULE" >&2
         return 1
     fi

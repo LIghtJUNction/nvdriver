@@ -1,12 +1,15 @@
 # Replay testing against the stock driver
 
 The committed transcripts record stock NVIDIA open modules on the RTX 4060 Laptop
-(AD107). The 620.73.04 capture remains the input to the offline table test. The
-[580.178.04 capture](../captures/golden/stock-580.178.04.json) provides the live
-comparison baseline for the unified R580 candidate. Stock R580 passed NVML and
-the CUDA context and memory-copy workload. Candidate acceptance on AD107 is
-tracked in [the handoff](../HANDOFF.md).
-Three layers:
+(AD107). The offline table tests check successful RM controls from both
+620.73.04 and [580.178.04](../captures/golden/stock-580.178.04.json). The R580
+transcript also provides the live comparison baseline for the unified R580
+candidate. Stock R580 passed NVML and the CUDA context and memory-copy
+workload. Candidate acceptance on AD107 is tracked in [the handoff](../HANDOFF.md).
+
+Compare existing JSONL recordings with either golden using
+`replay_diff.py diff`. This comparison reads files only. To exercise the
+loaded driver again, use the live gate.
 
 | Layer | Needs hardware | Command | Catches |
 |---|---|---|---|
@@ -66,7 +69,9 @@ capture into an original-driver golden.
   (top struct before/after, and the RM_CONTROL/RM_ALLOC parameter buffer) as JSONL. It only reads
   memory. Nested pointers inside parameter buffers are not followed. For the CUDA workload's
   known UVM requests, it records the layout-sized parameter block and the embedded `rm_status`
-  even when the Linux ioctl returns 0. The capture wrapper selects the loaded module's
+  even when the Linux ioctl returns 0. This includes the R580 range-group create
+  and destroy calls. Older recordings of these calls contain only the Linux
+  result. The capture wrapper selects the loaded module's
   `rm_api`, or 620 for the stock workflow. Set `NV_CAPTURE_UVM_ABI` explicitly to override.
   For Event and OS Event allocations, it also captures the 24-byte class parameter block
   when the caller leaves `paramsSize` at zero.
@@ -74,15 +79,22 @@ capture into an original-driver golden.
   (record into `captures/NAME.jsonl`), `restore` (stock → nvidia_rs through `dev_reload.sh`).
   `CAPTURE_SUDO=sudo` is needed against nvidia_rs when dev mode makes the nodes root-only.
 - `tools/ioctl_capture/replay_diff.py`: `golden` reduces raw captures to a handle-free transcript;
-  `diff` aligns a candidate with it step by step and gates on a baseline. It compares
-  UVM `rm_status` when the stock capture included it. Older goldens only have Linux results.
+  `diff` aligns a candidate by command or class and parameter size. For InfoROM version
+  queries it also aligns by the three-byte object type when both traces record the input.
+  It compares UVM `rm_status` when the stock capture included it.
 - `captures/stock/*.jsonl`: raw stock recordings (evidence, category `[O]`). Not committed: they embed the GPU UUID. Re-record locally with `capture_stock.sh`.
 - `captures/golden/stock-620.73.04.json`, `controls.tsv`: normalised transcript and the control set.
+- `captures/golden/controls-580.178.04.tsv` is generated from the committed
+  R580 transcript. To regenerate it after an intentional transcript update,
+  use `replay_diff.py controls`. The capture tests compare the generated table
+  against the transcript, and the Rust table test checks the recorded control sizes.
 - `captures/golden/known-gaps.tsv`: controls the stock driver served that our 580-derived table does
   not match. The offline test fails on a new entry and on a stale one.
 - `captures/baseline/*.json`: divergences of the candidate driver you accept, written locally by
   `replay_live.sh --update`. The ordinary live gate fails on new divergences and reports fixed
-  ones. An explicit update replaces the local baseline with the full set of current divergences.
+  ones, counting repeated occurrences. Review an existing baseline with the new comparator
+  before updating it, since divergence descriptions now include parameter sizes and InfoROM
+  object types. The offline `diff` command can update it from an existing recording.
 - Workloads: `nvidia-smi -L`, `nvidia-smi`, `tools/ioctl_capture/cuda_basic.py` (cuInit, context,
   alloc, H2D, D2H, free, destroy). Add a workload by recording it with `run` and listing it in
   `replay_live.sh` and `replay_diff.py golden`.

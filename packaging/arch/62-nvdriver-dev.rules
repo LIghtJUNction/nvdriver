@@ -1,2 +1,3 @@
 # The system development-mode marker controls permissions at device creation.
-TEST=="/etc/nvdriver/dev-mode", SUBSYSTEM=="misc", KERNEL=="nvidia-rs-rmapi-ctl|nvidia-rs-rmapi-gpu[0-9]*|nvidia-rs-uvm", OWNER:="root", GROUP:="root", MODE:="0600", TAG-="uaccess"
+TEST=="/etc/nvdriver/dev-mode", SUBSYSTEM=="misc", KERNEL=="nvidia-rs-rmapi-ctl|nvidia-rs-rmapi-gpu[0-9]*|nvidia-rs-uvm|nvidia-rs-modeset", OWNER:="root", GROUP:="root", MODE:="0600", TAG-="uaccess"
+TEST=="/etc/nvdriver/dev-mode", SUBSYSTEM=="drm", KERNEL=="card[0-9]*|renderD[0-9]*", DRIVERS=="nvidia_rs", OWNER:="root", GROUP:="root", MODE:="0600", TAG-="uaccess"

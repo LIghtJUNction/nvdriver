@@ -2815,7 +2815,10 @@ unsafe fn resolve_bringup_mode() -> (bool, u32) {
 /// A published owner serializes device-node access against destruction of
 /// the key storage. This entry runs in sleepable VFS context.
 #[unsafe(no_mangle)]
-pub unsafe extern "C" fn nv_rs_gpu_first_open(key: *const gpu_registry::Key) -> i32 {
+pub unsafe extern "C" fn nv_rs_gpu_first_open(
+    key: *const gpu_registry::Key,
+    inventory_only: bool,
+) -> i32 {
     unsafe {
         if key.is_null()
             || !(key as usize).is_multiple_of(core::mem::align_of::<gpu_registry::Key>())
@@ -2825,6 +2828,9 @@ pub unsafe extern "C" fn nv_rs_gpu_first_open(key: *const gpu_registry::Key) -> 
         let result: Result<(), i32> = (|| {
             let lease = gpu_registry::acquire(key.read())?;
             lease.with_open_power(|| {
+                if inventory_only {
+                    return log_register_inventory(&lease);
+                }
                 // Detect architecture from (PMC_BOOT_0, PMC_BOOT_42):
                 // - Turing / Ampere / Ada / Hopper / Blackwell -> GSP-RM firmware loader & live RPC session.
                 // - Maxwell (GM107-GM206) / Pascal (GP100-GP108) -> pre-GSP legacy_hal bring-up & runtime.

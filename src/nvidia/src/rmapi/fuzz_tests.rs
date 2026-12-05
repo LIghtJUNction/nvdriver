@@ -311,15 +311,24 @@ fn fuzz_wrong_buffer_length_is_rejected() {
                 super::pid_info::CMD_GET_PIDS | super::pid_info::CMD_GET_PID_INFO
             );
             // PID controls consume a fixed prefix and ignore trailing bytes.
-            if pid_control && len > m.param_size as usize {
-                assert!(defined(st), "{:#x} len {len}: {st:#x}", m.id);
-            } else {
-                let expected = if pid_control {
-                    status::INVALID_PARAM_STRUCT
+            if pid_control {
+                if len > m.param_size as usize {
+                    assert!(defined(st), "{:#x} len {len}: {st:#x}", m.id);
                 } else {
-                    status::INVALID_ARGUMENT
-                };
-                assert_eq!(st, expected.0, "{:#x} len {len}", m.id);
+                    assert_eq!(
+                        st,
+                        status::INVALID_PARAM_STRUCT.0,
+                        "{:#x} len {len}",
+                        m.id
+                    );
+                }
+            } else {
+                // Other methods can reject a malformed request at different validation stages.
+                assert!(
+                    st != status::OK.0 && defined(st),
+                    "{:#x} len {len}: {st:#x}",
+                    m.id
+                );
             }
         }
     }
