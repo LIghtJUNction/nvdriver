@@ -37,6 +37,15 @@ static bool gsp_route_trace;
 module_param(gsp_route_trace, bool, 0644);
 MODULE_PARM_DESC(gsp_route_trace, "Log GA10x GSP-RM routing: controls, mirrored allocs and frees (default: 0)");
 
+/* The emulated NVKMS display path (modeset_ffi control/alloc interceptors and the
+ * display-engine tick) vs GSP-native display routing. The GSP-native path is
+ * experimental on R580: the NVC67E window-channel alloc it mirrors times out with
+ * NV_ERR_TIMEOUT (0x65), measured 2026-12-05. Default keeps the emulation that
+ * bring-up rounds 2-25 built; disp_emu=0 selects the GSP-native routing. */
+static bool disp_emu = true;
+module_param(disp_emu, bool, 0644);
+MODULE_PARM_DESC(disp_emu, "Use the emulated NVKMS display path even with GSP-RM up (default: 1)");
+
 bool nv_rs_ga10x_gsp_enabled(void);
 bool nv_rs_ga10x_gsp_enabled(void)
 {
@@ -53,6 +62,12 @@ bool nv_rs_ga10x_route_trace(void);
 bool nv_rs_ga10x_route_trace(void)
 {
     return READ_ONCE(gsp_route_trace);
+}
+
+bool nv_rs_disp_emu(void);
+bool nv_rs_disp_emu(void)
+{
+    return READ_ONCE(disp_emu);
 }
 
 /* "ga10x: <what> a b c d" (hex), on the GPU's device when there is one */

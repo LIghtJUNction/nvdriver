@@ -27,6 +27,8 @@ static bool diag_dump;
 extern void nv_rs_modeset_diag_counts(u64 *tick, u64 *engine, u32 *maps);
 extern bool nv_rs_modeset_diag_entry(u32 i, u32 *h, u64 *va, u64 *len);
 extern bool nv_rs_modeset_diag_chan(u32 i, u32 *h, u32 *put, u32 *get, u32 *size, u32 *idle);
+extern void nv_rs_modeset_diag_events(u64 *posts, u64 *seq);
+extern u32 nv_rs_modeset_diag_method(u32 slot, u32 *out);
 
 static void diag_emit(void)
 {
@@ -52,6 +54,25 @@ static void diag_emit(void)
 			continue;
 		pr_info("nvidia_rs_modeset_bridge: DIAG chan[%u] h=0x%x put=0x%x get=0x%x size=0x%x idle=%u\n",
 			i, h, put, get, size, idle);
+	}
+	{
+		u64 posts = 0, seq = 0;
+
+		nv_rs_modeset_diag_events(&posts, &seq);
+		pr_info("nvidia_rs_modeset_bridge: DIAG events posts=%llu method_seq=%llu\n",
+			posts, seq);
+		for (i = 0; i < seq && i < 16; i++) {
+			u32 rec[14];
+
+			if (nv_rs_modeset_diag_method(i, rec))
+				break;
+			if (!rec[0] && !rec[1])
+				continue;
+			pr_info("nvidia_rs_modeset_bridge: DIAG meth[%u] seq=%llu chan=0x%x get=0x%x put=0x%x w=%08x %08x %08x %08x %08x %08x %08x %08x\n",
+				i, ((u64)rec[1] << 32) | rec[0], rec[3], rec[4], rec[5],
+				rec[6], rec[7], rec[8], rec[9], rec[10], rec[11],
+				rec[12], rec[13]);
+		}
 	}
 }
 module_param(debug_trace, bool, 0644);

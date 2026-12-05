@@ -10,9 +10,9 @@ use core::{ptr, slice};
 use nv_rs_abi::NvStatus;
 use nv_rs_core::gpu::display::display_channels::{
     disp_notify_publish, DispIrqEventKind, DispIrqRegistry, DisplayEngineState,
-    Nvc370ChannelIdleParams, RmKernelOp, DISP_CHANNEL_GET_OFFSET, DISP_NOTIFY_SURFACE_OFFSET,
-    DISP_NOTIFY_SURFACE_SIZE, MAX_DISP_CHANNEL_SLOTS, MAX_DISP_IRQ_CALLBACKS,
-    NVC370_CTRL_CMD_CHANNEL_IDLE, NV_OK,
+    Nvc370ChannelIdleParams, RmKernelOp, DISP_CHANNEL_GET_OFFSET, DISP_CHANNEL_PB_OFFSET,
+    DISP_NOTIFY_SURFACE_OFFSET, DISP_NOTIFY_SURFACE_SIZE, MAX_DISP_CHANNEL_SLOTS,
+    MAX_DISP_IRQ_CALLBACKS, NVC370_CTRL_CMD_CHANNEL_IDLE, NV_OK,
 };
 use nv_rs_core::gpu::display::{
     DisplayProfile, ModesetRegistry, NvGpuInfo, NvGpuPciInfo, NvModesetCallbacks, NvModesetRmOps,
@@ -37,6 +37,22 @@ unsafe extern "C" {
     fn nv_rs_rmapi_os_kernel_map(token: u64, size: u64) -> u32;
     fn nv_rs_rmapi_os_kernel_address(token: u64) -> u64;
     fn nv_rs_rmapi_os_page_dma(gpu_id: u32, token: u64, page_index: u64, dma_out: *mut u64) -> u32;
+    fn nv_rs_disp_emu() -> bool;
+}
+
+/// `disp_emu` module parameter (host only): keep the emulated display path
+/// authoritative while GSP-RM is up. The guest edu build has no GSP routing, so
+/// the emulation is always its display path (matching pre-gate behavior).
+#[inline(always)]
+fn display_emu_authoritative() -> bool {
+    #[cfg(not(nv_rs_edu_guest))]
+    {
+        unsafe { nv_rs_disp_emu() }
+    }
+    #[cfg(nv_rs_edu_guest)]
+    {
+        true
+    }
 }
 
 /// Registered `NVOS61` (`0x3d` `Nv04AddVblankCallbackKernel`) callback entry for stock `nvidia-modeset.ko`.
@@ -528,7 +544,9 @@ unsafe fn method_log_record(client: u32, chan: u32, base: u64, old_get: u32, put
         slot.chan = chan;
         slot.from_get = old_get;
         slot.to_put = put;
-        let mut src = (base + 0x08 + u64::from(old_get)) as *const u32;
+        // Push-buffer method area: `DISP_CHANNEL_PB_OFFSET` (page +0x08 is the
+        // first method word; +0x00 PUT, +0x04 GET).
+        let mut src = (base + u64::from(DISP_CHANNEL_PB_OFFSET) + u64::from(old_get)) as *const u32;
         let room = u64::from(put.wrapping_sub(old_get));
         let mut j = 0usize;
         while j < 8 {
@@ -543,7 +561,7 @@ unsafe fn method_log_record(client: u32, chan: u32, base: u64, old_get: u32, put
     }
 }
 
-/// Diagnostic: total completion posts made and total method records.
+/// Diagnostic: total completion posts and method records.
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn nv_rs_modeset_diag_events(posts: *mut u64, seq: *mut u64) {
     unsafe {
@@ -553,6 +571,26 @@ pub unsafe extern "C" fn nv_rs_modeset_diag_events(posts: *mut u64, seq: *mut u6
         if !seq.is_null() {
             *seq = ptr::read_volatile(ptr::addr_of!(METHOD_SEQ));
         }
+    }
+}
+
+/// Diagnostic: copy method-log entry `slot` into `out` (12 u32 words:
+/// seq_lo, seq_hi, client, chan, from_get, to_put, then 8 method words).
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn nv_rs_modeset_diag_method(slot: u32, out: *mut u32) -> u32 {
+    unsafe {
+        if out.is_null() {
+            return 1;
+        }
+        let base = ptr::addr_of!(METHOD_LOG) as *const u32;
+        let rec =
+            base.add((slot as usize % METHOD_LOG_LEN) * (core::mem::size_of::<MethodRec>() / 4));
+        let mut i = 0usize;
+        while i < core::mem::size_of::<MethodRec>() / 4 {
+            ptr::write_volatile(out.add(i), ptr::read_volatile(rec.add(i)));
+            i += 1;
+        }
+        0
     }
 }
 
@@ -1007,9 +1045,12 @@ pub unsafe extern "C" fn nv_rs_modeset_display_tick() -> bool {
             if gpu_id != 0 {
                 nv_rs_modeset_dispatch_irq(2, gpu_id, 0, 0);
             }
-            if completed {
-                post_display_completion_events();
-            }
+        }
+        // Completion notifications ride the EDGE (`completed`), not the vblank
+        // cadence: NVKMS pushes and then polls without re-entering the RM, so a
+        // post deferred to the next 8th tick could miss the waiter's window.
+        if completed {
+            post_display_completion_events();
         }
         true
     }
@@ -1906,7 +1947,11 @@ pub unsafe extern "C" fn nv_rs_modeset_op(
         // CPU has written into a channel page before this operation inspects or
         // reports engine state.
         disp_engine_service();
-        if !has_live_gsp_display() {
+        // With GSP-RM live, upstream routes display to the real RM (an experimental
+        // path; its NVC67E alloc times out with NV_ERR_TIMEOUT, measured 2026-12-05).
+        // `disp_emu=1` (default) keeps the emulated interceptors authoritative, which
+        // is the path bring-up rounds 2-25 validated; `disp_emu=0` selects GSP-native.
+        if !has_live_gsp_display() || display_emu_authoritative() {
             match RmKernelOp::from_u32(op_raw) {
                 Some(RmKernelOp::Control) => {
                     // NVOS54_PARAMETERS at ops_cmd + 8:
