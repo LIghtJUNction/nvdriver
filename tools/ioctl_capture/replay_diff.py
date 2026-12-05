@@ -8,6 +8,8 @@
   replay_diff.py diff GOLDEN.json WORKLOAD CANDIDATE.jsonl [--baseline captures/baseline-ours.json] [--update-baseline]
       Compare a candidate capture (nvidia_rs) with the golden transcript, per workload step.
       Exit 1 on a divergence that is not in the baseline (regression gate).
+  replay_diff.py update-baselines GOLDEN.json CAPTURE_DIR BASELINE_DIR
+      Compare all three replay workloads before publishing their new baselines.
 
 RM_CONTROL steps align by command, params size and any supported input selector. RM_ALLOC
 steps align by class and params size. Other ioctls align by node kind and request number.
@@ -16,9 +18,13 @@ Opaque handles, addresses and pids are never compared.
 import argparse
 import difflib
 import json
+import os
+from pathlib import Path
 import re
+import shutil
 import struct
 import sys
+import tempfile
 from collections import Counter
 
 NODE = {
@@ -29,6 +35,7 @@ NODE = {
 GPU_NODE_RE = re.compile(r"^(?:nvidia|nvidia-rs-rmapi-gpu)\d+$")
 # NV2080_CTRL_GPU_GET_INFOROM_OBJECT_VERSION_PARAMS: objectType[3], major, minor.
 INFOROM_OBJECT_VERSION = 0x2080014B
+REPLAY_WORKLOADS = ("nvidia-smi-L", "nvidia-smi", "cuda-basic")
 
 
 def node_kind(dev):
@@ -130,6 +137,56 @@ def sig(step, use_inforom_object):
     return signature
 
 
+def validate_golden(data):
+    """Require a complete replay golden that the existing comparator can read."""
+    if not isinstance(data, dict):
+        raise ValueError("Golden must be a JSON object.")
+    if not isinstance(data.get("driver"), str):
+        raise ValueError("Golden has no string driver metadata.")
+    workloads = data.get("workloads")
+    if not isinstance(workloads, dict):
+        raise ValueError("Golden workloads must be a JSON object.")
+    for name in REPLAY_WORKLOADS:
+        steps = workloads.get(name)
+        if not isinstance(steps, list) or not steps:
+            raise ValueError(f"Golden workload {name!r} must be a nonempty list.")
+        for index, step in enumerate(steps):
+            if not isinstance(step, dict):
+                raise ValueError(f"Golden workload {name!r} step {index} must be an object.")
+            context = f"Golden workload {name!r} step {index}"
+            fields = {
+                "control": ("cmd", "size", "status"),
+                "alloc": ("class", "size", "status"),
+                "free": ("status",),
+                "ioctl": ("node", "nr", "status"),
+            }
+            kind = step.get("kind")
+            if not isinstance(kind, str) or kind not in fields:
+                raise ValueError(f"{context} has an unknown kind: {kind!r}.")
+            for field in fields[kind]:
+                if field not in step:
+                    raise ValueError(f"{context} is missing {field!r}.")
+            numeric = ("nr", "cmd", "class", "size", "rm_status")
+            if kind != "ioctl":
+                numeric += ("status",)
+            for field in numeric:
+                if field in step and (type(step[field]) is not int or step[field] < 0):
+                    raise ValueError(f"{context} field {field!r} must be a nonnegative integer.")
+            if "node" in step and (not isinstance(step["node"], str) or not step["node"].strip()):
+                raise ValueError(f"{context} field 'node' must be a nonempty string.")
+            if kind == "ioctl":
+                status = step["status"]
+                if not isinstance(status, str) or (status != "ok" and re.fullmatch(r"errno[0-9]+", status) is None):
+                    raise ValueError(f"{context} ioctl status must be 'ok' or 'errno' followed by a nonnegative integer.")
+            if "inforom_object" in step and not isinstance(step["inforom_object"], str):
+                raise ValueError(f"{context} field 'inforom_object' must be a string.")
+            try:
+                sig(step, True)
+            except (KeyError, TypeError, ValueError) as error:
+                raise ValueError(f"Golden workload {name!r} step {index} cannot be compared: {error}") from error
+    return data
+
+
 def diff_workload(name, gold, cand):
     # Older goldens and header-only captures lack the selector. Fall back for
     # this workload so an unrecorded selector does not turn a match into a diff.
@@ -191,6 +248,82 @@ def cmd_diff(a):
     return 1 if new else 0
 
 
+def publish_baselines(directory, prepared):
+    """Publish a fully compared set; roll back caught I/O errors.
+
+    Each rename is atomic, but the set is not crash-atomic across process or
+    host interruption. Keep recovery copies if an attempted rollback fails.
+    """
+    directory = Path(directory)
+    stage = Path(tempfile.mkdtemp(prefix=".replay-baselines-", dir=directory.parent))
+    existed = directory.exists()
+    backups = set()
+    published = []
+    preserve = False
+    try:
+        (stage / "new").mkdir()
+        (stage / "old").mkdir()
+        for name in REPLAY_WORKLOADS:
+            filename = name + ".json"
+            (stage / "new" / filename).write_text(json.dumps(prepared[name], indent=0), encoding="utf-8")
+            target = directory / filename
+            if target.exists() or target.is_symlink():
+                shutil.copy2(target, stage / "old" / filename, follow_symlinks=False)
+                backups.add(name)
+        directory.mkdir(exist_ok=True)
+        try:
+            for name in REPLAY_WORKLOADS:
+                filename = name + ".json"
+                os.replace(stage / "new" / filename, directory / filename)
+                published.append(name)
+        except OSError as error:
+            failures = []
+            for name in reversed(published):
+                target = directory / (name + ".json")
+                try:
+                    if name in backups:
+                        os.replace(stage / "old" / target.name, target)
+                    else:
+                        target.unlink()
+                except OSError as rollback_error:
+                    failures.append(f"{target}: {rollback_error}")
+            if not existed:
+                try:
+                    directory.rmdir()
+                except OSError as rollback_error:
+                    failures.append(f"{directory}: {rollback_error}")
+            if failures:
+                preserve = True
+                raise OSError(f"{error}; rollback failed: {'; '.join(failures)}; recovery copies retained in {stage}") from error
+            raise
+    finally:
+        if not preserve:
+            shutil.rmtree(stage)
+
+
+def cmd_update_baselines(a):
+    try:
+        with open(a.golden, encoding="utf-8") as stream:
+            golden = validate_golden(json.load(stream))["workloads"]
+        prepared = {}
+        for name in REPLAY_WORKLOADS:
+            candidate = load_raw(Path(a.capture_dir) / (name + ".jsonl"))
+            if not candidate:
+                raise ValueError(f"{name}: capture has no ioctl steps")
+            issues = diff_workload(name, golden[name], candidate)
+            prepared[name] = sorted(issues)
+            print(f"{name}: stock {len(golden[name])} steps, ours {len(candidate)}, divergences {len(issues)}")
+        # No baseline path is created or overwritten until every parser and
+        # comparison above succeeds.
+        publish_baselines(a.baseline_dir, prepared)
+    except (OSError, UnicodeError, ValueError, KeyError, TypeError, AttributeError) as error:
+        print(f"error: cannot update replay baselines: {error}", file=sys.stderr)
+        return 1
+    for name in REPLAY_WORKLOADS:
+        print("baseline written", Path(a.baseline_dir) / (name + ".json"))
+    return 0
+
+
 def main(argv=None):
     ap = argparse.ArgumentParser()
     sub = ap.add_subparsers(dest="cmd", required=True)
@@ -210,6 +343,11 @@ def main(argv=None):
     d.add_argument("--update-baseline", action="store_true")
     d.add_argument("--limit", type=int, default=40)
     d.set_defaults(fn=cmd_diff)
+    u = sub.add_parser("update-baselines", help="compare all replay workloads before publishing baselines")
+    u.add_argument("golden")
+    u.add_argument("capture_dir")
+    u.add_argument("baseline_dir")
+    u.set_defaults(fn=cmd_update_baselines)
     a = ap.parse_args(argv)
     return a.fn(a) or 0
 
