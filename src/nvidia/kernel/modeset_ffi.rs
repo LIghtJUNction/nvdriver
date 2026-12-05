@@ -1060,20 +1060,22 @@ pub unsafe extern "C" fn nv_rs_modeset_display_tick() -> bool {
         let tick = ptr::read_volatile(ptr::addr_of!(TICK_COUNT)).wrapping_add(1);
         ptr::write_volatile(ptr::addr_of_mut!(TICK_COUNT), tick);
         let mut completed = false;
+        let mut backed = false;
         {
             let _guard = LockGuard::acquire();
-            if !disp_mut().any_backed_channel() {
-                return false;
+            backed = disp_mut().any_backed_channel();
+            if backed {
+                ptr::write_volatile(
+                    ptr::addr_of_mut!(ENGINE_TICKS),
+                    ptr::read_volatile(ptr::addr_of!(ENGINE_TICKS)).wrapping_add(1),
+                );
+                completed = disp_engine_service();
             }
-            ptr::write_volatile(
-                ptr::addr_of_mut!(ENGINE_TICKS),
-                ptr::read_volatile(ptr::addr_of!(ENGINE_TICKS)).wrapping_add(1),
-            );
-            completed = disp_engine_service();
         }
         // The emulated display engine has no real vblank interrupt, so NVKMS
         // never gets the event that completes a flip ("Flip event timeout on
         // head 0"). Synthesize a 60 Hz vblank from the 2 ms tick.
+        let listeners = backed || vblank_interest();
         if tick % 8 == 0 {
             let gpu_id = ptr::read_volatile(ptr::addr_of!(DISP_GPU_ID));
             if gpu_id != 0 {
@@ -1086,10 +1088,27 @@ pub unsafe extern "C" fn nv_rs_modeset_display_tick() -> bool {
         if completed {
             post_display_completion_events();
         }
-        true
+        listeners
     }
 }
 
+/// True when any `NVOS61` vblank callback is registered (the nvidia-drm
+/// flip-completion source). The GSP-native path has no emulated channel
+/// backing, so the tick keeps running on vblank interest alone.
+#[inline(never)]
+unsafe fn vblank_interest() -> bool {
+    unsafe {
+        let base = ptr::addr_of!(NVOS61_VBLANK_CBS) as *const Nvos61VblankCb;
+        let mut i = 0usize;
+        while i < MAX_NVOS61_VBLANK_CBS {
+            if ptr::read_volatile(base.add(i)).active {
+                return true;
+            }
+            i += 1;
+        }
+        false
+    }
+}
 /// Diagnostic counters (read via kcore during bring-up).
 static mut TICK_COUNT: u64 = 0;
 static mut ENGINE_TICKS: u64 = 0;
