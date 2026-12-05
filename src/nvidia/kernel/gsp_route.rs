@@ -2230,7 +2230,7 @@ fn get_pids(node: &Node, gpu: u32, params: &mut [u8]) -> u32 {
             pi::PidQuery::Nothing => false,
         };
         if holds {
-            let pid = node.server.client_pid(m.client).unwrap_or(0);
+            let pid = visible_pid(node.server.client_process(m.client));
             count = pi::pids_add(params, count, pid);
             if count == pi::GET_PIDS_MAX {
                 break;

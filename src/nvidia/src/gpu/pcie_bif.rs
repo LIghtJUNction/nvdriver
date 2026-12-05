@@ -304,6 +304,61 @@ mod tests {
     }
 
     #[test]
+    fn force_link_speed_accepts_only_a_completed_retrain_at_the_previous_width() {
+        struct TrainingRegs {
+            inner: MockBifRegs,
+            negotiated_width: u32,
+            first_write: Option<(u32, u32)>,
+        }
+        impl RegisterIo for TrainingRegs {
+            fn read32(&mut self, offset: u32) -> Result<u32, NvStatus> {
+                self.inner.read32(offset)
+            }
+
+            fn write32(&mut self, offset: u32, value: u32) -> Result<(), NvStatus> {
+                self.first_write.get_or_insert((offset, value));
+                self.inner.write32(offset, value)?;
+                if offset == NV_XVE_LINK_CONTROL_STATUS && value & LINK_CTRL_RETRAIN_BIT != 0 {
+                    self.inner.lcs =
+                        (self.negotiated_width << 20) | ((self.inner.lcs2 & 0xf) << 16);
+                }
+                Ok(())
+            }
+        }
+
+        let bif = PcieBifState::new(PcieSpeed::Gen4);
+        for (before, width, expected, target) in [
+            (1, 16, Ok((PcieSpeed::Gen1, PcieSpeed::Gen2)), 0x22),
+            (1, 8, Err(NvStatus(0x65)), 0x21),
+            (3, 16, Ok((PcieSpeed::Gen3, PcieSpeed::Gen3)), 0x21),
+        ] {
+            let mut regs = TrainingRegs {
+                inner: MockBifRegs {
+                    lcs: (16 << 20) | (before << 16),
+                    lcs2: 0x21,
+                },
+                negotiated_width: width,
+                first_write: None,
+            };
+            assert_eq!(
+                bif.force_link_speed_with_retrain(
+                    &mut regs,
+                    PcieSpeed::Gen4,
+                    PcieSpeed::Gen2,
+                    |_| {}
+                ),
+                expected
+            );
+            assert_eq!(regs.inner.lcs2, target);
+            if before == 1 {
+                assert_eq!(regs.first_write, Some((NV_XVE_LINK_CONTROL_STATUS_2, 0x22)));
+            } else {
+                assert_eq!(regs.first_write, None);
+            }
+        }
+    }
+
+    #[test]
     fn per_bdf_pcie_gen_map_overrides_global() {
         let map = b"0000:01:00.0=2, 02:00.0=0, 0001:81:00.0=3";
         assert_eq!(effective_pcie_gen_for_bdf(3, map, 0, 0x01, 0, 0), 2);
