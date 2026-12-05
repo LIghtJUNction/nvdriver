@@ -255,6 +255,26 @@ static mut LIVE_ENGINES: LiveEnginePool = LiveEnginePool::new();
 #[cfg(not(nv_rs_edu_guest))]
 static mut RMAPI_NODE_PTR: *mut Node = ptr::null_mut();
 
+/// Modeset-emu hybrid scanout: bind an emulator-allocated display DMA channel
+/// on the real display front end. The caller holds `nv_rs_rm_api_lock`; this
+/// takes only the node's own lock-free table reads plus one GSP RPC (same
+/// context as `execute_kernel_rmapi_op -> gsp_route::pre`).
+#[cfg(not(nv_rs_edu_guest))]
+pub(crate) unsafe fn modeset_bind_display_channel(
+    gpu_id: u32,
+    client: u32,
+    class: u32,
+    params: &[u8],
+) -> u32 {
+    unsafe {
+        let node_ptr = RMAPI_NODE_PTR;
+        if node_ptr.is_null() {
+            return 0x0000_0003;
+        }
+        crate::gsp_route::bind_display_channel(&mut *node_ptr, gpu_id, client, class, params)
+    }
+}
+
 /// The facts of a GA10x GPU run by GSP-RM (`ga10x.rs`): the user video-memory range of its heap split and the UUID
 /// GSP-RM reports (the UVM node finds GPUs by UUID). The caller holds the RM API node's lock.
 #[cfg(not(nv_rs_edu_guest))]

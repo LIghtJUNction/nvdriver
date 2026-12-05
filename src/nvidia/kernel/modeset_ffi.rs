@@ -527,6 +527,9 @@ static mut METHOD_LOG: [MethodRec; METHOD_LOG_LEN] = [MethodRec {
 }; METHOD_LOG_LEN];
 static mut METHOD_SEQ: u64 = 0;
 static mut EVENT_POSTS: u64 = 0;
+/// Hybrid-bind diagnostics: channels bound on the real front end + last status.
+static mut DISP_BINDS: u64 = 0;
+static mut DISP_BIND_ST: u32 = 0;
 
 /// Records the first 8 words of the consumed region `[old_get, put)` of a
 /// channel push buffer. The method area starts at `mem_kva + 0x08` (page+0 is
@@ -568,10 +571,12 @@ unsafe fn method_log_record(client: u32, chan: u32, base: u64, old_get: u32, put
 pub unsafe extern "C" fn nv_rs_modeset_diag_events(posts: *mut u64, seq: *mut u64) {
     unsafe {
         if !posts.is_null() {
-            *posts = ptr::read_volatile(ptr::addr_of!(EVENT_POSTS));
+            *posts = ptr::read_volatile(ptr::addr_of!(EVENT_POSTS))
+                | (ptr::read_volatile(ptr::addr_of!(DISP_BINDS)) << 32);
         }
         if !seq.is_null() {
-            *seq = ptr::read_volatile(ptr::addr_of!(METHOD_SEQ));
+            *seq = ptr::read_volatile(ptr::addr_of!(METHOD_SEQ))
+                | ((ptr::read_volatile(ptr::addr_of!(DISP_BIND_ST)) as u64) << 32);
         }
     }
 }
@@ -1792,7 +1797,43 @@ unsafe fn try_handle_disp_alloc(nvos21: *mut u8) -> Option<u32> {
                                 size,
                                 token,
                             ) {
-                                Ok(()) => NV_OK,
+                                Ok(()) => {
+                                    // Hybrid scanout: tell the real display front
+                                    // end about this channel (via GSP), so the
+                                    // physical engine fetches and executes the
+                                    // push buffer NVKMS kicks (measured engine
+                                    // execution on the gsp-native path,
+                                    // NV_PDISP CORE PUT/GET advancing). A bind
+                                    // failure never fails the alloc: the fake
+                                    // engine still services completions.
+                                    if crate::gsp_route::is_disp_dma_channel_class(h_class)
+                                        && !alloc_parms.is_null()
+                                    {
+                                        let mut pb = [0u8; 0x28];
+                                        let mut i = 0usize;
+                                        while i < pb.len() {
+                                            pb[i] = ptr::read_volatile(
+                                                (alloc_parms as *const u8).add(i),
+                                            );
+                                            i += 1;
+                                        }
+                                        let gpu =
+                                            ptr::read_volatile(ptr::addr_of!(DISP_GPU_ID));
+                                        let bs = crate::rmapi_node::modeset_bind_display_channel(
+                                            gpu, h_client, h_class, &pb,
+                                        );
+                                        ptr::write_volatile(
+                                            ptr::addr_of_mut!(DISP_BINDS),
+                                            ptr::read_volatile(ptr::addr_of!(DISP_BINDS))
+                                                .wrapping_add(1),
+                                        );
+                                        ptr::write_volatile(
+                                            ptr::addr_of_mut!(DISP_BIND_ST),
+                                            bs,
+                                        );
+                                    }
+                                    NV_OK
+                                }
                                 Err(error) => {
                                     nv_rs_rmapi_os_free_pages(token);
                                     let _ = disp_mut().detach_object_for(h_client, h_object_new);
