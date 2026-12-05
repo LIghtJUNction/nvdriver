@@ -350,9 +350,9 @@ The implementation phase retained the original audit snapshot above. A later inv
 | Delivery | Code reference | Result |
 |---|---|---|
 | Runtime and packaging, #540 | `e7011d9f43b59f1ab73436234b52c69edc23d779` | Open reservations extend through the final locked commit; PM engine restarts use the same reservation; failed first-open distinguishes ordinary errors from retained ENDING ownership; transient removal failures retry; a successful retirement retry clears route mirrors; version echoes respect the selected client ABI. Latest upstream batching and endpoint rollback were integrated. |
-| Development tools, #494 | `c98bf1934aba0cc943c6249fda6e983e3c2190a4` | Reject invalid golden inputs before capture; compare a complete baseline batch before publication; recover from caught publication errors; reject all-zero timeout values; report actual package verification bytes; adapt the prepare/open fixture. |
+| Development tools, #494 | `2195745e7ccaf6fc3db8ed5b2afc0679105a616f` | Reject invalid golden inputs before capture; compare a complete baseline batch before publication; recover from caught publication errors; reject all-zero timeout values; report actual package verification bytes; adapt the prepare/open fixture. |
 | Firmware selection, #632, addressing #629 | `2aa3b0fc0db52babc0d7034824a88d60e10b3b5d` | Automatic R580 fallback is limited to ENOENT. Replacement Booters are staged as a complete pair, preserving the old unload image and release on failure. |
-| Combined fork code | `85a5c13a212e7f169d5966ce7bdbbd42e0f89721` (last verified published master) | This published master synchronized the earlier c777e5cc upstream snapshot. The later runtime, tooling and firmware heads above were pushed separately; final combined-tree validation is not claimed in this receipt. |
+| Combined fork code | `c8fbd0a1a948dea0aaa0b6b7d39ec0b95c7cae80` | Includes upstream 3e1bf7b8, runtime #540 and the aligned #494 tool fixtures, preserving fork history. Firmware #632 remains a separate PR pending the ownership integration described below. A complete combined-tree kernel rebuild was not performed. |
 
 [PR #632](https://github.com/nvdriver/nvdriver/pull/632) received a further [review finding](https://github.com/nvdriver/nvdriver/pull/632#pullrequestreview-6206546026) on its first revision. That finding was confirmed: freeing the original unload image before replacement construction could lose the resource needed to clear existing WPR2. The final revision stages both complete Hs objects on the heap and changes the active release only after both succeed. The existing unload and WPR2 protocol were not changed.
 
@@ -387,6 +387,16 @@ Baseline publication recovers from caught I/O errors and keeps recovery copies w
 
 For the #516 merge, the fork's strict negotiated speed/width checks were preserved and endpoint rollback now retains the original error if restoration also fails. The imported Rust bridge test referenced a helper already removed by the fork and was not retained as executable coverage. The current C bridge transaction is a separate implementation; the seven Rust PCIe tests do not qualify that bridge path.
 
+### Fork integration boundary
+
+The fork integration was reconstructed from fixed Git trees with three-way file merges and updates guarded by the expected branch heads. It retained master-only capture tests, the shared guest Rust build recipe, reload checks and DMA-buf admission coverage. The driver source matched #540's `e7011d9f` after integration, except for the fork's additional stock-capture test file.
+
+Additional merge verification passed **69 production-C lifecycle scenarios**, **25 actual reload-shell fixture tests**, **45 prepare/open scenarios** (the 44-case PR fixture plus master's DMA-buf admission case), **18 preflight tests**, **33 replay/capture tests**, **4 receipt tests**, and **3 guest-build recipe tests using a recording compiler**. The existing 12-test channel-work fixture was preserved and its extraction was checked; it was not rerun with Rust in the fallback environment. Duplicate validation aliases were removed while all distinct commands were retained.
+
+**#632 was not merged into fork master.** Its independently validated upstream-based implementation uses `DmaBuf::free`, while #540 has a fallible `try_free` ownership contract. In a naive combined tree, a failed unmap/release can leave a C DMA-context slot allocated while the temporary `Heap<[Hs; 2]>` is dropped. The ordinary context close then reports EBUSY, and the normal GA10x retry path does not recover the lost Rust descriptor. This is a conditional retention/cleanup problem; no use-after-free or hardware reproduction is claimed. Integration needs an owner for failed staging retirement and failure-injection coverage before the branches are combined.
+
+The original development connection became unavailable during final integration. The GitHub fallback preserved both commit parents and completed branch updates, but it could not perform a final kernel rebuild or verify the original development checkout's final state.
+
 ### Remaining review findings
 
 - **R540-2: work through existing descriptors during removal.** Open and runtime-PM reservations do not gate every ordinary RM_CONTROL issued after remove_pending. A follow-up must resolve all target GPUs under the final RM lock, preserve cleanup, and keep other GPUs operational. Required cases include native/GSP dispatch, registered control descriptors, mirrored objects, client-root and secondary-handle controls, and removal between preparation and execution.
@@ -395,7 +405,7 @@ For the #516 merge, the fork's strict negotiated speed/width checks were preserv
 - **#628: physical-GPC mapping.** The source-level contract and proposed packed-index correction are documented above, but the required fresh closed-binary REA evidence was not available. No implementation or completed-fix claim is made.
 - **Hardware and research issues.** Their per-issue acceptance conditions remain in section 4. A source fix or offline test does not close a wider field report.
 
-The [fork PR #1 review](https://github.com/LIghtJUNction/nvdriver/pull/1#pullrequestreview-6206403324) was published with the notifier-identity and display-emulation findings. The source review findings for #540 and #494 are recorded above with fixed head references; the maintenance table distinguishes addressed and remaining items.
+The [fork PR #1 review](https://github.com/LIghtJUNction/nvdriver/pull/1#pullrequestreview-6206403324) was published with the notifier-identity and display-emulation findings. The source review findings for #540 and #494 are recorded above with fixed head references; the maintenance table distinguishes addressed and remaining items. Publishing an additional upstream review through the fallback GitHub integration was unavailable (HTTP 403), so no new upstream review publication is claimed.
 
 No upstream PR was merged or issue closed by this maintenance run. Historical reports were retained unchanged; new receipts are delivered separately through #496.
 
