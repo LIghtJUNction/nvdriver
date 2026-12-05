@@ -160,7 +160,7 @@ impl PcieBifState {
 
     /// Forces a target PCIe generation (`#168`: mining card Gen1->Gen2 / legacy host Gen3),
     /// clamping to `min(self.max_speed, upstream_max)`, polling `LINK_STATUS_TRAINING_BIT` to
-    /// completion, and restoring the original target if the link fails to reach
+    /// completion, and attempting to restore the original target if the link fails to reach
     /// the requested speed at its previous width.
     pub fn force_link_speed_with_retrain(
         &self,
@@ -199,7 +199,9 @@ impl PcieBifState {
             Err(NvStatus(0x65)) // NV_ERR_TIMEOUT
         })();
         if result.is_err() {
-            io.write32(NV_XVE_LINK_CONTROL_STATUS_2, original)?;
+            // Restore after any post-target-write failure, retaining the original
+            // error if this best-effort register write also fails.
+            let _ = io.write32(NV_XVE_LINK_CONTROL_STATUS_2, original);
         }
         result
     }
@@ -255,6 +257,105 @@ mod tests {
                 _ => {}
             }
             Ok(())
+        }
+    }
+
+    struct FaultBifRegs {
+        inner: MockBifRegs,
+        fail_at: usize,
+        calls: usize,
+        rollback_writes: usize,
+        fail_rollback: bool,
+    }
+
+    impl FaultBifRegs {
+        fn new(fail_at: usize) -> Self {
+            Self {
+                inner: MockBifRegs {
+                    lcs: (16 << 20) | (1 << 16),
+                    lcs2: 0xa1,
+                },
+                fail_at,
+                calls: 0,
+                rollback_writes: 0,
+                fail_rollback: false,
+            }
+        }
+        fn check(&mut self) -> Result<(), NvStatus> {
+            self.calls += 1;
+            if self.calls == self.fail_at {
+                Err(NvStatus(0x56))
+            } else {
+                Ok(())
+            }
+        }
+    }
+
+    impl RegisterIo for FaultBifRegs {
+        fn read32(&mut self, offset: u32) -> Result<u32, NvStatus> {
+            self.check()?;
+            self.inner.read32(offset)
+        }
+        fn write32(&mut self, offset: u32, value: u32) -> Result<(), NvStatus> {
+            self.check()?;
+            if offset == NV_XVE_LINK_CONTROL_STATUS_2 && value == 0xa1 {
+                self.rollback_writes += 1;
+                if self.fail_rollback {
+                    return Err(NvStatus(0x1f));
+                }
+            }
+            self.inner.write32(offset, value)
+        }
+    }
+
+    #[test]
+    fn retrain_restores_endpoint_target_after_register_errors() {
+        let bif = PcieBifState::new(PcieSpeed::Gen3);
+        // Retrain write and poll reads after the target write succeeds.
+        for fail_at in 5..=7 {
+            let mut regs = FaultBifRegs::new(fail_at);
+            assert_eq!(
+                bif.force_link_speed_with_retrain(
+                    &mut regs,
+                    PcieSpeed::Gen3,
+                    PcieSpeed::Gen3,
+                    |_| {},
+                ),
+                Err(NvStatus(0x56)),
+            );
+            assert_eq!(regs.inner.lcs2, 0xa1, "failure at operation {fail_at}");
+            assert_eq!(regs.rollback_writes, 1);
+        }
+    }
+
+    #[test]
+    fn retrain_preserves_original_error_if_rollback_also_fails() {
+        let bif = PcieBifState::new(PcieSpeed::Gen3);
+        let mut regs = FaultBifRegs::new(6);
+        regs.fail_rollback = true;
+        assert_eq!(
+            bif.force_link_speed_with_retrain(&mut regs, PcieSpeed::Gen3, PcieSpeed::Gen3, |_| {},),
+            Err(NvStatus(0x56)),
+        );
+        assert_eq!(regs.rollback_writes, 1);
+    }
+
+    #[test]
+    fn retrain_does_not_rollback_before_target_write_succeeds() {
+        let bif = PcieBifState::new(PcieSpeed::Gen3);
+        for fail_at in 1..=4 {
+            let mut regs = FaultBifRegs::new(fail_at);
+            assert_eq!(
+                bif.force_link_speed_with_retrain(
+                    &mut regs,
+                    PcieSpeed::Gen3,
+                    PcieSpeed::Gen3,
+                    |_| {},
+                ),
+                Err(NvStatus(0x56)),
+            );
+            assert_eq!(regs.inner.lcs2, 0xa1);
+            assert_eq!(regs.rollback_writes, 0);
         }
     }
 

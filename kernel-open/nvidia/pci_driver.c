@@ -202,6 +202,29 @@ static int nv_rs_pm_do_suspend(struct device *dev, u32 action)
     return 0;
 }
 
+static int nv_rs_pm_restart_runtime(struct nv_rs_gpu_owner *owner)
+{
+    struct nv_rs_pci *lease;
+    int minor, error;
+
+    /* Match file and diagnostic opens: preparation/removal must observe this
+     * start before freezing admission. Never wait for runtime under the RM mutex. */
+    minor = nv_rs_rmapi_owner_open_begin(owner);
+    if (minor < 0)
+        return minor;
+    lease = nv_rs_gpu_owner_pci_get(owner);
+    if (!lease) {
+        nv_rs_rmapi_owner_open_end(minor);
+        return -ENODEV;
+    }
+    nv_rs_pci_pm_resume_enter(lease);
+    error = nv_rs_gpu_owner_runtime_start(owner);
+    nv_rs_pci_pm_resume_leave(lease);
+    nv_rs_pci_put(lease);
+    nv_rs_rmapi_owner_open_end(minor);
+    return error;
+}
+
 static int nv_rs_pm_do_resume(struct device *dev)
 {
     struct pci_dev *pdev = to_pci_dev(dev);
@@ -238,14 +261,7 @@ static int nv_rs_pm_do_resume(struct device *dev)
     }
     nv_rs_rmapi_runtime_userd_ready(gpu_id, true);
     if ((flags & NV_RS_PM_RESUME_RESTART_RUNTIME) && nv_rs_runtime_engines()) {
-        struct nv_rs_pci *lease = nv_rs_gpu_owner_pci_get(owner);
-        if (lease)
-            nv_rs_pci_pm_resume_enter(lease);
-        error = nv_rs_gpu_owner_runtime_start(owner);
-        if (lease) {
-            nv_rs_pci_pm_resume_leave(lease);
-            nv_rs_pci_put(lease);
-        }
+        error = nv_rs_pm_restart_runtime(owner);
         if (error) {
             dev_err(dev, "runtime engine bring-up failed on PM resume (%d)\n", error);
             nv_rs_gpu_pm_resume_finish(gpu);
@@ -361,14 +377,7 @@ static int nv_rs_pmops_runtime_resume(struct device *dev)
         if (nv_rs_gpu_pm_verify_alive(gpu))
             return -EIO;
         if ((flags & NV_RS_PM_RESUME_RESTART_RUNTIME) && nv_rs_runtime_engines()) {
-            struct nv_rs_pci *lease = nv_rs_gpu_owner_pci_get(owner);
-            if (lease)
-                nv_rs_pci_pm_resume_enter(lease);
-            error = nv_rs_gpu_owner_runtime_start(owner);
-            if (lease) {
-                nv_rs_pci_pm_resume_leave(lease);
-                nv_rs_pci_put(lease);
-            }
+            error = nv_rs_pm_restart_runtime(owner);
             if (error)
                 return -EIO;
         }

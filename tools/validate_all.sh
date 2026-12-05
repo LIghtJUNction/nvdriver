@@ -55,6 +55,9 @@ step capture_restore_preflight python3 tools/test_capture_restore_preflight.py
 step ga10x_work_submit python3 tools/test_ga10x_work_submit.py
 step ga10x_dma_retirement python3 tools/test_ga10x_dma_retirement.py
 step ga10x_prepare_handler python3 tools/test_ga10x_prepare_handler.py
+step test_rmapi_retained_retry python3 tools/test_rmapi_retained_retry.py
+step test_pm_runtime_admission python3 tools/test_pm_runtime_admission.py
+step test_failed_first_open python3 tools/test_nvdriver_failed_first_open.py kernel-open/nvidia/gpu_owner.c src/nvidia/kernel/ga10x.rs
 for t in device_software software_manager timeout_runtime pf_software dma_bridge clock_store file_cleanup gpu_arch_codegen gpu_registry pci_bridge registry_bridge rom_capture_bridge system_memory_bridge thread_state_bridge wpr_shadow_owner; do step test_$t sh tools/test_$t.sh; done
 optional_step test_native_compute sh tools/test_native_compute.sh
 step test_kernel_module_gate python3 tests/kernel-module-gate/test_gate_cases.py

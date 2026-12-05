@@ -225,7 +225,7 @@ static int allocate_paged(struct nv_rs_dma_context *ctx, u64 bytes,
             goto failed;
         }
         ++paged->count;
-        if (nv_rs_pci_is_removed(ctx->pci)) {
+        if (context_removed(ctx)) {
             error = -ENODEV;
             goto failed;
         }
@@ -252,7 +252,7 @@ int nv_rs_dma_paged_allocate(struct nv_rs_dma_context *ctx, u64 bytes)
     if (!ctx || !bytes || bytes > NV_RS_DMA_PAGED_MAX_BYTES)
         return -EINVAL;
     mutex_lock(&ctx->lock);
-    if (nv_rs_pci_is_removed(ctx->pci)) {
+    if (context_removed(ctx)) {
         error = -ENODEV;
     } else if (ctx->paged) {
         error = -EBUSY;

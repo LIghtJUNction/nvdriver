@@ -62,6 +62,10 @@ static void platform_device(void)
  dev.dma_mask=&mask;
  CHECK(nv_rs_dma_context_create_dev(&dev,40,&c)==0);CHECK(c!=NULL&&c->pci==NULL&&c->device==&dev&&dev.refs==1);
  CHECK(device.refs==1&&device.dma_users==0);
+ CHECK(nv_rs_dma_paged_allocate(c,PAGE_SIZE)==0);
+ CHECK(nv_rs_dma_context_live(c)==1);
+ CHECK(nv_rs_dma_paged_release(c)==0);
+ CHECK(mock_live_allocations==before);
  /* A PCI removal elsewhere never affects a device-owned context. */
  device.removed=true;
  CHECK(nv_rs_dma_allocate(c,4096,4096,&b)==0);CHECK(nv_rs_dma_map(c,&b,&m)==0);
