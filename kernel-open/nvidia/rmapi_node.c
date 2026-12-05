@@ -72,6 +72,7 @@ struct nv_rs_rmapi_gpu {
     u16 subsystem_vendor, subsystem;
     u8 revision;
     u32 boot0;
+    u32 pci_class;
 };
 struct nv_rs_rmapi_write { u64 address; const u8 *data; size_t length; u8 inline_data[64]; bool use_inline; };
 extern size_t nv_rs_rmapi_state_size(void);
@@ -2406,13 +2407,16 @@ int nv_rs_rmapi_register_external_sgt(u32 client, u32 device, u32 handle,
     struct nv_rs_ext_release_work *rel_work = NULL;
     struct scatterlist *sg;
     u64 *dma_addrs;
-    u64 count, page = 0, pool, tok = 0;
+    u64 count, page = 0, pool, tok = 0, dma_limit;
     unsigned int i;
     u32 rm_st;
     bool ok;
 
     if (!sgt || !sgt->sgl || size == 0 || (size & (PAGE_SIZE - 1)))
         return -EINVAL;
+    /* The addresses go into GPU PTEs verbatim: anything past the GPU's DMA
+     * width (40 bits on GV11B) would be truncated by the MMU. */
+    dma_limit = DMA_BIT_MASK(nv_rs_rmapi_gpu_dma_bits(gpu_id));
     count = size >> PAGE_SHIFT;
     if (count == 0 || count > (u64)UINT_MAX)
         return -EINVAL;
@@ -2435,7 +2439,9 @@ int nv_rs_rmapi_register_external_sgt(u32 client, u32 device, u32 handle,
         unsigned int len = sg_dma_len(sg);
         u64 off;
 
-        if ((addr & (PAGE_SIZE - 1)) || (len & (PAGE_SIZE - 1))) {
+        if ((addr & (PAGE_SIZE - 1)) || (len & (PAGE_SIZE - 1)) ||
+            (len && ((u64)addr > dma_limit ||
+                     (u64)len - 1 > dma_limit - (u64)addr))) {
             kvfree(dma_addrs);
             return -EINVAL;
         }
@@ -2884,7 +2890,7 @@ u32 nv_rs_rmapi_os_page_dma_batch(u32 gpu_id, u64 token, u64 start_page, u64 cou
         return NV_RS_STATUS_INVALID_ARGUMENT;
     dev = nv_rs_rmapi_gpu_device_get(gpu_id);
     if (dev)
-        nv_rs_rmapi_gpu_negotiate_dma(gpu_id, 47);
+        nv_rs_rmapi_gpu_negotiate_dma(gpu_id, nv_rs_rmapi_gpu_dma_bits(gpu_id));
 
     mutex_lock(&nv_rs_rmapi_alloc_lock);
     alloc = nv_rs_rmapi_alloc_find(token);
@@ -5066,6 +5072,7 @@ int nv_rs_rmapi_node_gpu_add_desc(const struct nv_rs_rmapi_gpu_desc *desc)
         .bar2 = desc->bar2, .bar2_size = desc->bar2_size,
         .subsystem_vendor = desc->subsystem_vendor, .subsystem = desc->subsystem,
         .revision = desc->revision, .boot0 = desc->boot0,
+        .pci_class = desc->pci_class,
     };
     mutex_lock(&nv_rs_rmapi_lock);
     minor = nv_rs_rmapi_gpu_add(nv_rs_rmapi_state, &gpu);
@@ -5248,6 +5255,7 @@ int nv_rs_rmapi_node_gpu_add(struct pci_dev *pdev, u32 boot0)
         .subsystem_vendor = pdev->subsystem_vendor,
         .subsystem = pdev->subsystem_device,
         .revision = pdev->revision,
+        .pci_class = pdev->class,
         .irq = pdev->irq,
         .bar0 = pci_resource_start(pdev, 0),
         .bar0_size = pci_resource_len(pdev, 0),
