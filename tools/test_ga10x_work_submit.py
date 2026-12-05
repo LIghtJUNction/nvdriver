@@ -61,6 +61,7 @@ const GROUP: u32 = 0x33;
 const CLASS: u32 = 0xc36f;
 const COMMAND: u32 = 0xc36f_0108;
 const ENGINE_GR0: u32 = 1;
+const MAX_TSG: usize = 1;
 const BASE: usize = 16;
 const INITIAL: u8 = 0xa5;
 const TIME_HIGH: u32 = 0x1234_5678;
@@ -114,6 +115,7 @@ struct Chan {
     client: u32,
     object: u32,
     tsg: u32,
+    internal_tsg_slot: u32,
     chid: u32,
     err: u64,
     err_pa: u64,
@@ -126,7 +128,7 @@ struct Chan {
 
 struct Group {
     client: u32,
-    object: u32,
+    handle: u32,
     engine: u32,
 }
 
@@ -141,7 +143,7 @@ impl Objects {
     }
 
     fn tsg(&self, client: u32, object: u32) -> Option<usize> {
-        self.tsg.iter().position(|t| t.client == client && t.object == object)
+        self.tsg.iter().position(|t| t.client == client && t.handle == object)
     }
 }
 
@@ -189,11 +191,11 @@ impl Fixture {
             mem: Memory { regs: Registers(pointer) },
             objs: Objects {
                 chan: vec![Chan {
-                    client: CLIENT, object: CHANNEL, tsg: GROUP,
+                    client: CLIENT, object: CHANNEL, tsg: GROUP, internal_tsg_slot: 0,
                     chid: 0xabc, err: pointer as usize as u64,
                     err_pa: 0, err_off: 0, err_size: 4096, err_vram: false, notif_index: 1, engine: 0,
                 }],
-                tsg: vec![Group { client: CLIENT, object: GROUP, engine: 1 }],
+                tsg: vec![Group { client: CLIENT, handle: GROUP, engine: 1 }],
             },
             runlist: vec![0, 0x35, 0x26],
             runlist_valid: vec![true; 3],
@@ -403,18 +405,20 @@ mod tests {
 
     #[test]
     fn grouped_and_standalone_channels_select_their_runlist() {
-        for grouped in [true, false] {
+        for (group, internal_slot) in [(GROUP, 0), (0, 1), (0, 0)] {
             for (engine, token) in [(0, TOKEN), (2, 0x0026_0abc)] {
                 let mut fixture = Fixture::new();
                 let channel = &mut fixture.gpu.objs.chan[0];
                 channel.err = 0;
-                if grouped {
+                channel.tsg = group;
+                channel.internal_tsg_slot = internal_slot;
+                if group != 0 || internal_slot != 0 {
                     fixture.gpu.objs.tsg[0].engine = engine;
                 } else {
-                    channel.tsg = 0;
                     channel.engine = engine;
                 }
-                assert_eq!(fixture.token(), Some((token, 0)), "grouped={grouped}, engine={engine}");
+                assert_eq!(fixture.token(), Some((token, 0)),
+                           "group={group}, internal_slot={internal_slot}, engine={engine}");
                 assert_no_io(&fixture);
             }
         }
@@ -484,11 +488,12 @@ mod tests {
 
 def make_harness(objects: str, route: str, channel_image: str, gsp: str) -> str:
     _, opening, end = unique_block(objects, mask_rust(objects), r"^[ \t]*impl\s+Objects\b", "impl Objects")
-    channel_engine = function(objects[opening + 1:end - 1], "channel_engine")
+    objects_impl = objects[opening + 1:end - 1]
+    engine_lookup = "\n".join(function(objects_impl, name) for name in ("chan_tsg", "channel_engine"))
     return (
         "// Generated from production work-submit, PTIMER, notification and control sources.\n"
         + FIXTURE
-        + "\nimpl Objects {\n" + channel_engine + "\n}\n"
+        + "\nimpl Objects {\n" + engine_lookup + "\n}\n"
         + "\nmod nv_rs_core {\n"
         + "pub mod gpu { pub mod chip_arch { #[derive(Clone, Copy, PartialEq, Eq)] pub enum ArchFamily { Blackwell2 } } }\n"
         + "pub mod rmapi {\n"

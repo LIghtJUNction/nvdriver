@@ -1453,6 +1453,8 @@ static int nv_rs_ioctl_gem_export_nvkms_memory(struct drm_device *dev, void *dat
 		if (nv_kms.export_memory_fd)
 			ret = nv_kms.export_memory_fd(nv_dev->kms_dev,
 						      nv_gem->kms_mem, export_fd);
+		else
+			ret = -EOPNOTSUPP;
 		goto out;
 	}
 	ret = nv_kms.export_memory(nv_dev->kms_dev, nv_gem->kms_mem, &export_id);
@@ -1467,6 +1469,14 @@ out:
 	return ret;
 }
 
+static void nv_rs_drm_gem_ext_release(void *priv)
+{
+	struct drm_gem_object *obj = priv;
+
+	if (obj)
+		drm_gem_object_put(obj);
+}
+
 static int nv_rs_ioctl_gem_export_dmabuf_memory(struct drm_device *dev,
 						void *data,
 						struct drm_file *file_priv)
@@ -1475,10 +1485,15 @@ static int nv_rs_ioctl_gem_export_dmabuf_memory(struct drm_device *dev,
 	struct drm_nvidia_gem_export_dmabuf_memory_params *p = data;
 	struct drm_gem_object *obj;
 	struct nv_rs_gem_object *nv_gem;
+	u32 export_fd = 0;
 	int idx, ret = 0;
 
 	if (!drm_dev_enter(dev, &idx))
 		return -ENODEV;
+	if (p->__pad != 0) {
+		drm_dev_exit(idx);
+		return -EINVAL;
+	}
 	obj = drm_gem_object_lookup(file_priv, p->handle);
 	if (!obj) {
 		drm_dev_exit(idx);
@@ -1490,22 +1505,33 @@ static int nv_rs_ioctl_gem_export_dmabuf_memory(struct drm_device *dev,
 		goto out;
 	}
 	if (!p->nvkms_params_ptr || p->nvkms_params_size != sizeof(u32) ||
-	    !nv_gem->kms_mem || !nv_kms.export_memory_fd) {
+	    !nv_dev->kms_dev || !nv_gem->import_sgt || !nv_gem->import_sgt->sgl ||
+	    obj->size == 0 || (obj->size & (PAGE_SIZE - 1))) {
 		ret = -EINVAL;
 		goto out;
 	}
-	{
-		u32 export_fd = 0;
-
-		if (copy_from_user(&export_fd,
-				   (void __user *)(uintptr_t)p->nvkms_params_ptr,
-				   sizeof(export_fd))) {
-			ret = -EFAULT;
-			goto out;
-		}
-		ret = nv_kms.export_memory_fd(nv_dev->kms_dev,
-					      nv_gem->kms_mem, export_fd);
+	if (copy_from_user(&export_fd,
+			   (void __user *)(uintptr_t)p->nvkms_params_ptr,
+			   sizeof(export_fd))) {
+		ret = -EFAULT;
+		goto out;
 	}
+	if (!nv_kms.export_dmabuf_sgt_fd) {
+		ret = -EOPNOTSUPP;
+		goto out;
+	}
+	if (!try_module_get(THIS_MODULE)) {
+		ret = -ENODEV;
+		goto out;
+	}
+	drm_gem_object_get(obj);
+	ret = nv_kms.export_dmabuf_sgt_fd(nv_dev->kms_dev,
+					  nv_gem->import_sgt,
+					  obj->size,
+					  export_fd,
+					  nv_rs_drm_gem_ext_release,
+					  obj,
+					  THIS_MODULE);
 out:
 	drm_gem_object_put(obj);
 	drm_dev_exit(idx);
@@ -2273,7 +2299,7 @@ static struct drm_framebuffer *nv_rs_fb_create(
 			 * undersized scatterlists so scanout cannot read unrelated
 			 * host memory past the first segment.
 			 */
-			if (plane_gem->kind == NV_RS_GEM_DMABUF && !plane_gem->kms_mem) {
+			if (plane_gem->kind == NV_RS_GEM_DMABUF) {
 				if (!plane_gem->import_sgt ||
 				    plane_gem->import_sgt->nents != 1 ||
 				    !plane_gem->import_sgt->sgl ||
@@ -2348,16 +2374,31 @@ static const struct drm_mode_config_funcs nv_rs_mode_config_funcs = {
 	.atomic_commit = drm_atomic_helper_commit,
 };
 
-#ifdef NV_RS_HAVE_DRM_ATOMIC_COMMIT
-typedef struct drm_atomic_commit nv_rs_drm_atomic_state;
-#else
-typedef struct drm_atomic_state nv_rs_drm_atomic_state;
-#endif
-
 /* ---- Planes ---- */
 
+/*
+ * The helper callbacks below receive the atomic state container, which newer
+ * kernels name struct drm_atomic_commit (NV_RS_HAVE_DRM_ATOMIC_COMMIT, probed
+ * from <drm/drm_atomic.h> in compat_probes.mk) and older ones
+ * struct drm_atomic_state.
+ */
+#ifdef NV_RS_HAVE_DRM_ATOMIC_COMMIT
+typedef struct drm_atomic_commit nv_rs_drm_atomic_state_t;
+#else
+typedef struct drm_atomic_state nv_rs_drm_atomic_state_t;
+#endif
+
+/* Linux 6.1 renamed DRM_PLANE_HELPER_NO_SCALING (1 << 16) to DRM_PLANE_NO_SCALING. */
+#ifndef DRM_PLANE_NO_SCALING
+#ifdef DRM_PLANE_HELPER_NO_SCALING
+#define DRM_PLANE_NO_SCALING DRM_PLANE_HELPER_NO_SCALING
+#else
+#define DRM_PLANE_NO_SCALING (1 << 16)
+#endif
+#endif
+
 static int nv_rs_plane_atomic_check(struct drm_plane *plane,
-				    nv_rs_drm_atomic_state *state)
+				    nv_rs_drm_atomic_state_t *state)
 {
 	struct drm_plane_state *new_state = drm_atomic_get_new_plane_state(state, plane);
 	struct drm_crtc_state *crtc_state;
@@ -2375,7 +2416,7 @@ static int nv_rs_plane_atomic_check(struct drm_plane *plane,
 }
 
 static void nv_rs_plane_atomic_update(struct drm_plane *plane,
-				      nv_rs_drm_atomic_state *state)
+				      nv_rs_drm_atomic_state_t *state)
 {
 	(void)plane;
 	(void)state;
@@ -2435,14 +2476,14 @@ static void nv_rs_crtc_disable_vblank(struct drm_crtc *crtc)
 }
 
 static void nv_rs_crtc_atomic_enable(struct drm_crtc *crtc,
-				     nv_rs_drm_atomic_state *state)
+				     nv_rs_drm_atomic_state_t *state)
 {
 	(void)state;
 	drm_crtc_vblank_on(crtc);
 }
 
 static void nv_rs_crtc_atomic_disable(struct drm_crtc *crtc,
-				      nv_rs_drm_atomic_state *state)
+				      nv_rs_drm_atomic_state_t *state)
 {
 	struct nv_rs_drm_device *nv_dev = to_nv_drm_dev(crtc->dev);
 	struct nv_rs_kms_head_commit commit;
@@ -2458,7 +2499,7 @@ static void nv_rs_crtc_atomic_disable(struct drm_crtc *crtc,
 }
 
 static void nv_rs_crtc_atomic_flush(struct drm_crtc *crtc,
-				    nv_rs_drm_atomic_state *state)
+				    nv_rs_drm_atomic_state_t *state)
 {
 	struct nv_rs_drm_device *nv_dev = to_nv_drm_dev(crtc->dev);
 	struct drm_crtc_state *crtc_state = drm_atomic_get_new_crtc_state(state, crtc);
@@ -2507,14 +2548,14 @@ static void nv_rs_crtc_atomic_flush(struct drm_crtc *crtc,
 			commit.fb_modifier = ps->fb->modifier;
 			commit.fb_offset = ps->fb->offsets[0];
 			if (nv_fb->nv_gem) {
-				if (nv_fb->nv_gem->kms_mem)
-					commit.primary_mem = nv_fb->nv_gem->kms_mem;
-				else if (nv_fb->nv_gem->kind == NV_RS_GEM_DMABUF &&
-					 nv_fb->nv_gem->import_sgt &&
-					 nv_fb->nv_gem->import_sgt->nents == 1 &&
-					 nv_fb->nv_gem->import_sgt->sgl)
+				if (nv_fb->nv_gem->kind == NV_RS_GEM_DMABUF &&
+				    nv_fb->nv_gem->import_sgt &&
+				    nv_fb->nv_gem->import_sgt->nents == 1 &&
+				    nv_fb->nv_gem->import_sgt->sgl)
 					commit.primary_dma_addr =
 						sg_dma_address(nv_fb->nv_gem->import_sgt->sgl);
+				else if (nv_fb->nv_gem->kms_mem)
+					commit.primary_mem = nv_fb->nv_gem->kms_mem;
 			}
 		}
 		if (cs && cs->fb && cs->visible) {

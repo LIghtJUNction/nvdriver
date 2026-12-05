@@ -24,6 +24,7 @@ FUNCTIONS = (
     ("void", "nv_rs_rmapi_owner_open_end"),
     ("int", "nv_rs_rmapi_gpu_open_file"),
     ("int", "nv_rs_rmapi_kernel_open_gpu"),
+    ("int", "nv_rs_rmapi_dmabuf_admit"),
     ("int", "nv_rs_rmapi_external_get"),
     ("void", "nv_rs_rmapi_external_put"),
 )
@@ -85,7 +86,9 @@ def extract(source: str) -> list[str]:
     masked = mask_c(source)
     output = []
     for result_type, name in FUNCTIONS:
-        pattern = rf"^[ \t]*(?:static\s+)?{result_type}\s+{name}\s*\("
+        # Production definitions start at column zero. Counting braces over
+        # preceding #if/#else arms would count both forms of one statement.
+        pattern = rf"^(?:static[ \t]+)?{result_type}[ \t]+{name}[ \t]*\("
         definitions = []
         for match in re.finditer(pattern, masked, re.MULTILINE):
             end = block_end(masked, match.end() - 1, "(", ")")
@@ -95,8 +98,6 @@ def extract(source: str) -> list[str]:
                 continue  # A declaration is not a second definition.
             if end >= len(masked) or masked[end] != "{":
                 raise ValueError(f"unsupported definition header for {name}")
-            if masked[:match.start()].count("{") != masked[:match.start()].count("}"):
-                raise ValueError(f"{name} is not a file-scope definition")
             definitions.append((match.start(), block_end(masked, end, "{", "}")))
         if len(definitions) != 1:
             raise ValueError(f"expected one definition of {name}, found {len(definitions)}")
@@ -121,6 +122,7 @@ typedef uint16_t u16;
 typedef uint32_t u32;
 
 #define NV_RS_RMAPI_MAX_GPUS 4
+#define NV_RS_COMPAT_MAJOR 195
 #define PCI_SLOT(devfn) (((devfn) >> 3) & 0x1f)
 #define container_of(pointer, type, member) ((type *)((char *)(pointer) - offsetof(type, member)))
 
@@ -130,10 +132,12 @@ struct device_attribute { int unused; };
 struct pci_bus { u32 domain; u8 number; };
 struct pci_dev { struct device dev; struct pci_bus *bus; u8 devfn; u16 device; };
 struct miscdevice { int unused; };
-struct inode { int unused; };
+struct inode { unsigned int major, minor; };
 struct file { void *private_data; };
 struct nv_rs_gpu_owner { int id; };
 struct nv_rs_rmapi_file { u32 generation; int gpu; };
+#define imajor(inode) ((inode)->major)
+#define iminor(inode) ((inode)->minor)
 typedef struct { int value; } atomic_t;
 struct nv_rs_rmapi_gpu_node {
     struct miscdevice misc;
@@ -149,12 +153,22 @@ struct nv_rs_rmapi_gpu_node {
 
 static struct nv_rs_rmapi_gpu_node nv_rs_rmapi_gpu_nodes[NV_RS_RMAPI_MAX_GPUS];
 static struct mutex nv_rs_rmapi_lock;
+static struct mutex nv_rs_rmapi_gpu_dev_lock;
 static int state_storage;
 static void *nv_rs_rmapi_state;
 static int nv_rs_rmapi_owner_wq;
 static int nv_rs_rmapi_remove_work;
 static unsigned remove_retries;
 #define READ_ONCE(x) (x)
+#define WRITE_ONCE(x, value) ((x) = (value))
+#define spin_lock_irqsave(lock, flags) do { \
+    assert(!(lock)->held); \
+    (lock)->held = true; (flags) = 0; \
+} while (0)
+#define spin_unlock_irqrestore(lock, flags) do { \
+    assert((lock)->held && (flags) == 0); \
+    (lock)->held = false; \
+} while (0)
 static void schedule_work(int *work)
 {
     assert(work == &nv_rs_rmapi_remove_work);
@@ -171,7 +185,8 @@ static int start_calls, open_calls, attach_reads, wakeups;
 static int node_locks, node_trylocks, device_trylocks;
 static int contexts_live, contexts_allocated, contexts_freed;
 static int prepare_calls, firmware_requests;
-static bool firmware_pending, firmware_done;
+static bool firmware_pending, firmware_done, dmabuf_busy;
+int nv_rs_rmapi_dmabuf_admit(struct pci_dev *pdev);
 static int firmware_result;
 static void (*before_node_lock)(int);
 static void (*during_start)(void);
@@ -267,6 +282,13 @@ static int nv_rs_rmapi_gpu_open_count(void *state, int minor)
 /* This is only a model of the Rust callback contract. The production C handler
  * must forward every retry, preserve the same node, and keep admission closed.
  * Real firmware/Rust shutdown state is tested separately. */
+static bool nv_rs_dmabuf_pdev_busy(struct pci_dev *pdev)
+{
+    assert(pdev == &card && nv_rs_rmapi_lock.held && card.dev.held);
+    assert(nv_rs_rmapi_dmabuf_admit(pdev) == -EBUSY);
+    return dmabuf_busy;
+}
+
 static int nv_rs_rmapi_gpu_prepare_reload(void *state, int minor)
 {
     assert(state == &state_storage && minor == 0);
@@ -374,6 +396,7 @@ static void reset_case(const char *name)
     contexts_allocated = contexts_freed = 0;
     prepare_calls = firmware_requests = 0;
     firmware_pending = firmware_done = false;
+    dmabuf_busy = false;
     firmware_result = 0;
     before_node_lock = NULL;
     during_start = NULL;
@@ -482,10 +505,21 @@ static void busy_and_contention(void)
     node()->runtime_start_users.value = 0;
     assert_unlocked();
 
-    reset_case("external BAR1 dma-buf users block preparation without freezing");
+    reset_case("peer-memory page tables block preparation without freezing");
     node()->external_users = 1;
     assert(prepare("1") == -EBUSY);
     assert(node()->external_users == 1 && !node()->reload_frozen && !prepare_calls);
+    assert_unlocked();
+
+    reset_case("published DMA-BUFs or queued unpins block preparation");
+    assert(nv_rs_rmapi_dmabuf_admit(&card) == 0);
+    assert(nv_rs_rmapi_dmabuf_admit(&other_card) == -ENODEV);
+    dmabuf_busy = true;
+    assert(prepare("1") == -EBUSY);
+    assert(!prepare_calls && nv_rs_rmapi_dmabuf_admit(&card) == 0);
+    dmabuf_busy = false;
+    assert(prepare("1") == 1);
+    assert(prepare_calls == 1 && nv_rs_rmapi_dmabuf_admit(&card) == -EBUSY);
     assert_unlocked();
 
     reset_case("device lock contention returns EBUSY without stealing lock");

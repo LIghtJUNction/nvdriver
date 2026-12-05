@@ -20,6 +20,10 @@ kernel ABI. Arch kernels are rolling releases. A prebuilt module package must
 depend on the exact recorded kernel version. Use the source package to rebuild
 against newer Arch kernels.
 
+DKMS builds the four `nvidia_rs*` modules by default. Set
+`NV_RS_BUILD_MARKER_SHIMS=1` in the DKMS build environment only on hosts
+where nvdriver replaces the stock modules entirely.
+
 The archive also stages `/usr/bin/nvdriverctl` and its development scripts
 under `/usr/share/nvdriver`. Packages shipping the CLI should depend on `python`.
 

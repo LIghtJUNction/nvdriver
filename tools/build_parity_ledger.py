@@ -426,10 +426,6 @@ def audit_drm(stock_dir: pathlib.Path) -> list[dict]:
         "nv_drm_grant_permission_ioctl": "NVIDIA_GRANT_PERMISSIONS",
         "nv_drm_revoke_permission_ioctl": "NVIDIA_REVOKE_PERMISSIONS",
     }
-    drm_partial_pending_rm_bridge = {
-        "nv_drm_gem_export_nvkms_memory_ioctl": "UAPI + Rust FFI + RM fd validation wired in nvidia_rs_drm.c (returns -EOPNOTSUPP until RM EXPORT_OBJECT_TO_FD bridge)",
-        "nv_drm_gem_export_dmabuf_memory_ioctl": "UAPI + Rust FFI + sgt + RM fd validation wired in nvidia_rs_drm.c (returns -EOPNOTSUPP until RM EXPORT_OBJECT_TO_FD bridge)",
-    }
     entries = []
     for sym in drm_ioctls:
         stem = sym[len("nv_drm_") : -len("_ioctl")].upper()
@@ -440,9 +436,6 @@ def audit_drm(stock_dir: pathlib.Path) -> list[dict]:
             ):
                 status = "PARTIAL"
                 note = f"UAPI struct + ioctl {macro} wired in nvidia_rs_drm.c (returns -EOPNOTSUPP until GEM/fence backend)"
-            elif sym in drm_partial_pending_rm_bridge:
-                status = "PARTIAL"
-                note = drm_partial_pending_rm_bridge[sym]
             else:
                 status = "PORTED"
                 note = f"Wired in kernel-open/nvidia-drm/nvidia_rs_drm.c as {macro}"
@@ -570,20 +563,31 @@ def audit_nvkms(stock_dir: pathlib.Path, open_gpu_root: pathlib.Path) -> list[di
     else:
         for m_sz in re.finditer(r"\[(\d+)\]\s*=\s*(\d+),", our_ms):
             our_sizes[int(m_sz.group(1))] = int(m_sz.group(2))
+    # Map each static C handler name to its function body so handlers that
+    # still return -EOPNOTSUPP (or lack a live display/framelock backend) are
+    # never promoted to PORTED based on validator coverage alone.
+    handler_bodies: dict[str, str] = {}
+    for m_fn in re.finditer(
+        r"static\s+long\s+(nv_rs_modeset_\w+)\s*\([^)]*\)\s*\{(.*?)\n\}",
+        our_ms,
+        re.S,
+    ):
+        handler_bodies[m_fn.group(1)] = m_fn.group(2)
+
     ported_idxs: set[int] = set()
     for m_case in re.finditer(r"case\s+(NV_RS_KMS_CMD_[A-Z0-9_]+)\s*:\s*return\s+(\w+)\(", our_ms):
         macro, fn_name = m_case.group(1), m_case.group(2)
-        if macro in cmd_macros and fn_name not in (
-            "nv_rs_modeset_clear_unicast_event",
-        ):
+        body = handler_bodies.get(fn_name, "")
+        if macro in cmd_macros and body and "return -EOPNOTSUPP;" not in body:
             ported_idxs.add(cmd_macros[macro])
 
     # Per-command live FFI + dedicated Rust unit test verification map:
     # a command is marked PORTED only when its live C handler invokes the named
-    # Rust FFI symbol, can reach a stock-compatible success path, AND the
+    # Rust FFI symbol, can reach a real non-stubbed success path, AND the
     # corresponding dedicated unit test exists in nvkms/mod.rs.
-    # (Commands 2 QUERY_DISP and 28 QUERY_FRAMELOCK remain PARTIAL until live
-    # display/framelock enumeration populates non-zero counts.)
+    # Commands 2 (QUERY_DISP), 28 (QUERY_FRAMELOCK), and display/sharing
+    # operations returning -EOPNOTSUPP remain PARTIAL until their live
+    # display/framelock/permissions/FIFO/sharing backends are wired.
     verified_ffi_tests: dict[int, tuple[str, str]] = {
         0: ("nv_rs_nvkms_validate_alloc_device(", "test_alloc_device"),
         1: ("nv_rs_nvkms_validate_free_device(", "test_free_device"),

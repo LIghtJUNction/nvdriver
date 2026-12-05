@@ -176,9 +176,11 @@ sudo install -Dm0755 tools/nvdriverctl /usr/local/bin/nvdriverctl
 for script in dev_mode.sh dev_health.sh dev_reload.sh bind_dev_nodes.sh; do
   sudo install -Dm0755 "tools/$script" "/usr/local/share/nvdriver/tools/$script"
 done
-sudo install -Dm0644 packaging/arch/62-nvdriver-dev.rules \
-  /usr/local/lib/udev/rules.d/62-nvdriver-dev.rules
-sudo sh tools/dev_mode.sh migrate || echo "WARNING: review the local development-mode override before switching modes." >&2
+if [ "$CONFIGURE_UDEV" = "1" ]; then
+  sudo install -Dm0644 packaging/arch/62-nvdriver-dev.rules \
+    /usr/local/lib/udev/rules.d/62-nvdriver-dev.rules
+  sudo sh tools/dev_mode.sh migrate || echo "WARNING: review the local development-mode override before switching modes." >&2
+fi
 echo "== unload =="
 PERSISTENCED_WAS_ACTIVE=0
 if systemctl is-active --quiet nvidia-persistenced 2>/dev/null; then
@@ -263,6 +265,17 @@ for fwdir in /usr/src/nvidia*/firmware; do
     fi
   done
 done
+# Warn early when a host has non-580 stock GSP firmware (e.g. 595/620) but lacks the
+# 580.178.04 / 580.196.07 GSP-RM blobs required by default ga10x_gsp=1 (#501).
+if [ ! -f /lib/firmware/nvidia/580.178.04/gsp_ga10x.bin ] && \
+   [ ! -f /lib/firmware/nvidia/580.196.07/gsp_ga10x.bin ]; then
+  other_gsp=$(ls /lib/firmware/nvidia/*/gsp_ga10x.bin 2>/dev/null | head -n 1 || true)
+  if [ -n "$other_gsp" ]; then
+    echo "WARN: /lib/firmware/nvidia/580.178.04/gsp_ga10x.bin not found (only found $other_gsp)." >&2
+    echo "      Do NOT copy a 595/620 blob into 580.178.04/; extract genuine 580.178.04 gsp_ga10x.bin" >&2
+    echo "      (or gsp_tu10x.bin for Turing/GA100) from NVIDIA-Linux-x86_64-580.178.04.run." >&2
+  fi
+fi
 sudo install -d -m 0755 "$INSTALL_DIR"
 for ko in "${KO_FILES[@]}"; do
   sudo install -m 0644 "$ko" "$INSTALL_DIR/"
