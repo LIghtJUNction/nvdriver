@@ -1588,16 +1588,28 @@ pub(crate) fn end(gpu_id: u32) -> Result<(), i32> {
     Ok(())
 }
 
+/// Whether a retired runtime worker left an owner awaiting teardown.
+/// This reads only the published slot state; it does not retry firmware work.
+#[unsafe(no_mangle)]
+pub extern "C" fn nv_rs_ga10x_runtime_stop_pending(gpu_id: u32) -> bool {
+    SLOTS.iter().any(|slot| {
+        slot.state.load(Ordering::Acquire) == ENDING
+            && slot.gpu_id.load(Ordering::Relaxed) == gpu_id
+    })
+}
+
 /// Retry only a GA10x teardown that still owns an ending slot.
 #[unsafe(no_mangle)]
 pub extern "C" fn nv_rs_ga10x_retry_runtime_stop(gpu_id: u32, previous_error: i32) -> i32 {
     unsafe { nv_rs_rmapi_node_lock() };
-    let pending = SLOTS.iter().any(|slot| {
-        slot.state.load(Ordering::Acquire) == ENDING
-            && slot.gpu_id.load(Ordering::Relaxed) == gpu_id
-    });
-    let result = if pending {
-        end(gpu_id).err().unwrap_or(0)
+    let result = if nv_rs_ga10x_runtime_stop_pending(gpu_id) {
+        match end(gpu_id) {
+            Ok(()) => {
+                crate::gsp_route::forget_gpu(gpu_id, None);
+                0
+            }
+            Err(error) => error,
+        }
     } else {
         previous_error
     };

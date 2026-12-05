@@ -25,6 +25,7 @@
 #include "gpu_owner.h"
 #include "rmapi_node.h"
 #ifndef NV_RS_PCI_TEST_EDU
+extern bool nv_rs_ga10x_runtime_stop_pending(u32 gpu_id);
 extern int nv_rs_ga10x_retry_runtime_stop(u32 gpu_id, int previous_error);
 #endif
 struct nv_rs_gpu_owner {
@@ -908,7 +909,7 @@ static bool nv_rs_gpu_owner_runtime_reclaim_locked(struct nv_rs_gpu_owner *owner
     struct task_struct *task = READ_ONCE(owner->runtime_task);
 
     if (!task)
-        return !owner->runtime_stopping;
+        return !owner->runtime_stopping && !owner->runtime_stop_error;
     if (!try_wait_for_completion(&owner->runtime_stopped))
         return false;
     kthread_stop(task);
@@ -1011,11 +1012,20 @@ int nv_rs_gpu_owner_runtime_start(struct nv_rs_gpu_owner *owner)
     wait_for_completion(&owner->runtime_ready);
     err = owner->runtime_error;
     if (err) {
+        bool teardown_pending = false;
+
         wait_for_completion(&owner->runtime_stopped);
         kthread_stop(task);
         put_task_struct(task);
+#ifndef NV_RS_PCI_TEST_EDU
+        teardown_pending = nv_rs_ga10x_runtime_stop_pending(nv_rs_pci_gpu_id(pci));
+#endif
+        /* A boot error alone does not own DMA. Keep admission closed only
+         * while Rust retained an ENDING slot for a later teardown retry.
+         * Publish stopping before dropping the task admission guard. */
+        owner->runtime_stop_error = teardown_pending ? err : 0;
+        smp_store_release(&owner->runtime_stopping, teardown_pending);
         WRITE_ONCE(owner->runtime_task, NULL);
-        owner->runtime_stop_error = 0;
     } else {
         smp_store_release(&owner->runtime_started, true);
     }

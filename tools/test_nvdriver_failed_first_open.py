@@ -1,0 +1,640 @@
+#!/usr/bin/env python3
+"""Run production runtime-owner and GA10x retirement functions with injected failures.
+
+Usage: python3 test_nvdriver_failed_first_open.py GPU_OWNER_C GA10X_RS [--c-only]
+Only OS/thread/firmware boundaries are mocked. Function bodies and slot definitions
+are extracted from the input production files; selection/retirement is not copied.
+"""
+
+from __future__ import annotations
+
+import argparse
+from pathlib import Path
+import re
+import subprocess
+import tempfile
+
+
+def mask(source: str) -> str:
+    output = list(source)
+    i = 0
+    while i < len(source):
+        start = i
+        if source.startswith('//', i):
+            end = source.find('\n', i + 2)
+            i = len(source) if end < 0 else end
+        elif source.startswith('/*', i):
+            end = source.find('*/', i + 2)
+            if end < 0:
+                raise ValueError('unterminated comment')
+            i = end + 2
+        elif source[i] in "\"'":
+            quote = source[i]
+            i += 1
+            while i < len(source):
+                if source[i] == '\\':
+                    i += 2
+                elif source[i] == quote:
+                    i += 1
+                    break
+                else:
+                    i += 1
+            else:
+                raise ValueError('unterminated literal')
+        else:
+            i += 1
+            continue
+        for at in range(start, min(i, len(source))):
+            if output[at] not in '\r\n':
+                output[at] = ' '
+    return ''.join(output)
+
+
+def block_end(masked: str, start: int, left: str, right: str) -> int:
+    if start < 0 or masked[start] != left:
+        raise ValueError(f'missing {left}')
+    depth = 0
+    for i in range(start, len(masked)):
+        if masked[i] == left:
+            depth += 1
+        elif masked[i] == right:
+            depth -= 1
+            if not depth:
+                return i + 1
+    raise ValueError(f'unclosed {left}')
+
+
+def c_function(source: str, result: str, name: str) -> str:
+    masked = mask(source)
+    definitions = []
+    for match in re.finditer(rf'^(?:static\s+)?{result}[ \t]+{name}[ \t]*\(', masked, re.M):
+        end = block_end(masked, match.end() - 1, '(', ')')
+        while end < len(masked) and masked[end].isspace():
+            end += 1
+        if masked[end] == ';':
+            continue
+        definitions.append((match.start(), block_end(masked, end, '{', '}')))
+    if len(definitions) != 1:
+        raise ValueError(f'{name}: expected one definition, found {len(definitions)}')
+    start, end = definitions[0]
+    return source[start:end]
+
+
+def rust_function(source: str, name: str) -> str:
+    masked = mask(source)
+    found = list(re.finditer(rf'\bfn\s+{name}\s*\(', masked))
+    if len(found) != 1:
+        raise ValueError(f'{name}: expected one definition, found {len(found)}')
+    match = found[0]
+    start = source.rfind('\n', 0, match.start()) + 1
+    end = block_end(masked, match.end() - 1, '(', ')')
+    opening = masked.find('{', end)
+    return source[start:block_end(masked, opening, '{', '}')]
+
+
+def definition(source: str, prefix: str, block: bool = False) -> str:
+    masked = mask(source)
+    found = list(re.finditer(rf'^{re.escape(prefix)}\b', masked, re.M))
+    if len(found) != 1:
+        raise ValueError(f'{prefix}: expected one definition, found {len(found)}')
+    start = found[0].start()
+    if block:
+        end = block_end(masked, masked.find('{', start), '{', '}')
+        if masked[end:end+1] == ';':
+            end += 1
+    else:
+        stack = []
+        matching = {')': '(', ']': '[', '}': '{'}
+        for at in range(start, len(masked)):
+            token = masked[at]
+            if token in '([{':
+                stack.append(token)
+            elif token in matching:
+                if not stack or stack.pop() != matching[token]:
+                    raise ValueError(f'unbalanced definition: {prefix}')
+            elif token == ';' and not stack:
+                end = at + 1
+                break
+        else:
+            raise ValueError(f'unterminated definition: {prefix}')
+    return source[start:end]
+
+
+C_FIXTURE = r'''
+#include <assert.h>
+#include <errno.h>
+#include <stdbool.h>
+#include <stddef.h>
+#include <stdint.h>
+#include <stdio.h>
+#include <string.h>
+
+typedef uint32_t u32;
+typedef struct { int value; } atomic_t;
+typedef struct { int value; } wait_queue_head_t;
+struct mutex { bool held; };
+struct completion { unsigned done; };
+struct delayed_work { int unused; };
+struct miscdevice { int unused; };
+struct device { int unused; };
+struct inode { int unused; };
+struct file { void *private_data; };
+struct nv_rs_gpu_key { int unused; };
+enum nv_rs_gpu_open_mode { NV_RS_GPU_OPEN_STANDALONE, NV_RS_GPU_OPEN_RMAPI, NV_RS_GPU_OPEN_INVENTORY };
+struct nv_rs_pci { u32 gpu_id; struct device dev; };
+struct task_struct { int refs; int (*fn)(void *); void *data; };
+@@OWNER_STRUCT@@
+
+#define NV_RS_MAX_RUNTIME_OWNERS 32
+#define container_of(pointer, type, member) ((type *)((char *)(pointer) - offsetof(type, member)))
+#define READ_ONCE(value) (value)
+#define WRITE_ONCE(target, value) do { (target) = (value); observe_write(&(target)); } while (0)
+#define smp_store_release(target, value) (*(target) = (value))
+#define smp_load_acquire(target) (*(target))
+#define smp_mb__after_atomic() ((void)0)
+#define IS_ERR(pointer) ((uintptr_t)(pointer) >= (uintptr_t)-4095)
+#define PTR_ERR(pointer) ((int)(intptr_t)(pointer))
+#define msecs_to_jiffies(value) ((unsigned long)(value))
+#define time_after_eq(a, b) ((a) >= (b))
+#define time_before(a, b) ((a) < (b))
+#define dev_warn(device, ...) do { (void)(device); warnings++; } while (0)
+
+static struct nv_rs_gpu_owner owner;
+static struct nv_rs_pci pci;
+static struct task_struct task_storage[8];
+static struct mutex runtime_owner_lock;
+static struct nv_rs_gpu_owner *nv_rs_runtime_owners[NV_RS_MAX_RUNTIME_OWNERS];
+static struct task_struct *nv_rs_runtime_tasks[NV_RS_MAX_RUNTIME_OWNERS];
+static bool runtime_engines = true;
+static bool pending_next, mock_pending, check_query_window, check_task_clear;
+static int first_open_result, create_error, power_error, retry_result;
+static int first_opens, creates, joins, gets, task_puts, pci_refs, power_refs;
+static int queries, retries, previous_retry_error, admissions, warnings;
+static unsigned long jiffies;
+static int open_gpu(struct inode *, struct file *);
+bool nv_rs_gpu_owner_runtime_active(struct nv_rs_gpu_owner *);
+
+static void mutex_lock(struct mutex *lock) { assert(!lock->held); lock->held = true; }
+static bool mutex_trylock(struct mutex *lock) { if (lock->held) return false; lock->held = true; return true; }
+static void mutex_unlock(struct mutex *lock) { assert(lock->held); lock->held = false; }
+static void atomic_inc(atomic_t *value) { value->value++; }
+static void atomic_dec(atomic_t *value) { assert(value->value > 0); value->value--; }
+static int atomic_read(atomic_t *value) { return value->value; }
+static void init_completion(struct completion *done) { done->done = 0; }
+static void complete(struct completion *done) { done->done++; }
+static void wait_for_completion(struct completion *done) { assert(done->done); done->done--; }
+static bool try_wait_for_completion(struct completion *done) { if (!done->done) return false; done->done--; return true; }
+static unsigned long wait_for_completion_timeout(struct completion *done, unsigned long timeout)
+{
+    if (try_wait_for_completion(done)) return 1;
+    jiffies += timeout;
+    return 0;
+}
+static void init_waitqueue_head(wait_queue_head_t *queue) { queue->value = 0; }
+static void wake_up(wait_queue_head_t *queue) { queue->value++; }
+static void msleep(unsigned int amount) { jiffies += amount; }
+static struct device *nv_rs_pci_device(struct nv_rs_pci *card) { return &card->dev; }
+u32 nv_rs_pci_gpu_id(struct nv_rs_pci *card) { return card->gpu_id; }
+static struct nv_rs_pci *nv_rs_gpu_owner_pci_get(struct nv_rs_gpu_owner *value)
+{
+    if (!value->pci) return NULL;
+    pci_refs++;
+    return value->pci;
+}
+static int nv_rs_pci_power_get(struct nv_rs_pci *card)
+{
+    assert(card == &pci && !owner.runtime_lock.held);
+    if (power_error) return power_error;
+    power_refs++;
+    return 0;
+}
+static void nv_rs_pci_power_put(struct nv_rs_pci *card)
+{
+    assert(card == &pci && !owner.runtime_lock.held && power_refs > 0);
+    power_refs--;
+}
+static void nv_rs_pci_put(struct nv_rs_pci *card) { assert(card == &pci && pci_refs > 0); pci_refs--; }
+static int nv_rs_rmapi_owner_open_begin(struct nv_rs_gpu_owner *value) { assert(value == &owner); admissions++; return 0; }
+static void nv_rs_rmapi_owner_open_end(int minor) { assert(minor == 0 && admissions > 0); admissions--; }
+static int nv_rs_gpu_first_open(const struct nv_rs_gpu_key *key, bool inventory)
+{
+    assert(key == &owner.key && !inventory);
+    first_opens++;
+    mock_pending = pending_next;
+    return first_open_result;
+}
+static struct task_struct *kthread_create(int (*fn)(void *), void *data, const char *format, int slot)
+{
+    struct task_struct *task;
+    (void)format;
+    assert(slot >= 0 && slot < NV_RS_MAX_RUNTIME_OWNERS && creates < 8);
+    creates++;
+    if (create_error) return (void *)(intptr_t)create_error;
+    task = &task_storage[creates - 1];
+    *task = (struct task_struct){ .refs = 1, .fn = fn, .data = data };
+    return task;
+}
+static void get_task_struct(struct task_struct *task) { assert(task->refs > 0); task->refs++; gets++; }
+static void put_task_struct(struct task_struct *task) { assert(task->refs > 0); task->refs--; task_puts++; }
+static int wake_up_process(struct task_struct *task)
+{
+    int result = task->fn(task->data);
+    assert(result == 0 && task->refs > 0);
+    task->refs--; /* The mock scheduler releases its exited worker reference. */
+    return 1;
+}
+static int kthread_stop(struct task_struct *task) { assert(task->refs > 0); joins++; return 0; }
+static int diagnostic_open(void)
+{
+    struct file file = { .private_data = &owner.open_device };
+    return open_gpu(NULL, &file);
+}
+bool nv_rs_ga10x_runtime_stop_pending(u32 gpu_id)
+{
+    assert(gpu_id == pci.gpu_id && owner.runtime_lock.held);
+    queries++;
+    if (check_query_window) {
+        int count = first_opens;
+        assert(owner.runtime_task != NULL);
+        assert(diagnostic_open() == -EBUSY && first_opens == count);
+    }
+    return mock_pending;
+}
+int nv_rs_ga10x_retry_runtime_stop(u32 gpu_id, int previous_error)
+{
+    assert(gpu_id == pci.gpu_id && owner.runtime_lock.held && !owner.runtime_task);
+    retries++;
+    previous_retry_error = previous_error;
+    if (!retry_result) mock_pending = false;
+    return retry_result;
+}
+static void observe_write(void *target)
+{
+    if (target == &owner.runtime_task && !owner.runtime_task && check_task_clear) {
+        int count = first_opens;
+        assert(owner.runtime_stopping && nv_rs_gpu_owner_runtime_active(&owner));
+        assert(diagnostic_open() == -EBUSY && first_opens == count);
+    }
+}
+
+@@C_FUNCTIONS@@
+
+static void reset(void)
+{
+    memset(&owner, 0, sizeof(owner));
+    memset(&pci, 0, sizeof(pci));
+    memset(task_storage, 0, sizeof(task_storage));
+    memset(nv_rs_runtime_owners, 0, sizeof(nv_rs_runtime_owners));
+    memset(nv_rs_runtime_tasks, 0, sizeof(nv_rs_runtime_tasks));
+    runtime_owner_lock.held = false;
+    pci.gpu_id = 7;
+    owner.pci = &pci;
+    owner.open_mode = NV_RS_GPU_OPEN_RMAPI;
+    runtime_engines = true;
+    first_open_result = -ENOENT;
+    create_error = power_error = retry_result = 0;
+    first_opens = creates = joins = gets = task_puts = pci_refs = power_refs = 0;
+    queries = retries = previous_retry_error = admissions = warnings = 0;
+    pending_next = mock_pending = check_query_window = check_task_clear = false;
+    jiffies = 0;
+}
+static void assert_balanced(void)
+{
+    assert(!owner.runtime_lock.held && !runtime_owner_lock.held);
+    assert(!owner.runtime_starting.value && !pci_refs && !power_refs && !admissions);
+    for (int i = 0; i < NV_RS_MAX_RUNTIME_OWNERS; i++) {
+        assert(!nv_rs_runtime_owners[i] && !nv_rs_runtime_tasks[i]);
+    }
+}
+static void clean_boot_failure_can_retry(void)
+{
+    reset();
+    assert(nv_rs_gpu_owner_runtime_start(&owner) == -ENOENT);
+    assert(!owner.runtime_task && !owner.runtime_stop_error && !owner.runtime_stopping);
+    assert(!nv_rs_gpu_owner_runtime_active(&owner));
+    first_open_result = -ENOMEM;
+    assert(nv_rs_gpu_owner_runtime_start(&owner) == -ENOMEM);
+    assert(first_opens == 2 && creates == 2 && joins == 2 && gets == task_puts);
+    assert(nv_rs_gpu_owner_runtime_stop(&owner) == 0 && retries == 0);
+    assert(diagnostic_open() == -ENOMEM && first_opens == 3);
+    assert_balanced();
+}
+static void success_without_park_is_boot_failure(void)
+{
+    reset();
+    first_open_result = 0;
+    assert(nv_rs_gpu_owner_runtime_start(&owner) == -EIO);
+    assert(!owner.runtime_stop_error && !owner.runtime_stopping && !owner.runtime_started);
+    assert(!nv_rs_gpu_owner_runtime_active(&owner));
+    assert_balanced();
+}
+static void stale_error_also_blocks_reclaim(void)
+{
+    reset();
+    owner.runtime_stop_error = -EIO;
+    assert(nv_rs_gpu_owner_runtime_start(&owner) == -EBUSY);
+    assert(!creates && !first_opens && owner.runtime_stop_error == -EIO);
+    assert_balanced();
+}
+static void create_and_power_failures_balance_refs(void)
+{
+    reset();
+    create_error = -ENOMEM;
+    assert(nv_rs_gpu_owner_runtime_start(&owner) == -ENOMEM);
+    assert(creates == 1 && !first_opens && !gets && !queries);
+    assert_balanced();
+    reset();
+    power_error = -EAGAIN;
+    assert(nv_rs_gpu_owner_runtime_start(&owner) == -EAGAIN);
+    assert(!creates && !queries);
+    assert_balanced();
+}
+static void bounded_worker_timeout_stays_owned(void)
+{
+    reset();
+    task_storage[0].refs = 1;
+    owner.runtime_task = &task_storage[0];
+    owner.runtime_started = true;
+    assert(!nv_rs_gpu_owner_runtime_stop_bounded(&owner, 5));
+    assert(owner.runtime_task && owner.runtime_stopping && !owner.runtime_started);
+    assert(nv_rs_gpu_owner_runtime_active(&owner) && !joins && !retries);
+    assert(nv_rs_gpu_owner_runtime_start(&owner) == -EBUSY);
+    complete(&owner.runtime_stopped);
+    owner.runtime_stop_error = -EIO;
+    assert(nv_rs_gpu_owner_runtime_start(&owner) == -EBUSY);
+    assert(!owner.runtime_task && owner.runtime_stopping && owner.runtime_stop_error == -EIO);
+    assert(joins == 1 && task_puts == 1 && !creates);
+    assert_balanced();
+}
+static void completed_clean_worker_can_reclaim(void)
+{
+    reset();
+    task_storage[0].refs = 1;
+    owner.runtime_task = &task_storage[0];
+    owner.runtime_stopping = true;
+    complete(&owner.runtime_stopped);
+    mutex_lock(&owner.runtime_lock);
+    assert(nv_rs_gpu_owner_runtime_reclaim_locked(&owner));
+    mutex_unlock(&owner.runtime_lock);
+    assert(!owner.runtime_task && !owner.runtime_stopping && joins == 1 && task_puts == 1);
+    assert_balanced();
+}
+static void bounded_lock_wait_is_finite(void)
+{
+    reset();
+    owner.runtime_lock.held = true;
+    assert(!nv_rs_gpu_owner_runtime_stop_bounded(&owner, 5));
+    assert(jiffies >= 5 && owner.runtime_lock.held && !retries && !joins);
+    owner.runtime_lock.held = false;
+    assert_balanced();
+}
+#ifndef NV_RS_PCI_TEST_EDU
+static void retained_boot_failure_requires_retirement(void)
+{
+    reset();
+    first_open_result = -EIO;
+    pending_next = check_query_window = check_task_clear = true;
+    assert(nv_rs_gpu_owner_runtime_start(&owner) == -EIO);
+    check_task_clear = check_query_window = false;
+    assert(queries == 1 && owner.runtime_stop_error == -EIO);
+    assert(owner.runtime_stopping && !owner.runtime_task && !owner.runtime_started);
+    assert(nv_rs_gpu_owner_runtime_active(&owner));
+    assert(nv_rs_gpu_owner_runtime_start(&owner) == -EBUSY);
+    assert(diagnostic_open() == -EBUSY && first_opens == 1 && creates == 1);
+    assert(!nv_rs_gpu_owner_runtime_stop_bounded(&owner, 100));
+    assert(!retries && owner.runtime_stopping && owner.runtime_stop_error == -EIO);
+    retry_result = -EAGAIN;
+    assert(nv_rs_gpu_owner_runtime_stop(&owner) == -EAGAIN);
+    assert(retries == 1 && previous_retry_error == -EIO && owner.runtime_stopping);
+    retry_result = 0;
+    assert(nv_rs_gpu_owner_runtime_stop(&owner) == 0);
+    assert(retries == 2 && previous_retry_error == -EAGAIN);
+    assert(!owner.runtime_stopping && !owner.runtime_stop_error && !mock_pending);
+    pending_next = false;
+    first_open_result = -ENOENT;
+    assert(nv_rs_gpu_owner_runtime_start(&owner) == -ENOENT && creates == 2);
+    assert(!owner.runtime_stop_error && !nv_rs_gpu_owner_runtime_active(&owner));
+    assert_balanced();
+}
+#endif
+int main(void)
+{
+    clean_boot_failure_can_retry();
+    success_without_park_is_boot_failure();
+#ifndef NV_RS_PCI_TEST_EDU
+    retained_boot_failure_requires_retirement();
+#endif
+    stale_error_also_blocks_reclaim();
+    create_and_power_failures_balance_refs();
+    bounded_worker_timeout_stays_owned();
+    completed_clean_worker_can_reclaim();
+    bounded_lock_wait_is_finite();
+#ifndef NV_RS_PCI_TEST_EDU
+    puts("production C runtime: 8 scenarios passed");
+#else
+    puts("production C runtime EDU: 7 scenarios passed");
+#endif
+    return 0;
+}
+'''
+
+
+RUST_FIXTURE = r'''
+use core::ptr;
+use core::sync::atomic::{AtomicBool, AtomicI32, AtomicPtr, AtomicU32, Ordering};
+use std::sync::Mutex;
+const EBUSY: i32 = -16;
+static LOCKED: AtomicBool = AtomicBool::new(false);
+static TEARDOWN_ERROR: AtomicI32 = AtomicI32::new(0);
+static EVENTS: Mutex<Vec<(&str, u32)>> = Mutex::new(Vec::new());
+static ROUTES: Mutex<Vec<u32>> = Mutex::new(Vec::new());
+struct Ga10xGpu { gpu_id: u32 }
+impl Ga10xGpu {
+    fn teardown(&mut self) -> Result<(), i32> {
+        assert!(LOCKED.load(Ordering::SeqCst));
+        EVENTS.lock().unwrap().push(("teardown", self.gpu_id));
+        match TEARDOWN_ERROR.load(Ordering::SeqCst) { 0 => Ok(()), error => Err(error) }
+    }
+}
+impl Drop for Ga10xGpu {
+    fn drop(&mut self) {
+        assert!(LOCKED.load(Ordering::SeqCst));
+        EVENTS.lock().unwrap().push(("drop", self.gpu_id));
+    }
+}
+struct Heap<T>(Option<Box<T>>);
+impl<T> Heap<T> {
+    unsafe fn from_raw(value: *mut T) -> Self {
+        Self(if value.is_null() { None } else { Some(unsafe { Box::from_raw(value) }) })
+    }
+}
+impl<T> Drop for Heap<T> { fn drop(&mut self) { drop(self.0.take()); } }
+unsafe fn nv_rs_rmapi_node_lock() {
+    assert!(!LOCKED.swap(true, Ordering::SeqCst));
+    EVENTS.lock().unwrap().push(("lock", 0));
+}
+unsafe fn nv_rs_rmapi_node_unlock() {
+    assert!(LOCKED.swap(false, Ordering::SeqCst));
+    EVENTS.lock().unwrap().push(("unlock", 0));
+}
+mod gsp_route {
+    pub fn forget_gpu(gpu_id: u32, gpu_nice: Option<()>) {
+        assert!(gpu_nice.is_none() && super::LOCKED.load(super::Ordering::SeqCst));
+        assert!(!super::nv_rs_ga10x_runtime_stop_pending(gpu_id));
+        super::EVENTS.lock().unwrap().push(("forget", gpu_id));
+        super::ROUTES.lock().unwrap().retain(|id| *id != gpu_id);
+    }
+}
+@@RUST_DEFINITIONS@@
+@@RUST_FUNCTIONS@@
+
+fn reset() {
+    assert!(!LOCKED.swap(true, Ordering::SeqCst));
+    for slot in SLOTS.iter() {
+        drop(unsafe { Heap::from_raw(slot.gpu.swap(ptr::null_mut(), Ordering::SeqCst)) });
+        slot.gpu_id.store(0, Ordering::SeqCst);
+        slot.state.store(FREE, Ordering::SeqCst);
+    }
+    LOCKED.store(false, Ordering::SeqCst);
+    TEARDOWN_ERROR.store(0, Ordering::SeqCst);
+    EVENTS.lock().unwrap().clear();
+    ROUTES.lock().unwrap().clear();
+}
+fn install(index: usize, gpu_id: u32, state: u32) {
+    assert!(SLOTS[index].gpu.load(Ordering::SeqCst).is_null());
+    SLOTS[index].gpu_id.store(gpu_id, Ordering::Relaxed);
+    SLOTS[index].gpu.store(Box::into_raw(Box::new(Ga10xGpu { gpu_id })), Ordering::Relaxed);
+    SLOTS[index].state.store(state, Ordering::Release);
+    ROUTES.lock().unwrap().push(gpu_id);
+}
+#[test]
+fn query_matches_only_ending_for_target_gpu() {
+    reset();
+    assert!(!nv_rs_ga10x_runtime_stop_pending(7));
+    install(0, 7, BOOTING);
+    assert!(!nv_rs_ga10x_runtime_stop_pending(7));
+    SLOTS[0].state.store(ACTIVE, Ordering::Release);
+    assert!(!nv_rs_ga10x_runtime_stop_pending(7));
+    SLOTS[0].state.store(ENDING, Ordering::Release);
+    assert!(nv_rs_ga10x_runtime_stop_pending(7));
+    assert!(!nv_rs_ga10x_runtime_stop_pending(8));
+    SLOTS[0].state.store(FREE, Ordering::Release);
+    assert!(!nv_rs_ga10x_runtime_stop_pending(7));
+    assert!(EVENTS.lock().unwrap().is_empty());
+}
+#[test]
+fn no_pending_preserves_non_ga10x_error_without_teardown() {
+    reset();
+    install(0, 8, ENDING);
+    assert_eq!(nv_rs_ga10x_retry_runtime_stop(7, -5), -5);
+    assert_eq!(*EVENTS.lock().unwrap(), vec![("lock", 0), ("unlock", 0)]);
+    assert_eq!(*ROUTES.lock().unwrap(), vec![8]);
+    assert!(nv_rs_ga10x_runtime_stop_pending(8));
+}
+#[test]
+fn failed_retry_preserves_owner_and_route_then_success_forgets_under_lock() {
+    reset();
+    install(0, 7, ENDING);
+    let pointer = SLOTS[0].gpu.load(Ordering::Acquire);
+    TEARDOWN_ERROR.store(-16, Ordering::SeqCst);
+    assert_eq!(nv_rs_ga10x_retry_runtime_stop(7, -5), -16);
+    assert_eq!(SLOTS[0].gpu.load(Ordering::Acquire), pointer);
+    assert!(nv_rs_ga10x_runtime_stop_pending(7));
+    assert_eq!(*ROUTES.lock().unwrap(), vec![7]);
+    assert_eq!(*EVENTS.lock().unwrap(), vec![("lock", 0), ("teardown", 7), ("unlock", 0)]);
+    EVENTS.lock().unwrap().clear();
+    TEARDOWN_ERROR.store(0, Ordering::SeqCst);
+    assert_eq!(nv_rs_ga10x_retry_runtime_stop(7, -16), 0);
+    assert!(SLOTS[0].gpu.load(Ordering::Acquire).is_null());
+    assert_eq!(SLOTS[0].state.load(Ordering::Acquire), FREE);
+    assert!(ROUTES.lock().unwrap().is_empty());
+    assert_eq!(*EVENTS.lock().unwrap(), vec![("lock", 0), ("teardown", 7), ("drop", 7), ("forget", 7), ("unlock", 0)]);
+    assert!(!LOCKED.load(Ordering::SeqCst));
+}
+#[test]
+fn successful_retry_leaves_other_gpu_owner_and_routes_intact() {
+    reset();
+    install(0, 7, ENDING);
+    install(1, 8, ENDING);
+    let other = SLOTS[1].gpu.load(Ordering::Acquire);
+    assert_eq!(nv_rs_ga10x_retry_runtime_stop(7, -5), 0);
+    assert!(!nv_rs_ga10x_runtime_stop_pending(7));
+    assert!(nv_rs_ga10x_runtime_stop_pending(8));
+    assert_eq!(SLOTS[1].gpu.load(Ordering::Acquire), other);
+    assert_eq!(*ROUTES.lock().unwrap(), vec![8]);
+}
+#[test]
+fn active_and_booting_slots_are_not_retired_by_retry() {
+    reset();
+    install(0, 7, ACTIVE);
+    assert_eq!(nv_rs_ga10x_retry_runtime_stop(7, -5), -5);
+    SLOTS[0].state.store(BOOTING, Ordering::Release);
+    assert_eq!(nv_rs_ga10x_retry_runtime_stop(7, -5), -5);
+    assert_eq!(*EVENTS.lock().unwrap(), vec![("lock", 0), ("unlock", 0), ("lock", 0), ("unlock", 0)]);
+    assert_eq!(*ROUTES.lock().unwrap(), vec![7]);
+}
+#[test]
+fn empty_ending_slot_still_forgets_route_after_end() {
+    reset();
+    SLOTS[0].gpu_id.store(7, Ordering::Relaxed);
+    SLOTS[0].state.store(ENDING, Ordering::Release);
+    ROUTES.lock().unwrap().push(7);
+    assert_eq!(nv_rs_ga10x_retry_runtime_stop(7, -5), 0);
+    assert_eq!(SLOTS[0].state.load(Ordering::Acquire), FREE);
+    assert!(ROUTES.lock().unwrap().is_empty());
+    assert_eq!(*EVENTS.lock().unwrap(), vec![("lock", 0), ("forget", 7), ("unlock", 0)]);
+}
+'''
+
+
+def generate(c_source: str, rust_source: str) -> tuple[str, str]:
+    c_names = (
+        ('int', 'runtime_kthread_fn'),
+        ('bool', 'nv_rs_gpu_owner_runtime_reclaim_locked'),
+        ('int', 'nv_rs_gpu_owner_runtime_start'),
+        ('bool', 'nv_rs_gpu_owner_runtime_active'),
+        ('int', 'nv_rs_gpu_owner_runtime_stop_impl'),
+        ('int', 'nv_rs_gpu_owner_runtime_stop'),
+        ('bool', 'nv_rs_gpu_owner_runtime_stop_bounded'),
+        ('int', 'open_gpu'),
+    )
+    c_code = C_FIXTURE.replace('@@OWNER_STRUCT@@', definition(c_source, 'struct nv_rs_gpu_owner', True))
+    c_code = c_code.replace('@@C_FUNCTIONS@@', '\n\n'.join(c_function(c_source, *entry) for entry in c_names))
+    rust_definitions = [definition(rust_source, f'const {name}') for name in ('MAX_GPUS', 'FREE', 'BOOTING', 'ACTIVE', 'ENDING')]
+    rust_definitions += [definition(rust_source, 'struct Slot', True), definition(rust_source, 'const EMPTY', True), definition(rust_source, 'static SLOTS')]
+    rust_names = ('prepare_reload', 'end', 'nv_rs_ga10x_runtime_stop_pending', 'nv_rs_ga10x_retry_runtime_stop')
+    rust_code = RUST_FIXTURE.replace('@@RUST_DEFINITIONS@@', '\n'.join(rust_definitions))
+    rust_code = rust_code.replace('@@RUST_FUNCTIONS@@', '\n\n'.join(rust_function(rust_source, name) for name in rust_names))
+    return c_code, rust_code
+
+
+def main() -> None:
+    parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument('gpu_owner', type=Path)
+    parser.add_argument('ga10x', type=Path)
+    parser.add_argument('--cc', default='cc')
+    parser.add_argument('--rustc', default='rustc')
+    parser.add_argument('--c-only', action='store_true')
+    parser.add_argument('--emit-rust', type=Path)
+    args = parser.parse_args()
+    c_code, rust_code = generate(args.gpu_owner.read_text(), args.ga10x.read_text())
+    if args.emit_rust:
+        args.emit_rust.write_text(rust_code)
+    with tempfile.TemporaryDirectory(prefix='nvdriver-first-open-') as folder:
+        root = Path(folder)
+        c_path, rust_path = root / 'runtime.c', root / 'runtime.rs'
+        c_path.write_text(c_code)
+        rust_path.write_text(rust_code)
+        for suffix, extra in (('', []), ('-edu', ['-DNV_RS_PCI_TEST_EDU'])):
+            exe = root / f'runtime{suffix}'
+            subprocess.run([args.cc, '-std=c11', '-O0', '-Wall', '-Werror', *extra, str(c_path), '-o', str(exe)], check=True)
+            subprocess.run([str(exe)], check=True)
+        if not args.c_only:
+            exe = root / 'runtime-rust'
+            subprocess.run([args.rustc, '--edition=2021', '--test', '-Dwarnings', str(rust_path), '-o', str(exe)], check=True)
+            subprocess.run([str(exe), '--test-threads=1'], check=True)
+
+
+if __name__ == '__main__':
+    main()
+
