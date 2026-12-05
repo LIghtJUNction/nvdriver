@@ -32,6 +32,7 @@ extern bool nv_rs_modeset_diag_entry(u32 i, u32 *h, u64 *va, u64 *len);
 extern bool nv_rs_modeset_diag_chan(u32 i, u32 *h, u32 *put, u32 *get, u32 *size, u32 *idle);
 extern void nv_rs_modeset_diag_events(u64 *posts, u64 *seq);
 extern u32 nv_rs_modeset_diag_method(u32 slot, u32 *out);
+extern u32 nv_rs_modeset_diag_page(u32 slot_idx, u32 off, u32 *out);
 extern u32 nv_rs_modeset_peek_bar0(u32 off, u32 *value);
 extern u32 nv_rs_modeset_poke_bar0(u32 off, u32 value);
 
@@ -63,6 +64,23 @@ static void diag_emit(void)
 	{
 		u64 posts = 0, seq = 0;
 
+		{
+			static const u32 offs[3] = { 0x0, 0x1000, 0x2000 };
+			u32 pi, pj, pk;
+
+			for (pi = 0; pi < 8; pi++) {
+				for (pj = 0; pj < 3; pj++) {
+					u32 pg[32];
+
+					if (nv_rs_modeset_diag_page(pi, offs[pj], pg))
+						continue;
+					for (pk = 0; pk < 32; pk += 8)
+						pr_info("nvidia_rs_modeset_bridge: DIAG page[%u] off=%04x w%02u=%08x %08x %08x %08x %08x %08x %08x %08x\n",
+							pi, offs[pj], pk, pg[pk], pg[pk+1], pg[pk+2], pg[pk+3],
+							pg[pk+4], pg[pk+5], pg[pk+6], pg[pk+7]);
+				}
+			}
+		}
 		nv_rs_modeset_diag_events(&posts, &seq);
 		pr_info("nvidia_rs_modeset_bridge: DIAG events posts=%llu method_seq=%llu\n",
 			posts, seq);
@@ -93,16 +111,17 @@ static void diag_emit(void)
 		}
 		nv_rs_modeset_diag_events(&posts, &seq);
 		for (i = 0; i < seq && i < 16; i++) {
-			u32 rec[14];
+			u32 rec[30];
 
 			if (nv_rs_modeset_diag_method(i, rec))
 				break;
 			if (!rec[0] && !rec[1])
 				continue;
-			pr_info("nvidia_rs_modeset_bridge: DIAG meth[%u] seq=%llu chan=0x%x get=0x%x put=0x%x w=%08x %08x %08x %08x %08x %08x %08x %08x\n",
+			pr_info("nvidia_rs_modeset_bridge: DIAG meth[%u] seq=%llu chan=0x%x get=0x%x put=0x%x h=%08x %08x %08x %08x %08x %08x %08x %08x %08x %08x %08x %08x %08x %08x %08x %08x w=%08x %08x %08x %08x %08x %08x %08x %08x\n",
 				i, ((u64)rec[1] << 32) | rec[0], rec[3], rec[4], rec[5],
-				rec[6], rec[7], rec[8], rec[9], rec[10], rec[11],
-				rec[12], rec[13]);
+				rec[6], rec[7], rec[8], rec[9], rec[10], rec[11], rec[12], rec[13],
+				rec[14], rec[15], rec[16], rec[17], rec[18], rec[19], rec[20], rec[21],
+				rec[22], rec[23], rec[24], rec[25], rec[26], rec[27], rec[28], rec[29]);
 		}
 	}
 }

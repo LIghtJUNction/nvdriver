@@ -390,7 +390,11 @@ unsafe fn disp_engine_service() -> bool {
             if h_memory == 0 || va == 0 {
                 continue;
             }
-            if len != 0x1000 && len != 0x4200 {
+            // Only the documented 0x4200 notification surface. The 0x1000
+            // maps include the NVC67D push buffer and plain NVKMS data
+            // pages — writing DONE words into those corrupted RM state
+            // (observed: map[1] push buffer, filename/zlib pages) [O].
+            if len != 0x4200 {
                 continue;
             }
             let mut slot = 0u64;
@@ -522,6 +526,10 @@ struct MethodRec {
     chan: u32,
     from_get: u32,
     to_put: u32,
+    /// First 16 words of the channel page (`page+0x00..0x40`): PUT, GET, then
+    /// the push-buffer head. Captured verbatim so the next run can tell a wrong
+    /// read offset from an empty/misplaced buffer without a rebuild.
+    head: [u32; 16],
     words: [u32; 8],
 }
 
@@ -532,6 +540,7 @@ static mut METHOD_LOG: [MethodRec; METHOD_LOG_LEN] = [MethodRec {
     chan: 0,
     from_get: 0,
     to_put: 0,
+    head: [0; 16],
     words: [0; 8],
 }; METHOD_LOG_LEN];
 static mut METHOD_SEQ: u64 = 0;
@@ -560,6 +569,11 @@ unsafe fn method_log_record(client: u32, chan: u32, base: u64, old_get: u32, put
         slot.chan = chan;
         slot.from_get = old_get;
         slot.to_put = put;
+        let mut h = 0usize;
+        while h < 16 {
+            slot.head[h] = ptr::read_volatile((base + (h as u64) * 4) as *const u32);
+            h += 1;
+        }
         // Push-buffer method area: `DISP_CHANNEL_PB_OFFSET` (page +0x08 is the
         // first method word; +0x00 PUT, +0x04 GET).
         let mut src = (base + u64::from(DISP_CHANNEL_PB_OFFSET) + u64::from(old_get)) as *const u32;
@@ -624,8 +638,9 @@ pub unsafe extern "C" fn nv_rs_modeset_poke_bar0(off: u32, value: u32) -> u32 {
     }
 }
 
-/// Diagnostic: copy method-log entry `slot` into `out` (12 u32 words:
-/// seq_lo, seq_hi, client, chan, from_get, to_put, then 8 method words).
+/// Diagnostic: copy method-log entry `slot` into `out` (30 u32 words:
+/// seq_lo, seq_hi, client, chan, from_get, to_put, then 16 raw page words
+/// (`page+0x00..0x40`), then 8 method words from the consumed window).
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn nv_rs_modeset_diag_method(slot: u32, out: *mut u32) -> u32 {
     unsafe {
@@ -638,6 +653,30 @@ pub unsafe extern "C" fn nv_rs_modeset_diag_method(slot: u32, out: *mut u32) -> 
         let mut i = 0usize;
         while i < core::mem::size_of::<MethodRec>() / 4 {
             ptr::write_volatile(out.add(i), ptr::read_volatile(rec.add(i)));
+            i += 1;
+        }
+        0
+    }
+}
+
+/// Diagnostic: copy 32 words from an active channel slot's backing page at
+/// byte `off`. Lets a single dump locate the push buffer inside the 0x10000
+/// slot mapping without another blind guess about +0x08.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn nv_rs_modeset_diag_page(slot_idx: u32, off: u32, out: *mut u32) -> u32 {
+    unsafe {
+        if out.is_null() {
+            return 1;
+        }
+        let Some(kva) = disp_mut().diag_channel_kva(slot_idx as usize) else {
+            return 2;
+        };
+        let mut i = 0usize;
+        while i < 32 {
+            ptr::write_volatile(
+                out.add(i),
+                ptr::read_volatile((kva + u64::from(off) + (i as u64) * 4) as *const u32),
+            );
             i += 1;
         }
         0

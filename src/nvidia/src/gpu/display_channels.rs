@@ -2431,6 +2431,18 @@ impl DisplayEngineState {
         ))
     }
 
+    /// Bring-up diagnostic: kernel VA of the backing page for active slot `index`.
+    pub fn diag_channel_kva(&self, index: usize) -> Option<u64> {
+        if index >= MAX_DISP_CHANNEL_SLOTS {
+            return None;
+        }
+        let slot = &self.channels[index];
+        if !slot.active || slot.mem_kva == 0 {
+            return None;
+        }
+        Some(slot.mem_kva)
+    }
+
     /// True when the engine has caught up with the CPU on `h_object`
     /// (`get == put`), i.e. the answer to [`NVC370_CTRL_CMD_CHANNEL_IDLE`] for
     /// that channel. `None` when the handle is not a live channel.
