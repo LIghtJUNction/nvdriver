@@ -9,20 +9,10 @@ use core::sync::atomic::{AtomicU32, Ordering};
 use core::{ptr, slice};
 use nv_rs_abi::NvStatus;
 use nv_rs_core::gpu::display::display_channels::{
-    disp_notify_publish,
-    DispIrqCallback,
-    DispIrqEventKind,
-    DispIrqRegistry,
-    DisplayEngineState,
-    Nvc370ChannelIdleParams,
-    RmKernelOp,
-    DISP_CHANNEL_GET_OFFSET,
-    DISP_NOTIFY_SURFACE_OFFSET,
-    DISP_NOTIFY_SURFACE_SIZE,
-    MAX_DISP_CHANNEL_SLOTS,
-    NVC370_CTRL_CMD_CHANNEL_IDLE,
-    NV_OK,
-    MAX_DISP_IRQ_CALLBACKS,
+    disp_notify_publish, DispIrqEventKind, DispIrqRegistry, DisplayEngineState,
+    Nvc370ChannelIdleParams, RmKernelOp, DISP_CHANNEL_GET_OFFSET, DISP_NOTIFY_SURFACE_OFFSET,
+    DISP_NOTIFY_SURFACE_SIZE, MAX_DISP_CHANNEL_SLOTS, MAX_DISP_IRQ_CALLBACKS,
+    NVC370_CTRL_CMD_CHANNEL_IDLE, NV_OK,
 };
 use nv_rs_core::gpu::display::{
     DisplayProfile, ModesetRegistry, NvGpuInfo, NvGpuPciInfo, NvModesetCallbacks, NvModesetRmOps,
@@ -370,14 +360,10 @@ unsafe fn disp_mut() -> &'static mut DisplayEngineState {
 /// other `DISP_ENGINE` access) and only while each `mem_kva` is still owned by
 /// its channel slot.
 #[inline(never)]
-unsafe fn disp_engine_service() {
+unsafe fn disp_engine_service() -> bool {
     unsafe {
         let family = disp_mut().family;
-        // Display-engine completions. The waiter (`_nv000172kms`) polls
-        // `*(pDevEvo->core) + sd*0x80 + 0x38` — a notifier DMA (`NV_DMA_EVO_NOTIFIER_SIZE`
-        // = 0x1000, `nvRmAllocEvoDma` with OS03 TYPE_NOTIFIER) — for
-        // `(word & 0xc0000000) == 0x80000000` at `surface + idx*16`. The 0x4200
-        // per-channel notifier sets are published too: they carry the same layout.
+        let mut completed = false;
         let mut m = 0usize;
         while m < KERNEL_MAPS_LEN {
             let (h_memory, va, len) = KERNEL_MAPS[m];
@@ -388,14 +374,6 @@ unsafe fn disp_engine_service() {
             if len != 0x1000 && len != 0x4200 {
                 continue;
             }
-            // Post the display-engine completion. NVKMS arms notifier `idx` by writing
-            // NOT_BEGUN (0) at `surface + idx*16`, kicks the push buffer, then polls that
-            // same word for `(val & 0xc0000000) == 0x80000000` in `_nv000172kms` without
-            // re-entering the RM. Live tracing put the polled surface at
-            // `*(pDevEvo->core) + sd*0x80 + 0x38` — one of the 0x1000 notifier DMAs
-            // (`NV_DMA_EVO_NOTIFIER_SIZE`), mapped here as a direct-map page. Publish on
-            // every tick; the waiter clears the slot before arming, so the write must
-            // follow the clear.
             let mut slot = 0u64;
             while slot <= 16 {
                 ptr::write_volatile(
@@ -421,17 +399,13 @@ unsafe fn disp_engine_service() {
                 continue;
             };
             let get_ptr = (slot.mem_kva + u64::from(DISP_CHANNEL_GET_OFFSET)) as *mut u32;
-            if ptr::read_volatile(get_ptr) != get {
+            let old_get = ptr::read_volatile(get_ptr);
+            if put != old_get {
+                completed = true;
+            }
+            if old_get != get {
                 ptr::write_volatile(get_ptr, get);
             }
-            // Post the display-engine completion notification. NVKMS's wait
-            // (`_nv000172kms`) polls a surface after clearing a slot and kicking the
-            // push buffer, and never re-enters the RM while it yields, so the write
-            // has to come from this independent tick, like a real completion IRQ.
-            // Candidate surfaces: this channel window at offset 0x1000, and the
-            // 0x4200 kernel mappings above. Live tag testing showed the waiter did
-            // NOT read either one, so the real surface is still unidentified; do not
-            // claim otherwise here.
             if slot.mem_size >= DISP_NOTIFY_SURFACE_OFFSET + DISP_NOTIFY_SURFACE_SIZE {
                 let surface = slice::from_raw_parts_mut(
                     (slot.mem_kva + u64::from(DISP_NOTIFY_SURFACE_OFFSET)) as *mut u32,
@@ -439,6 +413,35 @@ unsafe fn disp_engine_service() {
                 );
                 disp_notify_publish(surface, family);
             }
+        }
+        completed
+    }
+}
+/// Invokes NVKMS's registered `0x7e` display-channel completion callbacks.
+/// The real RM calls them from its notifier interrupt; the emulation has no
+/// such IRQ, so the display tick delivers them after engine completion.
+#[inline(never)]
+unsafe fn dispatch_display_event_callbacks() {
+    unsafe {
+        let mut calls = [(0u64, 0u64, 0u32); 8];
+        let mut n = 0usize;
+        {
+            let _guard = LockGuard::acquire();
+            let base = ptr::addr_of!(DISP_EVENT_CBS) as *const DispEventCb;
+            let mut i = 0usize;
+            while i < DISP_EVENT_CBS_LEN && n < calls.len() {
+                let cb = ptr::read(base.add(i));
+                if cb.active && disp_mut().owns_channel_object_for(cb.client, cb.source) {
+                    calls[n] = (cb.func, cb.arg, cb.handle);
+                    n += 1;
+                }
+                i += 1;
+            }
+        }
+        if n > 0 {
+            let f: extern "C" fn(u64, u64, u32, u32, u32) =
+                core::mem::transmute(calls[0].0);
+            f(calls[0].1, 0, calls[0].2, 0x8000_0000, 0);
         }
     }
 }
@@ -872,19 +875,32 @@ pub unsafe extern "C" fn nv_rs_modeset_open_gpu(gpu_id: u32, _sp: *mut core::ffi
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn nv_rs_modeset_display_tick() -> bool {
     unsafe {
-        ptr::write_volatile(
-            ptr::addr_of_mut!(TICK_COUNT),
-            ptr::read_volatile(ptr::addr_of!(TICK_COUNT)).wrapping_add(1),
-        );
-        let _guard = LockGuard::acquire();
-        if !disp_mut().any_backed_channel() {
-            return false;
+        let tick = ptr::read_volatile(ptr::addr_of!(TICK_COUNT)).wrapping_add(1);
+        ptr::write_volatile(ptr::addr_of_mut!(TICK_COUNT), tick);
+        let mut completed = false;
+        {
+            let _guard = LockGuard::acquire();
+            if !disp_mut().any_backed_channel() {
+                return false;
+            }
+            ptr::write_volatile(
+                ptr::addr_of_mut!(ENGINE_TICKS),
+                ptr::read_volatile(ptr::addr_of!(ENGINE_TICKS)).wrapping_add(1),
+            );
+            completed = disp_engine_service();
         }
-        ptr::write_volatile(
-            ptr::addr_of_mut!(ENGINE_TICKS),
-            ptr::read_volatile(ptr::addr_of!(ENGINE_TICKS)).wrapping_add(1),
-        );
-        disp_engine_service();
+        // The emulated display engine has no real vblank interrupt, so NVKMS
+        // never gets the event that completes a flip ("Flip event timeout on
+        // head 0"). Synthesize a 60 Hz vblank from the 2 ms tick.
+        if tick % 8 == 0 {
+            let gpu_id = ptr::read_volatile(ptr::addr_of!(DISP_GPU_ID));
+            if gpu_id != 0 {
+                nv_rs_modeset_dispatch_irq(2, gpu_id, 0, 0);
+            }
+            if completed {
+                dispatch_display_event_callbacks();
+            }
+        }
         true
     }
 }
@@ -1458,6 +1474,84 @@ unsafe fn display_channel_memory_alloc(rm_class: u32) -> Result<(u64, u64, u32, 
 
 /// Handles Display RM class allocation (`DispCommon`, `DispSfUser`, Core/Window/WindowImm/
 /// Cursor/Overlay channels) via `nv_rs_modeset_op` (`RM_ALLOC` = `0x15`).
+/// One `NV01_EVENT_KERNEL_CALLBACK_EX` registered on a display channel.
+#[derive(Clone, Copy)]
+struct DispEventCb {
+    active: bool,
+    client: u32,
+    source: u32,
+    handle: u32,
+    func: u64,
+    arg: u64,
+}
+
+/// Display-channel completion callbacks. The stock RM calls these from its
+/// notifier interrupt; the emulated engine has no such IRQ, so the tick calls
+/// them after completing a channel submission.
+const DISP_EVENT_CBS_LEN: usize = 8;
+static mut DISP_EVENT_CBS: [DispEventCb; DISP_EVENT_CBS_LEN] = [
+    DispEventCb {
+        active: false,
+        client: 0,
+        source: 0,
+        handle: 0,
+        func: 0,
+        arg: 0,
+    };
+    8
+];
+
+/// Records an `NV0005_ALLOC_PARAMETERS` kernel-callback-event allocation whose
+/// parent is a display channel. `data` (+0x10 in the params) points at
+/// `{ func, arg }` in kernel memory.
+#[inline(never)]
+unsafe fn handle_disp_event_alloc(nvos21: *mut u8) -> Option<u32> {
+    unsafe {
+        use nv_rs_core::gpu::display::display_channels::{
+            NV_ERR_INVALID_ARGUMENT, NV_ERR_NO_MEMORY,
+        };
+        let client = *(nvos21 as *const u32);
+        let parent = *(nvos21.add(0x04) as *const u32);
+        let handle = *(nvos21.add(0x08) as *const u32);
+        if !disp_mut().owns_channel_object_for(client, parent) {
+            return None;
+        }
+        let params = *(nvos21.add(0x10) as *const u64) as *const u8;
+        if params.is_null() {
+            return Some(NV_ERR_INVALID_ARGUMENT);
+        }
+        let data = ptr::read_unaligned(params.add(16) as *const u64);
+        if data == 0 {
+            return Some(NV_ERR_INVALID_ARGUMENT);
+        }
+        let func = ptr::read_unaligned(data as *const u64);
+        let arg = ptr::read_unaligned((data as *const u64).add(1));
+        if func == 0 {
+            return Some(NV_ERR_INVALID_ARGUMENT);
+        }
+        let base = ptr::addr_of_mut!(DISP_EVENT_CBS) as *mut DispEventCb;
+        let mut i = 0usize;
+        while i < DISP_EVENT_CBS_LEN {
+            if !ptr::read(base.add(i)).active {
+                ptr::write(
+                    base.add(i),
+                    DispEventCb {
+                        active: true,
+                        client,
+                        source: parent,
+                        handle,
+                        func,
+                        arg,
+                    },
+                );
+                return Some(NV_OK);
+            }
+            i += 1;
+        }
+        Some(NV_ERR_NO_MEMORY)
+    }
+}
+
 #[inline(never)]
 unsafe fn try_handle_disp_alloc(nvos21: *mut u8) -> Option<u32> {
     unsafe {
@@ -1468,6 +1562,9 @@ unsafe fn try_handle_disp_alloc(nvos21: *mut u8) -> Option<u32> {
         let h_client = *(nvos21 as *const u32);
         let h_object_new = *(nvos21.add(0x08) as *const u32);
         let h_class = *(nvos21.add(0x0c) as *const u32);
+        if h_class == 0x7e {
+            return handle_disp_event_alloc(nvos21);
+        }
         if !DisplayProfile::is_display_rm_class(h_class) {
             return None;
         }
@@ -1561,6 +1658,8 @@ unsafe fn try_handle_disp_map(ops_cmd: *mut u8) -> Option<u32> {
         };
         *(nvos33.add(0x28) as *mut u32) = status;
         Some(status)
+    }
+}
 
 /// Per-GPU display & memory-layout capabilities exposed to standalone
 /// `nvidia_rs_modeset.ko` and `nvidia_rs_drm.ko` (matching 580.178.04 DRM/KAPI).
@@ -1700,6 +1799,7 @@ pub unsafe extern "C" fn nv_rs_modeset_op(
         // CPU has written into a channel page before this operation inspects or
         // reports engine state.
         disp_engine_service();
+        if !has_live_gsp_display() {
         match RmKernelOp::from_u32(op_raw) {
             Some(RmKernelOp::Control) => {
                 // NVOS54_PARAMETERS at ops_cmd + 8:
@@ -1802,6 +1902,8 @@ pub unsafe extern "C" fn nv_rs_modeset_op(
                 }
             }
             _ => {}
+        }
+
         }
         // Strict lock order: nv_rs_rm_api_lock (`_guard`) -> nv_rs_rmapi_lock (`_node_guard`).
         let _node_guard = RmapiNodeLockGuard::acquire();

@@ -1890,12 +1890,6 @@ pub trait OsMemory {
     fn kernel_map_video(&mut self, _gpu: u32, _offset: u64, _length: u64) -> Result<u64, NvStatus> {
         Err(status::NOT_SUPPORTED)
     }
-    /// Returns the PCIe physical BAR1 address for a video range, for
-    /// `NVOS33_FLAGS_MEM_SPACE_USER` mappings that the caller will ioremap/mmap
-    /// itself (e.g. nvidia-drm's GEM dumb buffers).
-    fn bar1_physical(&mut self, _gpu: u32, _offset: u64, _length: u64) -> Result<u64, NvStatus> {
-        Err(status::NOT_SUPPORTED)
-    }
     /// Hardware: the end of a kernel BAR1 mapping made by [`Self::kernel_map_video`].
     fn kernel_unmap_video(&mut self, _gpu: u32, _address: u64) {}
     /// Hardware: a CPU mapping of a BAR0 register window (`0xc361` usermode doorbell or
@@ -1956,10 +1950,6 @@ pub trait OsMemory {
         _offset: u64,
         _length: u64,
     ) -> Result<u64, NvStatus> {
-        Err(status::NOT_SUPPORTED)
-    }
-    /// Kernel-mode `NvRmMapMemory` (`NVOS33`) for BAR1 video memory: `ioremap_wc` and return kernel VA.
-    fn kernel_map_video(&mut self, _gpu: u32, _offset: u64, _length: u64) -> Result<u64, NvStatus> {
         Err(status::NOT_SUPPORTED)
     }
     /// Kernel-mode `NvRmMapMemory` (`NVOS33`, `flags & 0x4000` `MEM_SPACE_USER`): return raw BAR1 CPU physical address.

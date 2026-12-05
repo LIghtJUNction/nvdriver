@@ -2903,36 +2903,6 @@ u32 nv_rs_rmapi_os_map_video(u32 gpu_id, u64 offset, u64 length, s32 descriptor,
     return status;
 }
 
-/* Kernel CPU mapping of the BAR1 window for a kernel client (nvidia-modeset): the original's
- * kernel nv_map_memory entry point ioremaps the aperture, where the user entry point attaches
- * an mmap context to a device-node file. `offset` is relative to the start of BAR1. */
-u32 nv_rs_rmapi_os_kernel_map_video(u32 gpu_id, u64 offset, u64 length, u64 *address)
-{
-    struct device *dev;
-    struct pci_dev *pdev;
-    resource_size_t bar1_start, bar1_len;
-    void *va;
-
-    if (!address || !length)
-        return NV_RS_STATUS_INVALID_ARGUMENT;
-    dev = nv_rs_rmapi_gpu_device_get(gpu_id);
-    if (!dev)
-        return NV_RS_STATUS_INVALID_ARGUMENT;
-    pdev = to_pci_dev(dev);
-    bar1_start = pci_resource_start(pdev, 1);
-    bar1_len = pci_resource_len(pdev, 1);
-    if (!bar1_start || bar1_len < length || offset > bar1_len - length) {
-        put_device(dev);
-        return NV_RS_STATUS_INVALID_ARGUMENT;
-    }
-    va = ioremap_wc(bar1_start + (resource_size_t)offset, (size_t)length);
-    put_device(dev);
-    if (!va)
-        return NV_RS_STATUS_NO_MEMORY;
-    *address = (u64)(unsigned long)va;
-    return 0;
-}
-
 void nv_rs_rmapi_os_kernel_unmap_video(u64 address)
 {
     if (address)

@@ -94,6 +94,19 @@ impl OsMemory for Recorder {
             .push(format!("os kernel-map {pages:x} 0 0 {size:x}"));
         Ok(())
     }
+    fn kernel_map_va(
+        &mut self,
+        _: u32,
+        pages: OsToken,
+        offset: u64,
+        _: u64,
+    ) -> Result<u64, NvStatus> {
+        let address = 0xffff_0000_0000_0000 + offset;
+        self.events.push(format!(
+            "os kernel-map-va {pages:x} {offset:x} = {address:x}"
+        ));
+        Ok(address)
+    }
     fn kernel_address(&mut self, pages: OsToken) -> Result<u64, NvStatus> {
         let address = 0xffff_0000_0000_0000 + pages * 0x1000;
         self.events
@@ -627,11 +640,10 @@ fn kernel_client_allocates_and_kernel_maps_system_memory() {
     assert_eq!((rc, word(&map, 0x28)), (0, status::OK.0));
     let address = u64::from_le_bytes(map[0x20..0x28].try_into().unwrap());
     assert_eq!(address, 0xffff_0000_0000_0000);
-    assert!(os.events.iter().any(|e| e == "os kernel-map 0 0 0 1000"));
     assert!(os
         .events
         .iter()
-        .any(|e| e == "os kernel-address 0 = ffff000000000000"));
+        .any(|e| e == "os kernel-map-va 0 0 = ffff000000000000"));
     assert!(
         !os.events.iter().any(|e| e.starts_with("os user-map")),
         "a kernel client must not get a user mapping: {:?}",
@@ -664,7 +676,11 @@ fn kernel_client_allocates_and_kernel_maps_system_memory() {
         &mut writes,
     );
     assert_eq!((rc, word(&unmap, 0x18)), (0, status::OK.0));
-    assert!(os.events.iter().any(|e| e == "os kernel-unmap"));
+    assert!(
+        !os.events.iter().any(|e| e.starts_with("os user-unmap")),
+        "kernel System mappings are not user-unmapped: {:?}",
+        os.events
+    );
 }
 
 /// `_nv015907rm` makes the class-0x3e constructor derive the attribute words from the

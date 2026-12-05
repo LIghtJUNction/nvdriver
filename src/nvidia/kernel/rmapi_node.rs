@@ -20,7 +20,7 @@ use nv_rs_core::rmapi::client::UserWrites;
 use nv_rs_core::rmapi::escape;
 use nv_rs_core::rmapi::gpu::{GpuFacts, PciBars};
 use nv_rs_core::rmapi::node::{
-    self, status_offset, Call, ControlNode, FileRole, Step, ATTACH_REGISTERS,
+    self, Call, ControlNode, FileRole, Step, ATTACH_REGISTERS,
 };
 use nv_rs_core::rmapi::server::Caller;
 use nv_rs_core::rmapi::system::{Gpu, ESC_CHECK_VERSION_STR};
@@ -396,17 +396,6 @@ pub(crate) fn pascal_userd_offset(
 }
 
 #[cfg(not(nv_rs_edu_guest))]
-/// PCIe physical base of `gpu_id`'s BAR1 resource (0 when unknown).
-pub(crate) unsafe fn bar1_phys_base(gpu_id: u32) -> Option<u64> {
-    unsafe {
-        let ptr = RMAPI_NODE_PTR;
-        if ptr.is_null() {
-            return None;
-        }
-        (&*ptr).gpus.bar1_phys(gpu_id)
-    }
-}
-
 pub(crate) fn bar1_identity_base(gpu_id: u32) -> u64 {
     unsafe {
         (*ptr::addr_of!(LIVE_ENGINES))
@@ -3512,7 +3501,7 @@ pub(crate) unsafe fn execute_kernel_rmapi_op(ops_cmd: *mut core::ffi::c_void) {
             }
         }
         let mut pending = UserWrites::default();
-        let _ver_guard = if is_build_version_escape(spec.escape, top) {
+        let _ver_guard = if is_build_version_escape(escape, top) {
             Some(VersionLockGuard::acquire())
         } else {
             None
@@ -3566,8 +3555,8 @@ pub(crate) unsafe fn execute_kernel_rmapi_op(ops_cmd: *mut core::ffi::c_void) {
         }
         {
             // NVOS33 MAP_MEMORY: +0x08 hMemory, +0x18 length, +0x20 kernel VA (out).
-            // NVOS34 UNMAP_MEMORY: +0x08 hMemory. Track/forget so the engine tick never
-            // publishes into an unmapped buffer.
+            // NVOS34 UNMAP_MEMORY: +0x08 hMemory. Track/forget so the display-engine
+            // tick publishes notifier completions into live kernel mappings.
             let blk = (ops_cmd as *const u8).add(8);
             let h_memory = ptr::read_unaligned(blk.add(0x08) as *const u32);
             if op == 0x21 {
@@ -3578,14 +3567,6 @@ pub(crate) unsafe fn execute_kernel_rmapi_op(ops_cmd: *mut core::ffi::c_void) {
                 }
             } else if op == 0x22 || op == 0x2f || op == 0x00 {
                 crate::modeset_ffi::forget_kernel_mapping(h_memory);
-            }
-        }
-        if result == EINVAL || result == EOPNOTSUPP {
-            if let Some(offset) = status_offset(spec.escape, spec.size) {
-                if offset + 4 <= top.len() {
-                    let word = nv_rs_core::rmapi::status::NOT_SUPPORTED.0.to_le_bytes();
-                    top[offset..offset + 4].copy_from_slice(&word);
-                }
             }
         }
     }

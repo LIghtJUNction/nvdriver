@@ -389,14 +389,6 @@ impl OsMemory for KernelOs {
         // SAFETY: `address` was returned by `kernel_map_video` and is unmapped once.
         unsafe { nv_rs_rmapi_os_kernel_unmap_video(address) }
     }
-    /// The BAR1 physical address for a `MEM_SPACE_USER` video mapping. The caller
-    /// (nvidia-drm's GEM layer) ioremaps this itself; returning a kernel virtual
-    /// address here makes it call ioremap() on a virtual address.
-    fn bar1_physical(&mut self, gpu: u32, offset: u64, length: u64) -> Result<u64, NvStatus> {
-        let bar1_offset = bar1_window_offset(gpu, offset, length)?;
-        let base = unsafe { super::bar1_phys_base(gpu) }.ok_or(status::INVALID_ADDRESS)?;
-        base.checked_add(bar1_offset).ok_or(status::INVALID_ADDRESS)
-    }
     #[cfg(not(nv_rs_edu_guest))]
     fn map_pascal_userd(
         &mut self,
@@ -501,10 +493,9 @@ impl OsMemory for KernelOs {
     }
     fn kernel_video_phys(&mut self, gpu: u32, offset: u64, length: u64) -> Result<u64, NvStatus> {
         let mut phys = 0u64;
-        #[cfg(not(nv_rs_edu_guest))]
-        let bar1_offset = offset.wrapping_add(super::bar1_identity_base(gpu));
-        #[cfg(nv_rs_edu_guest)]
-        let bar1_offset = offset;
+        // Same 1:1 BAR1 rule as kernel_map_video: the video offset is already
+        // BAR1-relative; bar1_identity_base is a GPU virtual address.
+        let bar1_offset = bar1_window_offset(gpu, offset, length)?;
         match unsafe { nv_rs_rmapi_os_kernel_video_phys(gpu, bar1_offset, length, &mut phys) } {
             0 => Ok(phys),
             error => Err(NvStatus(error)),
