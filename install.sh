@@ -173,7 +173,7 @@ if sb_enabled; then
 fi
 
 sudo install -Dm0755 tools/nvdriverctl /usr/local/bin/nvdriverctl
-for script in dev_mode.sh dev_health.sh dev_reload.sh bind_dev_nodes.sh; do
+for script in dev_mode.sh dev_health.sh dev_reload.sh dev_reload_state.py bind_dev_nodes.sh; do
   sudo install -Dm0755 "tools/$script" "/usr/local/share/nvdriver/tools/$script"
 done
 if [ "$CONFIGURE_UDEV" = "1" ]; then

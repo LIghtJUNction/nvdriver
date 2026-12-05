@@ -21,6 +21,15 @@ if ! printf '%s\n' "$NV_RS_DEV_RELOAD_BDF" | grep -qxE '[0-9a-f]{4,8}:[0-9a-f]{2
     echo "refusing: set NV_RS_DEV_RELOAD_BDF=<domain:bus:dev.fn> (the one GPU this reload may unbind)"
     exit 2
 fi
+# One root supervisor holds the global lock across every child command.
+state() { python3 tools/dev_reload_state.py "$@"; }
+if [ "${1:-}" = --nv-rs-locked ]; then
+    shift
+    state check-lock || exit "$?"
+else
+    exec sudo -n -- python3 tools/dev_reload_state.py run \
+        "$NV_RS_DEV_RELOAD_BDF" "${NV_RS_CUDA_LIBDIR:-}" -- "$@"
+fi
 [ -d "/sys/bus/pci/devices/$NV_RS_DEV_RELOAD_BDF" ] || { echo "refusing: PCI device $NV_RS_DEV_RELOAD_BDF does not exist" >&2; exit 2; }
 DRIVER=/sys/bus/pci/drivers/nvidia_rs
 TARGET="$DRIVER/$NV_RS_DEV_RELOAD_BDF"
@@ -74,6 +83,26 @@ RELOAD_MODESET=0
 RELOAD_DRM=0
 MODESET_ARGS=""
 DRM_ARGS=""
+ALIASES=""
+PERSISTED=0
+RECOVERY=0
+RECOVERY_DATA=$(state load "$NV_RS_DEV_RELOAD_BDF") || exit "$?"
+if [ -n "$RECOVERY_DATA" ]; then
+    # A fixed line protocol of validated flags, numbers and alias basenames.
+    # This is data: neither the JSON journal nor this output is sourced/eval'd.
+    {
+        IFS= read -r RELOAD_MODESET
+        IFS= read -r MODESET_ARGS
+        IFS= read -r RELOAD_DRM
+        IFS= read -r DRM_ARGS
+        IFS= read -r ALIASES
+        IFS= read -r PERSISTED
+    } <<RECOVERY_PLAN
+$RECOVERY_DATA
+RECOVERY_PLAN
+    RECOVERY=1
+    echo "Resuming the saved reload recovery plan for $NV_RS_DEV_RELOAD_BDF."
+fi
 
 rollback_image() {
     image=$2
@@ -92,32 +121,52 @@ rollback_image() {
 }
 
 read_bool_param() {
-    if [ -r "$1" ]; then
-        case "$(cat "$1" 2>/dev/null)" in
-            Y|y|1) echo 1 ;;
-            N|n|0) echo 0 ;;
-        esac
-    fi
+    [ -e "$1" ] || return 0
+    [ -r "$1" ] || return 2
+    value=$(cat "$1") || return "$?"
+    case "$value" in
+        Y|y|1) echo 1 ;;
+        N|n|0) echo 0 ;;
+        *) echo "refusing: unreadable boolean module parameter $1" >&2; return 2 ;;
+    esac
 }
 
-if [ -e /sys/module/nvidia_rs_modeset ]; then
-    MODESET_KO=$(rollback_image nvidia_rs_modeset "$MODESET_KO") || exit "$?"
-    RELOAD_MODESET=1
-    v=$(read_bool_param /sys/module/nvidia_rs_modeset/parameters/virtual_display)
-    [ -n "$v" ] && MODESET_ARGS="$MODESET_ARGS virtual_display=$v"
-    if [ -r /sys/module/nvidia_rs_modeset/parameters/max_alloc_mb ]; then
-        v=$(cat /sys/module/nvidia_rs_modeset/parameters/max_alloc_mb 2>/dev/null)
-        case "$v" in ''|*[!0-9]*) ;; *) MODESET_ARGS="$MODESET_ARGS max_alloc_mb=$v" ;; esac
+if [ "$RECOVERY" -eq 0 ]; then
+    if [ -e /sys/module/nvidia_rs_modeset ]; then
+        RELOAD_MODESET=1
+        v=$(read_bool_param /sys/module/nvidia_rs_modeset/parameters/virtual_display) || exit "$?"
+        [ -z "$v" ] || MODESET_ARGS="virtual_display=$v"
+        if [ -e /sys/module/nvidia_rs_modeset/parameters/max_alloc_mb ]; then
+            v=$(cat /sys/module/nvidia_rs_modeset/parameters/max_alloc_mb) || exit "$?"
+            case "$v" in ''|*[!0-9]*) echo "refusing: invalid max_alloc_mb" >&2; exit 2 ;; esac
+            MODESET_ARGS="$MODESET_ARGS max_alloc_mb=$v"
+        fi
     fi
+    if [ -e /sys/module/nvidia_rs_drm ]; then
+        RELOAD_DRM=1
+        for p in modeset fbdev compat_drm_name; do
+            v=$(read_bool_param "/sys/module/nvidia_rs_drm/parameters/$p") || exit "$?"
+            [ -z "$v" ] || DRM_ARGS="$DRM_ARGS $p=$v"
+        done
+    fi
+elif { [ "$RELOAD_MODESET" -eq 0 ] && [ -e /sys/module/nvidia_rs_modeset ]; } ||
+     { [ "$RELOAD_DRM" -eq 0 ] && [ -e /sys/module/nvidia_rs_drm ]; }; then
+    echo "refusing: a display module appeared outside the saved recovery plan" >&2
+    exit 2
 fi
-
-if [ -e /sys/module/nvidia_rs_drm ]; then
+# Paths are resolved from this invocation, never taken from journal contents.
+NEED_ROLLBACK=1
+if [ "$UNLOAD_ONLY" -ne 0 ] && [ ! -e /sys/module/nvidia_rs ] &&
+   [ ! -e /sys/module/nvidia_rs_modeset ] && [ ! -e /sys/module/nvidia_rs_drm ]; then
+    # An interrupted load can leave everything unloaded. Completing an explicit
+    # unload-only request then needs no module image and cannot invoke rollback.
+    NEED_ROLLBACK=0
+fi
+if [ "$NEED_ROLLBACK" -ne 0 ] && [ "$RELOAD_MODESET" -ne 0 ]; then
+    MODESET_KO=$(rollback_image nvidia_rs_modeset "$MODESET_KO") || exit "$?"
+fi
+if [ "$NEED_ROLLBACK" -ne 0 ] && [ "$RELOAD_DRM" -ne 0 ]; then
     DRM_KO=$(rollback_image nvidia_rs_drm "$DRM_KO") || exit "$?"
-    RELOAD_DRM=1
-    for p in modeset fbdev compat_drm_name; do
-        v=$(read_bool_param "/sys/module/nvidia_rs_drm/parameters/$p")
-        [ -n "$v" ] && DRM_ARGS="$DRM_ARGS $p=$v"
-    done
 fi
 
 sh tools/dev_health.sh pre || { echo "health check failed: no reload attempted"; exit 1; }
@@ -138,7 +187,7 @@ holders() {
                 exit 1
             }
             case "$target" in
-                *nvidia-rs*|*/dev/nvidiactl*|*/dev/nvidia[0-9]*|*/dev/nvidia-uvm*|*/dev/nvidia-modeset*)
+                */dev/nvidia-rs*|*/dev/nvidiactl*|*/dev/nvidia[0-9]*|*/dev/nvidia-uvm*|*/dev/nvidia-modeset*)
                     printf '  %s %s\n%s\n' "${p#/proc/}" "$(cat "$p/comm" 2>/dev/null)" "$target"
                     ;;
             esac
@@ -147,7 +196,6 @@ holders() {
 HOLDERS
 }
 
-REBIND=0
 module_step() (
     action=$1; shift
     sudo -n timeout -k 5 60 "$@"
@@ -170,8 +218,8 @@ restore_before_prepare() (
         module_step "restore $DRM_KO" insmod "$DRM_KO" $DRM_ARGS || rollback_status=$?
         case "$rollback_status" in 124|137) return "$rollback_status" ;; esac
     fi
-    if [ "${1:-}" = aliases ] && [ "$REBIND" -ne 0 ]; then
-        if ! sudo -n bash tools/bind_dev_nodes.sh --bind; then
+    if [ "${1:-}" = aliases ] && [ -n "$ALIASES" ]; then
+        if ! state restore-aliases "$NV_RS_DEV_RELOAD_BDF"; then
             echo "failed to restore /dev/nvidia* node aliases" >&2
             rollback_status=1
         fi
@@ -232,18 +280,40 @@ if [ "$CHECK_ONLY" -eq 1 ]; then
     exit 0
 fi
 
-if [ "$LOADED" -eq 1 ]; then
-    if [ "$bound_at_start" -ne 0 ]; then
-        if [ "$admission" = frozen ]; then
-            # The BDF-scoped kernel state is readable while GPU opens are refused.
-            # Frozen admission alone does not confirm shutdown; run prepare again.
-            echo "Ada admission is frozen for $NV_RS_DEV_RELOAD_BDF; retrying the shutdown gate without opening a GPU node."
-        else
-            sh tools/dev_health.sh pre-unbind "$NV_RS_DEV_RELOAD_BDF" || exit "$?"
-        fi
+if [ "$LOADED" -eq 1 ] && [ "$bound_at_start" -ne 0 ]; then
+    if [ "$admission" = frozen ]; then
+        # A journal never substitutes for the live firmware shutdown gate.
+        echo "Ada admission is frozen for $NV_RS_DEV_RELOAD_BDF; retrying the shutdown gate without opening a GPU node."
+    else
+        sh tools/dev_health.sh pre-unbind "$NV_RS_DEV_RELOAD_BDF" || exit "$?"
     fi
-    PERSISTED=0
-    systemctl is-active --quiet nvidia-persistenced 2>/dev/null && PERSISTED=1
+fi
+if [ "$RECOVERY" -eq 0 ]; then
+    service_state=$(systemctl show -p LoadState --value nvidia-persistenced) || exit "$?"
+    case "$service_state" in
+        not-found) PERSISTED=0 ;;
+        loaded|masked)
+            service_activity=$(systemctl show -p ActiveState --value nvidia-persistenced) || exit "$?"
+            case "$service_activity" in
+                active)
+                    [ "$service_state" != masked ] || {
+                        echo "refusing: the active persistence service is masked and cannot be restarted" >&2
+                        exit 2
+                    }
+                    PERSISTED=1
+                    ;;
+                inactive|failed) PERSISTED=0 ;;
+                *) echo "refusing: persistence service state is not stable: $service_activity" >&2; exit 2 ;;
+            esac
+            ;;
+        *) echo "refusing: cannot resolve persistence service load state: $service_state" >&2; exit 2 ;;
+    esac
+    ALIASES=$(state aliases) || exit "$?"
+    state create "$NV_RS_DEV_RELOAD_BDF" "$RELOAD_MODESET" "$MODESET_ARGS" \
+        "$RELOAD_DRM" "$DRM_ARGS" "$ALIASES" "$PERSISTED" || exit "$?"
+fi
+
+if [ "$LOADED" -eq 1 ]; then
     service_state=$(systemctl show -p LoadState --value nvidia-persistenced) || exit "$?"
     if [ "$service_state" != not-found ]; then
         sudo -n timeout -k 5 30 systemctl stop nvidia-persistenced || exit "$?"
@@ -261,7 +331,7 @@ if [ "$LOADED" -eq 1 ]; then
         exit 1
     fi
     # Display modules must release their GPU state before the firmware shutdown gate.
-    if [ "$RELOAD_DRM" -ne 0 ]; then
+    if [ "$RELOAD_DRM" -ne 0 ] && [ -e /sys/module/nvidia_rs_drm ]; then
         module_step 'rmmod nvidia_rs_drm' rmmod nvidia_rs_drm || {
             result=$?
             if [ "$admission" = open ] && [ "$result" -ne 124 ] && [ "$result" -ne 137 ]; then
@@ -270,7 +340,7 @@ if [ "$LOADED" -eq 1 ]; then
             exit "$result"
         }
     fi
-    if [ "$RELOAD_MODESET" -ne 0 ]; then
+    if [ "$RELOAD_MODESET" -ne 0 ] && [ -e /sys/module/nvidia_rs_modeset ]; then
         module_step 'rmmod nvidia_rs_modeset' rmmod nvidia_rs_modeset || {
             modeset_error=$?
             if [ "$admission" = open ] && [ "$modeset_error" -ne 124 ] && [ "$modeset_error" -ne 137 ]; then
@@ -300,7 +370,6 @@ if [ "$LOADED" -eq 1 ]; then
         exit 1
     fi
     # The standard-path aliases keep the old inodes across a reload; drop them now and rebind after insmod.
-    mountpoint -q /dev/nvidiactl 2>/dev/null && REBIND=1
     sudo -n bash tools/bind_dev_nodes.sh --unbind || {
         result=$?
         echo "failed to unbind /dev/nvidia* node aliases; aborting reload" >&2
@@ -348,9 +417,17 @@ if [ "$LOADED" -eq 1 ]; then
     check_bindings || exit "$?"
     module_step "rmmod nvidia_rs" rmmod nvidia_rs || exit "$?"
     [ -e /sys/module/nvidia_rs ] && { echo "nvidia_rs is still loaded"; exit 1; }
+elif [ "$RECOVERY" -ne 0 ] || [ -n "$ALIASES" ]; then
+    # The preceding invocation may have removed the core before its load failed.
+    sudo -n bash tools/bind_dev_nodes.sh --unbind || exit "$?"
 fi
 
-[ "$UNLOAD_ONLY" -eq 0 ] || exit 0
+if [ "$UNLOAD_ONLY" -ne 0 ]; then
+    remaining=$(state aliases) || exit "$?"
+    [ -z "$remaining" ] || { echo "device aliases remain mounted" >&2; exit 1; }
+    state clear "$NV_RS_DEV_RELOAD_BDF" || exit "$?"
+    exit 0
+fi
 module_step "insmod $KO" insmod "$KO" "$@" || exit "$?"
 if [ "$RELOAD_MODESET" -ne 0 ]; then
     # shellcheck disable=SC2086
@@ -361,8 +438,11 @@ if [ "$RELOAD_DRM" -ne 0 ]; then
     module_step "insmod $DRM_KO" insmod "$DRM_KO" $DRM_ARGS || exit "$?"
 fi
 sudo udevadm settle || exit 1
-if [ "$REBIND" -ne 0 ]; then
-    sudo bash tools/bind_dev_nodes.sh --bind || exit 1
+if [ -n "$ALIASES" ]; then
+    state restore-aliases "$NV_RS_DEV_RELOAD_BDF" || exit "$?"
+fi
+if [ "$PERSISTED" -ne 0 ]; then
+    sudo -n timeout -k 5 30 systemctl start nvidia-persistenced || exit "$?"
 fi
 sudo journalctl -k --no-pager --since "$STAMP" -g 'nvidia_rs' | grep -v 'TRACE' | tail -40
 if [ -e /dev/nvidia-modeset ]; then
@@ -370,4 +450,12 @@ if [ -e /dev/nvidia-modeset ]; then
 else
     ls -l /dev/nvidiactl /dev/nvidia0 /dev/nvidia-uvm 2>&1
 fi
-sh tools/dev_health.sh post
+sh tools/dev_health.sh post || exit "$?"
+if [ "$PERSISTED" -ne 0 ]; then
+    service_activity=$(systemctl show -p ActiveState --value nvidia-persistenced) || exit "$?"
+    [ "$service_activity" = active ] || {
+        echo "persistence service did not remain active; keeping the recovery journal" >&2
+        exit 1
+    }
+fi
+state clear "$NV_RS_DEV_RELOAD_BDF"
