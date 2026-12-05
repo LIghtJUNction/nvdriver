@@ -60,9 +60,11 @@ def run(name, args):
     if name == "sudo":
         if args[:1] == ["-n"]:
             args = args[1:]
-        if not args or args[0] not in {"timeout", "cat", "ls", "bash", "journalctl", "systemctl"}:
+        if not args or args[0] not in {"timeout", "true", "cat", "ls", "bash", "journalctl", "systemctl"}:
             return refuse("sudo arguments " + repr(args))
         return run(args[0], args[1:])
+    if name == "true":
+        return 0
     if name == "timeout":
         if len(args) < 4 or args[:2] != ["-k", "5"] or args[2] not in {"30", "60"}:
             return refuse("timeout arguments " + repr(args))
@@ -70,6 +72,8 @@ def run(name, args):
             return refuse("timeout command " + repr(args[3:]))
         return run(args[3], args[4:])
     if name in {"cat", "ls"}:
+        if name == "ls" and case == "holder_inspection_failure":
+            return 1
         paths = args[1:] if name == "ls" and args[:1] == ["-l"] else args
         if not paths:
             return refuse("missing read path")
@@ -101,6 +105,9 @@ def run(name, args):
         if args == ["health", "pre"]:
             record("health_pre")
             return 1 if case == "health_failure" else 0
+        if args == ["health", "pre-unbind", bdf]:
+            record("health_pre_unbind")
+            return 1 if case == "health_pre_unbind_failure" else 0
         if args == ["alias", "--unbind"]:
             record("alias_unbind")
             (root / "dev/nvidiactl").unlink()
@@ -111,7 +118,7 @@ def run(name, args):
             if inside(args[3]) != inside(device / "prepare_reload"):
                 return refuse("unexpected prepare path")
             record("prepare")
-            if case == "prepare_failure":
+            if case in {"prepare_failure", "prepare_refused"}:
                 return 5
             if case == "prepare_timeout":
                 return 124
@@ -230,7 +237,7 @@ class ReloadGateTests(unittest.TestCase):
         self.assertFalse((self.root / "sys/module/nvidia_rs/parameters/experimental_r620_ada").exists())
         result, events = self.run_case("success")
         self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
-        self.assertEqual(events, ["health_pre", "service_stop", "prepare", "prepare_complete", "alias_unbind", "unbind", "rmmod"])
+        self.assertEqual(events, ["health_pre", "health_pre_unbind", "service_stop", "prepare", "prepare_complete", "alias_unbind", "unbind", "rmmod"])
         self.assertEqual((self.device / "prepare_reload").read_text(), "1\n")
         self.assertEqual((self.driver / "unbind").read_text(), BDF + "\n")
         self.assertFalse((self.driver / BDF).exists())
@@ -239,12 +246,12 @@ class ReloadGateTests(unittest.TestCase):
     def test_missing_persistence_unit_allows_reload(self) -> None:
         result, events = self.run_case("missing_service")
         self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
-        self.assertEqual(events, ["health_pre", "prepare", "prepare_complete", "alias_unbind", "unbind", "rmmod"])
+        self.assertEqual(events, ["health_pre", "health_pre_unbind", "prepare", "prepare_complete", "alias_unbind", "unbind", "rmmod"])
 
     def test_installed_service_stop_failure_preserves_driver(self) -> None:
         result, events = self.run_case("service_stop_failure")
         self.assertEqual(result.returncode, 5, result.stdout + result.stderr)
-        self.assertEqual(events, ["health_pre", "service_stop"])
+        self.assertEqual(events, ["health_pre", "health_pre_unbind", "service_stop"])
         self.assert_bound(events)
 
     def test_missing_attribute_refuses_ada_unbind(self) -> None:
@@ -258,13 +265,20 @@ class ReloadGateTests(unittest.TestCase):
     def test_prepare_failure_keeps_binding_and_aliases(self) -> None:
         result, events = self.run_case("prepare_failure")
         self.assertEqual(result.returncode, 5, result.stdout + result.stderr)
-        self.assertEqual(events, ["health_pre", "service_stop", "prepare"])
+        self.assertEqual(events, ["health_pre", "health_pre_unbind", "service_stop", "prepare"])
         self.assert_bound(events)
 
     def test_prepare_timeout_keeps_binding_and_aliases(self) -> None:
         result, events = self.run_case("prepare_timeout")
         self.assertEqual(result.returncode, 124, result.stdout + result.stderr)
-        self.assertEqual(events, ["health_pre", "service_stop", "prepare"])
+        self.assertEqual(events, ["health_pre", "health_pre_unbind", "service_stop", "prepare"])
+        self.assert_bound(events)
+
+    def test_prepare_refusal_with_open_admission_restores_the_service(self) -> None:
+        (self.device / "prepare_reload_state").write_text("open\n")
+        result, events = self.run_case("prepare_refused")
+        self.assertEqual(result.returncode, 5, result.stdout + result.stderr)
+        self.assertEqual(events, ["health_pre", "health_pre_unbind", "service_stop", "prepare", "service_start"])
         self.assert_bound(events)
 
     def test_holder_refuses_prepare_and_restores_service(self) -> None:
@@ -273,7 +287,7 @@ class ReloadGateTests(unittest.TestCase):
         result, events = self.run_case("holder")
         self.assertNotEqual(result.returncode, 0)
         self.assertIn("cuda-holder", result.stdout + result.stderr)
-        self.assertEqual(events, ["health_pre", "service_stop", "service_start"])
+        self.assertEqual(events, ["health_pre", "health_pre_unbind", "service_stop", "service_start"])
         self.assert_bound(events)
 
     def test_display_modules_stop_before_firmware_shutdown(self) -> None:
@@ -283,7 +297,7 @@ class ReloadGateTests(unittest.TestCase):
         self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
         self.assertEqual(
             events,
-            ["health_pre", "service_stop", "rmmod_nvidia_rs_drm", "rmmod_nvidia_rs_modeset",
+            ["health_pre", "health_pre_unbind", "service_stop", "rmmod_nvidia_rs_drm", "rmmod_nvidia_rs_modeset",
              "prepare", "prepare_complete", "alias_unbind", "unbind", "rmmod"],
         )
 
@@ -291,7 +305,7 @@ class ReloadGateTests(unittest.TestCase):
         (self.root / "sys/module/nvidia_rs_drm").mkdir()
         result, events = self.run_case("drm_timeout")
         self.assertEqual(result.returncode, 124, result.stdout + result.stderr)
-        self.assertEqual(events, ["health_pre", "service_stop", "rmmod_nvidia_rs_drm"])
+        self.assertEqual(events, ["health_pre", "health_pre_unbind", "service_stop", "rmmod_nvidia_rs_drm"])
         self.assert_bound(events)
         self.assertEqual((self.device / "prepare_reload").read_text(), "")
 
@@ -313,6 +327,20 @@ class ReloadGateTests(unittest.TestCase):
         self.assertEqual(events, ["health_pre"])
         self.assert_bound(events)
         self.assertEqual((self.device / "prepare_reload").read_text(), "")
+
+    def test_pre_unbind_failure_precedes_service_or_display_changes(self) -> None:
+        (self.root / "sys/module/nvidia_rs_drm").mkdir()
+        result, events = self.run_case("health_pre_unbind_failure")
+        self.assertEqual(result.returncode, 1)
+        self.assertEqual(events, ["health_pre", "health_pre_unbind"])
+        self.assert_bound(events)
+
+    def test_inspection_failure_restores_service_without_preparing(self) -> None:
+        result, events = self.run_case("holder_inspection_failure")
+        self.assertEqual(result.returncode, 1)
+        self.assertIn("cannot inspect device holders", result.stderr)
+        self.assertEqual(events, ["health_pre", "health_pre_unbind", "service_stop", "service_start"])
+        self.assert_bound(events)
 
     def test_failed_preflight_does_not_prepare_or_stop_service(self) -> None:
         result, events = self.run_case("health_failure")

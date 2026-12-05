@@ -5226,6 +5226,29 @@ out:
 }
 static DEVICE_ATTR_WO(prepare_reload);
 
+static ssize_t prepare_reload_state_show(struct device *dev, struct device_attribute *attr,
+                                         char *buf)
+{
+    struct pci_dev *pdev = to_pci_dev(dev);
+    struct nv_rs_rmapi_gpu_node *node;
+    int minor, result = -ENODEV;
+
+    if (!mutex_trylock(&nv_rs_rmapi_lock))
+        return -EBUSY;
+    if (nv_rs_rmapi_state) {
+        minor = nv_rs_rmapi_gpu_minor(nv_rs_rmapi_state, pci_domain_nr(pdev->bus),
+                                      pdev->bus->number, PCI_SLOT(pdev->devfn));
+        if (minor >= 0 && minor < NV_RS_RMAPI_MAX_GPUS) {
+            node = &nv_rs_rmapi_gpu_nodes[minor];
+            if (node->live && node->pdev == pdev && node->owner)
+                result = sysfs_emit(buf, "%s\n", node->reload_frozen ? "frozen" : "open");
+        }
+    }
+    mutex_unlock(&nv_rs_rmapi_lock);
+    return result;
+}
+static DEVICE_ATTR_RO(prepare_reload_state);
+
 static umode_t nv_rs_rmapi_reload_visible(struct kobject *kobj,
                                           struct attribute *attr, int index)
 {
@@ -5236,6 +5259,7 @@ static umode_t nv_rs_rmapi_reload_visible(struct kobject *kobj,
 
 static struct attribute *nv_rs_rmapi_device_attrs[] = {
     &dev_attr_prepare_reload.attr,
+    &dev_attr_prepare_reload_state.attr,
     NULL,
 };
 static const struct attribute_group nv_rs_rmapi_device_group = {
@@ -5282,9 +5306,8 @@ static int nv_rs_rmapi_node_gpu_remove_dev(u32 domain, u8 bus, u8 slot, struct p
     minor = nv_rs_rmapi_gpu_minor(nv_rs_rmapi_state, domain, bus, slot);
     if (pdev && minor >= 0 && minor < NV_RS_RMAPI_MAX_GPUS &&
         (nv_rs_rmapi_gpu_nodes[minor].external_users ||
-         (nv_rs_rmapi_reload_supported(pdev) &&
-          (atomic_read(&nv_rs_rmapi_gpu_nodes[minor].runtime_start_users) ||
-           nv_rs_rmapi_gpu_open_count(nv_rs_rmapi_state, minor) != 0)))) {
+         atomic_read(&nv_rs_rmapi_gpu_nodes[minor].runtime_start_users) ||
+         nv_rs_rmapi_gpu_open_count(nv_rs_rmapi_state, minor) != 0)) {
         WRITE_ONCE(nv_rs_rmapi_gpu_nodes[minor].reload_frozen, true);
         dev_err(&pdev->dev,
                 "RM and DMA owners retained: external users=%u runtime starts=%d open files=%d\n",
@@ -5292,6 +5315,22 @@ static int nv_rs_rmapi_node_gpu_remove_dev(u32 domain, u8 bus, u8 slot, struct p
                 atomic_read(&nv_rs_rmapi_gpu_nodes[minor].runtime_start_users),
                 nv_rs_rmapi_gpu_open_count(nv_rs_rmapi_state, minor));
         goto retain;
+    }
+    if (pdev && minor >= 0 && minor < NV_RS_RMAPI_MAX_GPUS && nv_rs_rmapi_gpu_nodes[minor].live) {
+        struct nv_rs_rmapi_gpu_node *node = &nv_rs_rmapi_gpu_nodes[minor];
+        int error;
+
+        WRITE_ONCE(node->reload_frozen, true);
+        /* The worker may take the RM mutex during shutdown. PCI removal
+         * serializes this node with its retry and any later probe. */
+        mutex_unlock(&nv_rs_rmapi_lock);
+        wait_event(nv_rs_rmapi_owner_wq, nv_rs_rmapi_node_start_idle(minor));
+        error = nv_rs_gpu_owner_runtime_stop(node->owner);
+        mutex_lock(&nv_rs_rmapi_lock);
+        if (error) {
+            dev_err(&pdev->dev, "runtime stop failed (%d); RM and DMA owners retained\n", error);
+            goto retain;
+        }
     }
     if (nv_rs_rmapi_gpu_remove(nv_rs_rmapi_state, domain, bus, slot) && pdev &&
         minor >= 0 && minor < NV_RS_RMAPI_MAX_GPUS && nv_rs_rmapi_gpu_nodes[minor].live) {
@@ -5341,7 +5380,7 @@ static int nv_rs_rmapi_node_gpu_remove_dev(u32 domain, u8 bus, u8 slot, struct p
         nv_rs_rmapi_revoke_gpu_plat_io(minor, generation);
         wait_event(nv_rs_rmapi_owner_wq, nv_rs_rmapi_node_start_idle(minor));
     }
-    if (owner)
+    if (owner && !pdev)
         nv_rs_gpu_owner_runtime_stop(owner);
     if (dev) {
         nv_rs_rmapi_allocs_unmap_dev(dev);
@@ -5420,11 +5459,11 @@ static void nv_rs_rmapi_retry_removed_gpus(struct work_struct *work)
         if (!pdev)
             continue;
 
-        /* Serialize with PCI unbind and any subsequent probe. Only the
-         * retained lease may touch a still-present, unbound function. */
+        /* Serialize with PCI unbind and any subsequent probe. A disconnected
+         * function can retire host backing without accessing its registers. */
         device_lock(&pdev->dev);
-        if (!pdev->dev.driver && device_is_registered(&pdev->dev) &&
-            !pci_dev_is_disconnected(pdev) &&
+        if (!pdev->dev.driver &&
+            (device_is_registered(&pdev->dev) || pci_dev_is_disconnected(pdev)) &&
             !nv_rs_rmapi_node_gpu_remove(pdev))
             nv_rs_gpu_owner_remove(owner);
         device_unlock(&pdev->dev);

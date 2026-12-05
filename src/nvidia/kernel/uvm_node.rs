@@ -875,7 +875,7 @@ impl Backend for KernelUvmBackend {
         // `vma_closed` drains may still rely on this tree to flush pending translations
         // before freeing host backing pages — keep the tree (leak, never UAF/reuse).
         if st != status::OK {
-            return Ok(());
+            return self.keep_gpu_va_space(gpu_va_space);
         }
         if let Some(tree) = find_tree_mut(gpu_va_space) {
             unsafe { rmapi_node::flush_gpu_tlb(tree.gpu_id, tree.root_phys) };
@@ -2188,8 +2188,10 @@ pub unsafe extern "C" fn nv_rs_uvm_file_release(file: *mut UvmFile) {
         let mut backend = KernelUvmBackend::default();
         let _ = (&mut *file).release(&mut backend);
         let pools = &mut *ptr::addr_of_mut!(SEM_POOLS);
-        let kept = keeps_memory(owner);
-        if kept {
+        if (&*ptr::addr_of!(PAGE_TREES))
+            .iter()
+            .any(|tree| tree.active && tree.owner == owner)
+        {
             // a held or kept page tree may still map them (`hold_gpu_va_space`, `keep_gpu_va_space`)
             pools.disown_all_for_owner(owner);
         } else {
@@ -2197,12 +2199,12 @@ pub unsafe extern "C" fn nv_rs_uvm_file_release(file: *mut UvmFile) {
         }
         // managed pages go only once unmapped from every tree of the file, a kept one included
         free_managed_ranges_for_owner(owner, true);
-        if kept {
-            let trees = &mut *ptr::addr_of_mut!(PAGE_TREES);
-            for tree in trees.iter_mut() {
-                if tree.active && tree.hold == TreeHold::Kept && tree.owner == owner {
-                    tree.owner = KEPT_OWNER;
-                }
+        let trees = &mut *ptr::addr_of_mut!(PAGE_TREES);
+        for tree in trees.iter_mut() {
+            if tree.active && tree.owner == owner {
+                tree.token = 0;
+                tree.hold = TreeHold::Kept;
+                tree.owner = KEPT_OWNER;
             }
         }
         drain_deferred_tlb_and_frees(true);

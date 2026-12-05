@@ -2268,6 +2268,8 @@ fn a_channel_stop_without_any_answer_keeps_the_gpu_va_space() {
 #[test]
 fn release_keeps_the_gpu_va_space_after_a_channel_stop_error() {
     let (mut file, mut mock) = ready();
+    assert_eq!(register_gpu(&mut file, &mut mock, &UUID_B).0, 0);
+    assert_eq!(register_va_space(&mut file, &mut mock, &UUID_B), 0);
     mock.channels = vec![(0x60, Some(5), vec![resource(0, 0x1000, 0x2000, 0x1000)])];
     assert_eq!(
         register_channel(
@@ -2284,7 +2286,18 @@ fn release_keeps_the_gpu_va_space_after_a_channel_stop_error() {
     mock.taken();
     mock.fail = Some(("stop_channel", status::INVALID_STATE));
     assert!(file.release(&mut mock).is_err());
-    assert_eq!(mock.taken(), ["stop_channel 9060", "hold_gpu_va_space 101"]);
+    let log = mock.taken();
+    assert_eq!(
+        &log[..3],
+        [
+            "stop_channel 9060",
+            "hold_gpu_va_space 101",
+            "keep_gpu_va_space 101"
+        ]
+    );
+    assert!(log.iter().any(|op| op == "destroy_gpu_va_space 102"));
+    assert!(log.iter().any(|op| op == "release_gpu 0"));
+    assert!(log.iter().any(|op| op == "release_gpu 1"));
 }
 
 /// The double timeout at `uvm_release` (`uvm_va_space_destroy`): the GPU VA space of the

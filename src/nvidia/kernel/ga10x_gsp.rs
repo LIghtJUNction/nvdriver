@@ -30,6 +30,8 @@ unsafe extern "C" {
     fn nv_rs_pci_read32_irq(pci: *mut c_void, offset: u64, value: *mut u32) -> i32;
     fn nv_rs_pci_write32_irq(pci: *mut c_void, offset: u64, value: u32) -> i32;
     fn nv_rs_pci_bus_master(pci: *mut c_void, enable: bool) -> i32;
+    fn nv_rs_pci_quiesce_dma(pci: *mut c_void) -> i32;
+    fn nv_rs_pci_permanently_disconnected(pci: *mut c_void) -> bool;
     fn nv_rs_pci_widen_dma(pci: *mut c_void, bits: u32) -> i32;
     fn nv_rs_os_busy_us(microseconds: u32);
     fn nv_rs_os_sleep_us(microseconds: u32);
@@ -3170,9 +3172,26 @@ impl Ga10xGsp {
         }
     }
 
+    fn retire_host_backing(&mut self) -> Result<(), i32> {
+        self.free_all()?;
+        if self.dma_open {
+            self.dma.close_in_place().map_err(|e| e.0)?;
+            self.dma_open = false;
+        }
+        self.release_os();
+        Ok(())
+    }
+
     /// Continue a bounded shutdown without losing a pending RPC or DMA owner.
     #[inline(never)]
     pub fn fini(&mut self) -> Result<(), i32> {
+        // Only PCI's permanent disconnect state proves this function cannot
+        // resume DMA. A failed BAR read or a software unbind is insufficient.
+        if unsafe { nv_rs_pci_permanently_disconnected(self.pci) } {
+            self.bus_master = false;
+            self.running = false;
+            return self.retire_host_backing();
+        }
         if self.ga100_hbm_baseline != 0 {
             if !retry_ga100_hbm_baseline_restore(self.pci, self.ga100_hbm_baseline) {
                 return Err(EBUSY);
@@ -3238,7 +3257,10 @@ impl nv_rs_core::gpu::gsp_shutdown::ShutdownOps for Ga10xGsp {
 
     fn retire_dma(&mut self) -> Result<(), i32> {
         if self.bus_master {
-            unsafe { nv_rs_pci_bus_master(self.pci, false) };
+            let error = unsafe { nv_rs_pci_quiesce_dma(self.pci) };
+            if error != 0 {
+                return Err(error);
+            }
             self.bus_master = false;
         }
         if self.sysmem_flush.mapped {
@@ -3251,13 +3273,7 @@ impl nv_rs_core::gpu::gsp_shutdown::ShutdownOps for Ga10xGsp {
                 }
             }
         }
-        self.free_all()?;
-        if self.dma_open {
-            self.dma.close_in_place().map_err(|e| e.0)?;
-            self.dma_open = false;
-        }
-        self.release_os();
-        Ok(())
+        self.retire_host_backing()
     }
 }
 

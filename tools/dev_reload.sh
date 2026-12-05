@@ -9,8 +9,7 @@
 # (for example dyndbg=+p, which needs CONFIG_DYNAMIC_DEBUG).
 #
 # Needs development mode (tools/dev_mode.sh on): any process holding a node pins the module.
-# The runtime thread keeps a module reference while a GPU is bound. For Ada,
-# obtain firmware shutdown and DMA retirement confirmation before PCI unbind.
+# For Ada, obtain firmware shutdown and DMA retirement confirmation before PCI unbind.
 # runtime_engines defaults to 1 (modprobe.d is not read); pci_target is fixed
 # to the selected BDF.
 set -u
@@ -99,8 +98,15 @@ fi
 sh tools/dev_health.sh pre || { echo "health check failed: no reload attempted"; exit 1; }
 
 holders() {
+    sudo -n true || { echo "cannot inspect NVIDIA device holders without passwordless sudo" >&2; return 1; }
     for p in /proc/[0-9]*; do
-        devices=$(sudo -n ls -l "$p/fd" 2>/dev/null |
+        [ -d "$p" ] || continue
+        listing=$(sudo -n ls -l "$p/fd" 2>/dev/null) || {
+            [ -d "$p" ] || continue
+            printf 'cannot inspect device holders for live process %s\n' "${p#/proc/}" >&2
+            return 1
+        }
+        devices=$(printf '%s\n' "$listing" |
             sed -n 's/^.* -> //p' |
             grep -E 'nvidia-rs|/dev/nvidia(ctl|[0-9]|-uvm|-modeset)')
         [ -n "$devices" ] || continue
@@ -117,6 +123,20 @@ module_step() {
     echo "$action failed (exit $result); stopping the reload." >&2
     sudo -n journalctl -k --no-pager --since "$STAMP" | tail -20
     return "$result"
+}
+
+restore_before_prepare() {
+    if [ "$RELOAD_MODESET" -ne 0 ] && [ ! -e /sys/module/nvidia_rs_modeset ]; then
+        # shellcheck disable=SC2086
+        module_step "restore $MODESET_KO" insmod "$MODESET_KO" $MODESET_ARGS || return "$?"
+    fi
+    if [ "$RELOAD_DRM" -ne 0 ] && [ ! -e /sys/module/nvidia_rs_drm ]; then
+        # shellcheck disable=SC2086
+        module_step "restore $DRM_KO" insmod "$DRM_KO" $DRM_ARGS || return "$?"
+    fi
+    if [ "$PERSISTED" -ne 0 ]; then
+        sudo -n timeout -k 5 30 systemctl start nvidia-persistenced || return "$?"
+    fi
 }
 
 LOADED=0
@@ -142,7 +162,7 @@ if [ -e /sys/module/nvidia_rs ]; then
         fi
     fi
     if [ "$CHECK_ONLY" -eq 1 ]; then
-        H=$(holders)
+        H=$(holders) || exit "$?"
         if [ -n "$H" ]; then
             printf 'Processes with NVIDIA device nodes open:\n%s\n' "$H"
             exit 1
@@ -159,14 +179,19 @@ if [ "$CHECK_ONLY" -eq 1 ]; then
 fi
 
 if [ "$LOADED" -eq 1 ]; then
+    if [ -e "$DRIVER/$NV_RS_DEV_RELOAD_BDF" ]; then
+        sh tools/dev_health.sh pre-unbind "$NV_RS_DEV_RELOAD_BDF" || exit "$?"
+    fi
     PERSISTED=0
     systemctl is-active --quiet nvidia-persistenced 2>/dev/null && PERSISTED=1
     service_state=$(systemctl show -p LoadState --value nvidia-persistenced) || exit "$?"
     if [ "$service_state" != not-found ]; then
         sudo -n timeout -k 5 30 systemctl stop nvidia-persistenced || exit "$?"
     fi
-    H=$(holders)
-    if [ -n "$H" ]; then
+    if ! H=$(holders); then
+        [ "$PERSISTED" -eq 0 ] || sudo -n systemctl start nvidia-persistenced
+        exit 1
+    elif [ -n "$H" ]; then
         echo "these processes hold nvidia_rs nodes; close them first:"
         echo "$H"
         # Nothing was torn down yet: put the service back.
@@ -177,8 +202,8 @@ if [ "$LOADED" -eq 1 ]; then
     if [ "$RELOAD_DRM" -ne 0 ]; then
         module_step 'rmmod nvidia_rs_drm' rmmod nvidia_rs_drm || {
             result=$?
-            if [ "$result" -ne 124 ] && [ "$result" -ne 137 ] && [ "$PERSISTED" -ne 0 ]; then
-                sudo systemctl start nvidia-persistenced
+            if [ "$result" -ne 124 ] && [ "$result" -ne 137 ]; then
+                restore_before_prepare
             fi
             exit "$result"
         }
@@ -187,11 +212,7 @@ if [ "$LOADED" -eq 1 ]; then
         module_step 'rmmod nvidia_rs_modeset' rmmod nvidia_rs_modeset || {
             modeset_error=$?
             if [ "$modeset_error" -ne 124 ] && [ "$modeset_error" -ne 137 ]; then
-                if [ "$RELOAD_DRM" -ne 0 ] && [ -e /sys/module/nvidia_rs_modeset ] && [ -f "$DRM_KO" ]; then
-                    # shellcheck disable=SC2086
-                    module_step "restore $DRM_KO" insmod "$DRM_KO" $DRM_ARGS || exit "$modeset_error"
-                fi
-                [ "$PERSISTED" -eq 0 ] || sudo systemctl start nvidia-persistenced
+                restore_before_prepare
             fi
             exit "$modeset_error"
         }
@@ -201,25 +222,40 @@ if [ "$LOADED" -eq 1 ]; then
             # shellcheck disable=SC2016
             module_step "prepare Ada reload" sh -c 'printf "1\n" > "$1"' sh "$prepare" || {
                 result=$?
-                echo "Ada reload preparation did not complete. The GPU is still bound." >&2
+                if [ "$result" -ne 124 ] && [ "$result" -ne 137 ] &&
+                   [ "$(cat "${prepare}_state" 2>/dev/null)" = open ]; then
+                    echo "Ada reload refused before shutdown. Restoring the stopped services and modules." >&2
+                    restore_before_prepare
+                else
+                    echo "Ada shutdown is unconfirmed. The GPU is still bound; admission may be frozen." >&2
+                fi
                 exit "$result"
             }
-        else
-            sh tools/dev_health.sh pre-unbind "$NV_RS_DEV_RELOAD_BDF" || exit "$?"
         fi
     fi
     # The standard-path aliases keep the old inodes across a reload; drop them now and rebind after insmod.
     mountpoint -q /dev/nvidiactl 2>/dev/null && REBIND=1
     if ! sudo bash tools/bind_dev_nodes.sh --unbind; then
         echo "failed to unbind /dev/nvidia* node aliases; aborting reload" >&2
+        [ -z "$prepare" ] || echo "Ada shutdown was confirmed; the GPU is still bound with admission frozen." >&2
         exit 1
     fi
     if [ -e "$DRIVER/$NV_RS_DEV_RELOAD_BDF" ]; then
         # The privileged shell receives the BDF and sysfs path as positional arguments.
         # shellcheck disable=SC2016
         module_step "unbind $NV_RS_DEV_RELOAD_BDF" sh -c 'printf "%s\n" "$1" > "$2"' \
-            sh "$NV_RS_DEV_RELOAD_BDF" "$DRIVER/unbind" || exit "$?"
-        [ ! -e "$DRIVER/$NV_RS_DEV_RELOAD_BDF" ] || { echo "GPU is still bound"; exit 1; }
+            sh "$NV_RS_DEV_RELOAD_BDF" "$DRIVER/unbind" || {
+                result=$?
+                if [ -n "$prepare" ] && [ -e "$DRIVER/$NV_RS_DEV_RELOAD_BDF" ]; then
+                    echo "Ada shutdown was confirmed; the GPU is still bound with admission frozen." >&2
+                fi
+                exit "$result"
+            }
+        if [ -e "$DRIVER/$NV_RS_DEV_RELOAD_BDF" ]; then
+            echo "GPU is still bound" >&2
+            [ -z "$prepare" ] || echo "Ada shutdown was confirmed; admission remains frozen." >&2
+            exit 1
+        fi
     fi
     module_step "rmmod nvidia_rs" rmmod nvidia_rs || exit "$?"
     [ -e /sys/module/nvidia_rs ] && { echo "nvidia_rs is still loaded"; exit 1; }

@@ -24,6 +24,9 @@
 #include "pci_adapter.h"
 #include "gpu_owner.h"
 #include "rmapi_node.h"
+#ifndef NV_RS_PCI_TEST_EDU
+extern int nv_rs_ga10x_retry_runtime_stop(u32 gpu_id, int previous_error);
+#endif
 struct nv_rs_gpu_owner {
     struct nv_rs_pci *pci;
     void *gpu;
@@ -1055,6 +1058,14 @@ static int nv_rs_gpu_owner_runtime_stop_impl(struct nv_rs_gpu_owner *owner,
             msleep(10);
         }
     }
+#ifndef NV_RS_PCI_TEST_EDU
+    if (wait_forever && !owner->runtime_task && owner->runtime_stop_error) {
+        owner->runtime_stop_error =
+            nv_rs_ga10x_retry_runtime_stop(nv_rs_pci_gpu_id(owner->pci), owner->runtime_stop_error);
+        if (!owner->runtime_stop_error)
+            smp_store_release(&owner->runtime_stopping, false);
+    }
+#endif
     if (READ_ONCE(owner->runtime_started) || READ_ONCE(owner->runtime_task)) {
         struct task_struct *task = READ_ONCE(owner->runtime_task);
 

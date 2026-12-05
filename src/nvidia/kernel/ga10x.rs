@@ -1582,6 +1582,23 @@ pub(crate) fn end(gpu_id: u32) -> Result<(), i32> {
     Ok(())
 }
 
+/// Retry only a GA10x teardown that still owns an ending slot.
+#[unsafe(no_mangle)]
+pub extern "C" fn nv_rs_ga10x_retry_runtime_stop(gpu_id: u32, previous_error: i32) -> i32 {
+    unsafe { nv_rs_rmapi_node_lock() };
+    let pending = SLOTS.iter().any(|slot| {
+        slot.state.load(Ordering::Acquire) == ENDING
+            && slot.gpu_id.load(Ordering::Relaxed) == gpu_id
+    });
+    let result = if pending {
+        end(gpu_id).err().unwrap_or(0)
+    } else {
+        previous_error
+    };
+    unsafe { nv_rs_rmapi_node_unlock() };
+    result
+}
+
 /// Every GA10x GPU ends (module unload). Failed owners remain pinned.
 pub(crate) fn end_all() {
     for s in SLOTS.iter() {
