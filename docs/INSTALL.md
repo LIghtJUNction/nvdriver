@@ -42,8 +42,10 @@ sudo dnf install -y \
 NixOS does not populate `/lib/modules/$(uname -r)/build` or writable `/lib/modules` / `/etc/modprobe.d` paths like conventional FHS distributions. Enter a build shell that includes the matching kernel development tree (replace `linuxPackages` with your configured `boot.kernelPackages` attribute, e.g. `linuxPackages_latest`):
 
 ```sh
-nix-shell -p gnumake gcc binutils kmod zstd python3 git curl rustup linuxPackages.kernel.dev
+nix-shell -p gnumake gcc binutils kmod zstd pahole python3 git curl rustup linuxPackages.kernel.dev
 ```
+
+(`pahole` is required by `gen-btf.sh` on kernels built with `CONFIG_DEBUG_INFO_BTF=y`, which is enabled by default in NixOS `linuxPackages`.)
 
 Continue through Step 2 to clone the repository and install the Rust toolchain, then follow the **NixOS build & install** instructions in Step 4 instead of `./install.sh`.
 
