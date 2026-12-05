@@ -2500,6 +2500,13 @@ pub struct GpuFacts {
     /// Live VBIOS revision from PROM BIT `'B'` (`BIOSDATA`) token (e.g. `0x8800_8000` + `0x01`).
     pub bios_version: u32,
     pub bios_oem_version: u8,
+    /// The VBIOS ECC gate (OBJVBIOS+0x2c2 / +0x53c bit 0 in 580.178.04): `Some(bit)` from
+    /// PROM BIT `'i'` v2 data byte `0x43` (`nvml_ctrl::read_prom_vbios_ecc_capable`), `None`
+    /// where stock leaves the gate unset or it was not read. `Some(false)` makes
+    /// `0x2080012f` answer `NV_ERR_NOT_SUPPORTED`. Only the Maxwell/Pascal activation path
+    /// reads it; GV100 keeps `None` (the prior reply) although stock parses the same BIT
+    /// `'i'` token there and GV100's MemorySystem ECC init (`_nv044618rm`) checks the same gate.
+    pub vbios_ecc_capable: Option<bool>,
     /// Live clock frequencies (kHz), GPU utilization (%), and board power (mW) refreshed at 1 Hz.
     pub live_gpc_khz: u32,
     pub live_xbar_khz: u32,
@@ -2737,6 +2744,7 @@ impl GpuFacts {
             uuid: [0; 16],
             bios_version: 0x8800_4300,
             bios_oem_version: 0x03,
+            vbios_ecc_capable: None,
             live_gpc_khz: base_gpc_khz,
             live_xbar_khz: 0x0012_c4b0, // 1230 MHz
             live_sys_khz: 0x0012_4f80,  // 1200 MHz
@@ -2944,6 +2952,16 @@ fn clear(params: &mut [u8]) {
         *byte = core::hint::black_box(0);
     }
 }
+/// A physical (not virtual, GPU+0xe00 clear) pre-GSP GPU for which the original builds no
+/// KernelNvlink child. Virtual GPUs, GSP-RM GPUs and chips the original's chip HAL does not
+/// map keep the GV100-shaped replies this module answered before.
+fn physical_pre_gsp_without_kernel_nvlink(gpu: &GpuFacts) -> bool {
+    let [architecture, implementation, _] = gpu.arch();
+    gpu.is_pre_gsp()
+        && !gpu.props.is_virtual
+        && crate::gpu::nvlink::pre_gsp_kernel_nvlink_present(architecture, implementation)
+            == Some(false)
+}
 
 /// 0x800289 `NV0080_CTRL_CMD_GPU_GET_VIRTUALIZATION_MODE` (8 bytes): mode word and the GRID
 /// byte; the three bytes after it are not written. Modes 3 and 4 need a vGPU hypervisor
@@ -3042,6 +3060,7 @@ pub fn gpu_name_string(gpu: &GpuFacts, params: &mut [u8]) -> NvStatus {
         0x1db8 => b"Tesla V100-SXM3-32GB",
         0x1d81 => b"NVIDIA TITAN V",
         0x1dba => b"Quadro GV100",
+        0x1b38 => b"Tesla P40",
         _ => {
             let arch = (gpu.boot0 >> 20) & 0x1ff;
             match arch {
@@ -3087,13 +3106,14 @@ pub fn gpu_name_string(gpu: &GpuFacts, params: &mut [u8]) -> NvStatus {
 }
 
 /// 0x20800111 `NV2080_CTRL_CMD_GPU_GET_SHORT_NAME_STRING` (`_nv057842rm` [A], 64 bytes).
-pub fn gpu_short_name_string(boot0: u32, params: &mut [u8]) -> NvStatus {
+pub fn gpu_short_name_string(gpu: &GpuFacts, params: &mut [u8]) -> NvStatus {
     clear(params);
-    let arch = (boot0 >> 20) & 0x1ff;
+    let arch = (gpu.boot0 >> 20) & 0x1ff;
     let short: &[u8] = match arch {
         0x110..=0x11f => b"GM10x",
         0x120..=0x12f => b"GM20x",
         0x130 => b"GP100",
+        0x132 if gpu.pci_device_id >> 16 == 0x1b38 => b"GP102GL-A",
         0x131..=0x13f => b"GP10x",
         0x140..=0x14f => b"GV100GL-A",
         0x15b => b"GV11B",
@@ -7713,6 +7733,25 @@ impl<const N: usize, A: RmAlloc> Objects for Bound<'_, N, A> {
             CMD_GPU_ECC_STATUS if gpu.is_gsp_rm() && !gpu.props.is_virtual => status::NOT_SUPPORTED,
             CMD_GPU_ECC_STATUS => {
                 clear(params);
+                // 580.178.04 `_nv031075rm` (Subdevice+0x2a8 -> `_nv057872rm` on a
+                // monolithic pre-GSP RM, RM variant index 2), physical GPUs only: for a VF
+                // (index 0) `_nv006046rm` installs `_nv057873rm` in that slot instead, which
+                // answers from a cached copy and never reads the VBIOS gate [D]:
+                // - at +0x79a, with OBJVBIOS+0x2c2 set and bit 0 of OBJVBIOS+0x53c clear, it
+                //   tests GPU+0x90e, then GPU+0x4de2 (+0x89a); with both clear it returns
+                //   NV_ERR_NOT_SUPPORTED (+0x8b6), with either set it leaves the gate
+                //   (`jne +0x7ac`) [D];
+                // - before that (+0x767), when no unit record is enabled it returns
+                //   NV_ERR_NOT_SUPPORTED if GPU+0x22e0 is null or the InfoROM object 0xf
+                //   lookup (`_nv037256rm`) fails [D]. That path is not modelled here: a board
+                //   with ECC off and no gate still gets the all-zero OK reply below.
+                if !gpu.props.is_virtual
+                    && gpu.vbios_ecc_capable == Some(false)
+                    && !gpu.props.simulation[3]
+                    && !gpu.props.simulation[4]
+                {
+                    return status::NOT_SUPPORTED;
+                }
                 if gpu.ecc_enabled && params.len() >= 0xf4 {
                     // NV2080_CTRL_GPU_QUERY_ECC_UNIT_STATUS: enabled(1), scrubComplete(1), supported(1)
                     // for units 0 (FBPA), 1 (L2), 3 (L1), 4 (RF), 5 (CBU), 6 (TEX), matching 580.178.04.
@@ -7721,6 +7760,21 @@ impl<const N: usize, A: RmAlloc> Objects for Bound<'_, N, A> {
                     }
                 }
                 status::OK
+            }
+            // 0x20803001 `_nv057428rm` -> Subdevice+0x1d0 (`_nv057429rm` on PF_MONOLITHIC,
+            // `_nv006046rm`) -> `_nv047202rm` [A]: no KernelNvlink child, no link masks.
+            // VF gets `_nv057430rm` instead (not modelled here: prior path).
+            CMD_NVLINK_CAPS if physical_pre_gsp_without_kernel_nvlink(gpu) => {
+                crate::gpu::nvlink::encode_caps_without_kernel_nvlink(params)
+            }
+            // 0x20803002 `_nv057433rm` [A]: same gate (GPU+0x2320), bare-metal branch only
+            // (GPU+0xe00 clear), #371. Only the 580 layout (13,344 B) is derived; the R620
+            // 27,704-byte block keeps the prior path.
+            CMD_NVLINK_STATUS
+                if physical_pre_gsp_without_kernel_nvlink(gpu)
+                    && params.len() == crate::gpu::nvlink::STATUS_PARAMS_BYTES_580 =>
+            {
+                crate::gpu::nvlink::encode_status_without_kernel_nvlink(params)
             }
             CMD_NVLINK_CAPS => {
                 let profile = crate::gpu::nvlink::NvlinkProfile::for_family(
@@ -8107,7 +8161,7 @@ impl<const N: usize, A: RmAlloc> Objects for Bound<'_, N, A> {
                 }
             }
             CMD_GPU_NAME_STRING => gpu_name_string(gpu, params),
-            CMD_GPU_SHORT_NAME_STRING => gpu_short_name_string(gpu.boot0, params),
+            CMD_GPU_SHORT_NAME_STRING => gpu_short_name_string(gpu, params),
             // 0x801307 `_nv022176rm` [A] -> `_nv043913rm` [D]: GV100 FB caps bytes.
             CMD_FB_CAPS_V2 => {
                 params[0] = 0x0b;

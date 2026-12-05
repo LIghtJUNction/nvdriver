@@ -1194,6 +1194,31 @@ pub(crate) fn pre(
                 return Some(0);
             }
         }
+        // NV2080_CTRL_CMD_PERF_BOOST (0x2080200a): CPU-RM control (no ROUTE_TO_PHYSICAL flag).
+        // OpenRM's `kperfBoostSet_IMPL` translates it to `INTERNAL_PERF_BOOST_SET_2X` (0x20800a9a)
+        // on the caller's own (client, subdevice) so GSP-RM tracks per-client boosts independently.
+        // Return GSP-RM's status directly rather than falling back to the software no-op stub.
+        fw::CMD_PERF_BOOST if m.class == 0x2080 => {
+            let req = scratch(fw::LEN_INTERNAL_PERF_BOOST_SET_2X);
+            let (flags, duration) = match fw::translate_perf_boost_2x(params, req) {
+                Ok(v) => v,
+                Err(st) => {
+                    wr(top, 28, st);
+                    return Some(0);
+                }
+            };
+            let r = g.rm_control(client, object, fw::CMD_INTERNAL_PERF_BOOST_SET_2X, req);
+            let st = status(r);
+            trace(
+                b"control PERF_BOOST -> 0x20800a9a (object, flags, duration, status)\0",
+                object,
+                flags,
+                duration,
+                st,
+            );
+            wr(top, 28, st);
+            return Some(0);
+        }
         // NV2080_CTRL_CMD_BIOS_GET_INFO: its list is behind a user pointer (nested, up to 32 entries in v1);
         // GSP-RM gets BIOS_GET_INFO_V2 (0x20800810: count, 15 inline { index, data }; 124 bytes) in bounded
         // chunks of at most 15 entries so live VBIOS values are returned for all valid v1 list lengths.
@@ -5645,6 +5670,11 @@ pub(crate) fn bar1_doorbell(gpu: u32) -> Option<u64> {
     ga10x::get(gpu)
         .map(|g| g.mem.bar1_doorbell)
         .filter(|d| *d != 0)
+}
+
+/// Zeroes newly allocated video memory of a GA10x GPU. `None`: not one.
+pub(crate) fn zero_video(gpu: u32, phys: u64, bytes: u64) -> Option<bool> {
+    ga10x::get(gpu).map(|g| g.mem.zero(phys, bytes).is_ok())
 }
 
 /// TLB invalidate of a GA10x GPU (all PDBs). `None`: not one; `Some(false)`: the invalidate timed out.

@@ -2088,6 +2088,7 @@ pub(crate) unsafe fn activate_legacy_runtime(
                 facts.bios_version = bver;
                 facts.bios_oem_version = oem;
             }
+            facts.vbios_ecc_capable = nv_rs_core::rmapi::nvml_ctrl::read_prom_vbios_ecc_capable(&rd);
             if profile.id.is_pascal() {
                 let ecc_ctl = rd(0x9a_050c);
                 if (ecc_ctl >> 20) != 0xbad && ecc_ctl != u32::MAX {
@@ -2845,9 +2846,29 @@ pub unsafe extern "C" fn nv_rs_rmapi_gpu_add(node: *mut Node, gpu: *const RmapiG
             }),
             opens: 0,
         }) {
-            Ok(_) => minor as i32,
+            Ok(_) => {
+                // #489: `driver_version=auto` follows `gsp_abi` (620 by default), but a
+                // pre-GSP GPU only ever has R580 userspace (R590+ dropped it), whose cuInit
+                // reads the build version (0x101) before any 0xd2 negotiation and fails
+                // with 803 on 620.73.04.
+                prefer_pre_gsp_auto_version(gpu.boot0);
+                minor as i32
+            }
             Err(error) => error,
         }
+    }
+}
+
+/// #489: with `driver_version=auto` and a pre-GSP GPU (Maxwell, Pascal, Volta; PMC_BOOT_0
+/// architecture 0x110..0x140 as in `GpuFacts::arch`), report 580.178.04 instead of the
+/// `gsp_abi` default. R590+ userspace dropped these GPUs, and R580's `cuInit` reads the
+/// build version (0x101) before any 0xd2 negotiation, so 620.73.04 fails it with 803.
+#[inline(never)]
+fn prefer_pre_gsp_auto_version(boot0: u32) {
+    let architecture = (boot0 >> 3 & 0x20 | boot0 >> 24 & 0x1f) << 4;
+    if matches!(architecture, 0x110 | 0x120 | 0x130 | 0x140) {
+        let _ver_guard = VersionLockGuard::acquire();
+        nv_rs_core::rmapi::client::prefer_pre_gsp_auto_driver_version();
     }
 }
 
@@ -2952,6 +2973,37 @@ unsafe fn block<'a>(data: *mut u8, length: usize) -> &'a mut [u8] {
 /// is to be copied back), 0 when `*length` bytes at user address `*address` are to be
 /// copied in before `nv_rs_rmapi_execute`, or a negative errno for invalid arguments.
 ///
+/// Stateless `RM_ALLOC` (`0x2b`) parameter-copy planner; safe to call without `nv_rs_rmapi_lock`.
+/// # Safety
+/// `top` points to `top_length` readable bytes; `address` and `length` are writable.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn nv_rs_rmapi_prepare_alloc(
+    control_node: bool,
+    top: *const u8,
+    top_length: usize,
+    address: *mut u64,
+    length: *mut usize,
+) -> i32 {
+    unsafe {
+        if (top.is_null() && top_length != 0)
+            || top_length > TOP_MAX
+            || address.is_null()
+            || length.is_null()
+        {
+            return EINVAL;
+        }
+        let slice = if top_length == 0 {
+            &[]
+        } else {
+            core::slice::from_raw_parts(top, top_length)
+        };
+        let (user, len) = Node::prepare_alloc_stateless(control_node, slice);
+        ptr::write(address, user);
+        ptr::write(length, len);
+        0
+    }
+}
+
 /// # Safety
 /// `node` was initialized; the caller holds the node mutex; `top` holds `top_length`
 /// copied bytes; the three out pointers are writable.
@@ -4954,4 +5006,10 @@ pub unsafe extern "C" fn nv_rs_gpu_nice_copy_custom_comms(
         ptr::write(out.add(n), 0);
         n
     }
+}
+
+/// Returns the DMA addressable bit width derived from `NV_PMC_BOOT_0` for `rmapi_node.c`.
+#[unsafe(no_mangle)]
+pub extern "C" fn nv_rs_uvm_dma_bits_for_boot0(boot0: u32) -> u8 {
+    nv_rs_core::uvm::va_space::GpuProperties::dma_bits_for_arch((boot0 >> 20) & 0x1f0)
 }
