@@ -38,6 +38,8 @@ unsafe extern "C" {
     fn nv_rs_rmapi_os_kernel_address(token: u64) -> u64;
     fn nv_rs_rmapi_os_page_dma(gpu_id: u32, token: u64, page_index: u64, dma_out: *mut u64) -> u32;
     fn nv_rs_disp_emu() -> bool;
+    fn nv_rs_pci_read32_irq(pci: *mut core::ffi::c_void, offset: u64, value: *mut u32) -> i32;
+    fn nv_rs_pci_write32_irq(pci: *mut core::ffi::c_void, offset: u64, value: u32) -> i32;
 }
 
 /// `disp_emu` module parameter (host only): keep the emulated display path
@@ -571,6 +573,38 @@ pub unsafe extern "C" fn nv_rs_modeset_diag_events(posts: *mut u64, seq: *mut u6
         if !seq.is_null() {
             *seq = ptr::read_volatile(ptr::addr_of!(METHOD_SEQ));
         }
+    }
+}
+
+/// Diagnostic: read a BAR0 register (`off`) of the display GPU through the
+/// IRQ-context PCI accessor. Returns 0 on success.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn nv_rs_modeset_peek_bar0(off: u32, value: *mut u32) -> u32 {
+    unsafe {
+        if value.is_null() {
+            return 1;
+        }
+        let gpu_id = ptr::read_volatile(ptr::addr_of!(DISP_GPU_ID));
+        let Some(g) = crate::ga10x::get(gpu_id) else {
+            return 2;
+        };
+        let mut v = 0u32;
+        let rc = nv_rs_pci_read32_irq(g.pci, u64::from(off), &mut v);
+        *value = v;
+        if rc < 0 { u32::from_ne_bytes(rc.to_le_bytes()) } else { 0 }
+    }
+}
+
+/// Diagnostic: write a BAR0 register (`off`) of the display GPU. Returns 0 ok.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn nv_rs_modeset_poke_bar0(off: u32, value: u32) -> u32 {
+    unsafe {
+        let gpu_id = ptr::read_volatile(ptr::addr_of!(DISP_GPU_ID));
+        let Some(g) = crate::ga10x::get(gpu_id) else {
+            return 2;
+        };
+        let rc = nv_rs_pci_write32_irq(g.pci, u64::from(off), value);
+        if rc < 0 { u32::from_ne_bytes(rc.to_le_bytes()) } else { 0 }
     }
 }
 

@@ -5,8 +5,11 @@
  * CONFIG_MODVERSIONS CRC, forwarding every modeset RM operation into
  * `nvidia_rs.ko`'s Rust `nv_rs_modeset_*` state machine. */
 #include <linux/module.h>
+#include <linux/jiffies.h>
+#include <linux/delay.h>
 #include <linux/types.h>
 #include <linux/jiffies.h>
+#include <linux/delay.h>
 #include <linux/workqueue.h>
 
 #include "nv_modeset_abi.h"
@@ -29,6 +32,8 @@ extern bool nv_rs_modeset_diag_entry(u32 i, u32 *h, u64 *va, u64 *len);
 extern bool nv_rs_modeset_diag_chan(u32 i, u32 *h, u32 *put, u32 *get, u32 *size, u32 *idle);
 extern void nv_rs_modeset_diag_events(u64 *posts, u64 *seq);
 extern u32 nv_rs_modeset_diag_method(u32 slot, u32 *out);
+extern u32 nv_rs_modeset_peek_bar0(u32 off, u32 *value);
+extern u32 nv_rs_modeset_poke_bar0(u32 off, u32 value);
 
 static void diag_emit(void)
 {
@@ -61,6 +66,25 @@ static void diag_emit(void)
 		nv_rs_modeset_diag_events(&posts, &seq);
 		pr_info("nvidia_rs_modeset_bridge: DIAG events posts=%llu method_seq=%llu\n",
 			posts, seq);
+	}
+	{
+		u64 posts = 0, seq = 0;
+		static const u32 regs[] = {
+			0x610010, 0x610014, 0x610018, 0x610020, 0x610034,
+			0x610038, 0x610838, 0x611038, 0x611838,
+			0x611800, 0x611804, 0x611808, 0x61180c,
+			0x611a00, 0x611a04, 0x611a08, 0x611a0c,
+			0x680000, 0x680004, 0x640000, 0x640004,
+		};
+
+		for (i = 0; i < ARRAY_SIZE(regs); i++) {
+			u32 v = 0;
+
+			if (!nv_rs_modeset_peek_bar0(regs[i], &v))
+				pr_info("nvidia_rs_modeset_bridge: DIAG bar0[%06x]=%08x\n",
+					regs[i], v);
+		}
+		nv_rs_modeset_diag_events(&posts, &seq);
 		for (i = 0; i < seq && i < 16; i++) {
 			u32 rec[14];
 
@@ -77,6 +101,36 @@ static void diag_emit(void)
 }
 module_param(debug_trace, bool, 0644);
 MODULE_PARM_DESC(debug_trace, "Enable verbose dmesg tracing of nvidia_get_rm_ops and RM ops");
+
+static bool vblank_probe;
+static int vblank_probe_set(const char *val, const struct kernel_param *kp);
+
+static const struct kernel_param_ops vblank_probe_ops = {
+	.set = vblank_probe_set,
+	.get = param_get_bool,
+};
+
+module_param_cb(vblank_probe, &vblank_probe_ops, &vblank_probe, 0644);
+MODULE_PARM_DESC(vblank_probe, "Write 1: clear PDISP head-timing status, wait 50ms, re-read (live vblank check)");
+
+static int vblank_probe_set(const char *val, const struct kernel_param *kp)
+{
+	int rc = kstrtobool(val, &vblank_probe);
+	u32 before = 0, after = 0, v;
+
+	if (rc || !vblank_probe)
+		return rc;
+	nv_rs_modeset_peek_bar0(0x611800, &before);
+	nv_rs_modeset_peek_bar0(0x611c00, &v);
+	pr_info("nvidia_rs_modeset_bridge: VBLANK probe head0 stat=%08x rm_stat=%08x\n", before, v);
+	nv_rs_modeset_poke_bar0(0x611800, before); /* W1C clear */
+	msleep(50);
+	nv_rs_modeset_peek_bar0(0x611800, &after);
+	nv_rs_modeset_peek_bar0(0x611c00, &v);
+	pr_info("nvidia_rs_modeset_bridge: VBLANK probe head0 after50=%08x rm_stat=%08x %s\n",
+		after, v, after ? "LIVE (engine is timing!)" : "silent");
+	return 0;
+}
 
 module_param(diag_dump, bool, 0644);
 MODULE_PARM_DESC(diag_dump, "Write 1 to dump tick counters and the live map table to dmesg");
