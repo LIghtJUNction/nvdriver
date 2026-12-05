@@ -2,7 +2,7 @@
 
 Date: 2026-12-06, Asia/Taipei (UTC+08:00).
 
-This receipt covers the named branch revisions and targeted local tests. It does not replace the earlier AD107 hardware reports or qualify an untested combination of the branches. The complete issue and PR inventory is in [the maintenance audit](https://github.com/LIghtJUNction/nvdriver/blob/e641185eef04b4f2c40d961ad091b75fc229bbb3/docs/MAINTENANCE_AUDIT_2026-12-06.md).
+This receipt covers the named branch revisions and targeted local tests. It does not replace the earlier AD107 hardware reports or qualify an untested combination of the branches. The complete issue and PR inventory is in [the maintenance audit](https://github.com/LIghtJUNction/nvdriver/blob/d87f271874554575bcdf3e31589a601ec8f68515/docs/MAINTENANCE_AUDIT_2026-12-06.md).
 
 ## Revisions
 
@@ -10,11 +10,13 @@ This receipt covers the named branch revisions and targeted local tests. It does
 |---|---|
 | Original upstream audit snapshot | c777e5cc67bce09b3146e8555eb8dbf4b58885d8 |
 | Later upstream, merging #516 | 3e1bf7b8c845b1a97461c21bfd33d62ae6ce8a90 |
-| Last verified published fork master | 85a5c13a212e7f169d5966ce7bdbbd42e0f89721 |
+| Initial published fork/upstream sync | 85a5c13a212e7f169d5966ce7bdbbd42e0f89721 |
+| Fork runtime/tool code integration | c8fbd0a1a948dea0aaa0b6b7d39ec0b95c7cae80 |
 | #540 ABI correction | 08deabe7bfa4f63f99de1a3801c55819f6cf66f6 |
 | #540 lifecycle correction | fc4889d55b15728aa97402fbc806c000ffebb62a |
 | #540 latest upstream integration | e7011d9f43b59f1ab73436234b52c69edc23d779 |
 | #494 tool corrections | c98bf1934aba0cc943c6249fda6e983e3c2190a4 |
+| #494 aligned runtime fixtures | 2195745e7ccaf6fc3db8ed5b2afc0679105a616f |
 | #632 first revision | 10ea31bc46b03beabf3dc6b142de071f72ac8f6c |
 | #632 transactional Booter replacement | 2aa3b0fc0db52babc0d7034824a88d60e10b3b5d |
 
@@ -66,10 +68,22 @@ The firmware fixture extracts actual Booter construction, DMA buffer ownership, 
 
 The builds retained target-feature and unused-code warnings, plus objtool warnings for long generated symbol names. These are passing gate results with warnings, not warning-free builds.
 
+## Additional integration checks
+
+The final runtime/tool integration preserves the fork's additional stock-capture tests and guest Rust build recipe. Fixed source blobs were compared before resolving overlapping branch changes; both parents were preserved and branch updates used expected-head checks.
+
+The fallback environment executed 69 production-C lifecycle scenarios, 25 reload-shell fixture tests, 45 prepare/open scenarios including the original DMA-buf admission case, 18 preflight tests, 33 capture/replay tests, 4 userspace receipt tests, and 3 guest-build recipe tests using a recording compiler. The channel-work Rust fixture was retained with its current TSG extraction and generated 12 tests, but those Rust tests were not executed in the fallback environment. No full combined-tree kernel build was performed there.
+
 ## Review disposition and limits
 
 [PR #632](https://github.com/nvdriver/nvdriver/pull/632) addresses the firmware-selection part of [#629](https://github.com/nvdriver/nvdriver/issues/629); an A400 auto-mode retest and the reported VRAM-capacity difference remain open. The old unload image is retained until both replacement images are ready, addressing [the first-revision review](https://github.com/nvdriver/nvdriver/pull/632#pullrequestreview-6206546026).
 
 #540 still needs complete admission checks for RM operations through existing descriptors during removal, persistent recovery across separate reload invocations, and exact UVM channel-stop error propagation. The source-level fix for #628 still lacks the repository-required closed-binary REA evidence. See the audit for each issue's acceptance conditions.
 
-Offline host fixtures simulate OS, hardware and scheduling boundaries. They do not prove real concurrent kernel execution, stopped physical DMA, successful GPU reload, PM behavior or new CUDA results. The tests above validate their specified revisions; a final combined fork-tree validation is not included in this receipt.
+Offline host fixtures simulate OS, hardware and scheduling boundaries. They do not prove real concurrent kernel execution, stopped physical DMA, successful GPU reload, PM behavior or new CUDA results. The tests above validate their specified revisions and the stated host fixtures. A final kernel rebuild of the combined fork tree is not included in this receipt.
+
+### Firmware merge deferred
+
+#632 remains separate from fork master. The runtime branch's fallible DMA cleanup contract requires staged Booter descriptors to survive a failed unmap/release. A direct merge can drop the temporary Hs heap while a C DMA-context slot remains allocated; normal close then returns EBUSY and the current GA10x retry path cannot reconstruct the discarded Rust descriptor. This is a source-confirmed conditional retention problem, without hardware reproduction or a use-after-free claim. Staging-retirement ownership and fault-injection coverage must be added before integrating the two branches.
+
+The final development-session state and restoration of its pre-existing local edits could not be checked after that connection became unavailable. GitHub branch publication and the tests recorded here remain independently verifiable.
