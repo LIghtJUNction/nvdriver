@@ -466,10 +466,14 @@ unsafe fn post_display_completion_events() {
             let Some(g) = crate::ga10x::get(gpu_id) else {
                 return;
             };
-            let base = ptr::addr_of!(DISP_EVENT_CBS) as *const DispEventCb;
+            let base = ptr::addr_of_mut!(DISP_EVENT_CBS) as *mut DispEventCb;
             let mut i = 0usize;
             while i < DISP_EVENT_CBS_LEN {
                 let cb = ptr::read(base.add(i));
+                if cb.fired {
+                    i += 1;
+                    continue;
+                }
                 if cb.active && disp_mut().owns_channel_object_for(cb.client, cb.source) {
                     let pending = crate::ga10x_events::PendingKernelCb {
                         client: cb.client,
@@ -483,6 +487,10 @@ unsafe fn post_display_completion_events() {
                         ev_data_words: 2,
                     };
                     if g.ev.queue_kernel_cb(pending) {
+                        // One event per registration: the flip this callback
+                        // was allocated for is complete; later engine edges
+                        // belong to later flips (new registrations).
+                        ptr::write_volatile(ptr::addr_of_mut!((*base.add(i)).fired), true);
                         posted += 1;
                         ptr::write_volatile(
                             ptr::addr_of_mut!(EVENT_POSTS),
@@ -1691,6 +1699,10 @@ unsafe fn display_channel_memory_alloc(rm_class: u32) -> Result<(u64, u64, u32, 
 #[derive(Clone, Copy)]
 struct DispEventCb {
     active: bool,
+    /// One-shot completion marker: `post_display_completion_events` posts to
+    /// an active callback at most once (per registration) and sets this flag.
+    /// A re-registered flip allocates fresh (see `handle_disp_event_alloc`).
+    fired: bool,
     client: u32,
     source: u32,
     handle: u32,
@@ -1704,6 +1716,7 @@ struct DispEventCb {
 const DISP_EVENT_CBS_LEN: usize = 8;
 static mut DISP_EVENT_CBS: [DispEventCb; DISP_EVENT_CBS_LEN] = [DispEventCb {
     active: false,
+    fired: false,
     client: 0,
     source: 0,
     handle: 0,
@@ -1740,20 +1753,32 @@ unsafe fn handle_disp_event_alloc(nvos21: *mut u8) -> Option<u32> {
             return Some(NV_ERR_INVALID_ARGUMENT);
         }
         let base = ptr::addr_of_mut!(DISP_EVENT_CBS) as *mut DispEventCb;
+        let fresh = DispEventCb {
+            active: true,
+            fired: false,
+            client,
+            source: parent,
+            handle,
+            func,
+            arg,
+        };
         let mut i = 0usize;
         while i < DISP_EVENT_CBS_LEN {
             if !ptr::read(base.add(i)).active {
-                ptr::write(
-                    base.add(i),
-                    DispEventCb {
-                        active: true,
-                        client,
-                        source: parent,
-                        handle,
-                        func,
-                        arg,
-                    },
-                );
+                ptr::write(base.add(i), fresh);
+                return Some(NV_OK);
+            }
+            i += 1;
+        }
+        // No free intercept exists for NV01_EVENT objects, so a callback whose
+        // flip already completed (fired) can never be released by NVKMS here.
+        // Reclaim the first fired slot: its event was posted, the object is
+        // gone in NVKMS's view, and the alternative is NV_ERR_NO_MEMORY after
+        // 8 flips. A slot that has not fired is still owed its one event.
+        i = 0;
+        while i < DISP_EVENT_CBS_LEN {
+            if ptr::read(base.add(i)).fired {
+                ptr::write(base.add(i), fresh);
                 return Some(NV_OK);
             }
             i += 1;

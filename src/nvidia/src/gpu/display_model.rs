@@ -26,9 +26,6 @@
 //! `NOTIFY_ENABLE` — the awaken event that arms GSP's `EVENT_POST_EVENT`, i.e.
 //! the exact link measured dead (MSI count 0) on the gsp-native path.
 
-use crate::gpu::registers::RegisterIo;
-use nv_rs_abi::NvStatus;
-
 /// FIFO header field positions (NV_HOST class method stream):
 /// `[28:18] count - 1`, `[17:2] method address (dword units)`, `[1:0]` mode.
 pub const HDR_ADDR_SHIFT: u32 = 2;
