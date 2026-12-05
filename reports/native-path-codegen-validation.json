@@ -35,15 +35,19 @@
       440
     ],
     [
+      "<nv_rs_codegen_audit::device_software::Stored>::construct",
+      408
+    ],
+    [
       "<nv_rs_core::mmu::engine_cache::EngineCache<22>>::discover::<nv_rs_codegen_audit::gpu::LockedGpuRegisters>",
       376
     ],
     [
-      "nv_rs_codegen_audit::wpr_shadow::audit::gather",
+      "nv_rs_codegen_audit::native_program::qmd",
       328
     ],
     [
-      "nv_rs_codegen_audit::native_program::qmd",
+      "nv_rs_codegen_audit::wpr_shadow::audit::gather",
       328
     ],
     [
@@ -59,10 +63,6 @@
       296
     ],
     [
-      "<nv_rs_codegen_audit::device_software::Stored>::construct",
-      280
-    ],
-    [
       "<nv_rs_codegen_audit::small_vm::SmallVm>::create_instance",
       264
     ],
@@ -75,6 +75,10 @@
       248
     ],
     [
+      "<nv_rs_codegen_audit::device_software::Stored>::construct::{closure#0}::{closure#1}",
+      232
+    ],
+    [
       "nv_rs_core::gpu::firmware_unpack::unpack",
       232
     ],
@@ -84,14 +88,10 @@
     ],
     [
       "<nv_rs_codegen_audit::irq::ColdPciPolicy>::resolve",
-      216
-    ],
-    [
-      "nv_rs_codegen_audit::native_program::populate",
-      216
+      232
     ]
   ],
-  "object_sha256": "cd193a42d92d978e972196fd51e6b45007348093c73c98d5dafca18007e89548",
+  "object_sha256": "a2cbfbd6f005e5af1fc778baec9113b4185af8ecdfa48cdc82f14e33c8b788b8",
   "undefined_symbols": [
     "                 U __x86_indirect_thunk_r11",
     "                 U __x86_return_thunk",
@@ -129,7 +129,6 @@
     "                 U nv_rs_ga10x_bar0_fill32",
     "                 U nv_rs_ga10x_cfg_read32",
     "                 U nv_rs_ga10x_cfg_write32",
-    "                 U nv_rs_ga10x_client_abi_supported",
     "                 U nv_rs_ga10x_error",
     "                 U nv_rs_ga10x_events_enabled",
     "                 U nv_rs_ga10x_fill_acpi_sysinfo",
@@ -145,7 +144,10 @@
     "                 U nv_rs_hardware_inventory",
     "                 U nv_rs_hardware_inventory_firmware",
     "                 U nv_rs_hardware_inventory_log",
+    "                 U nv_rs_hbm_clock_backoff_log",
     "                 U nv_rs_hbm_clock_log",
+    "                 U nv_rs_hwmon_mark_polled",
+    "                 U nv_rs_hwmon_set_limits",
     "                 U nv_rs_hwmon_update",
     "                 U nv_rs_idle_pstate",
     "                 U nv_rs_idle_pstate_delay_s",
@@ -273,11 +275,12 @@
     "                 U nv_rs_uvm_insert_page",
     "                 U nv_rs_uvm_kvfree",
     "                 U nv_rs_uvm_kvzalloc",
-    "                 U nv_rs_uvm_uses_r620",
     "                 U nv_rs_uvm_write32",
     "                 U nv_rs_uvm_write64",
     "                 U nv_rs_v100_hbm_ndiv",
+    "                 U nv_rs_v100_hbm_ndiv_gen",
     "                 U nv_rs_v100_hbm_ndiv_map_copy",
+    "                 U nv_rs_v100_hbm_ndiv_map_gen",
     "                 U nv_rs_v100_p0_gpc_ndiv",
     "                 U nv_rs_v100_p0_gpc_ndiv_map_copy",
     "                 U nv_rs_v100_p0_volt_uv",
