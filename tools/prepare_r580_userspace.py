@@ -197,6 +197,7 @@ def prepare(source, source_hash, output, cache):
     manifest_bytes = (json.dumps(receipt, indent=2, sort_keys=True) + "\n").encode()
     check_existing(output, payloads, source["links"], manifest_bytes)
     downloaded_bytes = 0
+    verified_package_bytes = 0
     files = []
     with tempfile.TemporaryDirectory(prefix=".r580-staging-", dir=output) as temporary:
         staging = Path(temporary)
@@ -205,6 +206,7 @@ def prepare(source, source_hash, output, cache):
             if not needed:
                 continue
             archive, downloaded = package_file(package, cache)
+            verified_package_bytes += package["bytes"]
             if downloaded:
                 downloaded_bytes += package["bytes"]
             extract_payloads({**package, "payloads": needed}, archive, staging)
@@ -226,7 +228,7 @@ def prepare(source, source_hash, output, cache):
         manifest_hash = hashlib.sha256(manifest_bytes).hexdigest()
         publish_file(staged_manifest, output / "MANIFEST.json", {"bytes": len(manifest_bytes), "sha256": manifest_hash})
     return {"output": str(output), "nvidia_version": VERSION, "downloaded_bytes": downloaded_bytes,
-            "verified_package_bytes": sum(package["bytes"] for package in source["packages"]),
+            "verified_package_bytes": verified_package_bytes,
             "files": files, "links": source["links"], "manifest_sha256": manifest_hash,
             "runtime_execution": "not performed"}
 

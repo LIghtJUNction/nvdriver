@@ -17,6 +17,8 @@ import struct
 import subprocess
 import sys
 
+from ioctl_capture.replay_diff import validate_golden
+
 
 TARGET_VERSION = "580.178.04"
 TARGET_ABI = "580"
@@ -161,10 +163,8 @@ def load_golden(path):
         result["error"] = "An explicit stock R580 golden is required."
         return result
     try:
-        data = json.loads(Path(path).read_text(encoding="utf-8"))
-        result["driver"] = data.get("driver") if isinstance(data, dict) else None
-        if not isinstance(result["driver"], str):
-            result["error"] = "Golden has no string driver metadata."
+        data = validate_golden(json.loads(Path(path).read_text(encoding="utf-8")))
+        result["driver"] = data["driver"]
     except (OSError, UnicodeError, ValueError) as error:
         result["error"] = str(error)
     return result

@@ -85,7 +85,9 @@ def extract(source: str) -> list[str]:
     masked = mask_c(source)
     output = []
     for result_type, name in FUNCTIONS:
-        pattern = rf"^[ \t]*(?:static\s+)?{result_type}\s+{name}\s*\("
+        # Production definitions begin in column zero. Counting all preceding
+        # braces fails on mutually exclusive #if/#else function bodies.
+        pattern = rf"^(?:static\s+)?{result_type}\s+{name}\s*\("
         definitions = []
         for match in re.finditer(pattern, masked, re.MULTILINE):
             end = block_end(masked, match.end() - 1, "(", ")")
@@ -95,8 +97,6 @@ def extract(source: str) -> list[str]:
                 continue  # A declaration is not a second definition.
             if end >= len(masked) or masked[end] != "{":
                 raise ValueError(f"unsupported definition header for {name}")
-            if masked[:match.start()].count("{") != masked[:match.start()].count("}"):
-                raise ValueError(f"{name} is not a file-scope definition")
             definitions.append((match.start(), block_end(masked, end, "{", "}")))
         if len(definitions) != 1:
             raise ValueError(f"expected one definition of {name}, found {len(definitions)}")
@@ -121,6 +121,7 @@ typedef uint16_t u16;
 typedef uint32_t u32;
 
 #define NV_RS_RMAPI_MAX_GPUS 4
+#define NV_RS_COMPAT_MAJOR 195
 #define PCI_SLOT(devfn) (((devfn) >> 3) & 0x1f)
 #define container_of(pointer, type, member) ((type *)((char *)(pointer) - offsetof(type, member)))
 
@@ -130,7 +131,7 @@ struct device_attribute { int unused; };
 struct pci_bus { u32 domain; u8 number; };
 struct pci_dev { struct device dev; struct pci_bus *bus; u8 devfn; u16 device; };
 struct miscdevice { int unused; };
-struct inode { int unused; };
+struct inode { int major, minor; };
 struct file { void *private_data; };
 struct nv_rs_gpu_owner { int id; };
 struct nv_rs_rmapi_file { u32 generation; int gpu; };
@@ -155,9 +156,10 @@ static int nv_rs_rmapi_owner_wq;
 static int nv_rs_rmapi_remove_work;
 static unsigned remove_retries;
 #define READ_ONCE(x) (x)
-static void schedule_work(int *work)
+#define WRITE_ONCE(x, value) ((x) = (value))
+static void schedule_delayed_work(int *work, unsigned long delay)
 {
-    assert(work == &nv_rs_rmapi_remove_work);
+    assert(work == &nv_rs_rmapi_remove_work && delay == 0);
     remove_retries++;
 }
 static struct pci_bus bus;
@@ -176,6 +178,8 @@ static int firmware_result;
 static void (*before_node_lock)(int);
 static void (*during_start)(void);
 static int scheduled_prepare_result;
+static bool dmabuf_busy, compat_node;
+static unsigned int dmabuf_checks;
 static unsigned int tests_run;
 
 static ssize_t prepare_reload_store(struct device *, struct device_attribute *, const char *, size_t);
@@ -186,6 +190,16 @@ static u32 pci_domain_nr(struct pci_bus *value) { return value->domain; }
 static bool nv_rs_ga10x_gsp_enabled(void) { return ga10x_enabled; }
 static const char *nv_rs_client_version(void) { return reported_version; }
 static bool nv_rs_runtime_engines(void) { return runtime_enabled; }
+static int imajor(struct inode *inode) { return inode->major; }
+static int iminor(struct inode *inode) { return inode->minor; }
+
+static bool nv_rs_dmabuf_pdev_busy(struct pci_dev *pdev)
+{
+    assert(pdev == &card && card.dev.held && nv_rs_rmapi_lock.held);
+    assert(node()->reload_frozen);
+    dmabuf_checks++;
+    return dmabuf_busy;
+}
 
 static bool sysfs_streq(const char *first, const char *second)
 {
@@ -323,8 +337,8 @@ static int nv_rs_gpu_owner_runtime_start(struct nv_rs_gpu_owner *value)
 static int nv_rs_rmapi_gpu_open(void *state, int minor)
 {
     assert(state == &state_storage && minor == 0 && nv_rs_rmapi_lock.held);
-    assert(node()->live && !node()->reload_frozen);
-    assert(node()->runtime_start_users.value == 0);
+    assert(node()->live && !node()->reload_frozen && !node()->remove_pending);
+    assert(node()->runtime_start_users.value == 1);
     open_calls++;
     if (!open_result)
         open_count++;
@@ -334,7 +348,8 @@ static int nv_rs_rmapi_gpu_open(void *state, int minor)
 static void nv_rs_rmapi_read_attach_registers(struct nv_rs_rmapi_gpu_node *value, int minor)
 {
     assert(value == node() && minor == 0 && nv_rs_rmapi_lock.held);
-    assert(!value->reload_frozen);
+    assert(!value->reload_frozen && !value->remove_pending);
+    assert(value->runtime_start_users.value == 1);
     attach_reads++;
 }
 
@@ -378,6 +393,8 @@ static void reset_case(const char *name)
     before_node_lock = NULL;
     during_start = NULL;
     scheduled_prepare_result = 12345;
+    dmabuf_busy = compat_node = false;
+    dmabuf_checks = 0;
     tests_run++;
     printf("case %u: %s\n", tests_run, name);
     fflush(stdout);
@@ -400,6 +417,8 @@ static int open_gpu(bool kernel)
     struct inode inode = { 0 };
     struct file file = { .private_data = &node()->misc };
     int result;
+    if (compat_node)
+        inode.major = NV_RS_COMPAT_MAJOR;
     if (kernel)
         result = nv_rs_rmapi_kernel_open_gpu((bus.domain << 16) | ((u32)bus.number << 8) | PCI_SLOT(card.devfn));
     else {
@@ -503,6 +522,20 @@ static void busy_and_contention(void)
     assert(!prepare_calls && !node()->reload_frozen);
     nv_rs_rmapi_lock.held = false;
     assert_unlocked();
+
+    for (int frozen = 0; frozen <= 1; frozen++) {
+        reset_case("busy DMA backing restores the prior admission freeze");
+        node()->reload_frozen = frozen;
+        dmabuf_busy = true;
+        assert(prepare("1") == -EBUSY);
+        assert(node()->reload_frozen == frozen && !prepare_calls);
+        assert(dmabuf_checks == 1);
+        dmabuf_busy = false;
+        assert(prepare("1") == 1);
+        assert(node()->reload_frozen && prepare_calls == 1);
+        assert(dmabuf_checks == 2);
+        assert_unlocked();
+    }
 }
 
 static void prepare_retry(void)
@@ -566,11 +599,22 @@ static void prepare_before_second_lock(int ordinal)
     if (ordinal != 2)
         return;
     before_node_lock = NULL;
-    /* The real handler can only freeze after runtime_start_users falls to zero. */
-    assert(!nv_rs_rmapi_lock.held && node()->runtime_start_users.value == 0);
+    /* Startup keeps its reservation until the locked open/attach commit. */
+    assert(!nv_rs_rmapi_lock.held && node()->runtime_start_users.value == 1);
     scheduled_prepare_result = (int)prepare("1");
-    assert(scheduled_prepare_result == -ETIMEDOUT);
-    assert(node()->reload_frozen);
+    assert(scheduled_prepare_result == -EBUSY);
+    assert(!node()->reload_frozen);
+}
+
+static void freeze_before_second_lock(int ordinal)
+{
+    if (ordinal != 2)
+        return;
+    before_node_lock = NULL;
+    assert(!nv_rs_rmapi_lock.held && node()->runtime_start_users.value == 1);
+    /* Fault injection, not a reachable prepare operation: retain coverage of
+     * the final freeze check even though real prepare now respects the pin. */
+    node()->reload_frozen = true;
 }
 
 static void try_prepare_during_start(void)
@@ -592,14 +636,26 @@ static void open_paths(void)
         assert(contexts_allocated == contexts_freed);
 
         for (int engines = 0; engines <= 1; engines++) {
-            reset_case(kernel ? "kernel open rejects real prepare in second-lock window" : "file open rejects real prepare in second-lock window");
+            reset_case(kernel ? "kernel open reservation rejects real prepare before commit" : "file open reservation rejects real prepare before commit");
             runtime_enabled = engines;
             firmware_result = -ETIMEDOUT;
             before_node_lock = prepare_before_second_lock;
+            assert(open_gpu(kernel) == 0);
+            assert(scheduled_prepare_result == -EBUSY);
+            assert(node_locks == 2 && !prepare_calls && !firmware_requests);
+            assert(start_calls == engines && open_calls == 1 && attach_reads == 1);
+            assert(open_count == 1 && !node()->reload_frozen && wakeups == 1);
+            assert(prepare("1") == -EBUSY);
+            assert(!prepare_calls && !node()->reload_frozen);
+            assert(contexts_allocated == contexts_freed);
+
+            reset_case(kernel ? "kernel open rechecks injected freeze before commit" : "file open rechecks injected freeze before commit");
+            runtime_enabled = engines;
+            before_node_lock = freeze_before_second_lock;
             assert(open_gpu(kernel) == -EBUSY);
-            assert(node_locks == 2 && prepare_calls == 1 && firmware_requests == 1);
+            assert(node_locks == 2 && !prepare_calls && !firmware_requests);
             assert(start_calls == engines && !open_calls && !attach_reads);
-            assert(node()->reload_frozen && wakeups == 1);
+            assert(!open_count && node()->reload_frozen && wakeups == 1);
             assert(contexts_allocated == contexts_freed);
         }
 
@@ -640,6 +696,21 @@ static void open_paths(void)
     assert(open_gpu(true) == -ENODEV);
     assert(!node_locks && !start_calls && !open_calls);
     assert_unlocked();
+
+    reset_case("compat device open keeps its reservation until commit");
+    compat_node = true;
+    before_node_lock = prepare_before_second_lock;
+    assert(open_gpu(false) == 0);
+    assert(scheduled_prepare_result == -EBUSY);
+    assert(start_calls == 1 && open_calls == 1 && attach_reads == 1);
+    assert(open_count == 1 && !prepare_calls && !node()->reload_frozen);
+
+    reset_case("compat device open rejects a frozen node");
+    compat_node = true;
+    assert(prepare("1") == 1);
+    assert(open_gpu(false) == -EBUSY);
+    assert(!start_calls && !open_calls && !attach_reads);
+    assert(contexts_allocated == contexts_freed);
 }
 
 static void diagnostic_open_and_retained_remove(void)
