@@ -571,7 +571,7 @@ struct nv_rs_rmapi_gpu_node {
 static DECLARE_WAIT_QUEUE_HEAD(nv_rs_rmapi_owner_wq);
 static void nv_rs_rmapi_retry_removed_gpus(struct work_struct *work);
 static DECLARE_DELAYED_WORK(nv_rs_rmapi_remove_work, nv_rs_rmapi_retry_removed_gpus);
-#define NV_RS_RMAPI_ATTACH_REGISTERS 32
+#define NV_RS_RMAPI_ATTACH_REGISTERS 48
 /* Indexed by the minor number the Rust table gave the GPU; guarded by nv_rs_rmapi_lock. */
 static struct nv_rs_rmapi_gpu_node nv_rs_rmapi_gpu_nodes[NV_RS_RMAPI_MAX_GPUS];
 static DEFINE_SPINLOCK(nv_rs_rmapi_gpu_dev_lock);
