@@ -8,6 +8,7 @@ struct nv_rs_gpu_owner;
  * callback code alive through the return after module_put. */
 bool nv_rs_gpu_module_get(void);
 void nv_rs_gpu_module_put(void);
+bool nv_rs_is_runtime_kthread(void);
 int nv_rs_gpu_owner_queue_init(void);
 /* Stop new owner creation first. Waits retained cleanup owners/timers, then
  * joins workers. Persistent cleanup errors deliberately prevent teardown. */
@@ -73,6 +74,7 @@ void nv_rs_nvlink_link_log(u32 gpu_a, u32 link_a, u32 gpu_b, u32 link_b, u32 sta
 void nv_rs_nvlink_hshub_log(u32 gpu_id, u32 peer_id, u32 link_mask, u32 cfg0, u32 cfg1, u32 cfg2);
 int nv_rs_gpu_owner_runtime_start(struct nv_rs_gpu_owner *owner);
 int nv_rs_gpu_owner_runtime_stop(struct nv_rs_gpu_owner *owner);
+bool nv_rs_gpu_owner_runtime_stop_bounded(struct nv_rs_gpu_owner *owner, unsigned int timeout_ms);
 bool nv_rs_gpu_owner_runtime_active(struct nv_rs_gpu_owner *owner);
 void nv_rs_gpu_owner_set_aer_recovering(struct nv_rs_gpu_owner *owner, bool recovering);
 void nv_rs_runtime_park(struct nv_rs_pci *pci);

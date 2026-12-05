@@ -709,12 +709,13 @@ int nv_rs_pci_bar1_write32(struct nv_rs_pci *p, u64 offset, u32 value)
 /* Zeroes BAR1 [offset, offset + bytes) through a mapping of its own. The read makes sure the writes have arrived. */
 int nv_rs_pci_bar1_zero(struct nv_rs_pci *p, u64 offset, u64 bytes)
 {
-    if (!p || !bytes || ((offset | bytes) & 0xfff)) return -EINVAL;
 #if defined(NV_RS_PCI_TEST_EDU) || defined(NV_RS_PCI_HOST_FIXTURE)
+    if (!p || !bytes || ((offset | bytes) & 0xfff)) return -EINVAL;
     return -ENODEV;
 #else
     void __iomem *va;
 
+    if (!p || !bytes || ((offset | bytes) & 0xfff)) return -EINVAL;
     if (nv_rs_pci_is_removed(p)) return -ENODEV;
     if (!(pci_resource_flags(p->pdev, 1) & IORESOURCE_MEM) ||
         !pci_resource_start(p->pdev, 1) || pci_resource_len(p->pdev, 1) < bytes ||

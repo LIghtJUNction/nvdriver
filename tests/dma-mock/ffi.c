@@ -28,6 +28,7 @@ bool nv_rs_gpu_module_get(void)
     atomic_fetch_add(&fixture_module_references,1);return true;
 }
 void nv_rs_gpu_module_put(void){atomic_fetch_sub(&fixture_module_references,1);}
+bool nv_rs_is_runtime_kthread(void){return false;}
 unsigned fixture_module_pins(void){return atomic_load(&fixture_module_references);}
 void fixture_fail_module_gets(unsigned n){atomic_store(&fixture_failed_module_gets,n);}
 void *fixture_pci_create(void){struct nv_rs_pci*p=calloc(1,sizeof(*p));if(!p)return NULL;p->refs=1;p->mask=DMA_BIT_MASK(40);p->dev.dma_mask=&p->mask;p->dev.coherent_dma_mask=p->mask;mock_pci=p;return p;}

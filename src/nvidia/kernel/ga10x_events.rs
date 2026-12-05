@@ -889,6 +889,14 @@ pub(crate) fn stop(g: &mut Ga10xGpu) -> Result<(), i32> {
         if error != 0 {
             // close failed before freeing the handler; retain it for retry.
             e.irq.store(irq, Ordering::Release);
+            ga10x_gsp::note(
+                g.pci,
+                b"events: irq close failed (rc, GPU)\0",
+                error as u64,
+                u64::from(g.gpu_id),
+                0,
+                0,
+            );
             return Err(error);
         }
         ga10x_gsp::note(

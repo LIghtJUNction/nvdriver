@@ -15,6 +15,7 @@ unsafe extern "C" {
     fn nv_rs_pci_power_put(pci: *mut c_void);
     fn nv_rs_gpu_module_get() -> bool;
     fn nv_rs_gpu_module_put();
+    fn nv_rs_is_runtime_kthread() -> bool;
     fn nv_rs_pci_read32(pci: *mut c_void, offset: u64, value: *mut u32) -> i32;
     fn nv_rs_pci_write32(pci: *mut c_void, offset: u64, value: u32) -> i32;
     fn nv_rs_pci_dsn(pci: *mut c_void) -> u64;
@@ -345,6 +346,7 @@ struct Operation {
 /// or a worker joined by module exit. !Send alone does not establish that rule.
 pub struct GpuLease {
     raw: NonNull<KernelGpu>,
+    pinned_module: bool,
 }
 impl GpuLease {
     /// # Safety
@@ -512,7 +514,8 @@ impl GpuLease {
             if !valid(storage) {
                 return Err(-22);
             }
-            if !nv_rs_gpu_module_get() {
+            let pin_module = !nv_rs_is_runtime_kthread();
+            if pin_module && !nv_rs_gpu_module_get() {
                 return Err(-19);
             }
             let counter = &*ptr::addr_of!((*storage).lifetime);
@@ -527,7 +530,9 @@ impl GpuLease {
                 }
             });
             if let Err(state) = acquired {
-                nv_rs_gpu_module_put();
+                if pin_module {
+                    nv_rs_gpu_module_put();
+                }
                 return Err(
                     if state & (REMOVED | CLOSED) != 0 || state & REFERENCES == 0 {
                         -19
@@ -538,11 +543,14 @@ impl GpuLease {
             }
             if (*storage).cleanup.is_none() {
                 release(storage);
-                nv_rs_gpu_module_put();
+                if pin_module {
+                    nv_rs_gpu_module_put();
+                }
                 return Err(-95);
             }
             Ok(Self {
                 raw: NonNull::new_unchecked(storage),
+                pinned_module: pin_module,
             })
         }
     }
@@ -787,7 +795,9 @@ impl Drop for GpuLease {
     fn drop(&mut self) {
         unsafe {
             release(self.raw.as_ptr());
-            nv_rs_gpu_module_put();
+            if self.pinned_module {
+                nv_rs_gpu_module_put();
+            }
         }
     }
 }
