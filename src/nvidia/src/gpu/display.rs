@@ -272,6 +272,7 @@ impl DisplayProfile {
         if matches!(
             rm_class,
             0x0073
+                | 0x007e
                 | 0xc372
                 | 0x9470
                 | 0x9471

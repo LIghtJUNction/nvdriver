@@ -926,7 +926,13 @@ impl<const C: usize, const R: usize, A: RmAlloc> ControlNode<C, R, A> {
 
     /// `NV_ESC_RM_MAP_MEMORY` (NVOS33 and a descriptor): `_nv000661rm`, then
     /// `rm_create_mmap_context` `_nv054155rm`. The reply holds the address and the flags.
-    fn map_memory(&mut self, os: &mut dyn OsMemory, caller: &Caller, top: &mut [u8]) -> NvStatus {
+    fn map_memory(
+        &mut self,
+        os: &mut dyn OsMemory,
+        caller: &Caller,
+        top: &mut [u8],
+        kernel: bool,
+    ) -> NvStatus {
         let (client, device, handle) = (word(top, 0), word(top, 4), word(top, 8));
         let (mut offset, mut length) = (quad(top, 16), quad(top, 24));
         let descriptor = word(top, 48) as i32;
@@ -1010,9 +1016,16 @@ impl<const C: usize, const R: usize, A: RmAlloc> ControlNode<C, R, A> {
         ) {
             return status::NOT_SUPPORTED;
         }
-        let flags = match memory::map_flags(sent) {
-            Ok(flags) => flags,
-            Err(status) => return status,
+        // The user-only flag rules do not apply to the kernel mapping path:
+        // nvidia-drm's dumb buffers set MAP_ACTUAL (0x4000), which the user
+        // dispatcher refuses. Kernel callers still use the normalized flags.
+        let flags = if kernel {
+            memory::map_flags_sent(sent)
+        } else {
+            match memory::map_flags(sent) {
+                Ok(flags) => flags,
+                Err(status) => return status,
+            }
         };
         if target.kind == Kind::Channel && (flags & (1 << 17)) != 0 {
             offset = 0;
@@ -1025,6 +1038,35 @@ impl<const C: usize, const R: usize, A: RmAlloc> ControlNode<C, R, A> {
             return status::INSUFFICIENT_RESOURCES;
         }
         match object.backing {
+            Backing::System { pages, .. } if kernel => {
+                // The kernel mapping of a system-memory allocation: the original's kernel
+                // OS entry point (`_nv014202rm`) maps the pages itself and returns the
+                // kernel address in the reply; no mmap context exists for a kernel client.
+                let mapped = match memory::map_direct(flags) {
+                    Ok(mapped) => mapped,
+                    Err(status) => return status,
+                };
+                if let Err(status) = os.kernel_map(object.gpu, pages, object.size) {
+                    return status;
+                }
+                let address = match os.kernel_address(pages) {
+                    Ok(address) => address,
+                    Err(status) => return status,
+                };
+                let Some(address) = address.checked_add(offset) else {
+                    return status::INVALID_ADDRESS;
+                };
+                top[32..40].copy_from_slice(&address.to_le_bytes());
+                set_word(top, 44, mapped);
+                let _ = self.classes.memory.add_mapping(memory::Mapping {
+                    client,
+                    memory: handle,
+                    address,
+                    video: false,
+                    userd_cookie: 0,
+                });
+                status::OK
+            }
             Backing::System { pages, .. } => {
                 let flags = match memory::map_direct(flags) {
                     Ok(flags) => flags,
@@ -1084,6 +1126,20 @@ impl<const C: usize, const R: usize, A: RmAlloc> ControlNode<C, R, A> {
                 }
                 let result = if let Some(block) = userd_block {
                     os.map_pascal_userd(object.gpu, phys, length, descriptor, caller.owner, block)
+                } else if kernel {
+                    if flags & (1 << 14) != 0 {
+                        // NVOS33_FLAGS_MEM_SPACE_USER: the caller (nvidia-drm's
+                        // GEM layer) wants the BAR1 *physical* address and does
+                        // its own ioremap/mmap. Returning a kernel mapping here
+                        // makes it ioremap a virtual address.
+                        os.bar1_physical(object.gpu, phys, length)
+                            .map(|address| (address, 0))
+                    } else {
+                        // Kernel client: ioremap the BAR1 window instead of setting up an mmap
+                        // context on a device-node file (there is none).
+                        os.kernel_map_video(object.gpu, phys, length)
+                            .map(|address| (address, 0))
+                    }
                 } else {
                     os.map_video(object.gpu, phys, length, descriptor)
                         .map(|address| (address, 0))
@@ -1120,6 +1176,11 @@ impl<const C: usize, const R: usize, A: RmAlloc> ControlNode<C, R, A> {
                 bar1,
                 ..
             } => {
+                // A kernel client has no device-node descriptor to attach the BAR0/BAR1
+                // mmap context to; the original's kernel entry point ioremaps instead.
+                if kernel {
+                    return status::NOT_SUPPORTED;
+                }
                 let in_bar1 = if bar1 {
                     os.map_doorbell(object.gpu, offset, length, descriptor)
                 } else {
@@ -1150,7 +1211,13 @@ impl<const C: usize, const R: usize, A: RmAlloc> ControlNode<C, R, A> {
 
     /// `NV_ESC_RM_UNMAP_MEMORY` (NVOS34): the mapping is named by the object and the
     /// address; the device handle and the flags of the request are not looked at.
-    fn unmap_memory(&mut self, os: &mut dyn OsMemory, caller: &Caller, top: &[u8]) -> NvStatus {
+    fn unmap_memory(
+        &mut self,
+        os: &mut dyn OsMemory,
+        caller: &Caller,
+        top: &[u8],
+        kernel: bool,
+    ) -> NvStatus {
         let (client, handle, address) = (word(top, 0), word(top, 8), quad(top, 16));
         if self.server.client_owner(client) != Some(caller.owner) {
             return status::INVALID_CLIENT;
@@ -1168,7 +1235,16 @@ impl<const C: usize, const R: usize, A: RmAlloc> ControlNode<C, R, A> {
             .find(client, handle)
             .map(|object| (object.gpu, object.backing))
         {
-            Some((_, Backing::System { pages, .. })) => os.user_unmap(pages, mapping.address),
+            Some((gpu, Backing::System { pages, .. })) => {
+                if kernel {
+                    os.kernel_unmap(gpu, pages);
+                } else {
+                    os.user_unmap(pages, mapping.address);
+                }
+            }
+            Some((gpu, Backing::Video { .. })) if kernel => {
+                os.kernel_unmap_video(gpu, mapping.address)
+            }
             Some((gpu, Backing::Video { .. })) => os.unmap_video(gpu, mapping.address),
             Some((gpu, Backing::Register { .. })) => os.unmap_register(gpu, mapping.address),
             _ => {}
@@ -1960,6 +2036,53 @@ impl<const C: usize, const R: usize, A: RmAlloc> ControlNode<C, R, A> {
         nested: &mut [u8],
         writes: &mut UserWrites,
     ) -> i32 {
+        self.execute_full_impl(
+            os, engine, call, file_owner, top, params, nested, writes, false,
+        )
+    }
+
+    /// [`Self::execute_full`] for an `rm_kernel_rmapi_op` command of `nvidia-modeset.ko`
+    /// (`nv-kernel.o_binary` `rm_kernel_rmapi_op`). The kernel client has no file
+    /// descriptor, so `NV_ESC_RM_MAP_MEMORY` produces a kernel mapping instead of a user
+    /// mapping context (`rm_create_mmap_context`), as the original's kernel thunk
+    /// (`_nv014202rm`) does through its own OS mapping entry point.
+    #[allow(clippy::too_many_arguments)]
+    pub fn execute_full_kernel(
+        &mut self,
+        os: &mut dyn OsMemory,
+        engine: &mut dyn Engine,
+        call: &Call,
+        top: &mut [u8],
+        params: &mut [u8],
+        nested: &mut [u8],
+        writes: &mut UserWrites,
+    ) -> i32 {
+        self.execute_full_impl(
+            os,
+            engine,
+            call,
+            call.caller.owner,
+            top,
+            params,
+            nested,
+            writes,
+            true,
+        )
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn execute_full_impl(
+        &mut self,
+        os: &mut dyn OsMemory,
+        engine: &mut dyn Engine,
+        call: &Call,
+        file_owner: u64,
+        top: &mut [u8],
+        params: &mut [u8],
+        nested: &mut [u8],
+        writes: &mut UserWrites,
+        kernel: bool,
+    ) -> i32 {
         let Call {
             caller,
             escape,
@@ -2052,6 +2175,20 @@ impl<const C: usize, const R: usize, A: RmAlloc> ControlNode<C, R, A> {
         let result: NvStatus = match escape {
             escape::RM_ALLOC => {
                 let legacy = top.len() == 0x20;
+                // A memory class allocated through NV_ESC_RM_ALLOC carries
+                // NV_MEMORY_ALLOCATION_PARAMS. Its constructor derives the attribute words
+                // from the request's flags (`_nv015907rm` -> `_nv000741rm`) instead of
+                // trusting the caller's `attr`/`attr2`. A kernel client (nvidia-modeset)
+                // leaves display-engine values there, so translate them the way the
+                // constructor does before `system_memory`/`video_memory` read the block.
+                let derived = if kernel
+                    && !legacy
+                    && matches!(class, memory::CLASS_SYSTEM | memory::CLASS_VIDEO)
+                {
+                    memory::derive_attrs(params, class, word(params, 8))
+                } else {
+                    Ok(())
+                };
                 let mut request = Alloc {
                     root: word(top, 0),
                     parent: word(top, 4),
@@ -2066,16 +2203,16 @@ impl<const C: usize, const R: usize, A: RmAlloc> ControlNode<C, R, A> {
                         descriptor.internal_class == event::EVENT_CLASS_ID
                     })
                 };
-                let fixed = if is_event(class) {
-                    event::fixup(
+                let fixed = match derived {
+                    Err(st) => st,
+                    Ok(()) if is_event(class) => event::fixup(
                         request.root,
                         &mut request.parent,
                         &mut request.class,
                         params,
                         &is_event,
-                    )
-                } else {
-                    status::OK
+                    ),
+                    Ok(()) => status::OK,
                 };
                 let mut bound = Bound {
                     classes: &mut self.classes,
@@ -2174,8 +2311,8 @@ impl<const C: usize, const R: usize, A: RmAlloc> ControlNode<C, R, A> {
             }
             escape::RM_DUP_OBJECT => self.dup_object(caller, top),
             escape::RM_SHARE => self.share_object(caller, top),
-            escape::RM_MAP_MEMORY => self.map_memory(os, caller, top),
-            escape::RM_UNMAP_MEMORY => self.unmap_memory(os, caller, top),
+            escape::RM_MAP_MEMORY => self.map_memory(os, caller, top, kernel),
+            escape::RM_UNMAP_MEMORY => self.unmap_memory(os, caller, top, kernel),
             0x57 => self.map_memory_dma(engine, caller, top),
             0x58 => self.unmap_memory_dma(caller, top),
             escape::RM_UPDATE_DEVICE_MAPPING_INFO => self.update_mapping(caller, top),

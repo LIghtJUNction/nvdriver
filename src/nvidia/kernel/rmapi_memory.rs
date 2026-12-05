@@ -40,6 +40,7 @@ unsafe extern "C" {
     ) -> u32;
     fn nv_rs_rmapi_os_unlock_user_pages(token: u64);
     fn nv_rs_rmapi_os_kernel_map(token: u64, size: u64) -> u32;
+    fn nv_rs_rmapi_os_kernel_address(token: u64) -> u64;
     fn nv_rs_rmapi_os_kernel_unmap(token: u64);
     fn nv_rs_rmapi_os_user_map(
         token: u64,
@@ -77,6 +78,13 @@ unsafe extern "C" {
         descriptor: i32,
         address: *mut u64,
     ) -> u32;
+    fn nv_rs_rmapi_os_kernel_map_video(
+        gpu_id: u32,
+        offset: u64,
+        length: u64,
+        address: *mut u64,
+    ) -> u32;
+    fn nv_rs_rmapi_os_kernel_unmap_video(address: u64);
     #[cfg(not(nv_rs_edu_guest))]
     fn nv_rs_rmapi_os_map_pascal_userd(
         gpu_id: u32,
@@ -101,6 +109,36 @@ unsafe extern "C" {
 
 /// The kernel's memory services for the RM API nodes. Use only under the node mutex.
 pub struct KernelOs;
+
+/// The offset inside BAR1 of a video-memory mapping request (`offset` is the video-memory
+/// byte offset, or a channel USERD offset), refusing requests outside the identity window.
+fn bar1_window_offset(gpu: u32, offset: u64, length: u64) -> Result<u64, NvStatus> {
+    #[cfg(not(nv_rs_edu_guest))]
+    {
+        if super::pascal_userd_bar1_active(gpu) {
+            // The dedicated root has no general framebuffer identity mapping.
+            return Err(status::NOT_SUPPORTED);
+        }
+        // The BAR1 identity window maps video memory 1:1: the video offset is
+        // already the BAR1-relative offset the OS mapping helpers add to
+        // `pci_resource_start(bar1)`. `bar1_identity_base` is the *GPU virtual*
+        // base chosen by `mmu::bar1_setup` (a kernel/GPU VA), not a BAR1 offset;
+        // adding it makes ioremap() receive a virtual address.
+        let bar1_offset = offset;
+        if crate::gsp_route::bar1_doorbell(gpu)
+            .is_some_and(|d| bar1_offset.checked_add(length).is_none_or(|end| end > d))
+        {
+            // The doorbell's slot of the window is not video memory.
+            return Err(status::INVALID_ADDRESS);
+        }
+        Ok(bar1_offset)
+    }
+    #[cfg(nv_rs_edu_guest)]
+    {
+        let _ = gpu;
+        Ok(offset)
+    }
+}
 
 impl OsMemory for KernelOs {
     /// One zeroed kernel page per 4 KiB page. Big and huge granules and contiguous runs of
@@ -142,6 +180,15 @@ impl OsMemory for KernelOs {
     fn kernel_unmap(&mut self, _gpu: u32, pages: OsToken) {
         // SAFETY: as for `free_pages`.
         unsafe { nv_rs_rmapi_os_kernel_unmap(pages) }
+    }
+    /// The address of the kernel mapping made by [`Self::kernel_map`] (`alloc->kernel` on
+    /// the C side; `page_address` for one page, the `vmap` address for more).
+    fn kernel_address(&mut self, pages: OsToken) -> Result<u64, NvStatus> {
+        // SAFETY: as for `free_pages`.
+        match unsafe { nv_rs_rmapi_os_kernel_address(pages) } {
+            0 => Err(status::INVALID_STATE),
+            address => Ok(address),
+        }
     }
     /// As the original's open layer: the physical address of the page plus the offset.
     /// Nothing is mapped until the process calls mmap on the file of the mapping context.
@@ -237,24 +284,7 @@ impl OsMemory for KernelOs {
         descriptor: i32,
     ) -> Result<u64, NvStatus> {
         let mut address = 0u64;
-        #[cfg(not(nv_rs_edu_guest))]
-        if super::pascal_userd_bar1_active(gpu) {
-            // The dedicated root has no general framebuffer identity mapping.
-            return Err(status::NOT_SUPPORTED);
-        }
-        #[cfg(not(nv_rs_edu_guest))]
-        let bar1_offset = offset
-            .checked_add(super::bar1_identity_base(gpu))
-            .ok_or(status::INVALID_ADDRESS)?;
-        #[cfg(not(nv_rs_edu_guest))]
-        if crate::gsp_route::bar1_doorbell(gpu)
-            .is_some_and(|d| bar1_offset.checked_add(length).is_none_or(|end| end > d))
-        {
-            // The doorbell's slot of the window is not video memory.
-            return Err(status::INVALID_ADDRESS);
-        }
-        #[cfg(nv_rs_edu_guest)]
-        let bar1_offset = offset;
+        let bar1_offset = bar1_window_offset(gpu, offset, length)?;
         // SAFETY: out pointer is a live local; node mutex is held. The C side refuses a
         // descriptor whose device node is not `gpu`.
         match unsafe {
@@ -263,6 +293,30 @@ impl OsMemory for KernelOs {
             0 => Ok(address),
             error => Err(NvStatus(error)),
         }
+    }
+    /// A kernel CPU mapping of the BAR1 window for a kernel client (`nvidia-modeset`): the
+    /// original's kernel `nv_map_memory` entry point ioremaps the aperture, where the user
+    /// entry point attaches an mmap context to a device-node file.
+    fn kernel_map_video(&mut self, gpu: u32, offset: u64, length: u64) -> Result<u64, NvStatus> {
+        let mut address = 0u64;
+        let bar1_offset = bar1_window_offset(gpu, offset, length)?;
+        // SAFETY: out pointer is a live local; node mutex is held.
+        match unsafe { nv_rs_rmapi_os_kernel_map_video(gpu, bar1_offset, length, &mut address) } {
+            0 => Ok(address),
+            error => Err(NvStatus(error)),
+        }
+    }
+    fn kernel_unmap_video(&mut self, _gpu: u32, address: u64) {
+        // SAFETY: `address` was returned by `kernel_map_video` and is unmapped once.
+        unsafe { nv_rs_rmapi_os_kernel_unmap_video(address) }
+    }
+    /// The BAR1 physical address for a `MEM_SPACE_USER` video mapping. The caller
+    /// (nvidia-drm's GEM layer) ioremaps this itself; returning a kernel virtual
+    /// address here makes it call ioremap() on a virtual address.
+    fn bar1_physical(&mut self, gpu: u32, offset: u64, length: u64) -> Result<u64, NvStatus> {
+        let bar1_offset = bar1_window_offset(gpu, offset, length)?;
+        let base = unsafe { super::bar1_phys_base(gpu) }.ok_or(status::INVALID_ADDRESS)?;
+        base.checked_add(bar1_offset).ok_or(status::INVALID_ADDRESS)
     }
     #[cfg(not(nv_rs_edu_guest))]
     fn map_pascal_userd(
@@ -274,7 +328,8 @@ impl OsMemory for KernelOs {
         owner: u64,
         block: u32,
     ) -> Result<(u64, u64), NvStatus> {
-        let offset = super::pascal_userd_offset(gpu, address, length, block).ok_or(status::INVALID_ADDRESS)?;
+        let offset = super::pascal_userd_offset(gpu, address, length, block)
+            .ok_or(status::INVALID_ADDRESS)?;
         let mut address = 0;
         let mut cookie = 0;
         // The RM node mutex protects the engine and caller's owner token.
@@ -493,8 +548,12 @@ pub unsafe extern "C" fn nv_rs_dma_reg_find(
     dev_ptr: *mut c_void,
 ) -> *mut c_void {
     let slots = unsafe { &*ptr::addr_of!(DMA_MAP_SLOTS) };
-    DmaMapLedger::find(slots.as_slice(), alloc_ptr as usize, gpu_id, dev_ptr as usize)
-        as *mut c_void
+    DmaMapLedger::find(
+        slots.as_slice(),
+        alloc_ptr as usize,
+        gpu_id,
+        dev_ptr as usize,
+    ) as *mut c_void
 }
 
 #[unsafe(no_mangle)]

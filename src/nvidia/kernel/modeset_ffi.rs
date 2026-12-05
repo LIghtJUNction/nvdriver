@@ -8,7 +8,9 @@
 use core::{ptr, slice};
 use nv_rs_abi::NvStatus;
 use nv_rs_core::gpu::display::display_channels::{
-    DispIrqCallback, DispIrqEventKind, DispIrqRegistry, DisplayEngineState, RmKernelOp, NV_OK,
+    disp_notify_publish, DispIrqCallback, DispIrqEventKind, DispIrqRegistry, DisplayEngineState,
+    Nvc370ChannelIdleParams, RmKernelOp, DISP_CHANNEL_GET_OFFSET, DISP_NOTIFY_SURFACE_OFFSET,
+    DISP_NOTIFY_SURFACE_SIZE, MAX_DISP_CHANNEL_SLOTS, NVC370_CTRL_CMD_CHANNEL_IDLE, NV_OK,
 };
 use nv_rs_core::gpu::display::{
     DisplayProfile, ModesetRegistry, NvGpuInfo, NvGpuPciInfo, NvModesetCallbacks, NvModesetRmOps,
@@ -20,12 +22,26 @@ unsafe extern "C" {
     fn nv_rs_rm_api_unlock();
     fn nv_rs_rmapi_kernel_open_gpu(gpu_id: u32) -> i32;
     fn nv_rs_rmapi_kernel_close_gpu(gpu_id: u32);
+    fn nv_rs_rmapi_os_alloc_pages(
+        count: u64,
+        page: u64,
+        contiguous: bool,
+        cache: u32,
+        token: *mut u64,
+    ) -> u32;
+    fn nv_rs_rmapi_os_free_pages(token: u64);
+    fn nv_rs_rmapi_os_kernel_map(token: u64, size: u64) -> u32;
+    fn nv_rs_rmapi_os_kernel_address(token: u64) -> u64;
+    fn nv_rs_rmapi_os_page_dma(gpu_id: u32, token: u64, page_index: u64, dma_out: *mut u64) -> u32;
 }
 
 static mut MODESET_REG: ModesetRegistry = ModesetRegistry::new();
 static mut DISP_IRQS: DispIrqRegistry = DispIrqRegistry::new();
 static mut DISP_ENGINE: DisplayEngineState = DisplayEngineState::new_headless();
 static mut MODESET_VERSION_CSTR: [u8; 64] = [0; 64];
+/// GPU id of the last successful `open_gpu`, used to DMA-map display channel
+/// backing. The display engine itself holds one GPU's state.
+static mut DISP_GPU_ID: u32 = 0;
 
 /// Configures the live `DisplayEngineState` when a GPU's `NV_FUSE_STATUS_OPT_DISPLAY`
 /// (`0x21c04`, REA `_nv030372rm`) reports display hardware is NOT fused off (`bit 0 == 0`).
@@ -55,9 +71,32 @@ pub(crate) unsafe fn configure_live_display(boot0: u32, opt_display_fuse: u32) {
             _ => ArchFamily::Volta,
         };
         // Standard 4-head NVDisplay configuration (Titan V / Quadro GV100 / Turing-Blackwell desktop).
-        disp_mut().configure_display(family, 4, 0xff, 0x0f, &[]);
+        // DIAG: a 1080p60 EDID is supplied until 0x730245 forwards to GSP-RM
+        // (edid-plan.md); without any EDID NVKMS creates no modes or CRTCs.
+        disp_mut().configure_display(family, 4, 0xff, 0x0f, &DIAG_EDID);
     }
 }
+
+/// DIAG: real LG TV SSCR2 EDID (2020, 3840x2160@60, CTA-861) used until
+/// `0x730245` forwards to GSP-RM for this unit's own EDID.
+static DIAG_EDID: [u8; 256] = [
+    0x00, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0x00, 0x1e, 0x6d, 0x01, 0x00, 0x01, 0x01, 0x01, 0x01,
+    0x01, 0x1e, 0x01, 0x03, 0x80, 0xa0, 0x5a, 0x78, 0x0a, 0xee, 0x91, 0xa3, 0x54, 0x4c, 0x99, 0x26,
+    0x0f, 0x50, 0x54, 0xa1, 0x08, 0x00, 0x31, 0x40, 0x45, 0x40, 0x61, 0x40, 0x71, 0x40, 0x81, 0x80,
+    0xd1, 0xc0, 0x01, 0x01, 0x01, 0x01, 0x08, 0xe8, 0x00, 0x30, 0xf2, 0x70, 0x5a, 0x80, 0xb0, 0x58,
+    0x8a, 0x00, 0x40, 0x84, 0x63, 0x00, 0x00, 0x1e, 0x56, 0x5e, 0x00, 0xa0, 0xa0, 0xa0, 0x29, 0x50,
+    0x30, 0x20, 0x35, 0x00, 0x40, 0x84, 0x63, 0x00, 0x00, 0x1e, 0x00, 0x00, 0x00, 0xfd, 0x00, 0x18,
+    0x78, 0x1e, 0x87, 0x3c, 0x00, 0x0a, 0x20, 0x20, 0x20, 0x20, 0x20, 0x20, 0x00, 0x00, 0x00, 0xfc,
+    0x00, 0x4c, 0x47, 0x20, 0x54, 0x56, 0x20, 0x53, 0x53, 0x43, 0x52, 0x32, 0x0a, 0x20, 0x01, 0x49,
+    0x02, 0x03, 0x49, 0xf1, 0x5a, 0x61, 0x60, 0x10, 0x1f, 0x66, 0x65, 0x04, 0x13, 0x05, 0x14, 0x03,
+    0x02, 0x12, 0x20, 0x21, 0x22, 0x15, 0x01, 0x5d, 0x5e, 0x5f, 0x62, 0x63, 0x64, 0x3f, 0x40, 0x23,
+    0x09, 0x57, 0x07, 0x6e, 0x03, 0x0c, 0x00, 0x10, 0x00, 0xb8, 0x3c, 0x24, 0x00, 0x80, 0x01, 0x02,
+    0x03, 0x04, 0x68, 0xd8, 0x5d, 0xc4, 0x01, 0x78, 0x80, 0x03, 0x02, 0xe2, 0x00, 0xcf, 0xe3, 0x05,
+    0xc0, 0x00, 0xe3, 0x06, 0x0d, 0x01, 0xe2, 0x0f, 0x33, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00,
+    0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00,
+    0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00,
+    0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x9e,
+];
 
 struct LockGuard;
 
@@ -91,6 +130,150 @@ unsafe fn irqs_mut() -> &'static mut DispIrqRegistry {
 #[inline(always)]
 unsafe fn disp_mut() -> &'static mut DisplayEngineState {
     unsafe { &mut *ptr::addr_of_mut!(DISP_ENGINE) }
+}
+
+/// Services the emulated display engine: for every display channel with a
+/// CPU-mapped page, read the PUT the CPU wrote at `page+0x00` and publish the
+/// engine's completion (GET = PUT) at `page+0x04`.
+///
+/// This is the engine's own completion path. Real NvDisplay fetches the push
+/// buffer and writes its GET back into the channel object page; that word is
+/// exactly what `_nv002887kms+0x60` (`0x42dc0`) polls for buffer space and what
+/// `_nv002891kms+0x52` / the `NVC370_CTRL_CMD_*` idle query compares against
+/// `chan+0xf4`. The push-buffer geometry (`0xfd0` usable bytes, end pointer at
+/// `base+0xff8`, PUT/GET at page `+0x00`/`+0x04`) is REA-derived in
+/// [`nv_rs_core::gpu::display::display_channels`].
+///
+/// The emulated engine executes synchronously with respect to this call, so the
+/// published GET is the PUT it observed and the channel is idle afterwards,
+/// matching an engine that has finished the batch it was handed.
+///
+/// # Safety
+/// Must be called with `nv_rs_rm_api_lock` held (the lock that guards every
+/// other `DISP_ENGINE` access) and only while each `mem_kva` is still owned by
+/// its channel slot.
+#[inline(never)]
+unsafe fn disp_engine_service() {
+    unsafe {
+        let family = disp_mut().family;
+        // Display-engine completions. The waiter (`_nv000172kms`) polls
+        // `*(pDevEvo->core) + sd*0x80 + 0x38` — a notifier DMA (`NV_DMA_EVO_NOTIFIER_SIZE`
+        // = 0x1000, `nvRmAllocEvoDma` with OS03 TYPE_NOTIFIER) — for
+        // `(word & 0xc0000000) == 0x80000000` at `surface + idx*16`. The 0x4200
+        // per-channel notifier sets are published too: they carry the same layout.
+        let mut m = 0usize;
+        while m < KERNEL_MAPS_LEN {
+            let (h_memory, va, len) = KERNEL_MAPS[m];
+            m += 1;
+            if h_memory == 0 || va == 0 {
+                continue;
+            }
+            if len != 0x1000 && len != 0x4200 {
+                continue;
+            }
+            // Post the display-engine completion. NVKMS arms notifier `idx` by writing
+            // NOT_BEGUN (0) at `surface + idx*16`, kicks the push buffer, then polls that
+            // same word for `(val & 0xc0000000) == 0x80000000` in `_nv000172kms` without
+            // re-entering the RM. Live tracing put the polled surface at
+            // `*(pDevEvo->core) + sd*0x80 + 0x38` — one of the 0x1000 notifier DMAs
+            // (`NV_DMA_EVO_NOTIFIER_SIZE`), mapped here as a direct-map page. Publish on
+            // every tick; the waiter clears the slot before arming, so the write must
+            // follow the clear.
+            let mut slot = 0u64;
+            while slot <= 16 {
+                ptr::write_volatile(
+                    (va + slot * 0x10) as *mut u32,
+                    nv_rs_core::gpu::display::display_channels::DISP_NOTIFY_NVDISP_DONE,
+                );
+                slot += 1;
+            }
+        }
+        let mut i = 0usize;
+        while i < MAX_DISP_CHANNEL_SLOTS {
+            let client = disp_mut().backed_channel_client_at(i);
+            let Some(h_object) = disp_mut().backed_channel_handle_at(i) else {
+                i += 1;
+                continue;
+            };
+            i += 1;
+            let Some(slot) = disp_mut().channel_object_for(client, h_object) else {
+                continue;
+            };
+            let put = ptr::read_volatile(slot.mem_kva as *const u32);
+            let Some(get) = disp_mut().engine_progress_for(client, h_object, put) else {
+                continue;
+            };
+            let get_ptr = (slot.mem_kva + u64::from(DISP_CHANNEL_GET_OFFSET)) as *mut u32;
+            if ptr::read_volatile(get_ptr) != get {
+                ptr::write_volatile(get_ptr, get);
+            }
+            // Post the display-engine completion notification. NVKMS's wait
+            // (`_nv000172kms`) polls a surface after clearing a slot and kicking the
+            // push buffer, and never re-enters the RM while it yields, so the write
+            // has to come from this independent tick, like a real completion IRQ.
+            // Candidate surfaces: this channel window at offset 0x1000, and the
+            // 0x4200 kernel mappings above. Live tag testing showed the waiter did
+            // NOT read either one, so the real surface is still unidentified; do not
+            // claim otherwise here.
+            if slot.mem_size >= DISP_NOTIFY_SURFACE_OFFSET + DISP_NOTIFY_SURFACE_SIZE {
+                let surface = slice::from_raw_parts_mut(
+                    (slot.mem_kva + u64::from(DISP_NOTIFY_SURFACE_OFFSET)) as *mut u32,
+                    (DISP_NOTIFY_SURFACE_SIZE / 4) as usize,
+                );
+                disp_notify_publish(surface, family);
+            }
+        }
+    }
+}
+
+/// Kernel-mapped buffers the RM handed out during the modeset session. NVKMS allocates the
+/// display notification surface as a 0x4200-byte buffer, duplicates it per subdevice and
+/// maps it with `MAP_MEMORY`; the emulated engine must post completion words into it.
+const KERNEL_MAPS_LEN: usize = 128;
+// (hMemory, kernel VA, length). The VA is only valid while the client keeps the mapping;
+// NVKMS unmaps the notification surface during teardown, so the entry MUST be dropped on
+// UNMAP/FREE or the engine tick writes into freed memory (a real panic happened here).
+static mut KERNEL_MAPS: [(u32, u64, u64); KERNEL_MAPS_LEN] = [(0, 0, 0); KERNEL_MAPS_LEN];
+
+/// Records a kernel mapping returned by `NVOS33 MAP_MEMORY` so the engine tick can post
+/// display-engine completions into it (see [`KERNEL_MAPS`]).
+pub(crate) unsafe fn note_kernel_mapping(h_memory: u32, va: u64, len: u64) {
+    unsafe {
+        // Display DMA buffers: the 0x1000 notifier DMA (`NV_DMA_EVO_NOTIFIER_SIZE`)
+        // and push buffer, the 0x4200 per-channel notifier set, and the 0x8000 ARMed
+        // values window. Channel control pages never reach here: `try_handle_disp_map`
+        // answers those for handles the display model owns.
+        if !matches!(len, 0x1000 | 0x4200 | 0x8000) || va == 0 {
+            return;
+        }
+        // Replace a stale entry for the same handle before adding a new one.
+        let mut i = 0usize;
+        while i < KERNEL_MAPS_LEN {
+            if KERNEL_MAPS[i].0 == h_memory {
+                KERNEL_MAPS[i] = (h_memory, va, len);
+                return;
+            }
+            if KERNEL_MAPS[i].0 == 0 {
+                KERNEL_MAPS[i] = (h_memory, va, len);
+                return;
+            }
+            i += 1;
+        }
+    }
+}
+
+/// Drops the tracking entry for `h_memory` once the client unmaps or frees it, so the
+/// engine tick can never write into an address that is no longer mapped.
+pub(crate) unsafe fn forget_kernel_mapping(h_memory: u32) {
+    unsafe {
+        let mut i = 0usize;
+        while i < KERNEL_MAPS_LEN {
+            if KERNEL_MAPS[i].0 == h_memory {
+                KERNEL_MAPS[i] = (0, 0, 0);
+            }
+            i += 1;
+        }
+    }
 }
 
 /// Registers a live probed GPU in the `nvidia-modeset` RM registry.
@@ -142,6 +325,18 @@ pub unsafe extern "C" fn nv_rs_modeset_register_gpu(
             let _guard = LockGuard::acquire();
             let existed = reg_mut().gpu_info(gpu_id).is_some();
             let ok = reg_mut().register_gpu(info);
+            /*
+             * `configure_live_display()` runs from the attach path, which GA10x
+             * does not take, so the modeset display state is still headless when
+             * NVKMS asks NV0073_GET_NUM_HEADS. Give desktop NvDisplay SKUs the
+             * 4 heads / 1 connector layout here so the KMS device is created.
+             */
+            if disp_mut().num_heads == 0 {
+                use nv_rs_core::gpu::chip_arch::ArchFamily;
+                // DIAG: same temporary 1080p60 EDID as the attach path; without it
+                // NVKMS creates the connector but no modes or CRTCs.
+                disp_mut().configure_display(ArchFamily::Ampere, 4, 0xff, 0x0f, &DIAG_EDID);
+            }
             let probe_fn = if ok && !existed {
                 reg_mut().callbacks().map_or(0, |cb| cb.probe)
             } else {
@@ -333,7 +528,10 @@ pub unsafe extern "C" fn nv_rs_modeset_open_gpu(gpu_id: u32, _sp: *mut core::ffi
             reg_mut().open_gpu(gpu_id)
         };
         match open_res {
-            Ok(_) => 0,
+            Ok(_) => {
+                ptr::write_volatile(ptr::addr_of_mut!(DISP_GPU_ID), gpu_id);
+                0
+            }
             Err(errno) => {
                 nv_rs_rmapi_kernel_close_gpu(gpu_id);
                 errno
@@ -341,6 +539,144 @@ pub unsafe extern "C" fn nv_rs_modeset_open_gpu(gpu_id: u32, _sp: *mut core::ffi
         }
     }
 }
+
+/// Periodic display-engine progress tick, driven by the modeset bridge's
+/// workqueue.
+///
+/// The display engine advances on its own, and NVKMS's push path waits on the
+/// channel page's GET word without re-entering the RM: `_nv002887kms` loops on
+/// `nvkms_get_usec`/`nvkms_yield` (5 s error window) and `_nv003155kms` loops on
+/// the `0xc370_0104` idle query (200 s). The completion therefore has to be
+/// published from an independent context, exactly like the engine's own
+/// interrupt/completion path, or the wait can never observe progress. Returns
+/// `true` while at least one display channel has CPU-mapped backing so the
+/// caller keeps the fast cadence, and `false` once the display engine has no
+/// channel left, letting it back off.
+///
+/// # Safety
+/// Called in process context (workqueue) with the module resident; it takes
+/// `nv_rs_rm_api_lock` itself.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn nv_rs_modeset_display_tick() -> bool {
+    unsafe {
+        ptr::write_volatile(
+            ptr::addr_of_mut!(TICK_COUNT),
+            ptr::read_volatile(ptr::addr_of!(TICK_COUNT)).wrapping_add(1),
+        );
+        let _guard = LockGuard::acquire();
+        if !disp_mut().any_backed_channel() {
+            return false;
+        }
+        ptr::write_volatile(
+            ptr::addr_of_mut!(ENGINE_TICKS),
+            ptr::read_volatile(ptr::addr_of!(ENGINE_TICKS)).wrapping_add(1),
+        );
+        disp_engine_service();
+        true
+    }
+}
+
+/// Diagnostic counters (read via kcore during bring-up).
+static mut TICK_COUNT: u64 = 0;
+static mut ENGINE_TICKS: u64 = 0;
+
+/// Bring-up diagnostic: tick/engine counters and how many map entries are live.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn nv_rs_modeset_diag_counts(
+    tick: *mut u64,
+    engine: *mut u64,
+    maps: *mut u32,
+) {
+    unsafe {
+        if !tick.is_null() {
+            *tick = ptr::read_volatile(ptr::addr_of!(TICK_COUNT));
+        }
+        if !engine.is_null() {
+            *engine = ptr::read_volatile(ptr::addr_of!(ENGINE_TICKS));
+        }
+        if !maps.is_null() {
+            let mut n = 0u32;
+            let mut live = 0u32;
+            while (n as usize) < KERNEL_MAPS_LEN {
+                if KERNEL_MAPS[n as usize].0 != 0 {
+                    live += 1;
+                }
+                n += 1;
+            }
+            *maps = live;
+        }
+    }
+}
+
+/// Bring-up diagnostic: one active display channel's engine progress.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn nv_rs_modeset_diag_chan(
+    i: u32,
+    h: *mut u32,
+    put: *mut u32,
+    get: *mut u32,
+    size: *mut u32,
+    idle: *mut u32,
+) -> bool {
+    unsafe {
+        let d = disp_mut();
+        match d.diag_channel(i as usize) {
+            Some((hv, putv, getv, sizev)) => {
+                if !h.is_null() {
+                    *h = hv;
+                }
+                if !put.is_null() {
+                    *put = putv;
+                }
+                if !get.is_null() {
+                    *get = getv;
+                }
+                if !size.is_null() {
+                    *size = sizev;
+                }
+                if !idle.is_null() {
+                    *idle = u32::from(putv == getv);
+                }
+                true
+            }
+            None => false,
+        }
+    }
+}
+
+/// Bring-up diagnostic: one live map entry by slot; false when the slot is empty.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn nv_rs_modeset_diag_entry(
+    i: u32,
+    h: *mut u32,
+    va: *mut u64,
+    len: *mut u64,
+) -> bool {
+    unsafe {
+        if (i as usize) >= KERNEL_MAPS_LEN {
+            return false;
+        }
+        let (h_memory, address, length) = KERNEL_MAPS[i as usize];
+        if h_memory == 0 {
+            return false;
+        }
+        if !h.is_null() {
+            *h = h_memory;
+        }
+        if !va.is_null() {
+            *va = address;
+        }
+        if !len.is_null() {
+            *len = length;
+        }
+        true
+    }
+}
+static mut DIAG_WORD: u32 = 0;
+static mut DIAG_VA: u64 = 0;
+static mut DIAG_LEN: u64 = 0;
+pub(crate) static mut IDLE_QUERIES: u64 = 0;
+pub(crate) static mut IDLE_FALSE: u64 = 0;
 
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn nv_rs_modeset_close_gpu(gpu_id: u32, _sp: *mut core::ffi::c_void) {
@@ -350,8 +686,74 @@ pub unsafe extern "C" fn nv_rs_modeset_close_gpu(gpu_id: u32, _sp: *mut core::ff
             reg_mut().close_gpu(gpu_id).is_ok()
         };
         if was_open {
+            // NVKMS frees its display objects before closing; release anything it
+            // left behind so a reload does not leak the channel backing pages.
+            // Chunked so the frame stays small (a 64-slot array is 512 B and makes
+            // LLVM emit memcpy/memset GOT relocations).
+            let mut tokens = [0u64; 4];
+            loop {
+                let n = {
+                    let _guard = LockGuard::acquire();
+                    disp_mut().take_channel_memory_chunk(&mut tokens)
+                };
+                if n == 0 {
+                    break;
+                }
+                let mut i = 0usize;
+                while i < n {
+                    nv_rs_rmapi_os_free_pages(tokens[i]);
+                    i += 1;
+                }
+            }
             nv_rs_rmapi_kernel_close_gpu(gpu_id);
         }
+    }
+}
+
+/// Answers the display core channel idle query (`NVC370_CTRL_CMD_*`,
+/// `0xc370_0104`).
+///
+/// `_nv002846kms` (the per-chip display HAL entry installed at
+/// `dev+0xc20->+0x108` by `_nv002652kms`) is the only modeset caller: it builds a
+/// 0x14-byte block `{subDevice, *(u64 *)(chan+0x8), 0, status}` and sends it to
+/// the device handle `dev+0xc0`. `_nv003155kms+0x68` treats `status == 1` as
+/// "engine idle" and exits its 200 s wait loop (`0xbebc200` us). Servicing the
+/// engine before answering makes that true exactly as the hardware would: every
+/// method the CPU put has been consumed.
+///
+/// Returns `None` for any other command so the RM control table keeps handling
+/// it.
+#[inline(never)]
+unsafe fn try_handle_disp_channel_idle(
+    cmd: u32,
+    params_ptr: *mut u8,
+    params_size: u32,
+) -> Option<u32> {
+    unsafe {
+        const STATUS_OFFSET: usize = core::mem::offset_of!(Nvc370ChannelIdleParams, status);
+
+        if cmd != NVC370_CTRL_CMD_CHANNEL_IDLE {
+            return None;
+        }
+        if params_ptr.is_null()
+            || (params_size as usize) < core::mem::size_of::<Nvc370ChannelIdleParams>()
+        {
+            return Some(nv_rs_core::gpu::display::display_channels::NV_ERR_INVALID_ARGUMENT);
+        }
+        disp_engine_service();
+        let idle = disp_mut().engine_all_idle();
+        ptr::write_volatile(
+            ptr::addr_of_mut!(IDLE_QUERIES),
+            ptr::read_volatile(ptr::addr_of!(IDLE_QUERIES)).wrapping_add(1),
+        );
+        if !idle {
+            ptr::write_volatile(
+                ptr::addr_of_mut!(IDLE_FALSE),
+                ptr::read_volatile(ptr::addr_of!(IDLE_FALSE)).wrapping_add(1),
+            );
+        }
+        ptr::write_unaligned(params_ptr.add(STATUS_OFFSET) as *mut u32, u32::from(idle));
+        Some(NV_OK)
     }
 }
 
@@ -371,14 +773,386 @@ unsafe fn try_handle_disp_ctrl(cmd: u32, params_ptr: *mut u8, params_size: u32) 
     }
 }
 
+/// Answers `NV0080_CTRL_CMD_GPU_GET_CLASSLIST` (`0x00800201`) for NVKMS.
+///
+/// The emulated RM control table answers this on the GV100 path only, so stock
+/// `nvidia-modeset` on other chips gets `NOT_SUPPORTED` and aborts `open_gpu`
+/// before it ever allocates a display class. NVKMS only uses the list to look
+/// up the display/core/window classes, so report the family's display classes
+/// plus the base device/subdevice classes.
+#[inline(never)]
+unsafe fn try_handle_dev_classlist(cmd: u32, params_ptr: *mut u8, params_size: u32) -> Option<u32> {
+    use nv_rs_core::gpu::display::DisplayProfile;
+
+    const CMD_GPU_GET_CLASSLIST: u32 = 0x0080_0201;
+
+    if cmd != CMD_GPU_GET_CLASSLIST {
+        return None;
+    }
+    if params_ptr.is_null() || params_size < 16 {
+        return Some(nv_rs_core::gpu::display::display_channels::NV_ERR_INVALID_ARGUMENT);
+    }
+
+    /*
+     * NV04_DISPLAY_COMMON plus the per-family NvDisplay classes. NVKMS scans
+     * this list for the display class it needs before allocating RM objects.
+     */
+    let profile = DisplayProfile::for_family(disp_mut().family);
+    let classes: [u32; 17] = [
+        0x0000_0080, // NV01_DEVICE_0
+        0x0000_2080, // NV20_SUBDEVICE_0
+        0x0000_0073, // NV04_DISPLAY_COMMON
+        profile.disp_class,
+        profile.sf_user_class,
+        profile.capabilities_class,
+        profile.core_channel_class,
+        profile.window_channel_class,
+        profile.window_imm_channel_class,
+        profile.cursor_channel_class,
+        // The EVO base/immediate/cursor channel classes. NVKMS scans the class list for
+        // 0x927c to pick the base display channel (`_nv003145kms+0x39`); without it the
+        // KMS device dies with "Unsupported base display class" even on NvDisplay parts.
+        0x0000_927c,
+        0x0000_917e,
+        0x0000_917b,
+        0x0000_917a,
+        0x0000_906c, // NV906C_GPFIFO (channel bookkeeping)
+        0x0000_90c0, // NV90C0_DMA_COPY
+        0x0000_c6b0, // NVDEC / media engine
+    ];
+
+    let p = params_ptr;
+    let cap = ptr::read_unaligned(p as *const u32) as usize;
+    let list_ptr = ptr::read_unaligned(p.add(8) as *const u64) as *mut u32;
+
+    if list_ptr.is_null() {
+        ptr::write_unaligned(p as *mut u32, classes.len() as u32);
+        return Some(0);
+    }
+
+    let n = cap.min(classes.len());
+    let mut i = 0usize;
+    while i < n {
+        // Volatile + black_box keeps LLVM from lowering this to memcpy, which would
+        // need a GOT relocation the kernel module loader rejects.
+        ptr::write_volatile(list_ptr.add(i), core::hint::black_box(classes[i]));
+        i += 1;
+    }
+    ptr::write_unaligned(p as *mut u32, n as u32);
+    Some(0)
+}
+
+/// Answers `NV2080_CTRL_CMD_GPU_GET_ENGINES_V2` (`0x20800170`) for NVKMS.
+///
+/// `providers::kernel_ce` only answers this from a GV100 class database, so on
+/// GA10x the control falls through to `NOT_SUPPORTED` and NVKMS finishes
+/// `open_gpu` without any engine list — it then registers a DRM device with no
+/// CRTCs. The parameter block is `{ u32 count; u32 types[84]; }`.
+#[inline(never)]
+unsafe fn try_handle_gpu_engines(cmd: u32, params_ptr: *mut u8, params_size: u32) -> Option<u32> {
+    const CMD_GPU_GET_ENGINES_V2: u32 = 0x2080_0170;
+    const ENGINES_BYTES: u32 = 340;
+
+    if cmd != CMD_GPU_GET_ENGINES_V2 {
+        return None;
+    }
+    if params_ptr.is_null() || params_size < ENGINES_BYTES {
+        return Some(nv_rs_core::gpu::display::display_channels::NV_ERR_INVALID_ARGUMENT);
+    }
+
+    /*
+     * Cover the NV2080 engine-type space: GR0, COPY0..9, NVDEC, NVENC, NVJPG,
+     * OFA, SEC2 and the display engine. NVKMS only scans this for the engines
+     * it supports, and a short list makes it treat the GPU as display-less.
+     */
+    let count: u32 = 0x40;
+    ptr::write_volatile(params_ptr as *mut u32, core::hint::black_box(count));
+    let mut i = 0u32;
+    while i < count {
+        // DIAG: engine type 1 flips pDevEvo+0x9aa bit0, which makes NVKMS run
+        // the LUT-notifier setup we do not implement. Report an unused id there.
+        let value = if i == 1 { 0xff } else { i };
+        let slot = params_ptr.add(4 + (i as usize) * 4) as *mut u32;
+        ptr::write_volatile(slot, core::hint::black_box(value));
+        i += 1;
+    }
+    Some(0)
+}
+
+/// Answers the subdevice display query `0x20800301` that NVKMS issues right
+/// after allocating the display object. The GV100 REA table hardcodes
+/// `INVALID_STATE` (`st0=0x40`) for it, which makes NVKMS tear the display
+/// device back down. Zero the payload and report success.
+#[inline(never)]
+unsafe fn try_handle_disp_probe(cmd: u32, params_ptr: *mut u8, params_size: u32) -> Option<u32> {
+    const CMD_SUBDEV_DISP_PROBE: u32 = 0x2080_0301;
+
+    if cmd != CMD_SUBDEV_DISP_PROBE {
+        return None;
+    }
+    if params_ptr.is_null() || params_size < 20 {
+        return Some(nv_rs_core::gpu::display::display_channels::NV_ERR_INVALID_ARGUMENT);
+    }
+    let mut i = 0usize;
+    while i < 20 {
+        ptr::write_volatile(params_ptr.add(i), core::hint::black_box(0u8));
+        i += 1;
+    }
+    Some(0)
+}
+
+/// Answers the subdevice display power control `0x20803d01` (`_nv058354rm`,
+/// `0xd764c0`). Stock `nvidia-modeset` sends it per subdevice from `_nv003215kms`
+/// (`0x68c30`) while bringing the display device up (`2` = on) and down (`1` =
+/// off); the RM tracks a sticky flag and rejects a repeated on/off with
+/// `INVALID_ARGUMENT`. Without an answer here the emulated RM falls through to
+/// `NOT_SUPPORTED`/`INVALID_ARGUMENT` and NVKMS aborts the KMS device allocation.
+#[inline(never)]
+unsafe fn try_handle_disp_power(cmd: u32, params_ptr: *mut u8, params_size: u32) -> Option<u32> {
+    const CMD_SUBDEV_DISPLAY_POWER: u32 = 0x2080_3d01;
+
+    if cmd != CMD_SUBDEV_DISPLAY_POWER {
+        return None;
+    }
+    if params_ptr.is_null() || params_size < 4 {
+        return Some(nv_rs_core::gpu::display::display_channels::NV_ERR_INVALID_ARGUMENT);
+    }
+    unsafe {
+        let value = ptr::read_unaligned(params_ptr as *const u32);
+        Some(disp_mut().handle_disp_power_ctrl(value))
+    }
+}
+
+/// Answers `NV5070_CTRL_CMD 0x0709` (8 B): the stock caller copies a single
+/// capability byte from `params[4]` into `dev+0x658` (`_nv002625kms+0x2e0`
+/// calls `nvkms_memcpy(dev+0x658, params+4, 1)`). Report "no special display
+/// capability" and let the KMS device come up.
+#[inline(never)]
+unsafe fn try_handle_display_caps(cmd: u32, params_ptr: *mut u8, params_size: u32) -> Option<u32> {
+    const CMD_DISPLAY_CAPS: u32 = 0x5070_0709;
+
+    if cmd != CMD_DISPLAY_CAPS {
+        return None;
+    }
+    if params_ptr.is_null() || params_size < 8 {
+        return Some(nv_rs_core::gpu::display::display_channels::NV_ERR_INVALID_ARGUMENT);
+    }
+    let mut i = 0usize;
+    while i < 8 {
+        ptr::write_volatile(params_ptr.add(i), core::hint::black_box(0u8));
+        i += 1;
+    }
+    // NVKMS reads this byte as a capability mask (`testb $0x10, dev+0x658`;
+    // `movzbl 0x658`), so advertise bit 4 rather than "no capabilities".
+    ptr::write_volatile(params_ptr.add(4), core::hint::black_box(0x10u8));
+    Some(0)
+}
+
+/// Answers `NVDisplay 0xc370 class, control 0x0201` (36 B): the base display class the
+/// RM wants NVKMS to use. `_nv002818kms+0x292` reads the small index at `params+0x14`
+/// (`<= 0xf`) and marks that entry of its base-class table as supported. The table at
+/// `.rodata+0x32340` lists `{window, window_imm}` class pairs newest to oldest
+/// (cc7e, cb7e, ca7e, c97e, c67e, c57e, c37e); Ampere/GA10x is index 4.
+#[inline(never)]
+unsafe fn try_handle_base_display_class(
+    cmd: u32,
+    params_ptr: *mut u8,
+    params_size: u32,
+) -> Option<u32> {
+    const CMD_C370_GET_BASE_CLASS: u32 = 0xc370_0201;
+
+    if cmd != CMD_C370_GET_BASE_CLASS {
+        return None;
+    }
+    if params_ptr.is_null() || params_size < 36 {
+        return Some(nv_rs_core::gpu::display::display_channels::NV_ERR_INVALID_ARGUMENT);
+    }
+    let mut i = 0usize;
+    while i < 36 {
+        ptr::write_volatile(params_ptr.add(i), core::hint::black_box(0u8));
+        i += 1;
+    }
+    ptr::write_volatile(params_ptr.add(0x14), core::hint::black_box(8u8));
+    Some(0)
+}
+
+/// Answers `NVC372_CTRL_CMD_IS_MODE_POSSIBLE` (`0xc3720101`, 2048 B).
+///
+/// NVKMS's IMP check (`nvEvoIsModePossibleC3`) treats a missing/failed RM answer
+/// as "mode impossible", which surfaced as "ViewPort ... exceeds hardware
+/// capabilities" for every mode. Our display engine performs no bandwidth
+/// accounting, so report the configuration as possible. `bIsPossible` is the
+/// `NvBool` at `+0x770` in `NVC372_CTRL_IS_MODE_POSSIBLE_PARAMS`.
+#[inline(never)]
+unsafe fn try_handle_imp_is_mode_possible(
+    cmd: u32,
+    params_ptr: *mut u8,
+    params_size: u32,
+) -> Option<u32> {
+    const CMD_C372_IS_MODE_POSSIBLE: u32 = 0xc372_0101;
+    const PARAMS_SIZE: u32 = 2048;
+    const B_IS_POSSIBLE_OFF: usize = 0x770;
+
+    if cmd != CMD_C372_IS_MODE_POSSIBLE {
+        return None;
+    }
+    if params_ptr.is_null() || params_size < PARAMS_SIZE {
+        return Some(nv_rs_core::gpu::display::display_channels::NV_ERR_INVALID_ARGUMENT);
+    }
+    ptr::write_volatile(params_ptr.add(B_IS_POSSIBLE_OFF), 1u8);
+    Some(0)
+}
+
+/// Accepts `NV0002_CTRL_CMD 0x0102` on the context-DMA object (4 B). NVKMS uses it to
+/// bind the display engine notify surface descriptor; the GV100 REA table answers
+/// `NOT_SUPPORTED`, but NvDisplay bring-up treats that as fatal
+/// ("Failed to bind display engine notify surface descriptor"). The descriptor is only
+/// consumed by the GPU, which our emulated display engine does not run.
+#[inline(never)]
+unsafe fn try_handle_ctxdma_notify(cmd: u32, params_ptr: *mut u8, params_size: u32) -> Option<u32> {
+    const CMD_CTXDMA_SET_NOTIFY: u32 = 0x0002_0102;
+
+    if cmd != CMD_CTXDMA_SET_NOTIFY {
+        return None;
+    }
+    if params_ptr.is_null() || params_size < 4 {
+        return Some(nv_rs_core::gpu::display::display_channels::NV_ERR_INVALID_ARGUMENT);
+    }
+    Some(0)
+}
+
+/// Answers `NV0080_CTRL_CMD 0x1e01` (4 B). Stock `_nv003220kms` writes a mode
+/// selector to `params[0]` and returns `status == 0` as "display is available".
+/// The emulated RM's GV100-derived handler accepts only mode 3, while GA10x
+/// NVKMS sends a different selector, so accept it on the modeset path and leave
+/// the RM table faithful to its REA.
+#[inline(never)]
+unsafe fn try_handle_display_available(
+    cmd: u32,
+    params_ptr: *mut u8,
+    params_size: u32,
+) -> Option<u32> {
+    const CMD_DEV_DISPLAY_AVAILABLE: u32 = 0x0080_1e01;
+
+    if cmd != CMD_DEV_DISPLAY_AVAILABLE {
+        return None;
+    }
+    if params_ptr.is_null() || params_size < 4 {
+        return Some(nv_rs_core::gpu::display::display_channels::NV_ERR_INVALID_ARGUMENT);
+    }
+    Some(0)
+}
+
+/// Answers `NV2080_CTRL_CMD_BUS_GET_INFO` (`0x20801802`). NVKMS calls it while
+/// building the KMS device; the GA10x emulated RM only implements it in the
+/// user GSP route, so answer "no bus topology" instead of failing the probe.
+#[inline(never)]
+unsafe fn try_handle_bus_info(cmd: u32, params_ptr: *mut u8, params_size: u32) -> Option<u32> {
+    const CMD_BUS_GET_INFO: u32 = 0x2080_1802;
+
+    if cmd != CMD_BUS_GET_INFO {
+        return None;
+    }
+    if params_ptr.is_null() || params_size < 16 {
+        return Some(nv_rs_core::gpu::display::display_channels::NV_ERR_INVALID_ARGUMENT);
+    }
+    // `_nv003169kms+0x2ce` passes `{ u32 count; u64 entries }` (entries are 8-byte
+    // `{ u32 id; u32 flags }`) and folds `entries[i].flags & 1` across the list into
+    // `dev+0x9a5..0x9a8`. `_nv003171kms` refuses the display notifier DMA unless
+    // `dev+0x9a7` is set, so set flags bit 0 on every entry and keep the count.
+    let count = ptr::read_unaligned(params_ptr as *const u32) as usize;
+    let entries = ptr::read_unaligned(params_ptr.add(8) as *const u64) as *mut u8;
+    if !entries.is_null() && count > 0 && count <= 64 {
+        let mut i = 0usize;
+        while i < count {
+            let flags = entries.add(i * 8 + 4) as *mut u32;
+            ptr::write_volatile(flags, core::hint::black_box(1u32));
+            i += 1;
+        }
+    }
+    Some(0)
+}
+
+/// Allocates the real backing for a display channel object's CPU-mappable region.
+///
+/// NVKMS maps the *channel object* (not a separate memory object) right after
+/// allocating it, to write the push buffer: `_nv000750kms` allocates the channel
+/// through `_nv003172kms` (`0x64a1d`) and maps the same handle with
+/// `_nv003178kms` (`0x64a53`, length `0x1000`). The stock RM serves that map
+/// from the channel's own memory, so the display engine must own a real buffer
+/// and hand its kernel linear address back. Returns
+/// `(kernel address, bus address, size, allocation token)`.
+///
+/// The page is allocated uncached: NVKMS writes the push buffer through this
+/// address and the display engine fetches it, so a cached copy would need an
+/// explicit flush protocol the stock caller does not perform.
+#[inline(never)]
+unsafe fn display_channel_memory_alloc(rm_class: u32) -> Result<(u64, u64, u32, u64), u32> {
+    unsafe {
+        use nv_rs_core::gpu::display::display_channels::{disp_channel_mem_size, NV_ERR_NO_MEMORY};
+        let size = disp_channel_mem_size(rm_class);
+        if size == 0 {
+            return Err(nv_rs_core::gpu::display::display_channels::NV_ERR_INVALID_ARGUMENT);
+        }
+        // `nv_rs_rmapi_os_alloc_pages` only accepts the OS page size.
+        const PAGE: u64 = 0x1000;
+        let pages = (u64::from(size) + PAGE - 1) / PAGE;
+        let mut token = 0u64;
+        if nv_rs_rmapi_os_alloc_pages(pages, PAGE, false, 1, &mut token) != NV_OK || token == 0 {
+            return Err(NV_ERR_NO_MEMORY);
+        }
+        if nv_rs_rmapi_os_kernel_map(token, u64::from(size)) != NV_OK {
+            nv_rs_rmapi_os_free_pages(token);
+            return Err(NV_ERR_NO_MEMORY);
+        }
+        let kva = nv_rs_rmapi_os_kernel_address(token);
+        if kva == 0 {
+            nv_rs_rmapi_os_free_pages(token);
+            return Err(NV_ERR_NO_MEMORY);
+        }
+        // The Caps classes map a capability-register image, not a channel ring.
+        // Fill the class-header defaults so NVKMS sees real SOR/head limits
+        // (otherwise every pixel clock validates as "too high, max 0 MHz").
+        if nv_rs_core::gpu::display::display_channels::disp_is_caps_class(rm_class) {
+            let page = core::slice::from_raw_parts_mut(kva as *mut u8, size as usize);
+            let _ =
+                nv_rs_core::gpu::display::display_channels::init_display_caps_page(rm_class, page);
+        }
+        // The bus address is what the display engine will fetch the push buffer
+        // from once the channel is programmed; a failed DMA map leaves it 0 and
+        // only the CPU half of the mapping is usable.
+        let mut bus = 0u64;
+        let gpu_id = ptr::read_volatile(ptr::addr_of!(DISP_GPU_ID));
+        if gpu_id != 0 {
+            let _ = nv_rs_rmapi_os_page_dma(gpu_id, token, 0, &mut bus);
+        }
+        // The notification surface (0x8000 at offset 0x1000) is where the display
+        // engine posts completion codes NVKMS polls (`_nv000172kms`, 3 s timeout).
+        // A prefill cannot satisfy those waits: NVKMS clears the slot
+        // (`_nv000386kms` -> HAL `+0xb8`) immediately before polling it. The
+        // completion is republished from `disp_engine_service` instead; the
+        // prefill only leaves the unused words in a defined state.
+        if u64::from(size) >= 0x1_0000 {
+            let mut off = 0x1000u64;
+            while off + 4 <= 0x9000u64 {
+                ptr::write_volatile((kva + off) as *mut u32, 0xffff_ffffu32);
+                off += 4;
+            }
+        }
+        Ok((kva, bus, size, token))
+    }
+}
+
 /// Handles Display RM class allocation (`DispCommon`, `DispSfUser`, Core/Window/WindowImm/
 /// Cursor/Overlay channels) via `nv_rs_modeset_op` (`RM_ALLOC` = `0x15`).
 #[inline(never)]
 unsafe fn try_handle_disp_alloc(nvos21: *mut u8) -> Option<u32> {
     unsafe {
-        // NVOS21_PARAMETERS at ops_cmd + 8:
+        // The kernel RM_ALLOC block is the 0x30-byte NVOS64 layout (`_nv000645rm` ->
+        // `_nv014199rm`, which writes its status at +0x28):
         // +0x00 hRoot, +0x04 hObjectParent, +0x08 hObjectNew, +0x0c hClass,
-        // +0x10 pAllocParms (u64), +0x18 status (u32)
+        // +0x10 pAllocParms (u64), +0x28 status (u32)
+        let h_client = *(nvos21 as *const u32);
         let h_object_new = *(nvos21.add(0x08) as *const u32);
         let h_class = *(nvos21.add(0x0c) as *const u32);
         if !DisplayProfile::is_display_rm_class(h_class) {
@@ -390,10 +1164,89 @@ unsafe fn try_handle_disp_alloc(nvos21: *mut u8) -> Option<u32> {
         } else {
             ptr::read_unaligned(alloc_parms)
         };
-        let status = match disp_mut().alloc_object(h_object_new, h_class, instance, 0) {
-            Ok(_) => NV_OK,
+        let status = match disp_mut().alloc_object_for(h_client, h_object_new, h_class, instance, 0)
+        {
+            Ok(_) => {
+                use nv_rs_core::gpu::display::display_channels::disp_channel_mem_size;
+                if disp_channel_mem_size(h_class) == 0 {
+                    NV_OK
+                } else {
+                    match display_channel_memory_alloc(h_class) {
+                        Ok((kva, bus, size, token)) => {
+                            match disp_mut().attach_channel_memory_for(
+                                h_client,
+                                h_object_new,
+                                kva,
+                                bus,
+                                size,
+                                token,
+                            ) {
+                                Ok(()) => NV_OK,
+                                Err(error) => {
+                                    nv_rs_rmapi_os_free_pages(token);
+                                    let _ = disp_mut().detach_object_for(h_client, h_object_new);
+                                    error
+                                }
+                            }
+                        }
+                        // No backing means no valid map can ever be returned, so
+                        // the object cannot be created.
+                        Err(error) => {
+                            let _ = disp_mut().detach_object_for(h_client, h_object_new);
+                            error
+                        }
+                    }
+                }
+            }
             Err(e) => e,
         };
+        Some(status)
+    }
+}
+
+/// Handles `RM_MAP_MEMORY` (`NV_ESC_RM_MAP_MEMORY`, op `0x21`) for display channel
+/// objects, which the display engine owns instead of the RM object table.
+///
+/// Kernel NVOS33 at `ops_cmd + 8` (`_nv003178kms`): +0x00 hClient, +0x04 hDevice,
+/// +0x08 hMemory, +0x10 offset (u64), +0x18 length (u64), +0x20 linearAddress
+/// (u64, reply), +0x28 status, +0x2c flags.
+///
+/// Returns `None` when the handle is not a display channel object, so the request
+/// keeps going to the RM.
+#[inline(never)]
+unsafe fn try_handle_disp_map(ops_cmd: *mut u8) -> Option<u32> {
+    unsafe {
+        let nvos33 = ops_cmd.add(8);
+        let h_client = *(nvos33 as *const u32);
+        let h_memory = *(nvos33.add(0x08) as *const u32);
+        if !disp_mut().owns_channel_object_for(h_client, h_memory) {
+            return None;
+        }
+        let offset = *(nvos33.add(0x10) as *const u64);
+        let length = *(nvos33.add(0x18) as *const u64);
+        let status = match disp_mut().map_channel_memory_for(h_client, h_memory, offset, length) {
+            // A display object with no CPU-mappable region (e.g. a handle NVKMS
+            // reused for a context DMA after the display object was dropped):
+            // fall through to the RM object table instead of failing the map.
+            Err(error)
+                if error == nv_rs_core::gpu::display::display_channels::NV_ERR_INVALID_STATE =>
+            {
+                return None;
+            }
+            Ok(address) => {
+                *(nvos33.add(0x20) as *mut u64) = address;
+                // The dispatcher normalizes the requested caching flags before the
+                // call and the RM reports the resolved ones back (`map_memory`:
+                // `map_flags_sent`, then `map_direct` for the kernel mapping).
+                let sent = *(nvos33.add(0x2c) as *const u32);
+                let flags = nv_rs_core::rmapi::memory::map_flags_sent(sent);
+                *(nvos33.add(0x2c) as *mut u32) =
+                    nv_rs_core::rmapi::memory::map_direct(flags).unwrap_or(flags);
+                NV_OK
+            }
+            Err(error) => error,
+        };
+        *(nvos33.add(0x28) as *mut u32) = status;
         Some(status)
     }
 }
@@ -408,6 +1261,10 @@ pub unsafe extern "C" fn nv_rs_modeset_op(
             return;
         }
         let _guard = LockGuard::acquire();
+        // The display engine runs independently of the RM. Publish any PUT the
+        // CPU has written into a channel page before this operation inspects or
+        // reports engine state.
+        disp_engine_service();
         let op_raw = *(ops_cmd as *const u32);
         match RmKernelOp::from_u32(op_raw) {
             Some(RmKernelOp::Control) => {
@@ -418,6 +1275,51 @@ pub unsafe extern "C" fn nv_rs_modeset_op(
                 let cmd = *(nvos54.add(0x08) as *const u32);
                 let params_ptr = *(nvos54.add(0x10) as *const u64) as *mut u8;
                 let params_size = *(nvos54.add(0x18) as *const u32);
+                if let Some(status) = try_handle_dev_classlist(cmd, params_ptr, params_size) {
+                    *(nvos54.add(0x1c) as *mut u32) = status;
+                    return;
+                }
+                if let Some(status) = try_handle_gpu_engines(cmd, params_ptr, params_size) {
+                    *(nvos54.add(0x1c) as *mut u32) = status;
+                    return;
+                }
+                if let Some(status) = try_handle_disp_probe(cmd, params_ptr, params_size) {
+                    *(nvos54.add(0x1c) as *mut u32) = status;
+                    return;
+                }
+                if let Some(status) = try_handle_disp_power(cmd, params_ptr, params_size) {
+                    *(nvos54.add(0x1c) as *mut u32) = status;
+                    return;
+                }
+                if let Some(status) = try_handle_base_display_class(cmd, params_ptr, params_size) {
+                    *(nvos54.add(0x1c) as *mut u32) = status;
+                    return;
+                }
+                if let Some(status) = try_handle_imp_is_mode_possible(cmd, params_ptr, params_size)
+                {
+                    *(nvos54.add(0x1c) as *mut u32) = status;
+                    return;
+                }
+                if let Some(status) = try_handle_ctxdma_notify(cmd, params_ptr, params_size) {
+                    *(nvos54.add(0x1c) as *mut u32) = status;
+                    return;
+                }
+                if let Some(status) = try_handle_display_caps(cmd, params_ptr, params_size) {
+                    *(nvos54.add(0x1c) as *mut u32) = status;
+                    return;
+                }
+                if let Some(status) = try_handle_display_available(cmd, params_ptr, params_size) {
+                    *(nvos54.add(0x1c) as *mut u32) = status;
+                    return;
+                }
+                if let Some(status) = try_handle_bus_info(cmd, params_ptr, params_size) {
+                    *(nvos54.add(0x1c) as *mut u32) = status;
+                    return;
+                }
+                if let Some(status) = try_handle_disp_channel_idle(cmd, params_ptr, params_size) {
+                    *(nvos54.add(0x1c) as *mut u32) = status;
+                    return;
+                }
                 if let Some(status) = try_handle_disp_ctrl(cmd, params_ptr, params_size) {
                     *(nvos54.add(0x1c) as *mut u32) = status;
                     return;
@@ -426,7 +1328,7 @@ pub unsafe extern "C" fn nv_rs_modeset_op(
             Some(RmKernelOp::Alloc) => {
                 let nvos21 = (ops_cmd as *mut u8).add(8);
                 if let Some(status) = try_handle_disp_alloc(nvos21) {
-                    *(nvos21.add(0x18) as *mut u32) = status;
+                    *(nvos21.add(0x28) as *mut u32) = status;
                     return;
                 }
             }
@@ -434,9 +1336,34 @@ pub unsafe extern "C" fn nv_rs_modeset_op(
                 // NVOS00_PARAMETERS at ops_cmd + 8:
                 // +0x00 hRoot, +0x04 hObjectParent, +0x08 hObjectOld, +0x0c status
                 let nvos00 = (ops_cmd as *mut u8).add(8);
+                let h_client = *(nvos00 as *const u32);
                 let h_object_old = *(nvos00.add(0x08) as *const u32);
-                if disp_mut().free_object(h_object_old) {
+                if let Some(slot) = disp_mut().detach_object_for(h_client, h_object_old) {
+                    if slot.mem_alloc != 0 {
+                        // The backing made in `try_handle_disp_alloc`; nothing else
+                        // holds the token.
+                        nv_rs_rmapi_os_free_pages(slot.mem_alloc);
+                    }
                     *(nvos00.add(0x0c) as *mut u32) = NV_OK;
+                    return;
+                }
+            }
+            Some(RmKernelOp::MapMemory) => {
+                if try_handle_disp_map(ops_cmd as *mut u8).is_some() {
+                    return;
+                }
+            }
+            Some(RmKernelOp::UnmapMemory) => {
+                // Kernel NVOS34 at `ops_cmd + 8` (`_nv003180kms`):
+                // +0x00 hClient, +0x04 hDevice, +0x08 hMemory, +0x18 status.
+                // The address is the channel object's own page and stays reserved
+                // until the object is freed, so dropping the mapping only has to
+                // report success.
+                let nvos34 = (ops_cmd as *mut u8).add(8);
+                let h_client = *(nvos34 as *const u32);
+                let h_memory = *(nvos34.add(0x08) as *const u32);
+                if disp_mut().owns_channel_object_for(h_client, h_memory) {
+                    *(nvos34.add(0x18) as *mut u32) = NV_OK;
                     return;
                 }
             }
@@ -498,8 +1425,20 @@ pub unsafe extern "C" fn nv_rs_modeset_get_rm_ops(rm_ops: *mut NvModesetRmOps) -
             }
             caller_len += 1;
         }
+        // The R580 branch keeps the same `nvidia_modeset_rm_ops_t` layout across patch
+        // releases, so match the version this module was configured with
+        // (`driver_version=`) instead of pinning the 580.178.04 reference build.
+        // Anything outside R580 still has the incompatible 610+/620+ callback ABI.
+        let mut ver_buf = [0u8; 64];
+        let ver_len =
+            crate::rmapi_node::nv_rs_rmapi_get_driver_version(ver_buf.as_mut_ptr(), ver_buf.len());
+        let expected: &[u8] =
+            if ver_len > 0 && ver_len < ver_buf.len() && ver_buf.starts_with(b"580.") {
+                &ver_buf[..ver_len]
+            } else {
+                NV_MODESET_VERSION_STRING.as_bytes()
+            };
         let _guard = LockGuard::acquire();
-        let expected = NV_MODESET_VERSION_STRING.as_bytes();
         let mut matched = found_nul && caller_len == expected.len();
         if matched {
             let mut i = 0usize;

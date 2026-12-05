@@ -17,8 +17,11 @@ use memory_os::KernelOs;
 use nv_rs_abi::{CardInfo, PciInfo};
 use nv_rs_core::inventory::CardInventory;
 use nv_rs_core::rmapi::client::UserWrites;
+use nv_rs_core::rmapi::escape;
 use nv_rs_core::rmapi::gpu::{GpuFacts, PciBars};
-use nv_rs_core::rmapi::node::{self, Call, ControlNode, FileRole, Step, ATTACH_REGISTERS};
+use nv_rs_core::rmapi::node::{
+    self, status_offset, Call, ControlNode, FileRole, Step, ATTACH_REGISTERS,
+};
 use nv_rs_core::rmapi::server::Caller;
 use nv_rs_core::rmapi::system::{Gpu, ESC_CHECK_VERSION_STR};
 
@@ -29,6 +32,7 @@ pub type Node = ControlNode<MAX_CLIENTS, MAX_RESOURCES, kernel_alloc::KernelAllo
 /// Largest escape block (the 32-entry `NV_ESC_CARD_INFO` reply is 2,304 bytes).
 pub const TOP_MAX: usize = 16_384;
 const EINVAL: i32 = -22;
+const EOPNOTSUPP: i32 = -95;
 /// Sentinel `owner` passed to `nv_rs_rmapi_close` during `nv_rs_rmapi_node_exit` to drop
 /// all dynamic RM slabs and release kernel-heap storage before `kvfree(nv_rs_rmapi_state)`.
 const CLOSE_SHUTDOWN_OWNER: u64 = u64::MAX;
@@ -392,6 +396,17 @@ pub(crate) fn pascal_userd_offset(
 }
 
 #[cfg(not(nv_rs_edu_guest))]
+/// PCIe physical base of `gpu_id`'s BAR1 resource (0 when unknown).
+pub(crate) unsafe fn bar1_phys_base(gpu_id: u32) -> Option<u64> {
+    unsafe {
+        let ptr = RMAPI_NODE_PTR;
+        if ptr.is_null() {
+            return None;
+        }
+        (&*ptr).gpus.bar1_phys(gpu_id)
+    }
+}
+
 pub(crate) fn bar1_identity_base(gpu_id: u32) -> u64 {
     unsafe {
         (*ptr::addr_of!(LIVE_ENGINES))
@@ -1184,19 +1199,21 @@ pub(crate) unsafe fn on_gsp_legacy_object_alloc(
         } else {
             class
         };
-        let _ = (&mut *ptr).classes.insert_entry(nv_rs_core::rmapi::gpu::Entry {
-            client,
-            handle: object,
-            parent,
-            kind,
-            gpu_id,
-            instance,
-            cache_instance: None,
-            watchdog: nv_rs_core::rmapi::providers::kernel_rc::Requests::default(),
-            va_mode: 0,
-            va_plain: false,
-            ctx_dma_offset: 0,
-        });
+        let _ = (&mut *ptr)
+            .classes
+            .insert_entry(nv_rs_core::rmapi::gpu::Entry {
+                client,
+                handle: object,
+                parent,
+                kind,
+                gpu_id,
+                instance,
+                cache_instance: None,
+                watchdog: nv_rs_core::rmapi::providers::kernel_rc::Requests::default(),
+                va_mode: 0,
+                va_plain: false,
+                ctx_dma_offset: 0,
+            });
     }
 }
 
@@ -1242,7 +1259,9 @@ pub(crate) unsafe fn on_gsp_object_free_pending(client: u32, object: u32) {
     unsafe {
         let ptr = RMAPI_NODE_PTR;
         if !ptr.is_null() {
-            (&mut *ptr).gpu_nice.mark_object_free_pending(client, object);
+            (&mut *ptr)
+                .gpu_nice
+                .mark_object_free_pending(client, object);
         }
     }
 }
@@ -2985,10 +3004,16 @@ pub unsafe extern "C" fn nv_rs_rmapi_nested_plan(
 /// Executes a kernel-mode `rm_kernel_rmapi_op` command from `nvidia-modeset.ko`
 /// against the live `ControlNode` (caller holds `nv_rs_rmapi_lock`).
 ///
-/// `ops_cmd` layout (`nv-kernel.o_binary` `rm_kernel_rmapi_op`):
-/// - `+0x00`: `u32` NVOS opcode (`0x00`=NVOS00/RM_FREE, `0x15`=NVOS21/RM_ALLOC,
-///   `0x36`=NVOS54/RM_CONTROL, `0x37`=NVOS55/RM_DUP_OBJECT)
-/// - `+0x08`: `NVOSxx_PARAMETERS` struct (with kernel virtual pointers for nested params)
+/// `ops_cmd` layout (`nv-kernel.o_binary` `rm_kernel_rmapi_op`, 0x6ed9510):
+/// - `+0x00`: `u32` op number; `escape::kernel_op` gives its `NV_ESC_RM_*` sibling, the
+///   block length and the node kind the user dispatcher requires.
+/// - `+0x08`: the `NVOSxx_PARAMETERS` block itself, or for `NV_ESC_RM_VID_HEAP_CONTROL`
+///   a kernel pointer to it (the original's thunk takes `NVOS32_PARAMETERS *`).
+///
+/// The block is the request as well as the reply: every escape here carries its own
+/// status field, which `execute_full_kernel` writes. When the escape is refused before
+/// any status is written (a routing rejection), the status field is set to
+/// `NOT_SUPPORTED` so the caller can never mistake an unserviced command for success.
 #[inline(never)]
 pub(crate) unsafe fn execute_kernel_rmapi_op(ops_cmd: *mut core::ffi::c_void) {
     unsafe {
@@ -3003,14 +3028,12 @@ pub(crate) unsafe fn execute_kernel_rmapi_op(ops_cmd: *mut core::ffi::c_void) {
             return;
         }
         let op = *(ops_cmd as *const u32);
-        let (escape, top_len) = match op {
-            0x00 => (0x29u32, 0x10usize), // NVOS00 -> NV_ESC_RM_FREE
-            0x15 => (0x2bu32, 0x20usize), // NVOS21 -> NV_ESC_RM_ALLOC
-            0x36 => (0x2au32, 0x20usize), // NVOS54 -> NV_ESC_RM_CONTROL
-            0x37 => (0x34u32, 0x1cusize), // NVOS55 -> NV_ESC_RM_DUP_OBJECT
-            _ => return,
+        let Some(spec) = escape::kernel_op(op) else {
+            return;
         };
-        let top = slice::from_raw_parts_mut((ops_cmd as *mut u8).add(8), top_len);
+        let Some(top) = kernel_op_block(ops_cmd, &spec) else {
+            return;
+        };
         let call = Call {
             caller: Caller {
                 owner: 0x4d4f_4445_5345_5400, // "MODESET\0"
@@ -3019,8 +3042,10 @@ pub(crate) unsafe fn execute_kernel_rmapi_op(ops_cmd: *mut core::ffi::c_void) {
                 gpu_access: u32::MAX,
                 pinned: false,
             },
-            escape,
-            control_node: true,
+            escape: spec.escape,
+            // The kernel client has no node kind; drive ALLOC_MEMORY as its device-node
+            // users do and every other escape on the control node.
+            control_node: !spec.device_node,
         };
         let (params_ptr, params_len) = match (&mut *node).prepare(&call, top) {
             Step::Finish(_) => return,
@@ -3038,13 +3063,13 @@ pub(crate) unsafe fn execute_kernel_rmapi_op(ops_cmd: *mut core::ffi::c_void) {
             _ => &mut [],
         };
         let mut pending = UserWrites::default();
-        let _ver_guard = if is_build_version_escape(escape, top) {
+        let _ver_guard = if is_build_version_escape(spec.escape, top) {
             Some(VersionLockGuard::acquire())
         } else {
             None
         };
         #[cfg(not(nv_rs_edu_guest))]
-        let _ = (&mut *node).execute_full(
+        let result = (&mut *node).execute_full_kernel(
             &mut KernelOs,
             &mut *ptr::addr_of_mut!(LIVE_ENGINES),
             &call,
@@ -3054,7 +3079,7 @@ pub(crate) unsafe fn execute_kernel_rmapi_op(ops_cmd: *mut core::ffi::c_void) {
             &mut pending,
         );
         #[cfg(nv_rs_edu_guest)]
-        let _ = (&mut *node).execute_full(
+        let result = (&mut *node).execute_full_kernel(
             &mut KernelOs,
             &mut nv_rs_core::rmapi::channel::NoEngine,
             &call,
@@ -3075,6 +3100,54 @@ pub(crate) unsafe fn execute_kernel_rmapi_op(ops_cmd: *mut core::ffi::c_void) {
                     i += 1;
                 }
             }
+        }
+        {
+            // NVOS33 MAP_MEMORY: +0x08 hMemory, +0x18 length, +0x20 kernel VA (out).
+            // NVOS34 UNMAP_MEMORY: +0x08 hMemory. Track/forget so the engine tick never
+            // publishes into an unmapped buffer.
+            let blk = (ops_cmd as *const u8).add(8);
+            let h_memory = ptr::read_unaligned(blk.add(0x08) as *const u32);
+            if op == 0x21 {
+                let va = ptr::read_unaligned(blk.add(0x20) as *const u64);
+                let len = ptr::read_unaligned(blk.add(0x18) as *const u64);
+                if va != 0 {
+                    crate::modeset_ffi::note_kernel_mapping(h_memory, va, len);
+                }
+            } else if op == 0x22 || op == 0x2f || op == 0x00 {
+                crate::modeset_ffi::forget_kernel_mapping(h_memory);
+            }
+        }
+        if result == EINVAL || result == EOPNOTSUPP {
+            if let Some(offset) = status_offset(spec.escape, spec.size) {
+                if offset + 4 <= top.len() {
+                    let word = nv_rs_core::rmapi::status::NOT_SUPPORTED.0.to_le_bytes();
+                    top[offset..offset + 4].copy_from_slice(&word);
+                }
+            }
+        }
+    }
+}
+
+/// The parameter block a kernel op carries: the bytes at `ops_cmd+8`, or the block the
+/// pointer there names for `NV_ESC_RM_VID_HEAP_CONTROL`. `None` for a null pointer.
+///
+/// # Safety
+/// `ops_cmd` is the live `ops_cmd` of `rm_kernel_rmapi_op`; the block is the caller's and
+/// lives for the call.
+unsafe fn kernel_op_block<'a>(
+    ops_cmd: *mut core::ffi::c_void,
+    spec: &escape::KernelOp,
+) -> Option<&'a mut [u8]> {
+    unsafe {
+        let base = (ops_cmd as *mut u8).add(8);
+        if spec.indirect {
+            let pointer = ptr::read_unaligned(base as *const u64);
+            if pointer == 0 {
+                return None;
+            }
+            Some(slice::from_raw_parts_mut(pointer as *mut u8, spec.size))
+        } else {
+            Some(slice::from_raw_parts_mut(base, spec.size))
         }
     }
 }
@@ -3330,7 +3403,10 @@ pub unsafe extern "C" fn nv_rs_rmapi_execute(
         };
         #[cfg(not(nv_rs_edu_guest))]
         if value == 0
-            && matches!(escape, nv_rs_core::rmapi::escape::RM_ALLOC | nv_rs_core::rmapi::escape::RM_ALLOC_OBJECT)
+            && matches!(
+                escape,
+                nv_rs_core::rmapi::escape::RM_ALLOC | nv_rs_core::rmapi::escape::RM_ALLOC_OBJECT
+            )
         {
             let word = |offset| nv_rs_core::gpu::ga10x_gsp::rd32(top, offset).unwrap_or(0);
             let status_offset = nv_rs_core::rmapi::node::status_offset(escape, top.len());

@@ -1620,6 +1620,9 @@ u32 nv_rs_rmapi_os_map_register(u32 gpu_id, u64 offset, u64 length, bool write_o
 u32 nv_rs_rmapi_os_map_doorbell(u32 gpu_id, u64 offset, u64 length, s32 descriptor, u64 *address);
 u32 nv_rs_rmapi_os_map_video(u32 gpu_id, u64 offset, u64 length, s32 descriptor,
                              u64 *address);
+u32 nv_rs_rmapi_os_kernel_map_video(u32 gpu_id, u64 offset, u64 length, u64 *address);
+void nv_rs_rmapi_os_kernel_unmap_video(u64 address);
+void *nv_rs_rmapi_os_kernel_address(u64 token);
 u32 nv_rs_rmapi_os_kernel_write(u64 token, u64 offset, const u8 *bytes, size_t length);
 u32 nv_rs_rmapi_os_page_phys(u64 token, u64 page_index, u64 *phys);
 u32 nv_rs_rmapi_os_page_dma(u32 gpu_id, u64 token, u64 page_index, u64 *dma_out);
@@ -2190,9 +2193,7 @@ u32 nv_rs_rmapi_os_kernel_map(u64 token, u64 size)
     return rc;
 }
 
-#ifdef NV_RS_PCI_TEST_EDU
-/* EDU guest test only (tests/vm/edu_adapter_test.c): the kernel mapping of an allocation, NULL before one is made,
- * so the test can read the cache mode of its page-table entries. */
+/* The kernel mapping of an allocation, NULL before one is made (nv_alloc_kernel_mapping). */
 void *nv_rs_rmapi_os_kernel_address(u64 token);
 void *nv_rs_rmapi_os_kernel_address(u64 token)
 {
@@ -2207,6 +2208,7 @@ void *nv_rs_rmapi_os_kernel_address(u64 token)
     return kernel;
 }
 
+#ifdef NV_RS_PCI_TEST_EDU
 /* EDU guest test only: how many entries the list of allocations the pinned record `token` holds has (`sources`,
  * nv_rs_rmapi_pin_scan), and in `*of_source` how many of them are the allocation `source`. U64_MAX for a token that
  * is no pinned record. */
@@ -2559,6 +2561,42 @@ u32 nv_rs_rmapi_os_map_video(u32 gpu_id, u64 offset, u64 length, s32 descriptor,
     }
     fput(target);
     return status;
+}
+
+/* Kernel CPU mapping of the BAR1 window for a kernel client (nvidia-modeset): the original's
+ * kernel nv_map_memory entry point ioremaps the aperture, where the user entry point attaches
+ * an mmap context to a device-node file. `offset` is relative to the start of BAR1. */
+u32 nv_rs_rmapi_os_kernel_map_video(u32 gpu_id, u64 offset, u64 length, u64 *address)
+{
+    struct device *dev;
+    struct pci_dev *pdev;
+    resource_size_t bar1_start, bar1_len;
+    void *va;
+
+    if (!address || !length)
+        return NV_RS_STATUS_INVALID_ARGUMENT;
+    dev = nv_rs_rmapi_gpu_device_get(gpu_id);
+    if (!dev)
+        return NV_RS_STATUS_INVALID_ARGUMENT;
+    pdev = to_pci_dev(dev);
+    bar1_start = pci_resource_start(pdev, 1);
+    bar1_len = pci_resource_len(pdev, 1);
+    if (!bar1_start || bar1_len < length || offset > bar1_len - length) {
+        put_device(dev);
+        return NV_RS_STATUS_INVALID_ARGUMENT;
+    }
+    va = ioremap_wc(bar1_start + (resource_size_t)offset, (size_t)length);
+    put_device(dev);
+    if (!va)
+        return NV_RS_STATUS_NO_MEMORY;
+    *address = (u64)(unsigned long)va;
+    return 0;
+}
+
+void nv_rs_rmapi_os_kernel_unmap_video(u64 address)
+{
+    if (address)
+        iounmap((void *)(unsigned long)address);
 }
 
 static bool nv_rs_userd_block_available_locked(u32 gpu_id, u32 block, u64 owner)
