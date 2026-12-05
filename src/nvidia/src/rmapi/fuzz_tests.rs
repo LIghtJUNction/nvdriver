@@ -315,12 +315,7 @@ fn fuzz_wrong_buffer_length_is_rejected() {
                 if len > m.param_size as usize {
                     assert!(defined(st), "{:#x} len {len}: {st:#x}", m.id);
                 } else {
-                    assert_eq!(
-                        st,
-                        status::INVALID_PARAM_STRUCT.0,
-                        "{:#x} len {len}",
-                        m.id
-                    );
+                    assert_eq!(st, status::INVALID_PARAM_STRUCT.0, "{:#x} len {len}", m.id);
                 }
             } else {
                 // Other methods can reject a malformed request at different validation stages.

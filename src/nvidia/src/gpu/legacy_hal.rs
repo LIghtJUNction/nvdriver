@@ -2516,10 +2516,13 @@ mod tests {
     #[test]
     fn exec_mmio_ops_reports_poll_timeout_bus_loss_and_last_read() {
         use super::MmioOp;
-        use pre_gsp_boot::{ExecError, exec_mmio_ops};
+        use pre_gsp_boot::{exec_mmio_ops, ExecError};
 
         // Writes return their provider result; the executor returns the last read.
-        let ops = [MmioOp::Write32 { reg: 1, val: 7 }, MmioOp::Read32 { reg: 2 }];
+        let ops = [
+            MmioOp::Write32 { reg: 1, val: 7 },
+            MmioOp::Read32 { reg: 2 },
+        ];
         let mut reads = 0u32;
         let result: Result<u32, ExecError<i32>> = exec_mmio_ops(
             |op| match op {

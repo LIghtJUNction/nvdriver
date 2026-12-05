@@ -2729,11 +2729,17 @@ mod tests {
         const RMCTRL_INTERNAL: u32 = 0x80;
 
         let user_ctrl = crate::rmapi::server::control_info(CMD_PERF_BOOST).unwrap();
-        assert_eq!(user_ctrl.param_size as usize, LEN_INTERNAL_PERF_BOOST_SET_2X);
+        assert_eq!(
+            user_ctrl.param_size as usize,
+            LEN_INTERNAL_PERF_BOOST_SET_2X
+        );
         assert_eq!(user_ctrl.flags & RMCTRL_ROUTE_TO_PHYSICAL, 0);
 
         let phys_ctrl = crate::rmapi::server::control_info(CMD_INTERNAL_PERF_BOOST_SET_2X).unwrap();
-        assert_eq!(phys_ctrl.param_size as usize, LEN_INTERNAL_PERF_BOOST_SET_2X);
+        assert_eq!(
+            phys_ctrl.param_size as usize,
+            LEN_INTERNAL_PERF_BOOST_SET_2X
+        );
         assert_ne!(phys_ctrl.flags & RMCTRL_ROUTE_TO_PHYSICAL, 0);
         assert_ne!(phys_ctrl.flags & RMCTRL_INTERNAL, 0);
 
