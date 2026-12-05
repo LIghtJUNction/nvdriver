@@ -38,6 +38,7 @@ unsafe extern "C" {
     fn nv_rs_rmapi_os_kernel_address(token: u64) -> u64;
     fn nv_rs_rmapi_os_page_dma(gpu_id: u32, token: u64, page_index: u64, dma_out: *mut u64) -> u32;
     fn nv_rs_disp_emu() -> bool;
+    fn nv_rs_rmapi_engine_events(gpu: u32, mask: u32) -> i32;
     fn nv_rs_pci_read32_irq(pci: *mut core::ffi::c_void, offset: u64, value: *mut u32) -> i32;
     fn nv_rs_pci_write32_irq(pci: *mut core::ffi::c_void, offset: u64, value: u32) -> i32;
 }
@@ -530,6 +531,8 @@ static mut EVENT_POSTS: u64 = 0;
 /// Hybrid-bind diagnostics: channels bound on the real front end + last status.
 static mut DISP_BINDS: u64 = 0;
 static mut DISP_BIND_ST: u32 = 0;
+/// gsp-native msgq pump counter (diagnostic).
+static mut MSGQ_PUMPS: u64 = 0;
 
 /// Records the first 8 words of the consumed region `[old_get, put)` of a
 /// channel push buffer. The method area starts at `mem_kva + 0x08` (page+0 is
@@ -1085,6 +1088,21 @@ pub unsafe extern "C" fn nv_rs_modeset_display_tick() -> bool {
             let gpu_id = ptr::read_volatile(ptr::addr_of!(DISP_GPU_ID));
             if gpu_id != 0 {
                 nv_rs_modeset_dispatch_irq(2, gpu_id, 0, 0);
+            }
+            // GSP-native display: no host MSI is raised on this box, so the
+            // async EVENT_POST_EVENT ring would never be drained by the IRQ
+            // thread. The msgq is a memory ring — poll it from the tick
+            // (trylock inside; a busy tick just retries on the next 2 ms) and
+            // dispatch any kernel callbacks outside every RM lock.
+            if !backed && listeners && gpu_id != 0 {
+                ptr::write_volatile(
+                    ptr::addr_of_mut!(MSGQ_PUMPS),
+                    ptr::read_volatile(ptr::addr_of!(MSGQ_PUMPS)).wrapping_add(1),
+                );
+                nv_rs_rmapi_engine_events(gpu_id, 1u32 << crate::ga10x_events::SLOT_GSP);
+                if let Some(g) = crate::ga10x::get(gpu_id) {
+                    g.ev.dispatch_kernel_cbs();
+                }
             }
         }
         // Completion notifications ride the EDGE (`completed`), not the vblank
