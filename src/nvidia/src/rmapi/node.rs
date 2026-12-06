@@ -627,6 +627,9 @@ impl<const C: usize, const R: usize, A: RmAlloc> ControlNode<C, R, A> {
     /// before its parameter copy changes `top` (its status field).
     /// Stateless `prepare()` fast path for `NV_ESC_RM_ALLOC` (`0x2b`): computes the
     /// user parameter `(address, len)` to copy without needing `nv_rs_rmapi_lock`.
+    /// The size is the active interface's (`abi::parameter_size`, as in [`Self::prepare`] and
+    /// the server's own check): under a driver profile a class can be larger than in the 580
+    /// table (615.71.09: `0xa06c` 28 vs 20 bytes, `0x503b` 88 vs 72).
     pub fn prepare_alloc_stateless(control_node: bool, top: &[u8]) -> (u64, usize) {
         let class = if top.len() >= 16 { word(top, 12) } else { 0 };
         let Route::Accept { class, .. } =
@@ -635,7 +638,7 @@ impl<const C: usize, const R: usize, A: RmAlloc> ControlNode<C, R, A> {
             return (0, 0);
         };
         let address = quad(top, 16);
-        match resources::parameter_size(class, address != 0) {
+        match crate::rmapi::abi::parameter_size(class, address != 0) {
             Ok(len) => (address, len as usize),
             Err(_) => (0, 0),
         }
@@ -678,7 +681,7 @@ impl<const C: usize, const R: usize, A: RmAlloc> ControlNode<C, R, A> {
         match escape {
             escape::RM_ALLOC => {
                 let address = quad(top, 16);
-                match resources::parameter_size(class, address != 0) {
+                match crate::rmapi::abi::parameter_size(class, address != 0) {
                     Ok(len) => {
                         // R620 userspace sends a 376-byte `NV_CHANNEL_ALLOC_PARAMS` (it inserted
                         // `hHandleVASpace` at +0x20); on a GSP-RM GPU ask for the whole struct so
@@ -1513,7 +1516,11 @@ impl<const C: usize, const R: usize, A: RmAlloc> ControlNode<C, R, A> {
                 .div_ceil(0x1000)
                 .saturating_mul(0x1000)
                 .min(size.saturating_sub(aligned_off));
-            if let Backing::Video { .. } = backing {
+            let is_turing_plus = self
+                .gpus
+                .facts(gpu)
+                .is_some_and(|f| f.uses_gsp_rm() || f.arch()[0] >= 0x160);
+            let video_eff_kind = if let Backing::Video { pte_kind, .. } = backing {
                 if let Err(st) = self.classes.memory.visit_video_range(
                     &mem,
                     aligned_off,
@@ -1528,7 +1535,20 @@ impl<const C: usize, const R: usize, A: RmAlloc> ControlNode<C, R, A> {
                 ) {
                     return st;
                 }
-            }
+                match memory::resolve_mapping_pte_kind(
+                    is_turing_plus,
+                    flags,
+                    kind_override,
+                    false,
+                    pte_kind,
+                    dma_pte_kind,
+                ) {
+                    Ok(eff_kind) => eff_kind,
+                    Err(st) => return st,
+                }
+            } else {
+                0
+            };
             let (aligned_va, reply_va, dma_slot, prev_dma) = if let Some(va) = fixed_reply_va {
                 let aligned_va = va & !0xfff;
                 if matches!(backing, Backing::Video { .. })
@@ -1583,14 +1603,8 @@ impl<const C: usize, const R: usize, A: RmAlloc> ControlNode<C, R, A> {
                         aligned_off / 0x1000,
                         aligned_len / 0x1000,
                     ),
-                Backing::Video { pte_kind, .. } => {
-                    let eff_kind = if (flags & FLAG_PTE_KIND_OVERRIDE) != 0 {
-                        kind_override as u8
-                    } else if (flags & FLAG_USE_VIRTUAL_PTE_KIND) != 0 {
-                        dma_pte_kind
-                    } else {
-                        pte_kind
-                    };
+                Backing::Video { .. } => {
+                    let eff_kind = video_eff_kind;
                     let mut mapped_bytes = 0u64;
                     match self.classes.memory.visit_video_range(
                         &mem,

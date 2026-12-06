@@ -871,7 +871,9 @@ pub(crate) fn pre(
     // (`0x2080_8165`) on host `Node` so GSP-RM does not log spurious `0x57` refusals.
     // `0x2080_183c` (BUS_GET_PCI_INFO_V2) is newer than the 580.178.04 export table; it has a
     // synthetic descriptor for the pre-GSP path only, so keep it on host `Node` here as before.
-    if matches!(cmd, 0x0080_1401 | 0x2080_8165 | 0x2080_183c) {
+    // CPU-RM's compute policy query (`0x2080_0195`) stays here too: GSP-RM refuses it with
+    // `0x57`, and cuInit then returns 100.
+    if nv_rs_core::rmapi::server::gsp_host_side_control(cmd) {
         return None;
     }
     let kernel_caller = owner == KERNEL_MODESET_OWNER;
@@ -2313,6 +2315,7 @@ fn sync_hwmon_from_gsp_reply(node: &mut Node, gpu_id: u32, cmd: u32, params: &[u
             if let Some(khz) = mclk {
                 if let Some(f) = node.gpus.facts_mut(gpu_id) {
                     f.live_mclk_khz = khz;
+                    f.live_mclk_observed = true;
                 }
                 if khz >= 1000 {
                     sample.mem_mhz = khz / 1000;
@@ -2795,7 +2798,7 @@ fn map_dma_ga10x_no_flush(
     if pages_n == 0 {
         return Ok(None);
     }
-    let resolve_kind = |default_kind: u8| -> u8 {
+    let resolve_kind = |default_kind: u8, is_sysmem: bool| -> u8 {
         let raw_kind = if (flags & 0x0008_0000) != 0 {
             kind_override as u8
         } else if (flags & 0x8) != 0 {
@@ -2803,17 +2806,24 @@ fn map_dma_ga10x_no_flush(
         } else {
             default_kind
         };
-        match raw_kind {
+        let mapped = match raw_kind {
             0xfe => 0x06,
             0xca => 0x0f,
             k => k,
+        };
+        if nv_rs_core::rmapi::memory::is_turing_compressible_kind(mapped)
+            && (is_sysmem || !nv_rs_core::rmapi::memory::is_turing_compressible_kind(default_kind))
+        {
+            nv_rs_core::rmapi::memory::turing_uncompressed_kind(mapped)
+        } else {
+            mapped
         }
     };
     let mut mapped_pages = 0u64;
     let mut attempted_pages = 0u64;
     let res: Result<(), u32> = match mem.backing {
         nv_rs_core::rmapi::memory::Backing::Video { pte_kind, .. } => {
-            let kind = resolve_kind(pte_kind);
+            let kind = resolve_kind(pte_kind, false);
             let visit_res = node.classes.memory.visit_video_range(
                 &mem,
                 aligned_off,
@@ -2838,7 +2848,7 @@ fn map_dma_ga10x_no_flush(
         }
         nv_rs_core::rmapi::memory::Backing::System { pages, .. }
         | nv_rs_core::rmapi::memory::Backing::UserPages { pages, .. } => {
-            let kind = resolve_kind(0);
+            let kind = resolve_kind(0, true);
             let start_pg = aligned_off >> 12;
             let mut batch = core::mem::MaybeUninit::<[u64; 64]>::uninit();
             let mut r = Ok(());
@@ -4256,13 +4266,6 @@ fn channel(
         g, client, parent, object, class, p, userd_pa, err_pa, err_token, err_off, err_size,
         err_vram, err_mem,
     )
-}
-
-fn device_of(client: u32, gpu: u32) -> Option<u32> {
-    table()
-        .iter()
-        .find(|m| m.used && m.client == client && m.class == 0x80 && m.gpu == gpu)
-        .map(|m| m.object)
 }
 
 /// Display DMA/PIO channel classes requiring `0x2080_0a58` (`INTERNAL_DISPLAY_CHANNEL_PUSHBUFFER`)
