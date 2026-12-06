@@ -32,6 +32,10 @@ the comparator's matching rules, and resolved differences are counted without
 changing the baseline file. Accepted extra or missing steps match by kind,
 the command/class or node/request fields present in the step, and status;
 their parameter size is not part of the baseline signature.
+
+Baseline matching ignores occurrence counts. One accepted extra control
+can suppress multiple identical extras, so a passing comparison may miss
+additional occurrences of an accepted divergence.
 Input errors can also return nonzero; read the diagnostic before treating a
 failure as a driver regression.
 
@@ -57,6 +61,10 @@ unchanged. The comparator checks the normalized ioctl sequence and statuses.
 Parameter sizes are compared for aligned `RM_CONTROL` and `RM_ALLOC` steps;
 extra or missing steps use the size-free signatures described above. Generic
 ioctl steps compare their normalized node kind, request number, and status only.
+An `RM_CONTROL` or `RM_ALLOC` call with a negative `rc` becomes a generic
+ioctl step: its command or class and parameter size are omitted. Such calls
+can compare equal when their node kind, request number, and errno match,
+even if their commands, classes, or parameter sizes differ.
 The comparison does not validate GPU execution or memory contents.
 
 ## Files
