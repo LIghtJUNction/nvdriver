@@ -62,7 +62,11 @@ python3 tools/install_gsp_firmware.py \
 ```
 
 The installer verifies every selected image and license against the archive
-manifest before writing files. It copies images unchanged into
+manifest, then verifies the actual staged bytes before replacing installed files.
+Each accepted archive must contain both `gsp_tu10x.bin` and `gsp_ga10x.bin`.
+An incomplete archive is rejected before creating any installed files, including
+during a same-release reinstall. The archive producer's `ready` status alone
+does not establish this complete GSP image set. The installer copies images unchanged into
 `usr/lib/firmware/nvdriver/<version>/`, installs notices under
 `usr/share/licenses/nvdriver-firmware/<version>/`, and retains the manifest
 under `usr/share/nvdriver/firmware/<version>/`.
@@ -72,9 +76,45 @@ directory or nvidia-utils-owned paths. Adding or reinstalling a release
 preserves other releases. Package maintainers can include the staged tree
 in a standalone firmware package or nvdriver-git.
 
-For an explicit host installation, use `--destdir /` with appropriate
-privileges. Package maintainers can also install the tool under
-`/usr/share/nvdriver/tools/install_gsp_firmware.py`.
+## Install on the host
+
+Root installations require root-controlled inputs. Before reading a manifest
+or file, the installer checks its ownership, write permissions and complete
+parent path. It rejects non-root owners, writable non-sticky directories,
+group/other-writable files and symbolic links. Root-owned entries under a
+root-owned sticky directory remain protected from replacement by other users.
+Non-root package staging keeps the ordinary ownership rules.
+
+Download, verify and extract host-installation inputs in a new private root
+directory. Changing ownership of an existing user-writable extraction tree
+does not authenticate its prior contents. Run this example from a trusted
+nvdriver checkout with Python 3, curl, sha256sum, GNU tar and zstd installed:
+
+```sh
+sudo bash -s -- "$PWD/tools/install_gsp_firmware.py" <<'ROOT'
+set -euo pipefail
+umask 077
+nvdriver_installer=$1
+firmware_stage=$(mktemp -d /root/nvdriver-firmware.XXXXXXXX)
+trap 'rm -rf -- "$firmware_stage"' EXIT
+
+version=580.178.04
+asset="nvidia-linux-x86_64-${version}-firmware.tar.zst"
+base="https://github.com/nvdriver/nvdriver-firmware/releases/download/linux-v${version}"
+cd "$firmware_stage"
+curl --fail --location --output "$asset" "$base/$asset"
+curl --fail --location --output "$asset.sha256" "$base/$asset.sha256"
+sha256sum --check "$asset.sha256"
+mkdir extracted
+tar --zstd --extract --file "$asset" --directory extracted \
+    --no-same-owner --no-same-permissions
+python3 "$nvdriver_installer" --destdir / "$firmware_stage/extracted"
+ROOT
+```
+
+The installer itself must be trusted code. Packages can install it under
+`/usr/share/nvdriver/tools/install_gsp_firmware.py`; use that absolute path
+instead of the checkout path when invoking the root shell.
 
 ## Early boot
 
