@@ -70,7 +70,7 @@ class FirmwareStoreTests(unittest.TestCase):
         return tuple(map(int, output.split()))
 
     def test_private_store_precedes_stock_for_both_families_and_abis(self):
-        for version in ("580.178.04", "580.196.07", "620.70.06", "620.73.04"):
+        for version in ("580.178.04", "580.196.07", "620.70.06", "620.73.04", "620.85.02"):
             for image in sorted(installer.GSP_IMAGES):
                 with self.subTest(version=version, image=image):
                     self.write(f"nvdriver/{version}/{image}", b"private")
