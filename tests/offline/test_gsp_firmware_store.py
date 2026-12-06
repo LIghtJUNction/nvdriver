@@ -32,7 +32,9 @@ class FirmwareStoreTests(unittest.TestCase):
         ], check=True)
 
     def setUp(self):
-        self.root = Path(self.enterContext(tempfile.TemporaryDirectory()))
+        temporary = tempfile.TemporaryDirectory()
+        self.addCleanup(temporary.cleanup)
+        self.root = Path(temporary.name)
         self.dest = self.root / "package"
         self.firmware = self.dest / "usr/lib/firmware"
 

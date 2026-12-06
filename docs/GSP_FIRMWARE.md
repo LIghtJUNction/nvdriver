@@ -52,7 +52,8 @@ manifests and redistribution notices. Download the desired versions and
 architecture, verify each archive against its published SHA-256 checksum,
 and extract each archive into a separate directory.
 
-Stage multiple releases into a package root:
+The installer uses the Python 3.9+ standard library. Stage multiple releases
+into a package root:
 
 ```sh
 python3 tools/install_gsp_firmware.py \

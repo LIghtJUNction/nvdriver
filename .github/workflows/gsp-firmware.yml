@@ -28,13 +28,20 @@ permissions:
 jobs:
   firmware-store:
     runs-on: ubuntu-latest
+    strategy:
+      matrix:
+        python: ['3.9', '3.10', '3.12']
     steps:
       - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6
         with:
           persist-credentials: false
+      - uses: actions/setup-python@ece7cb06caefa5fff74198d8649806c4678c61a1 # v6
+        with:
+          python-version: ${{ matrix.python }}
       - name: Test production lookup, installer and early-boot files
         run: python3 tests/offline/test_gsp_firmware_store.py
       - name: Stage official R580 and R620 release archives
+        if: matrix.python == '3.12'
         env:
           GH_TOKEN: ${{ github.token }}
         run: |

@@ -24,9 +24,11 @@ def verified_file(source, record):
     expected = record["sha256"]
     if not isinstance(expected, str) or not re.fullmatch(r"[0-9a-f]{64}", expected):
         raise ValueError(f"invalid SHA-256 for {relative}")
+    digest = hashlib.sha256()
     with path.open("rb") as stream:
-        digest = hashlib.file_digest(stream, "sha256").hexdigest()
-    if path.stat().st_size != record["size"] or digest != expected:
+        for chunk in iter(lambda: stream.read(1024 * 1024), b""):
+            digest.update(chunk)
+    if path.stat().st_size != record["size"] or digest.hexdigest() != expected:
         raise ValueError(f"firmware archive verification failed: {relative}")
     return path
 
