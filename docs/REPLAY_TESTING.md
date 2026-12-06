@@ -82,6 +82,11 @@ capture into an original-driver golden.
   `diff` aligns a candidate by command or class and parameter size. For InfoROM version
   queries it also aligns by the three-byte object type when both traces record the input.
   It compares UVM `rm_status` when the stock capture included it.
+  An `RM_CONTROL` or `RM_ALLOC` call with a negative `rc` is normalized as a
+  generic ioctl step, retaining only node kind, request number, and errno.
+  Its command or class and parameter size are omitted, so matching failed
+  calls can compare equal despite different commands, classes, or sizes.
+  These comparisons do not validate GPU execution or memory contents.
 - `captures/stock/*.jsonl`: raw stock recordings (evidence, category `[O]`). Not committed: they embed the GPU UUID. Re-record locally with `capture_stock.sh`.
 - `captures/golden/stock-620.73.04.json`, `controls.tsv`: normalised transcript and the control set.
 - `captures/golden/controls-580.178.04.tsv` is generated from the committed
@@ -92,7 +97,9 @@ capture into an original-driver golden.
   not match. The offline test fails on a new entry and on a stale one.
 - `captures/baseline/*.json`: divergences of the candidate driver you accept, written locally by
   `replay_live.sh --update`. The ordinary live gate fails on new divergences and reports fixed
-  ones, counting repeated occurrences. Review an existing baseline with the new comparator
+  ones, counting repeated occurrences. If a baseline accepts one occurrence of a
+  divergence and the candidate contains two, the extra occurrence is new.
+  Review an existing baseline with the new comparator
   before updating it, since divergence descriptions now include parameter sizes and InfoROM
   object types. The offline `diff` command can update it from an existing recording.
 - Workloads: `nvidia-smi -L`, `nvidia-smi`, `tools/ioctl_capture/cuda_basic.py` (cuInit, context,
