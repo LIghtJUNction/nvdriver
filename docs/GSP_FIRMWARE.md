@@ -77,8 +77,13 @@ preserves other releases. Package maintainers can include the staged tree
 in a standalone firmware package or nvdriver-git.
 
 Concurrent installer invocations into the same firmware store wait for an
-exclusive directory lock. The lock covers staging and publication of images,
-licenses and manifests. Rebuild the initramfs after all installers finish.
+exclusive lock on the store's persistent `.install.lock` file. A new lock file
+is created with mode 0600, subject to the process umask; an existing one must
+be a regular file owned by the installing
+user with no group or other permissions. The installer rejects unsafe locks
+without changing their permissions and keeps the lock file across installs.
+The lock covers staging and publication of images, licenses and manifests.
+Rebuild the initramfs after all installers finish.
 
 ## Install on the host
 

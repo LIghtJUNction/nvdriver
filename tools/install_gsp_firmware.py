@@ -134,10 +134,15 @@ def install_archives(sources, destdir):
             plans.append((source_file, Path(destdir) / relative, size, digest))
 
     store = prepare_destination_directory(Path(destdir) / "usr/lib/firmware/nvdriver")
-    store_fd = os.open(store, os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW)
+    lock_path = store / ".install.lock"
+    lock_fd = os.open(lock_path, os.O_CREAT | os.O_RDWR | os.O_NOFOLLOW, 0o600)
     try:
-        # Lock the directory itself, keeping one stable lock for this store.
-        fcntl.flock(store_fd, fcntl.LOCK_EX)
+        info = os.fstat(lock_fd)
+        if (not stat.S_ISREG(info.st_mode) or info.st_uid != os.geteuid() or
+                info.st_mode & 0o077):
+            raise ValueError(f"unsafe firmware store lock: {lock_path}")
+        # Keep this private file in place so all installers lock the same inode.
+        fcntl.flock(lock_fd, fcntl.LOCK_EX)
         # Stage and verify every archive before replacing any installed file.
         staged_files = []
         try:
@@ -163,7 +168,7 @@ def install_archives(sources, destdir):
             for temporary, _ in staged_files:
                 temporary.unlink(missing_ok=True)
     finally:
-        os.close(store_fd)
+        os.close(lock_fd)
     return versions
 
 
