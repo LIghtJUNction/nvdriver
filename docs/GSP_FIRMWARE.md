@@ -76,13 +76,20 @@ directory or nvidia-utils-owned paths. Adding or reinstalling a release
 preserves other releases. Package maintainers can include the staged tree
 in a standalone firmware package or nvdriver-git.
 
+Concurrent installer invocations into the same firmware store wait for an
+exclusive directory lock. The lock covers staging and publication of images,
+licenses and manifests. Rebuild the initramfs after all installers finish.
+
 ## Install on the host
 
-Root installations require root-controlled inputs. Before reading a manifest
-or file, the installer checks its ownership, write permissions and complete
-parent path. It rejects non-root owners, writable non-sticky directories,
-group/other-writable files and symbolic links. Root-owned entries under a
-root-owned sticky directory remain protected from replacement by other users.
+Root installations require root-controlled inputs and destination directories.
+Before reading a manifest or file, the installer checks its ownership, write
+permissions and complete parent path. It rejects non-root owners, writable
+non-sticky directories, group/other-writable files and symbolic links.
+Root-owned entries under a root-owned sticky directory remain protected
+from replacement by other users.
+The same checks cover existing destination directories. Missing directories
+are created one component at a time with mode 0755, subject to the process umask.
 Non-root package staging keeps the ordinary ownership rules.
 
 Download, verify and extract host-installation inputs in a new private root
@@ -147,5 +154,7 @@ It runs the production C lookup against a file-backed firmware API fixture
 and exercises the real installer and mkinitcpio drop-in. Cases cover both
 image families, R580/R620 releases, missing-file fallback, error propagation,
 580.196.07 selection, stock package replacement, integrity and coexistence.
+The suite repeats with simulated root-owned paths and covers destination
+permissions, missing-input errors and synchronized concurrent installations.
 The focused CI workflow also stages published 580.178.04 and 620.70.06
 archives and compares installed bytes with the extracted originals.

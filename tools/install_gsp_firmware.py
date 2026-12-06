@@ -2,6 +2,7 @@
 """Install verified GSP images from extracted nvdriver-firmware release archives."""
 
 import argparse
+import fcntl
 import hashlib
 import json
 import os
@@ -14,16 +15,40 @@ import tempfile
 GSP_IMAGES = {"gsp_tu10x.bin", "gsp_ga10x.bin"}
 
 
+def check_root_controlled(path, info):
+    sticky_directory = stat.S_ISDIR(info.st_mode) and info.st_mode & stat.S_ISVTX
+    if (info.st_uid != 0 or stat.S_ISLNK(info.st_mode) or
+            (info.st_mode & 0o022 and not sticky_directory)):
+        raise ValueError(f"privileged firmware path is not root-controlled: {path}")
+
+
 def check_privileged_source(path):
     if os.geteuid() != 0:
         return
     path = path.absolute()
     for entry in reversed((path, *path.parents)):
-        info = entry.lstat()
-        sticky_directory = stat.S_ISDIR(info.st_mode) and info.st_mode & stat.S_ISVTX
-        if (info.st_uid != 0 or stat.S_ISLNK(info.st_mode) or
-                (info.st_mode & 0o022 and not sticky_directory)):
-            raise ValueError(f"privileged firmware input is not root-controlled: {entry}")
+        try:
+            info = entry.lstat()
+        except FileNotFoundError as error:
+            raise ValueError(f"missing archive file: {path}") from error
+        check_root_controlled(entry, info)
+
+
+def prepare_destination_directory(path):
+    path = path.absolute()
+    if os.geteuid() != 0:
+        path.mkdir(parents=True, exist_ok=True)
+        return path
+    for entry in reversed((path, *path.parents)):
+        try:
+            info = entry.lstat()
+        except FileNotFoundError:
+            entry.mkdir(mode=0o755, exist_ok=True)
+            info = entry.lstat()
+        check_root_controlled(entry, info)
+        if not stat.S_ISDIR(info.st_mode):
+            raise ValueError(f"firmware destination is not a directory: {entry}")
+    return path
 
 
 def verified_file(source, record):
@@ -108,30 +133,37 @@ def install_archives(sources, destdir):
             destinations.add(relative)
             plans.append((source_file, Path(destdir) / relative, size, digest))
 
-    # Stage and verify every archive before replacing any installed file.
-    staged_files = []
+    store = prepare_destination_directory(Path(destdir) / "usr/lib/firmware/nvdriver")
+    store_fd = os.open(store, os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW)
     try:
-        for source_file, destination, expected_size, expected_digest in plans:
-            destination.parent.mkdir(parents=True, exist_ok=True)
-            with tempfile.NamedTemporaryFile(dir=destination.parent, delete=False) as staged:
-                temporary = Path(staged.name)
-                staged_files.append((temporary, destination))
-                size, digest = 0, hashlib.sha256()
-                check_privileged_source(source_file)
-                with source_file.open("rb") as stream:
-                    for chunk in iter(lambda: stream.read(1024 * 1024), b""):
-                        staged.write(chunk)
-                        size += len(chunk)
-                        digest.update(chunk)
-                if size != expected_size or digest.hexdigest() != expected_digest:
-                    raise ValueError(f"firmware archive verification failed: {source_file}")
-                staged.flush()
-                os.fchmod(staged.fileno(), 0o644)
-        for temporary, destination in staged_files:
-            os.replace(temporary, destination)
+        # Lock the directory itself, keeping one stable lock for this store.
+        fcntl.flock(store_fd, fcntl.LOCK_EX)
+        # Stage and verify every archive before replacing any installed file.
+        staged_files = []
+        try:
+            for source_file, destination, expected_size, expected_digest in plans:
+                prepare_destination_directory(destination.parent)
+                with tempfile.NamedTemporaryFile(dir=destination.parent, delete=False) as staged:
+                    temporary = Path(staged.name)
+                    staged_files.append((temporary, destination))
+                    size, digest = 0, hashlib.sha256()
+                    check_privileged_source(source_file)
+                    with source_file.open("rb") as stream:
+                        for chunk in iter(lambda: stream.read(1024 * 1024), b""):
+                            staged.write(chunk)
+                            size += len(chunk)
+                            digest.update(chunk)
+                    if size != expected_size or digest.hexdigest() != expected_digest:
+                        raise ValueError(f"firmware archive verification failed: {source_file}")
+                    staged.flush()
+                    os.fchmod(staged.fileno(), 0o644)
+            for temporary, destination in staged_files:
+                os.replace(temporary, destination)
+        finally:
+            for temporary, _ in staged_files:
+                temporary.unlink(missing_ok=True)
     finally:
-        for temporary, _ in staged_files:
-            temporary.unlink(missing_ok=True)
+        os.close(store_fd)
     return versions
 
 

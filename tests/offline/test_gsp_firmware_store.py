@@ -4,12 +4,14 @@ import errno
 import hashlib
 import importlib.util
 import json
+import multiprocessing
 import os
 from pathlib import Path
 import shutil
 import subprocess
 import sys
 import tempfile
+import traceback
 from types import SimpleNamespace
 import unittest
 from unittest import mock
@@ -20,6 +22,56 @@ INSTALLER = ROOT / "tools/install_gsp_firmware.py"
 SPEC = importlib.util.spec_from_file_location("install_gsp_firmware", INSTALLER)
 installer = importlib.util.module_from_spec(SPEC)
 SPEC.loader.exec_module(installer)
+
+
+def synchronized_install(source, destination, role, events, results):
+    chmod, replace, flock = installer.os.fchmod, installer.os.replace, installer.fcntl.flock
+    staged, published = False, False
+
+    def wait(name):
+        if not events[name].wait(10):
+            raise AssertionError(f"timed out waiting for {name}")
+
+    def pause_stage(fd, mode):
+        nonlocal staged
+        chmod(fd, mode)
+        if not staged:
+            staged = True
+            events["stage_reached"].set()
+            wait("release_stage")
+
+    def pause_publication(source_path, destination_path):
+        nonlocal published
+        replace(source_path, destination_path)
+        if not published:
+            published = True
+            events["publication_reached"].set()
+            wait("release_publication")
+
+    def observe_lock(fd, operation):
+        for signal in ("stage_blocked", "publication_blocked"):
+            if signal == "publication_blocked":
+                wait("probe_publication")
+            try:
+                flock(fd, operation | installer.fcntl.LOCK_NB)
+            except BlockingIOError:
+                events[signal].set()
+            else:
+                flock(fd, installer.fcntl.LOCK_UN)
+                raise AssertionError(f"destination lock was not held during {signal}")
+        flock(fd, operation)
+
+    try:
+        if role == "first":
+            with mock.patch.object(installer.os, "fchmod", side_effect=pause_stage), \
+                    mock.patch.object(installer.os, "replace", side_effect=pause_publication):
+                versions = installer.install_archives([source], destination)
+        else:
+            with mock.patch.object(installer.fcntl, "flock", side_effect=observe_lock):
+                versions = installer.install_archives([source], destination)
+        results.put((role, versions, None))
+    except Exception:
+        results.put((role, None, traceback.format_exc()))
 
 
 class FirmwareStoreTests(unittest.TestCase):
@@ -200,7 +252,7 @@ class FirmwareStoreTests(unittest.TestCase):
                 st_mode=info.st_mode | (0o020 if path == writable_path else 0),
             )
 
-        return mock.patch.object(Path, "lstat", autospec=True, side_effect=metadata)
+        return mock.patch.object(Path, "lstat", new=metadata)
 
     def test_privileged_install_accepts_root_owned_inputs_under_sticky_parent(self):
         source = self.archive("580.178.04")
@@ -256,6 +308,140 @@ class FirmwareStoreTests(unittest.TestCase):
         source = self.archive("580.178.04")
         with mock.patch.object(installer.os, "geteuid", return_value=1000):
             self.assertEqual(installer.install_archives([source], self.dest), ["580.178.04"])
+
+    def test_privileged_install_rejects_untrusted_destination_directories(self):
+        source = self.archive("580.178.04")
+        cases = (
+            (".", "owner"),
+            ("usr/lib/firmware", "writable"),
+            ("usr/lib/firmware/nvdriver", "symlink"),
+            ("usr/share/licenses", "symlink"),
+            ("usr/share/nvdriver", "writable"),
+        )
+        for index, (relative, kind) in enumerate(cases):
+            with self.subTest(relative=relative, kind=kind):
+                destination = self.root / f"destination-{index}"
+                destination.mkdir()
+                old = destination / "installed"
+                old.write_bytes(b"unchanged")
+                entry = destination / relative
+                outside = self.root / f"outside-{index}"
+                if kind == "symlink":
+                    outside.mkdir()
+                    entry.parent.mkdir(parents=True, exist_ok=True)
+                    entry.symlink_to(outside, target_is_directory=True)
+                else:
+                    entry.mkdir(parents=True, exist_ok=True)
+                with mock.patch.object(installer.os, "geteuid", return_value=0), \
+                        self.root_owned_tree(
+                            owner_path=entry if kind == "owner" else None,
+                            writable_path=entry if kind == "writable" else None):
+                    with self.assertRaisesRegex(ValueError, "not root-controlled"):
+                        installer.install_archives([source], destination)
+                files = {path.relative_to(destination): path.read_bytes()
+                         for path in destination.rglob("*") if path.is_file()}
+                self.assertEqual(files, {Path("installed"): b"unchanged"})
+                if kind == "symlink":
+                    self.assertEqual(list(outside.iterdir()), [])
+
+    def test_privileged_destination_creation_checks_after_parent_traversal(self):
+        source = self.archive("580.178.04")
+        unsafe = self.root / "unsafe"
+        unsafe.mkdir(mode=0o755)
+        unsafe.chmod(0o777)
+        missing = self.root / "missing"
+        destination = missing / ".." / "unsafe"
+        with mock.patch.object(installer.os, "geteuid", return_value=0), self.root_owned_tree():
+            with self.assertRaisesRegex(ValueError, "not root-controlled"):
+                installer.install_archives([source], destination)
+        self.assertTrue(missing.is_dir())
+        self.assertEqual(missing.stat().st_mode & 0o022, 0)
+        self.assertEqual(list(unsafe.iterdir()), [])
+
+    def test_failed_staging_releases_store_lock(self):
+        self.assert_changed_source_rejected("files/firmware/gsp_ga10x.bin")
+        store = self.dest / "usr/lib/firmware/nvdriver"
+        fd = os.open(store, os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW)
+        try:
+            installer.fcntl.flock(fd, installer.fcntl.LOCK_EX | installer.fcntl.LOCK_NB)
+        finally:
+            os.close(fd)
+
+    def test_concurrent_installs_serialize_staging_and_publication(self):
+        version = "580.178.04"
+        first = self.archive(version)
+        second = self.root / "second-archive"
+        shutil.copytree(first, second)
+        manifest_path = second / "manifest.json"
+        manifest = json.loads(manifest_path.read_text())
+        for record in manifest["files"]:
+            path = second / record["path"]
+            data = path.read_bytes() + b":second"
+            path.write_bytes(data)
+            record.update(size=len(data), sha256=hashlib.sha256(data).hexdigest())
+        manifest_path.write_text(json.dumps(manifest))
+
+        context = multiprocessing.get_context("fork")
+        events = {name: context.Event() for name in (
+            "stage_reached", "release_stage", "publication_reached", "release_publication",
+            "stage_blocked", "probe_publication", "publication_blocked",
+        )}
+        results = context.Queue()
+        processes = []
+        try:
+            first_process = context.Process(
+                target=synchronized_install,
+                args=(first, self.dest, "first", events, results),
+            )
+            first_process.start()
+            processes.append(first_process)
+            self.assertTrue(events["stage_reached"].wait(10), "first installer did not stage")
+            second_process = context.Process(
+                target=synchronized_install,
+                args=(second, self.dest, "second", events, results),
+            )
+            second_process.start()
+            processes.append(second_process)
+            self.assertTrue(events["stage_blocked"].wait(10), "staging was not locked")
+            events["release_stage"].set()
+            self.assertTrue(events["publication_reached"].wait(10), "publication did not start")
+            events["probe_publication"].set()
+            self.assertTrue(events["publication_blocked"].wait(10), "publication was not locked")
+            events["release_publication"].set()
+            for process in processes:
+                process.join(10)
+                self.assertEqual(process.exitcode, 0, "installer process did not finish")
+            outcomes = {role: (versions, error) for role, versions, error in (
+                results.get(timeout=10), results.get(timeout=10),
+            )}
+            for role in ("first", "second"):
+                versions, error = outcomes[role]
+                self.assertIsNone(error, error)
+                self.assertEqual(versions, [version])
+        finally:
+            events["release_stage"].set()
+            events["probe_publication"].set()
+            events["release_publication"].set()
+            for process in processes:
+                process.join(10)
+                if process.is_alive():
+                    process.terminate()
+                    process.join(10)
+            results.close()
+            results.join_thread()
+
+        expected = {
+            Path("usr/lib/firmware/nvdriver") / version / image:
+                (second / "files/firmware" / image).read_bytes()
+            for image in installer.GSP_IMAGES
+        }
+        expected[Path("usr/share/licenses/nvdriver-firmware") / version / "LICENSE"] = \
+            (second / "licenses/LICENSE").read_bytes()
+        expected[Path("usr/share/nvdriver/firmware") / version / "manifest.json"] = \
+            manifest_path.read_bytes()
+        actual = {path.relative_to(self.dest): path.read_bytes()
+                  for path in self.dest.rglob("*") if path.is_file()}
+        self.assertEqual(actual, expected)
 
     def test_partial_gsp_archive_rejected_before_installation(self):
         for image in sorted(installer.GSP_IMAGES):
@@ -354,6 +540,19 @@ class FirmwareStoreTests(unittest.TestCase):
             expected.add(str(self.write("nvdriver/" + relative, b"image")))
         self.write("nvdriver/manifest.json", b"metadata")
         self.assertEqual(set(self.initramfs_files()), expected)
+
+
+class RootFirmwareStoreTests(FirmwareStoreTests):
+    """Repeat the full suite with the root-only validation paths enabled."""
+
+    def setUp(self):
+        super().setUp()
+        ownership = self.root_owned_tree()
+        ownership.start()
+        self.addCleanup(ownership.stop)
+        privilege = mock.patch.object(installer.os, "geteuid", return_value=0)
+        privilege.start()
+        self.addCleanup(privilege.stop)
 
 
 if __name__ == "__main__":
