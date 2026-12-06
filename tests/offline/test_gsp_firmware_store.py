@@ -339,7 +339,17 @@ class FirmwareStoreTests(unittest.TestCase):
 
     def test_unprivileged_package_staging_accepts_user_owned_source(self):
         source = self.archive("580.178.04")
-        with mock.patch.object(installer.os, "geteuid", return_value=1000):
+
+        def descriptor_metadata(fd):
+            info = REAL_FSTAT(fd)
+            if info.st_uid == REAL_EUID:
+                fields = list(info)
+                fields[4] = 1000
+                return os.stat_result(fields)
+            return info
+
+        with mock.patch.object(installer.os, "geteuid", return_value=1000), \
+                mock.patch.object(installer.os, "fstat", new=descriptor_metadata):
             self.assertEqual(installer.install_archives([source], self.dest), ["580.178.04"])
 
     def test_privileged_install_rejects_untrusted_destination_directories(self):
@@ -375,6 +385,51 @@ class FirmwareStoreTests(unittest.TestCase):
                 self.assertEqual(files, {Path("installed"): b"unchanged"})
                 if kind == "symlink":
                     self.assertEqual(list(outside.iterdir()), [])
+
+    def test_privileged_install_rejects_writable_sticky_output_directories(self):
+        source = self.archive("580.178.04")
+        license_path = source / "licenses/nested/LICENSE"
+        license_path.parent.mkdir()
+        (source / "licenses/LICENSE").rename(license_path)
+        manifest_path = source / "manifest.json"
+        manifest = json.loads(manifest_path.read_text())
+        for record in manifest["files"]:
+            if record["type"] == "license":
+                record["path"] = "licenses/nested/LICENSE"
+        manifest_path.write_text(json.dumps(manifest))
+        directories = (
+            "usr/lib/firmware/nvdriver",
+            "usr/lib/firmware/nvdriver/580.178.04",
+            "usr/share/licenses/nvdriver-firmware/580.178.04/nested",
+            "usr/share/nvdriver/firmware/580.178.04",
+        )
+        for index, relative in enumerate(directories):
+            for mode in (0o1777, 0o1775):
+                with self.subTest(relative=relative, mode=oct(mode)):
+                    destination = self.root / f"sticky-destination-{index}-{mode:o}"
+                    entry = destination / relative
+                    entry.mkdir(parents=True)
+                    entry.chmod(mode)
+                    (destination / "installed").write_bytes(b"unchanged")
+                    with mock.patch.object(installer.os, "geteuid", return_value=0), \
+                            self.root_owned_tree(), \
+                            mock.patch.object(installer.os, "replace") as publish:
+                        with self.assertRaisesRegex(ValueError, "not root-controlled"):
+                            installer.install_archives([source], destination)
+                        publish.assert_not_called()
+                    self.assertEqual(self.installed_files(destination),
+                                     {Path("installed"): b"unchanged"})
+                    self.assertEqual(entry.stat().st_mode & 0o7777, mode)
+                    lock = destination / STORE_LOCK
+                    if index == 0:
+                        self.assertFalse(lock.exists())
+                    else:
+                        fd = os.open(lock, os.O_RDWR | os.O_NOFOLLOW)
+                        try:
+                            installer.fcntl.flock(
+                                fd, installer.fcntl.LOCK_EX | installer.fcntl.LOCK_NB)
+                        finally:
+                            os.close(fd)
 
     def test_privileged_destination_creation_checks_after_parent_traversal(self):
         source = self.archive("580.178.04")
