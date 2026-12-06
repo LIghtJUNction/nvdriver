@@ -95,6 +95,9 @@ Root-owned entries under a root-owned sticky directory remain protected
 from replacement by other users.
 The same checks cover existing destination directories. Missing directories
 are created one component at a time with mode 0755, subject to the process umask.
+The firmware store and each file's destination directory must also have no
+group or other write permissions, even when sticky. Sticky ancestors such as
+`/tmp` remain supported.
 Non-root package staging keeps the ordinary ownership rules.
 
 Download, verify and extract host-installation inputs in a new private root

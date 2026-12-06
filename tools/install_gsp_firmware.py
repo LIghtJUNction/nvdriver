@@ -48,6 +48,8 @@ def prepare_destination_directory(path):
         check_root_controlled(entry, info)
         if not stat.S_ISDIR(info.st_mode):
             raise ValueError(f"firmware destination is not a directory: {entry}")
+        if entry == path and info.st_mode & 0o022:
+            raise ValueError(f"privileged firmware destination is not root-controlled: {entry}")
     return path
 
 
