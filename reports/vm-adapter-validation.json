@@ -88,17 +88,17 @@
     "-device",
     "edu,addr=01.0,dma_mask=4294967295",
     "-kernel",
-    "/home/packy/build/nvdriver-src/target/vm/vmlinuz",
+    "/home/lightjunction/Documents/GITHUB/nvdriver/target/vm/vmlinuz",
     "-initrd",
-    "/home/packy/build/nvdriver-src/target/vm/initramfs.cpio.gz",
+    "/home/lightjunction/Documents/GITHUB/nvdriver/target/vm/initramfs.cpio.gz",
     "-append",
     "console=ttyS0 rdinit=/init panic=-1 nokaslr ignore_loglevel"
   ],
   "scope": "Real Linux PCI/MMIO/coherent-DMA/IRQ adapters and Rust-backed unpublished GV100-format page tables and coherent instance blocks in QEMU EDU, not NVIDIA hardware or CUDA parity. Production adapter sources use guest-only EDU admission macro.",
   "inputs": {
-    "target/vm/vmlinuz": "071e7c01602601f2b04af4a60fa180b103aedbba6e2c921089390b758f33e941",
-    "target/vm/initramfs.cpio.gz": "5e37efd2db7c02bb8890a9dace69dbf889029536783a62e189abe12f867d060a",
-    "target/vm-module/nv_rs_edu_test.ko": "06cf37deeb5660d85e52dd07ad8da0cfc0e17e430cfe8b6ca92f90e548a532af"
+    "target/vm/vmlinuz": "a9276f97f7c61c575953f325d8beb7fdecbf04d88eda78fe527bab6ba40a112a",
+    "target/vm/initramfs.cpio.gz": "b298dc12b9f0e0153b9c05636400ef34caad94ca46f0e347d331c98e86deefae",
+    "target/vm-module/nv_rs_edu_test.ko": "98d780a96ef752e79bc137c287c26ff2b2b673ac991a38c475607d7aebe90f2c"
   },
   "specification": "https://www.qemu.org/docs/master/specs/edu.html"
 }
