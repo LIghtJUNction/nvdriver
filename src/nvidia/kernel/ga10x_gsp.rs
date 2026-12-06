@@ -489,6 +489,8 @@ pub(crate) struct Ga10xGsp {
     vbios: *mut u8,
     booter_load: Hs,
     booter_unload: Hs,
+    /// Partial new images, or the old pair after commit, retained until DMA retirement succeeds.
+    pending_booters: *mut [Hs; 2],
     fwsec_sb: Hs,
     frts: Hs,
     boot: DmaBuf,
@@ -1275,17 +1277,38 @@ impl Ga10xGsp {
         Ok(())
     }
 
+    /// Keep the staging owner reachable until both fallible DMA retirements finish.
+    #[inline(never)]
+    fn retire_pending_booters(&mut self) -> Result<(), i32> {
+        let pending = self.pending_booters;
+        if pending.is_null() {
+            return Ok(());
+        }
+        // Safety: pending_booters uniquely owns this Heap::into_raw allocation.
+        // Do not reconstruct the Heap before a fallible operation: an early
+        // return must retain the descriptors and their current mapping state.
+        let images = unsafe { &mut *pending };
+        images[0].buf.try_free(&mut self.dma)?;
+        images[1].buf.try_free(&mut self.dma)?;
+        self.pending_booters = ptr::null_mut();
+        drop(unsafe { Heap::from_raw(pending) });
+        Ok(())
+    }
+
     /// Replaces the bundled Booters only after both new images are ready.
     #[inline(never)]
     fn booter_rebuild_for_release(
         &mut self,
         release: nv_rs_core::gpu::gsp_image::GspFwRelease,
     ) -> Result<(), i32> {
+        self.retire_pending_booters()?;
         let (load, unload) = booters_for(self.fw_family, release).ok_or(EOPNOTSUPP)?;
         // Safety: all-zero Hs and DmaBuf fields are valid. Keep the two images on
         // the heap rather than introducing a large kernel-stack staging object.
-        let mut staging = unsafe { Heap::<[Hs; 2]>::zeroed() }.ok_or(ENOMEM)?;
-        let images = staging.get();
+        let staging = unsafe { Heap::<[Hs; 2]>::zeroed() }.ok_or(ENOMEM)?;
+        self.pending_booters = staging.into_raw();
+        // Safety: retain the unique owner in self before any fallible build.
+        let images = unsafe { &mut *self.pending_booters };
         let result = Self::booter_build_image(&mut self.dma, &mut images[0], 0, load)
             .and_then(|()| Self::booter_build_image(&mut self.dma, &mut images[1], 1, unload));
         if result.is_ok() {
@@ -1293,11 +1316,11 @@ impl Ga10xGsp {
             core::mem::swap(&mut self.booter_unload, &mut images[1]);
             self.release = release;
         }
-        // On failure these are partial new images; on success they are the old
-        // pair. The live pair and its release stay intact until the commit above.
-        images[0].buf.free(&mut self.dma);
-        images[1].buf.free(&mut self.dma);
-        result
+        // On failure retain any partial new images; after commit retain the old
+        // pair without rolling back the new one. Preserve the original build
+        // error if retirement fails too, and leave its owner available to retry.
+        let retired = self.retire_pending_booters();
+        result.and(retired)
     }
 
     /// A ucode slot and the DMA context, borrowed together.
@@ -3307,6 +3330,7 @@ impl Ga10xGsp {
     fn free_all(&mut self) -> Result<(), i32> {
         self.shm_cpu = ptr::null_mut();
         self.shm_bytes = 0;
+        self.retire_pending_booters()?;
         let dma = &mut self.dma;
         for hs in [
             &mut self.booter_load,

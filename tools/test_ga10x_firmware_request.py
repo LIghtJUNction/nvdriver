@@ -2,7 +2,7 @@
 """Compile production firmware selection and booter staging against fault injection.
 
 The method and release/path declarations are extracted unchanged from the supplied
-production Rust source. Booter parsers, staging, DMA buffer ownership and signature
+production Rust source. Booter parsers, staging, DMA retirement and signature
 patching also use extracted production code. Linux firmware I/O, DMA backend calls,
 heap allocation, fuse reads, the version lock and gsprm_copy are fixture boundaries.
 No kernel, firmware installation, GPU or Cargo dependency is required.
@@ -196,6 +196,10 @@ struct State {
     selected_release: Release,
     allocations: u8,
     live_heaps: usize,
+    heap_allocations: usize,
+    paged_release_attempts: usize,
+    close_attempts: usize,
+    context_closed: bool,
     buffers: HashMap<u64, Vec<u8>>,
     mapped_buffers: HashSet<u64>,
     unmap_attempts: Vec<u64>,
@@ -213,6 +217,8 @@ impl Default for State {
             write_failure: None, heap_failure: false,
             missing_booters: false, bad_booter: None,
             selected_release: Release::V580_178_04, allocations: 0, live_heaps: 0,
+            heap_allocations: 0, paged_release_attempts: 0,
+            close_attempts: 0, context_closed: false,
             buffers: HashMap::new(), mapped_buffers: HashSet::new(),
             unmap_attempts: Vec::new(), release_attempts: Vec::new(), freed: Vec::new(),
         }
@@ -276,6 +282,7 @@ impl LinuxDma {
         STATE.with(|cell| {
             let mut state = cell.borrow_mut();
             assert_eq!(state.live_handles.len(), 1);
+            assert!(!state.context_closed, "allocation after DMA context close");
             let which = state.allocations;
             state.allocations += 1;
             let release = state.selected_release;
@@ -341,6 +348,21 @@ impl LinuxDma {
             Ok(())
         })
     }
+    unsafe fn release_paged(&mut self) -> Result<(), DmaError> {
+        STATE.with(|cell| cell.borrow_mut().paged_release_attempts += 1);
+        Ok(())
+    }
+    fn close_in_place(&mut self) -> Result<(), DmaError> {
+        STATE.with(|cell| {
+            let mut state = cell.borrow_mut();
+            state.close_attempts += 1;
+            assert!(!state.context_closed, "double DMA context close");
+            if !state.buffers.is_empty() { return Err(DmaError(EBUSY)); }
+            assert!(state.mapped_buffers.is_empty());
+            state.context_closed = true;
+            Ok(())
+        })
+    }
 }
 struct Heap<T>(Box<T>);
 impl<T> Heap<T> {
@@ -349,12 +371,20 @@ impl<T> Heap<T> {
             let mut state = cell.borrow_mut();
             if state.heap_failure { return false; }
             state.live_heaps += 1;
+            state.heap_allocations += 1;
             true
         });
         if !available { return None; }
         Some(Self(Box::new(unsafe { core::mem::zeroed() })))
     }
     fn get(&mut self) -> &mut T { &mut self.0 }
+    fn into_raw(self) -> *mut T {
+        let heap = core::mem::ManuallyDrop::new(self);
+        Box::into_raw(unsafe { ptr::read(&heap.0) })
+    }
+    unsafe fn from_raw(p: *mut T) -> Option<Self> {
+        if p.is_null() { None } else { Some(Self(unsafe { Box::from_raw(p) })) }
+    }
 }
 impl<T> Drop for Heap<T> {
     fn drop(&mut self) {
@@ -445,20 +475,42 @@ struct Ga10xGsp {
     release: Release,
     fw_family: Family,
     dma: LinuxDma,
+    dma_open: bool,
     booter_load: Hs,
     booter_unload: Hs,
+    pending_booters: *mut [Hs; 2],
     fwsec_sb: Hs,
     frts: Hs,
     vbios: *mut u8,
+    boot: DmaBuf,
+    sig: DmaBuf,
+    wpr_meta: DmaBuf,
+    libos: DmaBuf,
+    logs: [DmaBuf; 3],
+    rmargs: DmaBuf,
+    shm: DmaBuf,
+    shm_cpu: *mut u8,
+    shm_bytes: usize,
+    sysmem_flush: DmaBuf,
+    fmc: DmaBuf,
+    fmc_args: DmaBuf,
+    radix3_dma: u64,
+    elem: *mut u8,
 }
 
 impl Ga10xGsp {
     fn new(release: Release, family: Family) -> Self {
+        let empty = unsafe { core::mem::zeroed::<DmaBuf>() };
         Self {
-            pci: 7usize as *mut c_void, release, fw_family: family, dma: LinuxDma,
+            pci: 7usize as *mut c_void, release, fw_family: family, dma: LinuxDma, dma_open: true,
             booter_load: old_hs(release, 0), booter_unload: old_hs(release, 1),
+            pending_booters: ptr::null_mut(),
             fwsec_sb: unsafe { core::mem::zeroed() }, frts: unsafe { core::mem::zeroed() },
             vbios: ptr::null_mut(),
+            boot: empty, sig: empty, wpr_meta: empty, libos: empty, logs: [empty; 3],
+            rmargs: empty, shm: empty, shm_cpu: ptr::null_mut(), shm_bytes: 0,
+            sysmem_flush: empty, fmc: empty, fmc_args: empty, radix3_dma: 0,
+            elem: ptr::null_mut(),
         }
     }
 
@@ -470,6 +522,10 @@ impl Ga10xGsp {
         panic!("non-GA10x booter firmware request is outside this fallback path")
     }
     @BOOTER_METHODS@
+    @RETIRE_PENDING_BOOTERS@
+    @FREE_ALL@
+    @RETIRE_HOST_BACKING@
+    @RELEASE_OS@
     @HS_PATCH@
     @HS_SELECT@
     @HS_AND_DMA@
@@ -487,6 +543,9 @@ impl Ga10xGsp {
 }
 
 fn rom_slice(_: *mut u8) -> &'static [u8] { panic!("VBIOS signature is not a booter") }
+unsafe fn nv_rs_clock_store_free(_: *mut c_void) {
+    panic!("fixture owns no VBIOS or element allocation");
+}
 
 fn reset(auto: bool, replies: Vec<Reply>) {
     STATE.with(|cell| {
@@ -514,6 +573,79 @@ fn request_paths() -> Vec<String> {
 
 const P178: &str = "nvidia/580.178.04/gsp_ga10x.bin";
 const P196: &str = "nvidia/580.196.07/gsp_ga10x.bin";
+
+#[derive(Clone, Copy, Debug)]
+enum CleanupFault { Unmap, Release }
+impl CleanupFault {
+    fn inject(self, id: u64) {
+        STATE.with(|cell| {
+            let mut state = cell.borrow_mut();
+            match self {
+                Self::Unmap => state.unmap_failure = Some((id, EIO)),
+                Self::Release => state.release_failure = Some((id, EIO)),
+            }
+        });
+    }
+}
+
+fn assert_pending_retry_is_blocked(gpu: &mut Ga10xGsp) {
+    let pending = gpu.pending_booters;
+    assert!(!pending.is_null());
+    let pair = (gpu.booter_load, gpu.booter_unload);
+    let release = gpu.release;
+    let allocations = STATE.with(|cell| {
+        let state = cell.borrow();
+        assert_eq!(state.live_heaps, 1);
+        assert!(state.live_handles.is_empty() && !state.version_locked);
+        assert!(!state.events.iter().any(|event| matches!(event, Event::Copy(..))));
+        (state.allocations, state.heap_allocations)
+    });
+    for _ in 0..2 {
+        assert_eq!(gpu.booter_rebuild_for_release(release), Err(EIO));
+        assert_eq!(gpu.pending_booters, pending, "retry replaced the pending owner");
+        assert_eq!((gpu.booter_load, gpu.booter_unload), pair);
+        assert_eq!(gpu.release, release);
+    }
+    // Exercise the production free_all -> pending retirement connection too.
+    assert_eq!(gpu.retire_host_backing(), Err(EIO));
+    assert_eq!(gpu.pending_booters, pending);
+    assert_eq!((gpu.booter_load, gpu.booter_unload), pair);
+    assert!(gpu.dma_open);
+    STATE.with(|cell| {
+        let state = cell.borrow();
+        assert_eq!((state.allocations, state.heap_allocations), allocations);
+        assert_eq!(state.live_heaps, 1);
+        assert_eq!(state.paged_release_attempts, 0);
+        assert_eq!(state.close_attempts, 0, "close ran before DMA retirement");
+    });
+}
+
+fn clear_faults() {
+    STATE.with(|cell| {
+        let mut state = cell.borrow_mut();
+        state.unmap_failure = None;
+        state.release_failure = None;
+        state.map_failure = None;
+        state.write_failure = None;
+    });
+}
+
+fn assert_final_retirement(gpu: &mut Ga10xGsp, expected: &[u64]) {
+    assert_eq!(gpu.retire_host_backing(), Ok(()));
+    assert_eq!(gpu.retire_host_backing(), Ok(()));
+    assert!(gpu.pending_booters.is_null() && !gpu.dma_open);
+    STATE.with(|cell| {
+        let state = cell.borrow();
+        assert!(state.buffers.is_empty() && state.mapped_buffers.is_empty());
+        assert_eq!(state.live_heaps, 0, "pending Heap was not dropped");
+        assert!(state.context_closed);
+        assert_eq!(state.close_attempts, 1);
+        assert_eq!(state.paged_release_attempts, 1);
+        assert_eq!(state.freed.iter().copied().collect::<HashSet<_>>(), expected.iter().copied().collect());
+        assert_eq!(state.freed.len(), expected.len(), "double DMA release");
+    });
+    let _ = events();
+}
 
 #[test]
 fn dma_unmap_failure_preserves_mapping_for_retry() {
@@ -816,6 +948,100 @@ fn staging_failure_preserves_complete_old_pair_and_usable_signature_source() {
 }
 
 #[test]
+fn committed_pair_retains_old_booters_until_fallible_cleanup_finishes() {
+    for (original, selected) in [(Release::V580_178_04, Release::V580_196_07),
+                                 (Release::V580_196_07, Release::V580_178_04)] {
+        for id in [10, 11] {
+            for fault in [CleanupFault::Unmap, CleanupFault::Release] {
+                reset(true, vec![failed(-2, 0), found(2)]);
+                let mut gpu = Ga10xGsp::new(original, Family::Ga10x);
+                fault.inject(id);
+                assert_eq!(gpu.gsprm_load(), Err(EIO), "{fault:?} of old {id}");
+                assert_eq!(gpu.release, selected, "committed release rolled back");
+                assert_eq!(gpu.booter_load.buf.backing.id, 100);
+                assert_eq!(gpu.booter_unload.buf.backing.id, 101);
+                assert!(!gpu.pending_booters.is_null());
+                let pending = unsafe { &*gpu.pending_booters };
+                assert_eq!(pending[0].buf.backing.id, 10);
+                assert_eq!(pending[1].buf.backing.id, 11);
+                assert_eq!(pending[0].buf.live, id == 10);
+                assert!(pending[1].buf.live);
+                assert_eq!(pending[(id - 10) as usize].buf.mapped, matches!(fault, CleanupFault::Unmap));
+                assert_pending_retry_is_blocked(&mut gpu);
+                clear_faults();
+                assert_final_retirement(&mut gpu, &[10, 11, 100, 101]);
+                if matches!(fault, CleanupFault::Release) {
+                    STATE.with(|cell| assert_eq!(cell.borrow().unmap_attempts.iter().filter(|&&v| v == id).count(), 1));
+                }
+            }
+        }
+    }
+}
+
+#[test]
+fn build_error_wins_while_partial_new_booters_remain_owned_for_retry() {
+    for original in [Release::V580_178_04, Release::V580_196_07] {
+        for which in [0, 1] {
+            for (map_failure, fault) in [(false, CleanupFault::Unmap),
+                                         (false, CleanupFault::Release),
+                                         (true, CleanupFault::Release)] {
+                reset(true, vec![failed(-2, 0), found(2)]);
+                let mut gpu = Ga10xGsp::new(original, Family::Ga10x);
+                let old = (gpu.booter_load, gpu.booter_unload);
+                let id = 100 + u64::from(which);
+                STATE.with(|cell| {
+                    let mut state = cell.borrow_mut();
+                    if map_failure { state.map_failure = Some((which, EINVAL)); }
+                    else { state.write_failure = Some((which, EINVAL)); }
+                });
+                fault.inject(id);
+                assert_eq!(gpu.gsprm_load(), Err(EINVAL), "cleanup hid the original build error");
+                assert_eq!(gpu.release, original);
+                assert_eq!((gpu.booter_load, gpu.booter_unload), old);
+                assert!(!gpu.pending_booters.is_null());
+                let pending = unsafe { &*gpu.pending_booters };
+                assert!(pending[which as usize].buf.live);
+                assert_eq!(pending[which as usize].buf.backing.id, id);
+                assert_eq!(pending[which as usize].buf.mapped, matches!(fault, CleanupFault::Unmap));
+                assert_pending_retry_is_blocked(&mut gpu);
+                clear_faults();
+                assert_final_retirement(&mut gpu, if which == 0 { &[10, 11, 100] } else { &[10, 11, 100, 101] });
+                if matches!(fault, CleanupFault::Release) {
+                    STATE.with(|cell| assert_eq!(cell.borrow().unmap_attempts.iter().filter(|&&v| v == id).count(), usize::from(!map_failure)));
+                }
+            }
+        }
+    }
+}
+
+#[test]
+fn retry_drains_pending_booters_before_allocating_another_pair() {
+    for committed in [false, true] {
+        reset(true, vec![failed(-2, 0), found(2)]);
+        let mut gpu = Ga10xGsp::new(Release::V580_178_04, Family::Ga10x);
+        if !committed {
+            STATE.with(|cell| cell.borrow_mut().write_failure = Some((0, EINVAL)));
+        }
+        CleanupFault::Release.inject(if committed { 10 } else { 100 });
+        assert_eq!(gpu.gsprm_load(), Err(if committed { EIO } else { EINVAL }));
+        assert!(!gpu.pending_booters.is_null());
+        clear_faults();
+        STATE.with(|cell| cell.borrow_mut().replies = vec![failed(-2, 0), found(3)].into());
+        assert_eq!(gpu.gsprm_load(), Ok(()));
+        assert!(gpu.pending_booters.is_null());
+        assert_eq!(gpu.release, if committed { Release::V580_178_04 } else { Release::V580_196_07 });
+        assert_eq!(gpu.booter_load.buf.backing.id, if committed { 102 } else { 101 });
+        assert_eq!(gpu.booter_unload.buf.backing.id, if committed { 103 } else { 102 });
+        STATE.with(|cell| {
+            let state = cell.borrow();
+            assert_eq!(state.heap_allocations, 2);
+            assert_eq!(state.live_heaps, 0);
+        });
+        assert_final_retirement(&mut gpu, if committed { &[10, 11, 100, 101, 102, 103] } else { &[10, 11, 100, 101, 102] });
+    }
+}
+
+#[test]
 fn committed_new_pair_remains_owned_when_firmware_copy_fails() {
     for (original, selected) in [(Release::V580_178_04, Release::V580_196_07),
                                  (Release::V580_196_07, Release::V580_178_04)] {
@@ -856,6 +1082,10 @@ def make_harness(source: str, image: str, core: str) -> str:
     replacements = {
         "@RELEASE_ENUM@": release, "@PATH_FUNCTION@": path, "@LOAD_METHOD@": method,
         "@BOOTER_METHODS@": "\n".join(extract_item(source, rf"^[ \t]*fn {name}\(") for name in methods),
+        "@RETIRE_PENDING_BOOTERS@": extract_item(source, r"^[ \t]*fn retire_pending_booters\("),
+        "@FREE_ALL@": extract_item(source, r"^[ \t]*fn free_all\("),
+        "@RETIRE_HOST_BACKING@": extract_item(source, r"^[ \t]*fn retire_host_backing\("),
+        "@RELEASE_OS@": extract_item(source, r"^[ \t]*fn release_os\("),
         "@FW_ERROR@": extract_item(core, r"^pub enum Error\b"),
         "@HS_UCODE@": extract_item(core, r"^pub struct HsUcode\b"),
         "@HS_UCODE_IMPL@": extract_item(core, r"^impl HsUcode\b"),
