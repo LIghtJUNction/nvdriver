@@ -57,27 +57,75 @@ class TestRunNativeHello(unittest.TestCase):
 
 
 class TestCaptureAndReplayScripts(unittest.TestCase):
+    def capture_fixture(self, root: Path):
+        script = root / "tools/ioctl_capture/capture_stock.sh"
+        script.parent.mkdir(parents=True)
+        source = (ROOT / "tools/ioctl_capture/capture_stock.sh").read_text()
+        script.write_text(source.replace("/sys/bus/pci/devices/*", str(root / "pci") + "/*"))
+        device = root / "pci/0000:01:00.0"
+        device.mkdir(parents=True)
+        (device / "vendor").write_text("0x10de\n")
+        (device / "class").write_text("0x030000\n")
+        # Valid input stops at this health sentinel, before any driver operation.
+        (root / "tools/dev_health.sh").write_text("#!/bin/sh\n: > health-called\nexit 1\n")
+        commands = root / "bin"
+        commands.mkdir()
+        for name in ("sudo", "modprobe", "modinfo", "insmod", "rmmod", "nvidia-smi", "sync", "gcc"):
+            command = commands / name
+            command.write_text("#!/bin/sh\nprintf '%s\\n' \"${0##*/}\" >> blocked-commands\nexit 99\n")
+            command.chmod(0o755)
+        env = {**os.environ, "PATH": str(commands) + os.pathsep + os.defpath}
+        env.pop("NV_RS_DEV_RELOAD_BDF", None)
+        env.pop("NV_RS_CAPTURE_BDF", None)
+        return str(script), env
+
     def test_shell_syntax_clean(self) -> None:
         for script in ("tools/ioctl_capture/capture_stock.sh", "tools/ioctl_capture/replay_live.sh"):
             res = subprocess.run(["sh", "-n", str(ROOT / script)], capture_output=True, text=True)
             self.assertEqual(res.returncode, 0, f"{script}: {res.stderr}")
 
     def test_capture_stock_rejects_bad_bdf_and_path_traversal(self) -> None:
-        script = str(ROOT / "tools/ioctl_capture/capture_stock.sh")
-        for bad_bdf in ("", "0000:01:00.0;id", "0000:01:00.8", "0000:01:00.A", "ffff:ff:ff.0"):
-            env = {**os.environ, "NV_RS_CAPTURE_BDF": bad_bdf}
-            res = subprocess.run(["sh", script, "swap"], env=env, capture_output=True, text=True)
-            self.assertEqual(res.returncode, 2, f"bdf={bad_bdf!r}: {res.stdout}{res.stderr}")
+        with tempfile.TemporaryDirectory() as td:
+            root = Path(td)
+            script, env = self.capture_fixture(root)
+            for bad_bdf in ("", "0000:01:00.0;id", "0000:01:00.8", "0000:01:00.A", "ffff:ff:ff.0"):
+                res = subprocess.run(["sh", script, "swap"], env={**env, "NV_RS_CAPTURE_BDF": bad_bdf},
+                                     capture_output=True, text=True)
+                self.assertEqual(res.returncode, 2, f"bdf={bad_bdf!r}: {res.stdout}{res.stderr}")
+                self.assertFalse((root / "health-called").exists())
 
-        for bad_name in ("../escape", "/abs", "a/../b", "bad name", "trailing/"):
-            res = subprocess.run(["sh", script, "run", bad_name, "--", "true"], capture_output=True, text=True)
-            self.assertEqual(res.returncode, 2, f"name={bad_name!r}: {res.stdout}{res.stderr}")
+            for bad_name in ("../escape", "/abs", "a/../b", "bad name", "trailing/"):
+                res = subprocess.run(["sh", script, "run", bad_name, "--", "true"], env=env,
+                                     capture_output=True, text=True)
+                self.assertEqual(res.returncode, 2, f"name={bad_name!r}: {res.stdout}{res.stderr}")
 
-        res_nocmd = subprocess.run(["sh", script, "run", "okname", "--"], capture_output=True, text=True)
-        self.assertEqual(res_nocmd.returncode, 2, res_nocmd.stdout + res_nocmd.stderr)
+            res_nocmd = subprocess.run(["sh", script, "run", "okname", "--"], env=env,
+                                      capture_output=True, text=True)
+            self.assertEqual(res_nocmd.returncode, 2, res_nocmd.stdout + res_nocmd.stderr)
 
-        res_extra = subprocess.run(["sh", script, "restore", "extra"], capture_output=True, text=True)
-        self.assertEqual(res_extra.returncode, 2, res_extra.stdout + res_extra.stderr)
+            res_extra = subprocess.run(["sh", script, "restore", "extra"], env=env,
+                                      capture_output=True, text=True)
+            self.assertEqual(res_extra.returncode, 2, res_extra.stdout + res_extra.stderr)
+            self.assertFalse((root / "blocked-commands").exists())
+
+    def test_capture_target_override_and_fallback_precede_health(self) -> None:
+        with tempfile.TemporaryDirectory() as td:
+            root = Path(td)
+            script, env = self.capture_fixture(root)
+            target = "0000:01:00.0"
+            for overrides, expected, reaches_health in (
+                ({"NV_RS_CAPTURE_BDF": target}, 1, True),
+                ({"NV_RS_DEV_RELOAD_BDF": target, "NV_RS_CAPTURE_BDF": "invalid"}, 1, True),
+                ({"NV_RS_DEV_RELOAD_BDF": "", "NV_RS_CAPTURE_BDF": target}, 2, False),
+                ({"NV_RS_DEV_RELOAD_BDF": "invalid", "NV_RS_CAPTURE_BDF": target}, 2, False),
+            ):
+                with self.subTest(overrides=overrides):
+                    (root / "health-called").unlink(missing_ok=True)
+                    res = subprocess.run(["sh", script, "swap"], env={**env, **overrides},
+                                         capture_output=True, text=True)
+                    self.assertEqual(res.returncode, expected, res.stdout + res.stderr)
+                    self.assertEqual((root / "health-called").exists(), reaches_health)
+                    self.assertFalse((root / "blocked-commands").exists())
 
     def test_capture_stock_run_propagates_exit_code_and_creates_subdir(self) -> None:
         script = str(ROOT / "tools/ioctl_capture/capture_stock.sh")
@@ -170,25 +218,51 @@ class TestCaptureAndReplayScripts(unittest.TestCase):
                 self.assertEqual(bad_to.returncode, 2, f"timeout={bad_timeout!r}: {bad_to.stdout}{bad_to.stderr}")
 
     def test_replay_live_rejects_unknown_flags_and_missing_golden(self) -> None:
-        script = str(ROOT / "tools/ioctl_capture/replay_live.sh")
-        res = subprocess.run(["sh", script, "--bogus"], capture_output=True, text=True)
-        self.assertEqual(res.returncode, 2, res.stdout + res.stderr)
-        res2 = subprocess.run(["sh", script, "--update", "extra"], capture_output=True, text=True)
-        self.assertEqual(res2.returncode, 2, res2.stdout + res2.stderr)
-
         with tempfile.TemporaryDirectory() as td:
             tmp_root = Path(td)
             (tmp_root / "tools/ioctl_capture").mkdir(parents=True)
-            (tmp_root / "tools/ioctl_capture/replay_live.sh").write_text(
-                (ROOT / "tools/ioctl_capture/replay_live.sh").read_text()
-            )
+            script = tmp_root / "tools/ioctl_capture/replay_live.sh"
+            source = (ROOT / "tools/ioctl_capture/replay_live.sh").read_text()
+            script.write_text(source.replace("/sys/module/nvidia_rs", str(tmp_root / "module-not-loaded")))
+            env = dict(os.environ)
+            env.pop("NV_RS_REPLAY_GOLDEN", None)
+            for arguments in (("--bogus",), ("--update", "extra")):
+                res = subprocess.run(["sh", str(script), *arguments], env=env,
+                                     capture_output=True, text=True)
+                self.assertEqual(res.returncode, 2, res.stdout + res.stderr)
+                self.assertIn("usage:", res.stderr)
             res3 = subprocess.run(
-                ["sh", str(tmp_root / "tools/ioctl_capture/replay_live.sh")],
+                ["sh", str(script)], env=env,
                 capture_output=True,
                 text=True,
             )
             self.assertEqual(res3.returncode, 2, res3.stdout + res3.stderr)
             self.assertIn("missing golden capture", res3.stderr)
+
+    def test_replay_golden_override_is_checked_before_module_state(self) -> None:
+        with tempfile.TemporaryDirectory() as td:
+            root = Path(td)
+            script = root / "tools/ioctl_capture/replay_live.sh"
+            script.parent.mkdir(parents=True)
+            source = (ROOT / "tools/ioctl_capture/replay_live.sh").read_text()
+            script.write_text(source.replace("/sys/module/nvidia_rs", str(root / "module-not-loaded")))
+            default = root / "captures/golden/stock-620.73.04.json"
+            default.parent.mkdir(parents=True)
+            default.write_text("{}\n")
+            custom = root / "chosen golden.json"
+            custom.write_text("{}\n")
+            env = dict(os.environ)
+            env.pop("NV_RS_REPLAY_GOLDEN", None)
+            for override, expected in ((None, 1), ("", 1), (str(custom), 1), (custom.name, 1), ("missing.json", 2)):
+                with self.subTest(override=override):
+                    selected_env = env if override is None else {**env, "NV_RS_REPLAY_GOLDEN": override}
+                    res = subprocess.run(["sh", str(script)], env=selected_env,
+                                         capture_output=True, text=True)
+                    self.assertEqual(res.returncode, expected, res.stdout + res.stderr)
+                    if expected == 2:
+                        self.assertIn("missing golden capture: missing.json", res.stderr)
+                    else:
+                        self.assertIn("nvidia_rs is not loaded", res.stdout)
 
 
 if __name__ == "__main__":

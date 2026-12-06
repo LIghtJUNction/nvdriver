@@ -216,6 +216,7 @@ static void nv_rs_pci_power_put(struct nv_rs_pci *card)
 static void nv_rs_pci_put(struct nv_rs_pci *card) { assert(card == &pci && pci_refs > 0); pci_refs--; }
 static int nv_rs_rmapi_owner_open_begin(struct nv_rs_gpu_owner *value) { assert(value == &owner); admissions++; return 0; }
 static void nv_rs_rmapi_owner_open_end(int minor) { assert(minor == 0 && admissions > 0); admissions--; }
+static void nv_rs_open_trace(const char *where) { (void)where; }
 static int nv_rs_gpu_first_open(const struct nv_rs_gpu_key *key, bool inventory)
 {
     assert(key == &owner.key && !inventory);

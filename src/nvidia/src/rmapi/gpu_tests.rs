@@ -4263,7 +4263,7 @@ fn vulkan_rm_escapes_controls_and_usermode_bar0_parity() {
     );
 
     // 8. NV_ESC_RM_MAP_MEMORY_DMA through a ContextDma with nonzero offset maps `eff_offset`.
-    struct RecordVramMap(Vec<(u64, u64, u64)>);
+    struct RecordVramMap(Vec<(u64, u64, u64, u8)>);
     impl crate::rmapi::channel::Engine for RecordVramMap {
         fn present(&self, _: u32) -> bool {
             false
@@ -4429,9 +4429,9 @@ fn vulkan_rm_escapes_controls_and_usermode_bar0_parity() {
             va: u64,
             vram_phys: u64,
             size: u64,
-            _: u8,
+            pte_kind: u8,
         ) -> nv_rs_abi::NvStatus {
-            self.0.push((va, vram_phys, size));
+            self.0.push((va, vram_phys, size, pte_kind));
             status::OK
         }
     }
@@ -4465,8 +4465,141 @@ fn vulkan_rm_escapes_controls_and_usermode_bar0_parity() {
     assert_eq!((rc, word(&map_dma, 0x38)), (0, status::OK.0));
     assert_eq!(
         eng.0,
-        std::vec![(r1.base, base_phys + 0x3000, 0x1000)],
+        std::vec![(r1.base, base_phys + 0x3000, 0x1000, 0x06)],
         "map_memory_dma must apply ContextDma offset (0x1000) + mem_offset (0x2000)"
+    );
+
+    // 9. On Turing+ GPUs, MAP_MEMORY_DMA must downgrade a compressible virtual PTE kind (0x09)
+    //    to uncompressed (0x06) before calling `engine.map_default_vram` when physical VRAM
+    //    backing is uncompressed (0x06), and reject invalid kind_override before mapping.
+    let gpu_id = node.classes.memory.find(cl, mem_h).unwrap().gpu;
+    if let Some(f) = node.gpus.facts_mut(gpu_id) {
+        *f = GpuFacts::new(0x1720_00a1, 0x2204_10de, 0x2204_10de, 0xa1);
+    }
+    if let Some(v) = node.classes.memory.find_mut(cl, 0x5000_0020) {
+        if let memory::Backing::Virtual { pte_kind, .. } = &mut v.backing {
+            *pte_kind = 0x09;
+        }
+    }
+    if let Some(m) = node.classes.memory.find_mut(cl, mem_h) {
+        if let memory::Backing::Video { pte_kind, .. } = &mut m.backing {
+            *pte_kind = 0x06;
+        }
+    }
+    eng.0.clear();
+    let mut bad_override = map_dma;
+    bad_override[0x20..0x24].copy_from_slice(&0x0008_0000u32.to_le_bytes()); // FLAG_PTE_KIND_OVERRIDE
+    bad_override[0x28..0x2c].copy_from_slice(&0xffu32.to_le_bytes()); // invalid Turing+ kind
+    let rc_bad = node.execute_full(
+        &mut crate::rmapi::memory::NoOs,
+        &mut eng,
+        &map_call,
+        &mut bad_override,
+        &mut [],
+        &mut [],
+        &mut writes,
+    );
+    assert_eq!(
+        (rc_bad, word(&bad_override, 0x38)),
+        (0, status::INVALID_ARGUMENT.0)
+    );
+    assert!(eng.0.is_empty());
+
+    let mut virt_kind_map = map_dma;
+    virt_kind_map[0x20..0x24].copy_from_slice(&0x8u32.to_le_bytes()); // FLAG_USE_VIRTUAL_PTE_KIND
+    let rc_vk = node.execute_full(
+        &mut crate::rmapi::memory::NoOs,
+        &mut eng,
+        &map_call,
+        &mut virt_kind_map,
+        &mut [],
+        &mut [],
+        &mut writes,
+    );
+    assert_eq!((rc_vk, word(&virt_kind_map, 0x38)), (0, status::OK.0));
+    assert_eq!(
+        eng.0,
+        std::vec![(r1.base, base_phys + 0x3000, 0x1000, 0x06)]
+    );
+
+    // Compressible backing (0x09) keeps the compressible virtual kind (0x09).
+    if let Some(m) = node.classes.memory.find_mut(cl, mem_h) {
+        if let memory::Backing::Video { pte_kind, .. } = &mut m.backing {
+            *pte_kind = 0x09;
+        }
+    }
+    eng.0.clear();
+    let rc_comp = node.execute_full(
+        &mut crate::rmapi::memory::NoOs,
+        &mut eng,
+        &map_call,
+        &mut virt_kind_map,
+        &mut [],
+        &mut [],
+        &mut writes,
+    );
+    assert_eq!((rc_comp, word(&virt_kind_map, 0x38)), (0, status::OK.0));
+    assert_eq!(
+        eng.0,
+        std::vec![(r1.base, base_phys + 0x3000, 0x1000, 0x09)]
+    );
+
+    // Write-only Video DMA mapping (`flags = 2`, NVOS46_FLAGS_ACCESS_WRITE_ONLY) must
+    // succeed with OK and the expected PTE kind (matching 580.178.04 dmaUpdateVASpace_GF100).
+    eng.0.clear();
+    let mut write_only_map = map_dma;
+    write_only_map[0x20..0x24].copy_from_slice(&2u32.to_le_bytes());
+    let rc_wo = node.execute_full(
+        &mut crate::rmapi::memory::NoOs,
+        &mut eng,
+        &map_call,
+        &mut write_only_map,
+        &mut [],
+        &mut [],
+        &mut writes,
+    );
+    assert_eq!((rc_wo, word(&write_only_map, 0x38)), (0, status::OK.0));
+    assert_eq!(
+        eng.0,
+        std::vec![(r1.base, base_phys + 0x3000, 0x1000, 0x09)]
+    );
+
+    // Legacy Volta explicit overrides (`0xfe` -> `0x06`, `0xca` -> `0x0f`) translate
+    // consistently with the GA10x page-table writer (`ga10x_kind`).
+    eng.0.clear();
+    let mut legacy_override = map_dma;
+    legacy_override[0x20..0x24].copy_from_slice(&0x0008_0000u32.to_le_bytes());
+    legacy_override[0x28..0x2c].copy_from_slice(&0xfeu32.to_le_bytes());
+    let rc_fe = node.execute_full(
+        &mut crate::rmapi::memory::NoOs,
+        &mut eng,
+        &map_call,
+        &mut legacy_override,
+        &mut [],
+        &mut [],
+        &mut writes,
+    );
+    assert_eq!((rc_fe, word(&legacy_override, 0x38)), (0, status::OK.0));
+    assert_eq!(
+        eng.0,
+        std::vec![(r1.base, base_phys + 0x3000, 0x1000, 0x06)]
+    );
+
+    eng.0.clear();
+    legacy_override[0x28..0x2c].copy_from_slice(&0xcau32.to_le_bytes());
+    let rc_ca = node.execute_full(
+        &mut crate::rmapi::memory::NoOs,
+        &mut eng,
+        &map_call,
+        &mut legacy_override,
+        &mut [],
+        &mut [],
+        &mut writes,
+    );
+    assert_eq!((rc_ca, word(&legacy_override, 0x38)), (0, status::OK.0));
+    assert_eq!(
+        eng.0,
+        std::vec![(r1.base, base_phys + 0x3000, 0x1000, 0x0f)]
     );
 }
 
@@ -4497,10 +4630,19 @@ fn wave8_wpr_info_three_tier_vram_pascal_uvm_and_ptop_discovery() {
         Some((0x0003_f000_0000, 0x0003_f0f1_ffff))
     );
 
-    // 2. 3-tier VRAM sizing: Maxwell (0x10f20c), Pascal/Volta/Turing (0x100ce0), Ampere+ (0x1183a4).
+    // 2. 3-tier VRAM sizing: Maxwell (sum of per-FBPA CSTATUS 0x11020c + i * 0x1000, NOT the
+    //    broadcast 0x10f20c), Pascal/Volta/Turing (0x100ce0), Ampere+ (0x1183a4).
     assert_eq!(
         read_vram_bytes_for_family(ArchFamily::Maxwell2, |r| {
-            (r == 0x10_f20c).then_some(8192)
+            Some(match r {
+                0x2_2438 | 0x2_243c => 2,
+                0x2_2458 => 1,
+                0x2_2450 => 2,
+                0x2_1d70 | 0x2_1d74 => 0,
+                0x2_1c14 | 0x2_1d38 => 0,
+                0x10_f20c | 0x11_020c | 0x11_120c => 4096,
+                _ => 0xbadf_1100,
+            })
         }),
         Some(8u64 << 30)
     );
@@ -8925,6 +9067,46 @@ fn fb_geometry_decodes_pascal_p40_and_1080ti_half_fbpa() {
 }
 
 #[test]
+fn fb_geometry_decodes_gp100_tesla_p100_as_hbm2() {
+    // Tesla P100 PCIe 16 GB (GP100, 0x130 impl 0): the words two cards read (2026-12-06,
+    // read-only, under 580.178.04). [0], [1], [5..7] and [9] are also the values 580.178.04
+    // reads itself at start; it never reads [4] and [8] on GP100. [2..4]: nothing fused off.
+    // [10] (0x10f590, the Maxwell FBIO broadcast) was not read on the cards.
+    let p100_words: [u32; 11] = [
+        8,           // 0x22438: 8 FBPs
+        0x10,        // 0x2243c: 16 FBPAs
+        0,           // 0x21d38
+        0,           // 0x21c14
+        0,           // 0x21c00
+        0x10,        // 0x12006c: 16 LTCs
+        0x221b_0118, // 0x17e480
+        0x0002_0080, // 0x14058c: 2 slices/LTC, 128 KiB/slice
+        0x0002_0080, // 0x17e58c
+        0xd0b,       // 0x9a0590: DDR_MODE 0xb (HBM1 in the table), HBM2 on every GP100
+        0xbadf_0000, // 0x10f590
+    ];
+    let p100 = FbGeometry::from_registers(0x1300_00a1, &p100_words).unwrap();
+    // FB_GET_INFO_V2 as 580.178.04 answers it on both cards.
+    assert_eq!(p100.bus_width, 0x1000);
+    assert_eq!(p100.ram_type, 0x0f);
+    assert_eq!(p100.fbp_count, 8);
+    assert_eq!(p100.fbp_mask, 0xff);
+    assert_eq!(p100.l2_cache_bytes, 0x40_0000);
+    assert_eq!(p100.ltc_count, 0x10);
+    assert_eq!(p100.lts_count, 0x20);
+    // The HBM2 case is GP100's alone: another Pascal chip with DDR_MODE 0xb stays HBM1.
+    let gp102 = FbGeometry::from_registers(0x1320_00a1, &p100_words).unwrap();
+    assert_eq!(gp102.ram_type, 0x0e);
+    // A zero FBIO broadcast (before cold POST) or an unknown DDR_MODE is still rejected on
+    // GP100: the HBM2 answer never stands in for a register that was not valid.
+    for fbio in [0u32, 0xd02] {
+        let mut words = p100_words;
+        words[9] = fbio;
+        assert_eq!(FbGeometry::from_registers(0x1300_00a1, &words), None);
+    }
+}
+
+#[test]
 fn fb_geometry_decodes_maxwell_gm107_m10_and_gm204() {
     // Tesla M10 (GM107, 0x117, 2 FBPs, 2 GDDR5 FBPAs = 128-bit, 2 LTCs * 4 slices * 256 KiB = 2 MiB L2).
     let m10_words: [u32; 11] = [
@@ -9086,5 +9268,109 @@ fn fb_info_v2_uses_attached_fb_geometry_and_vpstate_mclk_ignores_idle_p8_drop() 
     assert_eq!(
         u32::from_le_bytes(vp_out2[28..32].try_into().unwrap()),
         5_505_000
+    );
+
+    // Per-board VBIOS P0/Boost/CUDA_MAX clocks:
+    // - 0x10000 (CUDA_MAX) returns cuda_max_gpc_khz
+    // - 0x400 (BOOST) returns boost_gpc_khz
+    // - 0x800 (BASE) returns base_gpc_khz
+    // - Before a live MCLK sample arrives (`live_mclk_observed == false`), a higher GP10x seed
+    //   cannot override a lower VBIOS P0 MCLK rating; once `live_mclk_observed == true`, a higher
+    //   live overclock is reflected.
+    {
+        let f = node.gpus.facts_mut(gpu_id).unwrap();
+        f.live_mclk_khz = 1_251_000;
+        f.live_mclk_observed = false;
+        f.vbios_clocks = Some(super::nvml_ctrl::VbiosP0Clocks {
+            base_gpc_khz: 1_290_000,
+            boost_gpc_khz: 1_480_000,
+            cuda_max_gpc_khz: 1_607_000,
+            p0_mclk_khz: 877_000,
+        });
+    }
+    let query_vp = |node: &mut Node, vp_id: u32| -> (u32, u32) {
+        let mut buf = std::vec![0u8; 532];
+        buf[0..4].copy_from_slice(&vp_id.to_le_bytes());
+        buf[16..20].copy_from_slice(&2u32.to_le_bytes());
+        buf[20..24].copy_from_slice(&0x0000_0001u32.to_le_bytes()); // GPCCLK
+        buf[36..40].copy_from_slice(&0x0000_0010u32.to_le_bytes()); // MCLK
+        assert_eq!(
+            run_ctrl(node, CMD_PERF_GET_VIRTUAL_PSTATE_INFO, &mut buf),
+            status::OK.0
+        );
+        (
+            u32::from_le_bytes(buf[28..32].try_into().unwrap()),
+            u32::from_le_bytes(buf[44..48].try_into().unwrap()),
+        )
+    };
+    assert_eq!(query_vp(&mut node, 0x0001_0000), (1_607_000, 877_000));
+    assert_eq!(query_vp(&mut node, 0x0000_0400), (1_480_000, 877_000));
+    assert_eq!(query_vp(&mut node, 0x0000_0800), (1_290_000, 877_000));
+
+    {
+        let f = node.gpus.facts_mut(gpu_id).unwrap();
+        f.live_mclk_khz = 1_107_000;
+        f.live_mclk_observed = true;
+    }
+    assert_eq!(query_vp(&mut node, 0x0001_0000), (1_607_000, 1_107_000));
+}
+
+#[test]
+fn userspace_and_non_linux_controls_match_stock_580_not_supported() {
+    let mut node = Box::new(Node::new());
+    node.gpus.add(v100(0)).unwrap();
+    node.gpu_open(0).unwrap();
+    let who = caller(0, true, 1);
+    let client = root(&mut node, &who);
+    let block = device_block(client);
+    let (st, device) = alloc(&mut node, &who, client, CLASS_DEVICE, &block);
+    assert_eq!(st, 0);
+    let (st, subdev) = alloc(&mut node, &who, device, CLASS_SUBDEVICE, &[0; 4]);
+    assert_eq!(st, 0);
+
+    let run_ctrl = |node: &mut Node, object: u32, cmd: u32| -> u32 {
+        let mut req = [0u8; 32];
+        req[0..4].copy_from_slice(&client.to_le_bytes());
+        req[4..8].copy_from_slice(&object.to_le_bytes());
+        req[8..12].copy_from_slice(&cmd.to_le_bytes());
+        let call = Call {
+            caller: who,
+            escape: escape::RM_CONTROL,
+            control_node: true,
+        };
+        let mut empty = std::vec![];
+        let (rc, top) = escape_call(node, &call, &req, &mut empty);
+        assert_eq!(rc, 0);
+        word(&top, 28)
+    };
+
+    // Stock 580.178.04 Linux nv-kernel.o_binary does not export these 14
+    // Windows/SoC/debug/userspace-only controls and returns NOT_SUPPORTED (0x56).
+    let root_cmds = [
+        0x0000_0131u32,
+        0x0000_0149,
+        0x0000_0150,
+        0x0000_027a,
+        0x0000_0291,
+        0x0000_0480,
+        0x0000_0481,
+        0x0000_0485,
+        0x0000_0608,
+        0x0000_0b06,
+        0x0000_3d04,
+        0x0000_3d07,
+        0x0000_3d09,
+    ];
+    for cmd in root_cmds {
+        assert_eq!(
+            run_ctrl(&mut node, client, cmd),
+            status::NOT_SUPPORTED.0,
+            "root control {cmd:#010x} must return NOT_SUPPORTED like stock 580"
+        );
+    }
+    assert_eq!(
+        run_ctrl(&mut node, subdev, 0x2080_1321),
+        status::NOT_SUPPORTED.0,
+        "subdevice control 0x20801321 must return NOT_SUPPORTED like stock 580"
     );
 }

@@ -34,7 +34,10 @@ class TestBridgeConformanceVersionGate(unittest.TestCase):
         uvm = load_module("check_uvm_symbol_conformance", "tools/check_uvm_symbol_conformance.py")
         with tempfile.TemporaryDirectory() as tmpdir:
             tmp = Path(tmpdir)
-            for name in ("rust.o", "nv_rs.ko", "nv_rs.symvers", "bridge.ko", "bridge.symvers"):
+            for name in (
+                "rust.o", "nv_rs.ko", "nv_rs.symvers", "bridge.ko", "bridge.symvers",
+                "stock-uvm.ko", "stock-nv.ko",
+            ):
                 (tmp / name).write_text("dummy\n")
             report_path = tmp / "report.json"
 
@@ -86,9 +89,9 @@ class TestBridgeConformanceVersionGate(unittest.TestCase):
                 mock.patch.object(uvm, "parse_elf_symbols", side_effect=fake_elf),
                 mock.patch.object(uvm, "parse_modversions", side_effect=fake_modvers),
                 mock.patch.object(uvm, "parse_symvers", side_effect=fake_symvers),
-                mock.patch.dict(os.environ, {}, clear=False),
+                mock.patch.object(sys, "argv", [str(ROOT / "tools/check_uvm_symbol_conformance.py")]),
+                mock.patch.dict(os.environ, {}, clear=True),
             ):
-                os.environ.pop("NV_RS_STRICT_CONFORMANCE", None)
                 rc = uvm.main()
                 self.assertEqual(rc, 0)
                 report = json.loads(report_path.read_text())
@@ -106,7 +109,10 @@ class TestBridgeConformanceVersionGate(unittest.TestCase):
         ms = load_module("check_modeset_symbol_conformance", "tools/check_modeset_symbol_conformance.py")
         with tempfile.TemporaryDirectory() as tmpdir:
             tmp = Path(tmpdir)
-            for name in ("rust.o", "nv_rs.ko", "nv_rs.symvers", "bridge.ko", "bridge.symvers"):
+            for name in (
+                "rust.o", "nv_rs.ko", "nv_rs.symvers", "bridge.ko", "bridge.symvers",
+                "stock-ms.ko", "stock-drm.ko", "stock-nv.ko",
+            ):
                 (tmp / name).write_text("dummy\n")
             report_path = tmp / "report.json"
 
@@ -166,9 +172,9 @@ class TestBridgeConformanceVersionGate(unittest.TestCase):
                 mock.patch.object(ms, "parse_elf_symbols", side_effect=fake_elf),
                 mock.patch.object(ms, "parse_modversions", side_effect=fake_modvers),
                 mock.patch.object(ms, "parse_symvers", side_effect=fake_symvers),
-                mock.patch.dict(os.environ, {}, clear=False),
+                mock.patch.object(sys, "argv", [str(ROOT / "tools/check_modeset_symbol_conformance.py")]),
+                mock.patch.dict(os.environ, {}, clear=True),
             ):
-                os.environ.pop("NV_RS_STRICT_CONFORMANCE", None)
                 rc = ms.main()
                 self.assertEqual(rc, 0)
                 report = json.loads(report_path.read_text())
