@@ -38,8 +38,9 @@ case "$#" in
     *) echo "expected no arguments or one supported option" >&2; usage >&2; exit 2 ;;
 esac
 cd "$(dirname "$0")/../.." || exit 2
-[ -d /sys/module/nvidia_rs ] || { echo "nvidia_rs is not loaded"; exit 1; }
 GOLDEN=${NV_RS_REPLAY_GOLDEN:-captures/golden/stock-620.73.04.json}
+[ -f "$GOLDEN" ] || { echo "missing golden capture: $GOLDEN" >&2; exit 2; }
+[ -d /sys/module/nvidia_rs ] || { echo "nvidia_rs is not loaded"; exit 1; }
 CAPTURE_DIR=ours
 BASELINE_DIR=baseline
 LIBDIR=

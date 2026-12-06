@@ -59,6 +59,8 @@ install -Dm644 packaging/arch/50-nvdriver.conf "$stage/etc/mkinitcpio.conf.d/50-
 install -Dm644 packaging/arch/61-nvdriver.rules "$stage/usr/lib/udev/rules.d/61-nvdriver.rules"
 install -Dm644 packaging/arch/nvidia-persistenced-after-nvdriver.conf "$stage/usr/lib/systemd/system/nvidia-persistenced.service.d/after-nvdriver.conf"
 install -Dm755 tools/nvdriverctl "$stage/usr/bin/nvdriverctl"
+install -Dm755 tools/install_gsp_firmware.py "$stage/usr/share/nvdriver/tools/install_gsp_firmware.py"
+install -Dm644 packaging/arch/51-nvdriver-firmware.conf "$stage/etc/mkinitcpio.conf.d/51-nvdriver-firmware.conf"
 for script in dev_mode.sh dev_health.sh dev_reload.sh dev_reload_state.py bind_dev_nodes.sh; do
     install -Dm755 "tools/$script" "$stage/usr/share/nvdriver/tools/$script"
 done

@@ -31,7 +31,7 @@ bounded() { # bounded SECONDS CMD...: run, report and fail if it does not return
 }
 
 # Keep upstream's capture-only variable as a fallback for existing callers.
-NV_RS_DEV_RELOAD_BDF=${NV_RS_DEV_RELOAD_BDF:-${NV_RS_CAPTURE_BDF:-}}
+NV_RS_DEV_RELOAD_BDF=${NV_RS_DEV_RELOAD_BDF-${NV_RS_CAPTURE_BDF-}}
 export NV_RS_DEV_RELOAD_BDF
 
 capture_target() {
@@ -73,8 +73,8 @@ restore_preflight() {
 case "${1:-}" in
 swap)
     [ "$#" -eq 1 ] || { echo "usage: $0 swap"; exit 2; }
-    sh tools/dev_health.sh pre || exit 1
     capture_target || exit "$?"
+    sh tools/dev_health.sh pre || exit 1
     for m in nvidia.ko nvidia-uvm.ko; do
         [ -f "$STOCK_SRC/$m" ] || { echo "missing $STOCK_SRC/$m"; exit 2; }
     done

@@ -5,8 +5,10 @@ from __future__ import annotations
 
 import os
 import shlex
+import shutil
 import signal
 import subprocess
+import sys
 import tempfile
 import time
 import unittest
@@ -44,26 +46,50 @@ class RebootScriptOfflineTests(unittest.TestCase):
     def test_emergency_reboot_confirm_abort_restores_sysrq(self) -> None:
         with tempfile.TemporaryDirectory() as tmp:
             td = Path(tmp)
-            fake_sysrq = td / "sysrq"
-            fake_trigger = td / "sysrq-trigger"
+            fake_proc = td / "proc"
+            (fake_proc / "sys/kernel").mkdir(parents=True)
+            (fake_proc / "1").mkdir()
+            (fake_proc / "sys/kernel/tainted").write_text("0\n")
+            (fake_proc / "uptime").write_text("1.0 1.0\n")
+            (fake_proc / "1/stat").write_text("1 (fixture) S\n")
+            (fake_proc / "1/stack").write_text("")
+            fake_sysrq = fake_proc / "sys/kernel/sysrq"
+            fake_trigger = fake_proc / "sysrq-trigger"
             fake_bin = td / "bin"
             fake_bin.mkdir()
             (td / "reports").mkdir()
             fake_sysrq.write_text("176\n")
             fake_trigger.write_text("")
+            countdown = td / "countdown_started"
+            sleep = shutil.which("sleep")
+            self.assertIsNotNone(sleep)
+
+            def interruptible_wait(marker: Path, args: str) -> str:
+                # Publish readiness from the child that will receive the signal,
+                # then preserve the real sleep duration and process group.
+                return (
+                    f"#!{sys.executable}\n"
+                    "import os, signal, sys\n"
+                    "from pathlib import Path\n"
+                    "signal.signal(signal.SIGINT, signal.SIG_DFL)\n"
+                    f"Path({str(marker)!r}).touch()\n"
+                    f"os.execv({sleep!r}, [{sleep!r}, *{args}])\n"
+                )
+
             # Fake `id` -> 0 and fake `dmesg` -> no-op so the script runs cleanly in a temp sandbox.
             for name, body in (
                 ("id", "#!/bin/sh\necho 0\n"),
                 ("dmesg", "#!/bin/sh\necho mock-dmesg\n"),
+                ("sleep", interruptible_wait(countdown, "sys.argv[1:]")),
+                ("ipmitool", "#!/bin/sh\necho 'unexpected BMC reset' >&2\nexit 99\n"),
             ):
                 p = fake_bin / name
                 p.write_text(body)
                 p.chmod(0o755)
-            # Rewrite only the two /proc sysrq paths in a temp copy of the script.
+            # Redirect every proc read/write; the BMC fallback is also a stub.
             script = (
                 EMERGENCY_REBOOT.read_text()
-                .replace("/proc/sys/kernel/sysrq", shlex.quote(str(fake_sysrq)))
-                .replace("/proc/sysrq-trigger", shlex.quote(str(fake_trigger)))
+                .replace("/proc/", shlex.quote(str(fake_proc)) + "/")
                 .replace(
                     'ROOT=$(cd "$(dirname "$0")/.." && pwd)',
                     f"ROOT={shlex.quote(str(td))}",
@@ -81,15 +107,11 @@ class RebootScriptOfflineTests(unittest.TestCase):
                 start_new_session=True,
             ) as proc:
                 try:
-                    assert proc.stdout is not None
                     deadline = time.monotonic() + 5.0
-                    while time.monotonic() < deadline:
-                        line = proc.stdout.readline()
-                        if not line:
-                            break
-                        if "Ctrl-C to abort" in line:
-                            os.killpg(proc.pid, signal.SIGINT)
-                            break
+                    while time.monotonic() < deadline and not countdown.exists():
+                        time.sleep(0.02)
+                    self.assertTrue(countdown.exists())
+                    os.killpg(proc.pid, signal.SIGINT)
                     rc = proc.wait(timeout=5.0)
                 finally:
                     if proc.poll() is None:
@@ -105,7 +127,7 @@ class RebootScriptOfflineTests(unittest.TestCase):
             fake_sysrq.write_text("176\n")
             marker = td / "in_dmesg"
             (fake_bin / "dmesg").write_text(
-                f"#!/bin/sh\ntouch {shlex.quote(str(marker))}\nsleep 5\n"
+                interruptible_wait(marker, "['5']")
             )
             with subprocess.Popen(
                 ["sh", str(copy), "--confirm"],

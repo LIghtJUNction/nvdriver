@@ -2557,9 +2557,19 @@ impl FbGeometry {
         let ram_type =
             crate::gpu::gddr5x_timings::DramType::from_fbio_ddr_mode((fbio_bc & 0x0f) as u8)
                 .nv2080_ram_type();
+        // A zero or unknown DDR_MODE (e.g. before cold-POST Devinit completes) is rejected
+        // first, on every chip.
         if ram_type == 0 {
             return None;
         }
+        // GP100 (arch 0x130, impl 0) is HBM2 on every board, but its FBIO broadcast reads
+        // DDR_MODE 0xb (0x9a0590 = 0xd0b on two Tesla P100 PCIe 16 GB), which the table above
+        // maps to HBM1; 580.178.04 answers NV2080_CTRL_FB_INFO_RAM_TYPE_HBM2 (0xf) there.
+        let ram_type = if arch == 0x130 && ((boot0 >> 20) & 0xf) == 0 {
+            0x0f
+        } else {
+            ram_type
+        };
         // `_nv044799rm` / `_nv044800rm`: HBM1 (0xe) / HBM2 (0xf) = 128 bits per subpartition;
         // GDDR5 / GDDR5X / SDDR3 / etc. = 32 bits per subpartition.
         let bus_width = if ram_type == 0x0e || ram_type == 0x0f {
@@ -5875,6 +5885,7 @@ impl<const N: usize, A: RmAlloc> Bound<'_, N, A> {
                     cache: request.cache,
                     gpu_cacheable: request.gpu_cacheable,
                     kernel_mapped: request.kernel_mapping,
+                    shared: false,
                 },
                 p2p: 0,
                 duped: false,
@@ -5953,19 +5964,23 @@ impl<const N: usize, A: RmAlloc> Bound<'_, N, A> {
                 .map(|e| e.space_id)
         };
         let GpuClasses { memory, spaces, .. } = &mut *self.classes;
-        let range =
-            match memory.virtual_alloc_with_reserved(&mut reply, &heap, gsp_reserved, |c, s| {
-                match target_space_id {
-                    Some(id) => spaces
-                        .iter()
-                        .flatten()
-                        .any(|e| e.client == c && e.handle == s && e.space_id == id),
-                    None => c == object.client && s == 0,
-                }
-            }) {
-                Ok(range) => range,
-                Err(status) => return status,
-            };
+        let range = match memory.virtual_alloc_reserved_matching(
+            &mut reply,
+            &heap,
+            gsp_reserved,
+            None,
+            is_gsp_rm,
+            |c, _, s| match target_space_id {
+                Some(id) => spaces
+                    .iter()
+                    .flatten()
+                    .any(|e| e.client == c && e.handle == s && e.space_id == id),
+                None => c == object.client && s == 0,
+            },
+        ) {
+            Ok(range) => range,
+            Err(status) => return status,
+        };
         if let (true, Some(range)) = (reserves, range) {
             let size = range.last - range.base + 1;
             if self.os.reserve_page_tables(device.gpu_id, range.base, size) != status::OK {
@@ -5980,6 +5995,7 @@ impl<const N: usize, A: RmAlloc> Bound<'_, N, A> {
                         space: handle,
                         range: Some(range),
                         pte_kind: 0,
+                        page_size: 0,
                         sparse: false,
                     },
                     p2p: 0,
@@ -6004,6 +6020,7 @@ impl<const N: usize, A: RmAlloc> Bound<'_, N, A> {
             reply[32..36].copy_from_slice(&u32::from(virt_kind).to_le_bytes());
         }
         let sparse = (get(&reply, 8) & memory::FLAG_SPARSE) != 0;
+        let virt_page_size = memory::virtual_selected_page_size(params, is_gsp_rm);
         copy_block(&mut params[..memory::PARAMS], &reply);
         self.memory_entry(
             object,
@@ -6016,6 +6033,7 @@ impl<const N: usize, A: RmAlloc> Bound<'_, N, A> {
                     space: handle,
                     range,
                     pte_kind: virt_kind,
+                    page_size: virt_page_size,
                     sparse,
                 },
                 p2p: 0,
@@ -6116,11 +6134,11 @@ impl<const N: usize, A: RmAlloc> Bound<'_, N, A> {
                     || !self
                         .gpus
                         .facts(gpu)
-                        .is_some_and(|facts| facts.arch()[0] == 0x130)
+                        .is_some_and(|facts| matches!(facts.arch()[0], 0x110 | 0x120 | 0x130))
                 {
                     return status::NOT_SUPPORTED;
                 }
-                // A framebuffer-backed Pascal channel maps its USERD through BAR1.
+                // A framebuffer-backed Maxwell/Pascal channel maps its USERD through BAR1.
                 memory::ADDR_SPACE_FBMEM
             }
             // An object without a GPU behind it.
@@ -6966,6 +6984,7 @@ impl<const N: usize, A: RmAlloc> Objects for Bound<'_, N, A> {
                             space: h_vaspace,
                             range: None,
                             pte_kind: 0,
+                            page_size: 0,
                             sparse: false,
                         },
                         p2p: 0,

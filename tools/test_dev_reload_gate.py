@@ -410,6 +410,25 @@ class ReloadGateTests(unittest.TestCase):
         (self.device / "prepare_reload").unlink()
         (self.device / "prepare_reload_state").unlink()
 
+    def test_invalid_or_missing_bdf_refuses_before_sudo_and_state(self) -> None:
+        sudo = self.root / "bin/sudo"
+        sudo.unlink()
+        sudo.write_text('#!/bin/sh\nprintf "called\\n" > sudo-called\nexit 97\n')
+        sudo.chmod(0o700)
+        for bdf in ("", "0000:01:00.0/../../x", "ZZZZ:01:00.0", "0000:ff:1f.7"):
+            for options in ([], ["--check"], ["--unload-only"]):
+                with self.subTest(bdf=bdf, options=options):
+                    env = self.environment("success")
+                    env["NV_RS_DEV_RELOAD_BDF"] = bdf
+                    result = subprocess.run(
+                        [str(self.root / "bin/sh"), "tools/dev_reload.sh", *options],
+                        cwd=self.root, env=env, text=True, capture_output=True, timeout=5,
+                    )
+                    self.assertEqual(result.returncode, 2, result.stdout + result.stderr)
+                    self.assertFalse((self.root / "sudo-called").exists())
+                    self.assertFalse(self.journal.parent.exists())
+                    self.assertEqual(self.events(), [])
+
     def test_unified_ada_prepares_before_unbind_and_unload(self) -> None:
         self.assertFalse((self.root / "sys/module/nvidia_rs/parameters/experimental_r620_ada").exists())
         result, events = self.run_case("success")
@@ -902,6 +921,7 @@ class ReloadGateTests(unittest.TestCase):
         self.assert_lock_held()
         env = self.environment("success")
         env["NV_RS_DEV_RELOAD_BDF"] = "0000:02:00.0"
+        (self.device.parent / env["NV_RS_DEV_RELOAD_BDF"]).mkdir()
         second = subprocess.run([str(self.root / "bin/sh"), "tools/dev_reload.sh", "--unload-only"],
                                 cwd=self.root, env=env, text=True, capture_output=True, timeout=5)
         self.assertEqual(second.returncode, 2, second.stdout + second.stderr)
