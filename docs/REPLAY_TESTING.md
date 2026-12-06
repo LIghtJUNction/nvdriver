@@ -27,14 +27,22 @@ opening GPU devices or loading modules.
 Without a baseline, exit status 0 means the normalized comparison found no
 differences; differences return 1. Add
 `--baseline captures/baseline/cuda-basic.json` to compare against an existing
-set of accepted differences. In that mode, 0 means no new differences, and
-resolved differences are reported without changing the baseline file.
+set of accepted differences. In that mode, 0 means no new differences under
+the comparator's matching rules, and resolved differences are counted without
+changing the baseline file. Accepted extra or missing steps match by kind,
+the command/class or node/request fields present in the step, and status;
+their parameter size is not part of the baseline signature.
 Input errors can also return nonzero; read the diagnostic before treating a
 failure as a driver regression.
 
 The golden records the stock driver's transcript. A baseline records accepted
-candidate divergences from that transcript. After reviewing the differences,
-replace the baseline explicitly:
+candidate divergences from that transcript. Before updating a baseline, compare
+the number of printed `NEW` lines with the header's `new` count. The default
+`--limit` is 40; if the output is truncated, repeat the comparison with
+`--limit <count>` large enough to show every new difference. An update writes
+all current divergences, including those omitted from the printed list.
+
+After reviewing every new difference, replace the baseline explicitly:
 
 ```sh
 mkdir -p captures/baseline
@@ -45,8 +53,11 @@ python3 tools/ioctl_capture/replay_diff.py diff \
 ```
 
 Updating a baseline accepts the current differences and leaves the golden
-unchanged. A passing comparison covers the recorded ioctl sequence, statuses
-and parameter sizes; it does not validate GPU execution or memory contents.
+unchanged. The comparator checks the normalized ioctl sequence and statuses.
+Parameter sizes are compared for aligned `RM_CONTROL` and `RM_ALLOC` steps;
+extra or missing steps use the size-free signatures described above. Generic
+ioctl steps compare their normalized node kind, request number, and status only.
+The comparison does not validate GPU execution or memory contents.
 
 ## Files
 
