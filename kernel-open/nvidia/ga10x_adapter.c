@@ -37,14 +37,16 @@ static bool gsp_route_trace;
 module_param(gsp_route_trace, bool, 0644);
 MODULE_PARM_DESC(gsp_route_trace, "Log GA10x GSP-RM routing: controls, mirrored allocs and frees (default: 0)");
 
-/* The emulated NVKMS display path (modeset_ffi control/alloc interceptors and the
- * display-engine tick) vs GSP-native display routing. The GSP-native path is
- * experimental on R580: the NVC67E window-channel alloc it mirrors times out with
- * NV_ERR_TIMEOUT (0x65), measured 2026-12-05. Default keeps the emulation that
- * bring-up rounds 2-25 built; disp_emu=0 selects the GSP-native routing. */
-static bool disp_emu = true;
+/* Display routing selection. GSP-native is the production path: it drives the
+ * real EDID and completed 4K60 page flips (verified 2026-12-05, fliptest 10/10,
+ * MSI-delivered) and brings up the full desktop. The emulated NVKMS path
+ * (modeset_ffi control/alloc interceptors + the display-engine tick that advances
+ * GET to PUT without executing methods) is a DIAGNOSTIC: it validates software
+ * bookkeeping only, and a completed flip on it is not evidence of physical
+ * scanout. disp_emu=1 opts into it explicitly. */
+static bool disp_emu = false;
 module_param(disp_emu, bool, 0644);
-MODULE_PARM_DESC(disp_emu, "Use the emulated NVKMS display path even with GSP-RM up (default: 1)");
+MODULE_PARM_DESC(disp_emu, "Diagnostic: use the emulated NVKMS display path even with GSP-RM up (default: 0)");
 
 bool nv_rs_ga10x_gsp_enabled(void);
 bool nv_rs_ga10x_gsp_enabled(void)

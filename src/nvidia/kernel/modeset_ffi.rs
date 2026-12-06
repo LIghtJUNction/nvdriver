@@ -383,29 +383,16 @@ unsafe fn disp_engine_service() -> bool {
     unsafe {
         let family = disp_mut().family;
         let mut completed = false;
-        let mut m = 0usize;
-        while m < KERNEL_MAPS_LEN {
-            let (h_memory, va, len) = KERNEL_MAPS[m];
-            m += 1;
-            if h_memory == 0 || va == 0 {
-                continue;
-            }
-            // Only the documented 0x4200 notification surface. The 0x1000
-            // maps include the NVC67D push buffer and plain NVKMS data
-            // pages — writing DONE words into those corrupted RM state
-            // (observed: map[1] push buffer, filename/zlib pages) [O].
-            if len != 0x4200 {
-                continue;
-            }
+        nv_rs_core::gpu::display_maps::KernelMaps::publish(&*ptr::addr_of!(KERNEL_MAPS), |va| {
             let mut slot = 0u64;
-            while slot <= 16 {
+            while slot <= nv_rs_core::gpu::display_maps::NOTIFY_SLOT_MAX {
                 ptr::write_volatile(
-                    (va + slot * 0x10) as *mut u32,
-                    nv_rs_core::gpu::display::display_channels::DISP_NOTIFY_NVDISP_DONE,
+                    (va + slot * nv_rs_core::gpu::display_maps::NOTIFY_SLOT_STRIDE) as *mut u32,
+                    nv_rs_core::gpu::display_maps::NOTIFY_DONE,
                 );
                 slot += 1;
             }
-        }
+        });
         let mut i = 0usize;
         while i < MAX_DISP_CHANNEL_SLOTS {
             let client = disp_mut().backed_channel_client_at(i);
@@ -686,50 +673,42 @@ pub unsafe extern "C" fn nv_rs_modeset_diag_page(slot_idx: u32, off: u32, out: *
 /// Kernel-mapped buffers the RM handed out during the modeset session. NVKMS allocates the
 /// display notification surface as a 0x4200-byte buffer, duplicates it per subdevice and
 /// maps it with `MAP_MEMORY`; the emulated engine must post completion words into it.
-const KERNEL_MAPS_LEN: usize = 128;
-// (hMemory, kernel VA, length). The VA is only valid while the client keeps the mapping;
-// NVKMS unmaps the notification surface during teardown, so the entry MUST be dropped on
-// UNMAP/FREE or the engine tick writes into freed memory (a real panic happened here).
-static mut KERNEL_MAPS: [(u32, u64, u64); KERNEL_MAPS_LEN] = [(0, 0, 0); KERNEL_MAPS_LEN];
+/// Production capacity of the kernel-mapping registry.
+const KERNEL_MAP_SLOTS: usize = 128;
+/// Kernel mappings of RM memory objects, keyed by object identity (owner, client,
+/// handle, VA). A mapping is only a publish candidate when the RM memory object itself
+/// is a notification-surface-sized allocation and the mapping covers it — the
+/// caller-supplied mapping length never decides that on its own.
+static mut KERNEL_MAPS: nv_rs_core::gpu::display_maps::KernelMaps<KERNEL_MAP_SLOTS> =
+    nv_rs_core::gpu::display_maps::KernelMaps::new();
 
 /// Records a kernel mapping returned by `NVOS33 MAP_MEMORY` so the engine tick can post
 /// display-engine completions into it (see [`KERNEL_MAPS`]).
-pub(crate) unsafe fn note_kernel_mapping(h_memory: u32, va: u64, len: u64) {
+///
+/// `object_len` is the RM memory object's own allocation size (`Memory::Length`), looked
+/// up from the node by the caller; `map_len` is what the caller asked to map.
+pub(crate) unsafe fn note_kernel_mapping(
+    owner: u64,
+    client: u32,
+    gpu: u32,
+    h_memory: u32,
+    va: u64,
+    map_len: u64,
+    object_len: u64,
+) {
     unsafe {
-        // Display DMA buffers: the 0x1000 notifier DMA (`NV_DMA_EVO_NOTIFIER_SIZE`)
-        // and push buffer, the 0x4200 per-channel notifier set, and the 0x8000 ARMed
-        // values window. Channel control pages never reach here: `try_handle_disp_map`
-        // answers those for handles the display model owns.
-        if !matches!(len, 0x1000 | 0x4200 | 0x8000) || va == 0 {
-            return;
-        }
-        // Replace a stale entry for the same handle before adding a new one.
-        let mut i = 0usize;
-        while i < KERNEL_MAPS_LEN {
-            if KERNEL_MAPS[i].0 == h_memory {
-                KERNEL_MAPS[i] = (h_memory, va, len);
-                return;
-            }
-            if KERNEL_MAPS[i].0 == 0 {
-                KERNEL_MAPS[i] = (h_memory, va, len);
-                return;
-            }
-            i += 1;
-        }
+        let maps = &mut *ptr::addr_of_mut!(KERNEL_MAPS);
+        let _ = maps.register(owner, client, gpu, h_memory, va, map_len, object_len);
     }
 }
 
-/// Drops the tracking entry for `h_memory` once the client unmaps or frees it, so the
-/// engine tick can never write into an address that is no longer mapped.
-pub(crate) unsafe fn forget_kernel_mapping(h_memory: u32) {
+/// Drops the tracking entries for one object `(owner, client, h_memory)` once the client
+/// unmaps or frees it, so the engine tick can never write into an address that is no
+/// longer mapped. Equal handle values in other clients are untouched.
+pub(crate) unsafe fn forget_kernel_mapping(owner: u64, client: u32, h_memory: u32) {
     unsafe {
-        let mut i = 0usize;
-        while i < KERNEL_MAPS_LEN {
-            if KERNEL_MAPS[i].0 == h_memory {
-                KERNEL_MAPS[i] = (0, 0, 0);
-            }
-            i += 1;
-        }
+        let maps = &mut *ptr::addr_of_mut!(KERNEL_MAPS);
+        let _ = maps.retire(owner, client, h_memory);
     }
 }
 
@@ -1184,15 +1163,7 @@ pub unsafe extern "C" fn nv_rs_modeset_diag_counts(
             *engine = ptr::read_volatile(ptr::addr_of!(ENGINE_TICKS));
         }
         if !maps.is_null() {
-            let mut n = 0u32;
-            let mut live = 0u32;
-            while (n as usize) < KERNEL_MAPS_LEN {
-                if KERNEL_MAPS[n as usize].0 != 0 {
-                    live += 1;
-                }
-                n += 1;
-            }
-            *maps = live;
+            *maps = (&*ptr::addr_of!(KERNEL_MAPS)).active_count() as u32;
         }
     }
 }
@@ -1242,21 +1213,17 @@ pub unsafe extern "C" fn nv_rs_modeset_diag_entry(
     len: *mut u64,
 ) -> bool {
     unsafe {
-        if (i as usize) >= KERNEL_MAPS_LEN {
+        let Some(record) = (&*ptr::addr_of!(KERNEL_MAPS)).entry(i as usize) else {
             return false;
-        }
-        let (h_memory, address, length) = KERNEL_MAPS[i as usize];
-        if h_memory == 0 {
-            return false;
-        }
+        };
         if !h.is_null() {
-            *h = h_memory;
+            *h = record.memory;
         }
         if !va.is_null() {
-            *va = address;
+            *va = record.va;
         }
         if !len.is_null() {
-            *len = length;
+            *len = record.map_len;
         }
         true
     }
@@ -2111,7 +2078,7 @@ pub unsafe extern "C" fn nv_rs_modeset_op(
         disp_engine_service();
         // With GSP-RM live, upstream routes display to the real RM (an experimental
         // path; its NVC67E alloc times out with NV_ERR_TIMEOUT, measured 2026-12-05).
-        // `disp_emu=1` (default) keeps the emulated interceptors authoritative, which
+        // `disp_emu=1` (diagnostic; default 0) keeps the emulated interceptors authoritative, which
         // is the path bring-up rounds 2-25 validated; `disp_emu=0` selects GSP-native.
         if !has_live_gsp_display() || display_emu_authoritative() {
             match RmKernelOp::from_u32(op_raw) {

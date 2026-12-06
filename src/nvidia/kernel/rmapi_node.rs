@@ -3696,15 +3696,26 @@ pub(crate) unsafe fn execute_kernel_rmapi_op(ops_cmd: *mut core::ffi::c_void) {
             // The guest edu build has no `modeset_ffi` module: the display-engine tick
             // is a host-side emulation concern and is excluded there.
             let blk = (ops_cmd as *const u8).add(8);
+            let h_client = ptr::read_unaligned(blk as *const u32);
             let h_memory = ptr::read_unaligned(blk.add(0x08) as *const u32);
+            let owner = nv_rs_core::rmapi::server::KERNEL_MODESET_OWNER;
             if op == 0x21 {
                 let va = ptr::read_unaligned(blk.add(0x20) as *const u64);
                 let len = ptr::read_unaligned(blk.add(0x18) as *const u64);
+                // The object's own allocation size decides whether this mapping can be a
+                // notification surface; the caller-supplied mapping length cannot.
+                let object_len = (&*node)
+                    .classes
+                    .memory
+                    .find(h_client, h_memory)
+                    .map_or(0, |o| o.size);
                 if va != 0 {
-                    crate::modeset_ffi::note_kernel_mapping(h_memory, va, len);
+                    crate::modeset_ffi::note_kernel_mapping(
+                        owner, h_client, 0, h_memory, va, len, object_len,
+                    );
                 }
             } else if op == 0x22 || op == 0x2f || op == 0x00 {
-                crate::modeset_ffi::forget_kernel_mapping(h_memory);
+                crate::modeset_ffi::forget_kernel_mapping(owner, h_client, h_memory);
             }
         }
     }
