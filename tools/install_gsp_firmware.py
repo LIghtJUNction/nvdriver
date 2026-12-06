@@ -7,7 +7,6 @@ import json
 import os
 from pathlib import Path, PurePosixPath
 import re
-import shutil
 import tempfile
 
 
@@ -35,7 +34,8 @@ def verified_file(source, record):
 
 def plan_archive(source):
     manifest_path = source / "manifest.json"
-    manifest = json.loads(manifest_path.read_text())
+    manifest_bytes = manifest_path.read_bytes()
+    manifest = json.loads(manifest_bytes)
     version = manifest.get("version", "")
     if not isinstance(version, str) or not re.fullmatch(r"[0-9]+(?:\.[0-9]+){2}", version):
         raise ValueError("manifest has an invalid full driver version")
@@ -56,14 +56,15 @@ def plan_archive(source):
             if relative.parts[0] != "files":
                 raise ValueError(f"invalid standalone firmware path: {relative}")
             images.append((verified_file(source, record),
-                           Path("usr/lib/firmware/nvdriver") / version / relative.name))
+                           Path("usr/lib/firmware/nvdriver") / version / relative.name,
+                           record["size"], record["sha256"]))
         elif record.get("type") == "license":
             if relative.parts[0] != "licenses" or len(relative.parts) < 2:
                 raise ValueError(f"invalid license path: {relative}")
             license_sources.add(record.get("source_path"))
             licenses.append((verified_file(source, record),
                              Path("usr/share/licenses/nvdriver-firmware") / version /
-                             Path(*relative.parts[1:])))
+                             Path(*relative.parts[1:]), record["size"], record["sha256"]))
     if not images:
         raise ValueError(f"{version}: no GSP images in archive")
     notices = manifest.get("redistribution_notices")
@@ -71,7 +72,8 @@ def plan_archive(source):
             any(not isinstance(notice, str) or notice not in license_sources for notice in notices)):
         raise ValueError(f"{version}: archive has no redistribution notices")
     return version, images + licenses + [
-        (manifest_path, Path("usr/share/nvdriver/firmware") / version / "manifest.json"),
+        (manifest_path, Path("usr/share/nvdriver/firmware") / version / "manifest.json",
+         len(manifest_bytes), hashlib.sha256(manifest_bytes).hexdigest()),
     ]
 
 
@@ -82,25 +84,35 @@ def install_archives(sources, destdir):
         if version in versions:
             raise ValueError(f"duplicate firmware release: {version}")
         versions.append(version)
-        for source_file, relative in files:
+        for source_file, relative, size, digest in files:
             if relative in destinations:
                 raise ValueError(f"duplicate install path: {relative}")
             destinations.add(relative)
-            plans.append((source_file, Path(destdir) / relative))
+            plans.append((source_file, Path(destdir) / relative, size, digest))
 
-    # Verify every archive before replacing any installed file. Versions coexist.
-    for source_file, destination in plans:
-        destination.parent.mkdir(parents=True, exist_ok=True)
-        with tempfile.NamedTemporaryFile(dir=destination.parent, delete=False) as staged:
-            temporary = Path(staged.name)
-            try:
+    # Stage and verify every archive before replacing any installed file.
+    staged_files = []
+    try:
+        for source_file, destination, expected_size, expected_digest in plans:
+            destination.parent.mkdir(parents=True, exist_ok=True)
+            with tempfile.NamedTemporaryFile(dir=destination.parent, delete=False) as staged:
+                temporary = Path(staged.name)
+                staged_files.append((temporary, destination))
+                size, digest = 0, hashlib.sha256()
                 with source_file.open("rb") as stream:
-                    shutil.copyfileobj(stream, staged)
+                    for chunk in iter(lambda: stream.read(1024 * 1024), b""):
+                        staged.write(chunk)
+                        size += len(chunk)
+                        digest.update(chunk)
+                if size != expected_size or digest.hexdigest() != expected_digest:
+                    raise ValueError(f"firmware archive verification failed: {source_file}")
                 staged.flush()
                 os.fchmod(staged.fileno(), 0o644)
-                os.replace(temporary, destination)
-            finally:
-                temporary.unlink(missing_ok=True)
+        for temporary, destination in staged_files:
+            os.replace(temporary, destination)
+    finally:
+        for temporary, _ in staged_files:
+            temporary.unlink(missing_ok=True)
     return versions
 
 

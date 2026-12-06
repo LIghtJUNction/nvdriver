@@ -11,6 +11,7 @@ import subprocess
 import sys
 import tempfile
 import unittest
+from unittest import mock
 
 sys.dont_write_bytecode = True
 ROOT = Path(__file__).resolve().parents[2]
@@ -138,6 +139,55 @@ class FirmwareStoreTests(unittest.TestCase):
             installer.install_archives([first, second], self.dest)
         self.assertEqual(old.read_bytes(), b"installed")
         self.assertFalse((self.firmware / "nvdriver/620.70.06").exists())
+
+    def assert_changed_source_rejected(self, relative, kind="same-size", archive_index=0):
+        archives = [self.archive(version) for version in ("580.178.04", "620.70.06")]
+        old = self.write("nvdriver/580.178.04/gsp_ga10x.bin", b"installed")
+        plan_archive = installer.plan_archive
+
+        def changed_plan(source):
+            plan = plan_archive(source)
+            if source == archives[-1]:
+                target = archives[archive_index] / relative
+                if kind == "symlink":
+                    private = self.root / "private"
+                    private.write_bytes(b"private contents")
+                    private.chmod(0o600)
+                    target.unlink()
+                    target.symlink_to(private)
+                elif kind == "size":
+                    target.write_bytes(b"changed")
+                else:
+                    target.write_bytes(b"x" * target.stat().st_size)
+            return plan
+
+        with mock.patch.object(installer, "plan_archive", side_effect=changed_plan):
+            with self.assertRaisesRegex(ValueError, "verification failed"):
+                installer.install_archives(archives, self.dest)
+        installed = {path.relative_to(self.dest): path.read_bytes()
+                     for path in self.dest.rglob("*") if path.is_file()}
+        self.assertEqual(installed, {old.relative_to(self.dest): b"installed"})
+
+    def test_same_size_image_change_after_planning_is_rejected(self):
+        self.assert_changed_source_rejected("files/firmware/gsp_ga10x.bin")
+
+    def test_resized_image_after_planning_is_rejected(self):
+        self.assert_changed_source_rejected("files/firmware/gsp_ga10x.bin", kind="size")
+
+    def test_symlink_swap_after_planning_is_rejected(self):
+        self.assert_changed_source_rejected("files/firmware/gsp_ga10x.bin", kind="symlink")
+
+    def test_later_image_change_does_not_publish_earlier_files(self):
+        self.assert_changed_source_rejected("files/firmware/gsp_tu10x.bin")
+
+    def test_later_archive_change_does_not_publish_earlier_files(self):
+        self.assert_changed_source_rejected("files/firmware/gsp_ga10x.bin", archive_index=1)
+
+    def test_license_change_after_planning_is_rejected(self):
+        self.assert_changed_source_rejected("licenses/LICENSE")
+
+    def test_manifest_change_after_planning_is_rejected(self):
+        self.assert_changed_source_rejected("manifest.json")
 
     def test_missing_image_rejected_before_installation(self):
         source = self.archive("580.178.04")
