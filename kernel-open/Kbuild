@@ -30,6 +30,11 @@ else
 quiet_cmd_rustcopy = RUSTOBJ $@
       cmd_rustcopy = cp $< $@
 endif
+# Older Kbuild commands omit the leading semicolon used by newer kernels.
+# Reuse the target kernel's flags and deferred objtool policy.
+cmd_rustcopy += $(if $(strip $(cmd_objtool)),; $(patsubst ;%,%,$(strip $(cmd_objtool))))
+
 targets += nvidia/rust-core.o
-$(obj)/nvidia/rust-core.o: $(src)/nvidia/nv-rust.o_binary FORCE
+.SECONDEXPANSION:
+$(obj)/nvidia/rust-core.o: $(src)/nvidia/nv-rust.o_binary $$(objtool_dep) $$(wildcard $$(objtool)) FORCE
 	$(call if_changed,rustcopy)
