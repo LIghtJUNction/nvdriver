@@ -72,6 +72,7 @@ struct nv_rs_rmapi_gpu {
     u16 subsystem_vendor, subsystem;
     u8 revision;
     u32 boot0;
+    u32 pci_class;
 };
 struct nv_rs_rmapi_write { u64 address; const u8 *data; size_t length; u8 inline_data[64]; bool use_inline; };
 extern size_t nv_rs_rmapi_state_size(void);
@@ -569,8 +570,8 @@ struct nv_rs_rmapi_gpu_node {
 };
 static DECLARE_WAIT_QUEUE_HEAD(nv_rs_rmapi_owner_wq);
 static void nv_rs_rmapi_retry_removed_gpus(struct work_struct *work);
-static DECLARE_WORK(nv_rs_rmapi_remove_work, nv_rs_rmapi_retry_removed_gpus);
-#define NV_RS_RMAPI_ATTACH_REGISTERS 32
+static DECLARE_DELAYED_WORK(nv_rs_rmapi_remove_work, nv_rs_rmapi_retry_removed_gpus);
+#define NV_RS_RMAPI_ATTACH_REGISTERS 48
 /* Indexed by the minor number the Rust table gave the GPU; guarded by nv_rs_rmapi_lock. */
 static struct nv_rs_rmapi_gpu_node nv_rs_rmapi_gpu_nodes[NV_RS_RMAPI_MAX_GPUS];
 static DEFINE_SPINLOCK(nv_rs_rmapi_gpu_dev_lock);
@@ -826,7 +827,7 @@ bool nv_rs_ga10x_client_abi_supported(void)
 }
 
 extern bool nv_rs_sysmem_pool_push(void *page);
-extern void *nv_rs_sysmem_pool_pop(void);
+extern u32 nv_rs_sysmem_pool_pop_batch(struct page **out, u32 limit);
 extern void *nv_rs_sysmem_pool_pop_for_trim(u64 retain_pages);
 extern u64 nv_rs_sysmem_pool_len(void);
 extern void nv_rs_sysmem_pool_release_storage(void);
@@ -1756,16 +1757,16 @@ static inline void nv_rs_proc_init(void) {}
 static inline void nv_rs_proc_exit(void) {}
 #endif
 
-static struct page *nv_rs_sysmem_pool_pop_page(void)
+static u32 nv_rs_sysmem_pool_pop_pages(struct page **pages, u32 limit)
 {
-    struct page *page;
+    u32 count, i;
 
     mutex_lock(&nv_rs_sysmem_pool_lock);
-    page = (struct page *)nv_rs_sysmem_pool_pop();
+    count = nv_rs_sysmem_pool_pop_batch(pages, limit);
     mutex_unlock(&nv_rs_sysmem_pool_lock);
-    if (page)
-        clear_highpage(page);
-    return page;
+    for (i = 0; i < count; i++)
+        clear_highpage(pages[i]);
+    return count;
 }
 
 static void nv_rs_sysmem_pool_push_page(struct page *page)
@@ -2408,13 +2409,16 @@ int nv_rs_rmapi_register_external_sgt(u32 client, u32 device, u32 handle,
     struct nv_rs_ext_release_work *rel_work = NULL;
     struct scatterlist *sg;
     u64 *dma_addrs;
-    u64 count, page = 0, pool, tok = 0;
+    u64 count, page = 0, pool, tok = 0, dma_limit;
     unsigned int i;
     u32 rm_st;
     bool ok;
 
     if (!sgt || !sgt->sgl || size == 0 || (size & (PAGE_SIZE - 1)))
         return -EINVAL;
+    /* The addresses go into GPU PTEs verbatim: anything past the GPU's DMA
+     * width (40 bits on GV11B) would be truncated by the MMU. */
+    dma_limit = DMA_BIT_MASK(nv_rs_rmapi_gpu_dma_bits(gpu_id));
     count = size >> PAGE_SHIFT;
     if (count == 0 || count > (u64)UINT_MAX)
         return -EINVAL;
@@ -2437,7 +2441,9 @@ int nv_rs_rmapi_register_external_sgt(u32 client, u32 device, u32 handle,
         unsigned int len = sg_dma_len(sg);
         u64 off;
 
-        if ((addr & (PAGE_SIZE - 1)) || (len & (PAGE_SIZE - 1))) {
+        if ((addr & (PAGE_SIZE - 1)) || (len & (PAGE_SIZE - 1)) ||
+            (len && ((u64)addr > dma_limit ||
+                     (u64)len - 1 > dma_limit - (u64)addr))) {
             kvfree(dma_addrs);
             return -EINVAL;
         }
@@ -2558,16 +2564,23 @@ u32 nv_rs_rmapi_os_alloc_pages(u64 count, u64 page, bool contiguous, u32 cache, 
         for (; index < total_order_pages; index++)
             __free_page(head + index);
     } else {
-        for (index = 0; index < count; index++) {
-            alloc->pages[index] = nv_rs_sysmem_pool_pop_page();
-            if (!alloc->pages[index])
-                alloc->pages[index] = alloc_page(GFP_KERNEL | __GFP_ZERO);
+        for (index = 0; index < count;) {
+            u32 limit = min_t(u64, count - index, 32);
+            u32 pooled = nv_rs_sysmem_pool_pop_pages(&alloc->pages[index], limit);
+
+            index += pooled;
+            if (pooled == limit)
+                continue;
+            /* The pool was exhausted at this acquisition. Allocate one fresh
+             * zeroed page, then retry the pool (it may refill concurrently). */
+            alloc->pages[index] = alloc_page(GFP_KERNEL | __GFP_ZERO);
             if (!alloc->pages[index]) {
                 while (index--)
                     __free_page(alloc->pages[index]);
                 kvfree(alloc);
                 return NV_RS_STATUS_NO_MEMORY;
             }
+            index++;
         }
     }
     alloc->count = count;
@@ -2885,7 +2898,7 @@ u32 nv_rs_rmapi_os_page_dma_batch(u32 gpu_id, u64 token, u64 start_page, u64 cou
         return NV_RS_STATUS_INVALID_ARGUMENT;
     dev = nv_rs_rmapi_gpu_device_get(gpu_id);
     if (dev)
-        nv_rs_rmapi_gpu_negotiate_dma(gpu_id, 47);
+        nv_rs_rmapi_gpu_negotiate_dma(gpu_id, nv_rs_rmapi_gpu_dma_bits(gpu_id));
 
     mutex_lock(&nv_rs_rmapi_alloc_lock);
     alloc = nv_rs_rmapi_alloc_find(token);
@@ -3824,7 +3837,8 @@ static int nv_rs_rmapi_gpu_open_file(struct inode *inode, struct file *file)
     struct nv_rs_rmapi_gpu_node *node;
     int gpu;
     struct nv_rs_rmapi_file *context;
-    struct nv_rs_gpu_owner *owner = NULL;
+    struct nv_rs_gpu_owner *owner;
+    unsigned int generation;
     int result;
     if (imajor(inode) == NV_RS_COMPAT_MAJOR) {
         gpu = iminor(inode);
@@ -3840,32 +3854,33 @@ static int nv_rs_rmapi_gpu_open_file(struct inode *inode, struct file *file)
     if (!context)
         return -ENOMEM;
     mutex_lock(&nv_rs_rmapi_lock);
-    if (node->reload_frozen) {
+    result = !node->live || node->remove_pending ? -ENODEV :
+             node->reload_frozen ? -EBUSY : 0;
+    if (result) {
         mutex_unlock(&nv_rs_rmapi_lock);
         kfree(context);
-        return -EBUSY;
+        return result;
     }
-    if (node->live && node->owner) {
-        owner = node->owner;
-        atomic_inc(&node->runtime_start_users);
-    }
+    owner = node->owner;
+    generation = node->generation;
+    /* Keep the node reserved until the open count is committed under this
+     * mutex. Dropping the reservation before re-locking lets remove retire
+     * this owner and a later probe reuse the minor. */
+    atomic_inc(&node->runtime_start_users);
     mutex_unlock(&nv_rs_rmapi_lock);
-    if (owner && nv_rs_runtime_engines()) {
-        result = nv_rs_gpu_owner_runtime_start(owner);
-        nv_rs_rmapi_owner_open_end(gpu);
-        if (result) {
-            kfree(context);
-            return result;
-        }
-    } else if (owner) {
-        nv_rs_rmapi_owner_open_end(gpu);
-    }
+    result = owner && nv_rs_runtime_engines() ?
+             nv_rs_gpu_owner_runtime_start(owner) : 0;
     mutex_lock(&nv_rs_rmapi_lock);
-    result = !node->live ? -ENODEV : node->reload_frozen ? -EBUSY :
-             nv_rs_rmapi_gpu_open(nv_rs_rmapi_state, gpu);
-    context->generation = node->generation;
     if (!result)
+        result = !node->live || node->generation != generation ||
+                 node->owner != owner || node->remove_pending ? -ENODEV :
+                 node->reload_frozen ? -EBUSY :
+                 nv_rs_rmapi_gpu_open(nv_rs_rmapi_state, gpu);
+    if (!result) {
+        context->generation = generation;
         nv_rs_rmapi_read_attach_registers(node, gpu);
+    }
+    nv_rs_rmapi_owner_open_end(gpu);
     mutex_unlock(&nv_rs_rmapi_lock);
     if (result) {
         kfree(context);
@@ -3889,7 +3904,7 @@ static int nv_rs_rmapi_release(struct inode *inode, struct file *file)
         nv_rs_gpu_slot_is_live_gen((u32)context->gpu, context->generation)) {
         nv_rs_rmapi_gpu_release(nv_rs_rmapi_state, context->gpu);
         if (nv_rs_rmapi_gpu_nodes[context->gpu].remove_pending)
-            schedule_work(&nv_rs_rmapi_remove_work);
+            schedule_delayed_work(&nv_rs_rmapi_remove_work, 0);
     }
     /* No mapping of this file is left (a mapping holds the file): its context goes. */
     /* The final file reference implies no VMA, but a revoker may still be zapping. */
@@ -5073,6 +5088,7 @@ int nv_rs_rmapi_node_gpu_add_desc(const struct nv_rs_rmapi_gpu_desc *desc)
         .bar2 = desc->bar2, .bar2_size = desc->bar2_size,
         .subsystem_vendor = desc->subsystem_vendor, .subsystem = desc->subsystem,
         .revision = desc->revision, .boot0 = desc->boot0,
+        .pci_class = desc->pci_class,
     };
     mutex_lock(&nv_rs_rmapi_lock);
     minor = nv_rs_rmapi_gpu_add(nv_rs_rmapi_state, &gpu);
@@ -5255,6 +5271,7 @@ int nv_rs_rmapi_node_gpu_add(struct pci_dev *pdev, u32 boot0)
         .subsystem_vendor = pdev->subsystem_vendor,
         .subsystem = pdev->subsystem_device,
         .revision = pdev->revision,
+        .pci_class = pdev->class,
         .irq = pdev->irq,
         .bar0 = pci_resource_start(pdev, 0),
         .bar0_size = pci_resource_len(pdev, 0),
@@ -5378,7 +5395,7 @@ void nv_rs_rmapi_external_put(struct pci_dev *pdev)
         if (node->pdev == pdev && node->external_users) {
             node->external_users--;
             if (!node->external_users && node->remove_pending)
-                schedule_work(&nv_rs_rmapi_remove_work);
+                schedule_delayed_work(&nv_rs_rmapi_remove_work, 0);
             break;
         }
     }
@@ -5653,7 +5670,7 @@ void nv_rs_rmapi_node_retain_removed_gpu(struct pci_dev *pdev)
         struct nv_rs_rmapi_gpu_node *node = &nv_rs_rmapi_gpu_nodes[i];
         if (node->live && node->pdev == pdev && node->owner) {
             WRITE_ONCE(node->remove_pending, true);
-            schedule_work(&nv_rs_rmapi_remove_work);
+            schedule_delayed_work(&nv_rs_rmapi_remove_work, 0);
             break;
         }
     }
@@ -5662,32 +5679,65 @@ void nv_rs_rmapi_node_retain_removed_gpu(struct pci_dev *pdev)
 
 static void nv_rs_rmapi_retry_removed_gpus(struct work_struct *work)
 {
+    bool retry = false;
     int i;
 
     for (i = 0; i < NV_RS_RMAPI_MAX_GPUS; i++) {
         struct nv_rs_rmapi_gpu_node *node = &nv_rs_rmapi_gpu_nodes[i];
         struct nv_rs_gpu_owner *owner = NULL;
         struct pci_dev *pdev = NULL;
+        unsigned int generation = 0;
+        bool ready;
 
         mutex_lock(&nv_rs_rmapi_lock);
-        if (node->remove_pending && node->live) {
+        /* Reference holders queue another pass when the last one leaves.
+         * Do not poll or repeat firmware shutdown while one is still live. */
+        if (node->remove_pending && node->live && !node->external_users &&
+            !atomic_read(&node->runtime_start_users) &&
+            !nv_rs_rmapi_gpu_open_count(nv_rs_rmapi_state, i)) {
             pdev = pci_dev_get(node->pdev);
             owner = node->owner;
+            generation = node->generation;
         }
         mutex_unlock(&nv_rs_rmapi_lock);
         if (!pdev)
             continue;
 
-        /* Serialize with PCI unbind and any subsequent probe. A disconnected
-         * function can retire host backing without accessing its registers. */
+        /* Device -> RM is also the unbind/probe/prepare lock order. The PCI
+         * reference protects pdev while waiting, but does not pin owner:
+         * revalidate the snapshot after acquiring the device lock. */
         device_lock(&pdev->dev);
-        if (!pdev->dev.driver &&
-            (device_is_registered(&pdev->dev) || pci_dev_is_disconnected(pdev)) &&
-            !nv_rs_rmapi_node_gpu_remove(pdev))
-            nv_rs_gpu_owner_remove(owner);
+        mutex_lock(&nv_rs_rmapi_lock);
+        ready = node->remove_pending && node->live &&
+                node->pdev == pdev && node->owner == owner &&
+                node->generation == generation && !node->external_users &&
+                !atomic_read(&node->runtime_start_users) &&
+                !nv_rs_rmapi_gpu_open_count(nv_rs_rmapi_state, i);
+        if (!ready && node->remove_pending && node->live &&
+            !node->external_users && !atomic_read(&node->runtime_start_users) &&
+            !nv_rs_rmapi_gpu_open_count(nv_rs_rmapi_state, i))
+            retry = true;
+        mutex_unlock(&nv_rs_rmapi_lock);
+        if (ready) {
+            /* A disconnected function can retire host backing without
+             * accessing its registers. Never retire a different binding. */
+            if (!pdev->dev.driver &&
+                (device_is_registered(&pdev->dev) || pci_dev_is_disconnected(pdev))) {
+                if (!nv_rs_rmapi_node_gpu_remove(pdev))
+                    nv_rs_gpu_owner_remove(owner);
+                else
+                    retry = true;
+            } else {
+                retry = true;
+            }
+        }
         device_unlock(&pdev->dev);
         pci_dev_put(pdev);
     }
+    /* Retained firmware/DMA owners must remain intact on failure, but a
+     * transient stop error must not require a new fd-close event to retry. */
+    if (retry)
+        schedule_delayed_work(&nv_rs_rmapi_remove_work, msecs_to_jiffies(1000));
 }
 
 int nv_rs_rmapi_owner_open_begin(struct nv_rs_gpu_owner *owner)
@@ -5717,7 +5767,7 @@ void nv_rs_rmapi_owner_open_end(int minor)
     if (atomic_dec_and_test(&node->runtime_start_users)) {
         wake_up_all(&nv_rs_rmapi_owner_wq);
         if (READ_ONCE(node->remove_pending))
-            schedule_work(&nv_rs_rmapi_remove_work);
+            schedule_delayed_work(&nv_rs_rmapi_remove_work, 0);
     }
 }
 
@@ -5727,41 +5777,41 @@ int nv_rs_rmapi_kernel_open_gpu(u32 gpu_id)
     u32 domain = (gpu_id >> 16) & 0xffffU;
     u8 bus = (u8)((gpu_id >> 8) & 0xffU);
     u8 slot = (u8)(gpu_id & 0xffU);
-    struct nv_rs_gpu_owner *owner = NULL;
+    struct nv_rs_gpu_owner *owner;
     struct nv_rs_rmapi_gpu_node *node;
+    unsigned int generation;
     int minor, result;
 
     if (!nv_rs_rmapi_state)
         return -ENODEV;
     mutex_lock(&nv_rs_rmapi_lock);
     minor = nv_rs_rmapi_gpu_minor(nv_rs_rmapi_state, domain, bus, slot);
-    if (minor >= 0 && minor < NV_RS_RMAPI_MAX_GPUS &&
-        nv_rs_rmapi_gpu_nodes[minor].live && nv_rs_rmapi_gpu_nodes[minor].reload_frozen) {
-        minor = -EBUSY;
-    } else if (minor >= 0 && minor < NV_RS_RMAPI_MAX_GPUS && nv_rs_rmapi_gpu_nodes[minor].live) {
-        owner = nv_rs_rmapi_gpu_nodes[minor].owner;
-        if (owner)
-            atomic_inc(&nv_rs_rmapi_gpu_nodes[minor].runtime_start_users);
-    } else {
-        minor = -ENODEV;
+    if (minor < 0 || minor >= NV_RS_RMAPI_MAX_GPUS) {
+        mutex_unlock(&nv_rs_rmapi_lock);
+        return -ENODEV;
     }
-    mutex_unlock(&nv_rs_rmapi_lock);
-    if (minor < 0)
-        return minor;
-    if (owner && nv_rs_runtime_engines()) {
-        result = nv_rs_gpu_owner_runtime_start(owner);
-        nv_rs_rmapi_owner_open_end(minor);
-        if (result)
-            return result;
-    } else if (owner) {
-        nv_rs_rmapi_owner_open_end(minor);
-    }
-    mutex_lock(&nv_rs_rmapi_lock);
     node = &nv_rs_rmapi_gpu_nodes[minor];
-    result = !node->live ? -ENODEV : node->reload_frozen ? -EBUSY :
-             nv_rs_rmapi_gpu_open(nv_rs_rmapi_state, (u32)minor);
+    result = !node->live || node->remove_pending ? -ENODEV :
+             node->reload_frozen ? -EBUSY : 0;
+    if (result) {
+        mutex_unlock(&nv_rs_rmapi_lock);
+        return result;
+    }
+    owner = node->owner;
+    generation = node->generation;
+    atomic_inc(&node->runtime_start_users);
+    mutex_unlock(&nv_rs_rmapi_lock);
+    result = owner && nv_rs_runtime_engines() ?
+             nv_rs_gpu_owner_runtime_start(owner) : 0;
+    mutex_lock(&nv_rs_rmapi_lock);
+    if (!result)
+        result = !node->live || node->generation != generation ||
+                 node->owner != owner || node->remove_pending ? -ENODEV :
+                 node->reload_frozen ? -EBUSY :
+                 nv_rs_rmapi_gpu_open(nv_rs_rmapi_state, (u32)minor);
     if (!result)
         nv_rs_rmapi_read_attach_registers(node, (u32)minor);
+    nv_rs_rmapi_owner_open_end(minor);
     mutex_unlock(&nv_rs_rmapi_lock);
     return result;
 }
@@ -5781,7 +5831,7 @@ void nv_rs_rmapi_kernel_close_gpu(u32 gpu_id)
     if (minor >= 0 && minor < NV_RS_RMAPI_MAX_GPUS) {
         nv_rs_rmapi_gpu_release(nv_rs_rmapi_state, (u32)minor);
         if (nv_rs_rmapi_gpu_nodes[minor].remove_pending)
-            schedule_work(&nv_rs_rmapi_remove_work);
+            schedule_delayed_work(&nv_rs_rmapi_remove_work, 0);
     }
     mutex_unlock(&nv_rs_rmapi_lock);
 }
@@ -6026,8 +6076,9 @@ void nv_rs_rmapi_node_exit(void)
     }
     /* At exit all file/export users are gone. Give retained devices one last
      * chance to retire, without releasing DMA on an unconfirmed stop. */
-    schedule_work(&nv_rs_rmapi_remove_work);
-    flush_work(&nv_rs_rmapi_remove_work);
+    schedule_delayed_work(&nv_rs_rmapi_remove_work, 0);
+    flush_delayed_work(&nv_rs_rmapi_remove_work);
+    cancel_delayed_work_sync(&nv_rs_rmapi_remove_work);
     /* Deregistration waits for no one: open files pin the module, so none exist here. The
      * PCI driver removes its GPUs' device nodes before this runs; a node that is still
      * live is removed here. */

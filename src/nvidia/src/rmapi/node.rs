@@ -42,8 +42,9 @@ pub const MAX_PARAMS: usize = 0x4_0000;
 /// (`0x22430`, `0x22434`, `0x21c1c`, `0x21c38..=0x21c4c`), the FBPA ECC control register
 /// (`0x9a050c`), the six GV100 NVLink DLPL `NV_PNVL_LINK_STATE` registers
 /// (`0xa10000 + 0x8000 * i`, `i = 0..6`), and the thermal sensor `NV_THERM_I2CS_SENSOR_00`
-/// (`0x20400`).
-pub const ATTACH_REGISTERS: [u32; 30] = [
+/// (`0x20400`), and the 11 pre-GSP FB/L2/bus-width geometry registers
+/// (`FbGeometry::REGISTERS`).
+pub const ATTACH_REGISTERS: [u32; 41] = [
     class_db::REGISTERS[0],
     class_db::REGISTERS[1],
     kernel_ce::REGISTERS[0],
@@ -74,6 +75,17 @@ pub const ATTACH_REGISTERS: [u32; 30] = [
     0xa3_0000,
     0xa3_8000,
     0x2_0400,
+    super::gpu::FbGeometry::REGISTERS[0],
+    super::gpu::FbGeometry::REGISTERS[1],
+    super::gpu::FbGeometry::REGISTERS[2],
+    super::gpu::FbGeometry::REGISTERS[3],
+    super::gpu::FbGeometry::REGISTERS[4],
+    super::gpu::FbGeometry::REGISTERS[5],
+    super::gpu::FbGeometry::REGISTERS[6],
+    super::gpu::FbGeometry::REGISTERS[7],
+    super::gpu::FbGeometry::REGISTERS[8],
+    super::gpu::FbGeometry::REGISTERS[9],
+    super::gpu::FbGeometry::REGISTERS[10],
 ];
 
 /// One ioctl: who issued it, the escape number and the kind of node it arrived on.
@@ -3809,6 +3821,15 @@ impl<const C: usize, const R: usize, A: RmAlloc> ControlNode<C, R, A> {
         if st != status::OK {
             return Err(st);
         }
+        // Reject cross-GPU memory imports so a client on GPU B can never import GPU A's
+        // VRAM offset into GPU B's device and scan out/map another GPU's memory.
+        if let Some(mem) = exp.mem {
+            if let Some(dst_dev) = self.classes.find(dst_client, dst_parent) {
+                if dst_dev.gpu_id != 0 && mem.gpu != 0 && dst_dev.gpu_id != mem.gpu {
+                    return Err(status::INVALID_PARAMETER);
+                }
+            }
+        }
         let obj = self.server.import_resource(
             caller,
             dst_client,
@@ -4038,6 +4059,29 @@ impl<const C: usize, const R: usize, A: RmAlloc> ControlNode<C, R, A> {
                 if u32::from(index) + u32::from(num_objects) > u32::from(fd_max) {
                     return status::OUT_OF_RANGE;
                 }
+                // Pre-validate the target device and every slot's GPU ownership before installing
+                // any handle so a mixed-GPU batch rejects atomically without partial imports.
+                let st = self.ensure_server_device(caller, request.client, h_parent);
+                if st != status::OK {
+                    return st;
+                }
+                let dst_gpu_id = self
+                    .classes
+                    .find(request.client, h_parent)
+                    .map_or(0, |d| d.gpu_id);
+                let mut check_i = 0u16;
+                while check_i < num_objects {
+                    if let Some(exp_slot) = self.exports.find_slot(fd_owner, index + check_i) {
+                        if let Some(exp) = self.exports.slots[exp_slot] {
+                            if let Some(mem) = exp.mem {
+                                if dst_gpu_id != 0 && mem.gpu != 0 && dst_gpu_id != mem.gpu {
+                                    return status::INVALID_PARAMETER;
+                                }
+                            }
+                        }
+                    }
+                    check_i += 1;
+                }
                 let mut i = 0u16;
                 while i < num_objects {
                     let slot_idx = index + i;
@@ -4211,6 +4255,13 @@ impl<const C: usize, const R: usize, A: RmAlloc> ControlNode<C, R, A> {
             if (1..=125).contains(&c) {
                 facts.temp_celsius = c;
             }
+        }
+        // ATTACH_REGISTERS[30..41] are FbGeometry::REGISTERS.
+        let mut fb_words = [0u32; super::gpu::FbGeometry::REGISTERS.len()];
+        fb_words.copy_from_slice(&values[30..30 + super::gpu::FbGeometry::REGISTERS.len()]);
+        if let Some(geo) = super::gpu::FbGeometry::from_registers(facts.boot0, &fb_words) {
+            facts.fb_geo = Some(geo);
+            facts.props.l2_cache.total_l2_bytes = geo.l2_cache_bytes;
         }
         facts.gpu_initialized = true;
         Ok(())

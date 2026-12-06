@@ -1,0 +1,406 @@
+#!/usr/bin/env python3
+"""Root supervisor and data-only recovery journal for dev_reload.sh."""
+from __future__ import annotations
+
+import argparse
+import fcntl
+import json
+import os
+from pathlib import Path
+import re
+import secrets
+import signal
+import stat
+import subprocess
+import sys
+import tempfile
+
+OWNER_UID = 0
+STATE_DIR = Path("/run/nvidia-rs-dev-reload")
+BOOT_ID = Path("/proc/sys/kernel/random/boot_id")
+DEV_DIR = Path("/dev/")
+SYSTEM_PATH = "/usr/sbin:/usr/bin:/sbin:/bin"
+LOCK_ENV = "NV_RS_DEV_RELOAD_LOCK_FD"
+MAX_BYTES = 16384
+BDF = re.compile(r"[0-9a-f]{4,8}:[0-9a-f]{2}:[01][0-9a-f]\.[0-7]")
+ALIAS = re.compile(r"nvidia(?:ctl|-uvm|-modeset|0|[1-9][0-9]{0,9})")
+PARAMETERS = {
+    "modeset": {"virtual_display": 1, "max_alloc_mb": (1 << 64) - 1},
+    "drm": {"modeset": 1, "fbdev": 1, "compat_drm_name": 1},
+}
+
+
+class Refusal(Exception):
+    pass
+
+
+def require_root():
+    if os.geteuid() != OWNER_UID:
+        raise Refusal("reload state requires the root supervisor")
+
+
+def check_stat(info, kind, mode):
+    if not kind(info.st_mode) or info.st_uid != OWNER_UID or stat.S_IMODE(info.st_mode) != mode:
+        raise Refusal("unsafe reload state owner, type or permissions")
+    if kind is stat.S_ISREG and info.st_nlink != 1:
+        raise Refusal("reload state must not have hard links")
+
+
+def directory(create=False):
+    require_root()
+    if create:
+        try:
+            STATE_DIR.mkdir(mode=0o700)
+        except FileExistsError:
+            pass
+    fd = os.open(STATE_DIR, os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW | os.O_CLOEXEC)
+    try:
+        check_stat(os.fstat(fd), stat.S_ISDIR, 0o700)
+        return fd
+    except BaseException:
+        os.close(fd)
+        raise
+
+
+def inherited_lock():
+    require_root()
+    value = os.environ.get(LOCK_ENV, "")
+    if not re.fullmatch(r"[0-9]{1,9}", value) or int(value) < 3:
+        raise Refusal("missing inherited reload lock")
+    fd = int(value)
+    current = os.fstat(fd)
+    check_stat(current, stat.S_ISREG, 0o600)
+    directory_fd = directory()
+    try:
+        expected = os.stat("lock", dir_fd=directory_fd, follow_symlinks=False)
+        check_stat(expected, stat.S_ISREG, 0o600)
+        if (current.st_dev, current.st_ino) != (expected.st_dev, expected.st_ino):
+            raise Refusal("inherited descriptor is not the reload lock")
+        # A child shares its supervisor's open-file description. Never unlock it.
+        fcntl.flock(fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
+    finally:
+        os.close(directory_fd)
+    return fd
+
+
+def command(argv, *, capture=False, check=True):
+    fd = inherited_lock()
+    result = subprocess.run(argv, pass_fds=(fd,), text=True,
+                            stdout=subprocess.PIPE if capture else None,
+                            stderr=subprocess.PIPE if capture else None)
+    if check and result.returncode:
+        raise Refusal(f"command failed ({result.returncode}): {argv[0]}")
+    return result
+
+
+def identity(bdf):
+    if not BDF.fullmatch(bdf):
+        raise Refusal("invalid recovery BDF")
+    boot = BOOT_ID.read_text().strip()
+    if not re.fullmatch(r"[0-9a-f]{8}(?:-[0-9a-f]{4}){3}-[0-9a-f]{12}", boot):
+        raise Refusal("cannot read a valid boot ID")
+    kernel = command(["uname", "-r"], capture=True).stdout.strip()
+    if not kernel or len(kernel) > 256 or any(ord(c) < 33 or ord(c) == 127 for c in kernel):
+        raise Refusal("cannot read a valid running kernel release")
+    return bdf, boot, kernel
+
+
+def keys(value, expected):
+    if type(value) is not dict or set(value) != set(expected):
+        raise Refusal("unexpected recovery journal fields")
+
+
+def boolean(value):
+    if type(value) is not bool:
+        raise Refusal("recovery flag must be a JSON boolean")
+
+
+def validate(data, bdf):
+    keys(data, ("schema", "bdf", "boot_id", "kernel_release", "modules", "aliases", "persistence_active"))
+    if type(data["schema"]) is not int or data["schema"] != 1:
+        raise Refusal("unsupported recovery journal schema")
+    if (data["bdf"], data["boot_id"], data["kernel_release"]) != identity(bdf):
+        raise Refusal("recovery journal belongs to a different BDF, boot or kernel")
+    boolean(data["persistence_active"])
+    keys(data["modules"], PARAMETERS)
+    for name, allowed in PARAMETERS.items():
+        item = data["modules"][name]
+        keys(item, ("loaded", "parameters"))
+        boolean(item["loaded"])
+        values = item["parameters"]
+        if type(values) is not dict or not set(values) <= set(allowed):
+            raise Refusal("unknown recovery module parameter")
+        if not item["loaded"] and values:
+            raise Refusal("absent module cannot have saved parameters")
+        for parameter, value in values.items():
+            if type(value) is not int or not 0 <= value <= allowed[parameter]:
+                raise Refusal("invalid recovery module parameter value")
+    aliases = data["aliases"]
+    if type(aliases) is not list or len(aliases) > 256:
+        raise Refusal("invalid recovery alias list")
+    if any(type(name) is not str or not ALIAS.fullmatch(name) for name in aliases):
+        raise Refusal("invalid recovery alias name")
+    if aliases != sorted(set(aliases)):
+        raise Refusal("recovery alias list is not canonical")
+    return data
+
+
+def unique_object(pairs):
+    result = {}
+    for key, value in pairs:
+        if key in result:
+            raise Refusal("duplicate recovery journal key")
+        result[key] = value
+    return result
+
+
+def read_plan(bdf, required=False):
+    inherited_lock()
+    dfd = directory()
+    try:
+        try:
+            fd = os.open("journal.json", os.O_RDONLY | os.O_NONBLOCK | os.O_NOFOLLOW | os.O_CLOEXEC, dir_fd=dfd)
+        except FileNotFoundError:
+            if required:
+                raise Refusal("recovery journal is missing")
+            return None
+        with os.fdopen(fd, "rb") as stream:
+            info = os.fstat(stream.fileno())
+            check_stat(info, stat.S_ISREG, 0o600)
+            if info.st_size > MAX_BYTES:
+                raise Refusal("recovery journal is too large")
+            raw = stream.read(MAX_BYTES + 1)
+        if len(raw) > MAX_BYTES:
+            raise Refusal("recovery journal is too large")
+        data = json.loads(raw.decode("utf-8"), object_pairs_hook=unique_object)
+        return validate(data, bdf)
+    finally:
+        os.close(dfd)
+
+
+def module_data(name, loaded, parameters):
+    if loaded not in ("0", "1"):
+        raise Refusal("invalid module snapshot flag")
+    values = {}
+    for item in parameters.split():
+        pair = item.split("=")
+        if len(pair) != 2 or pair[0] in values or pair[0] not in PARAMETERS[name]:
+            raise Refusal("invalid module snapshot parameter")
+        if not re.fullmatch(r"0|[1-9][0-9]{0,19}", pair[1]):
+            raise Refusal("invalid module snapshot number")
+        values[pair[0]] = int(pair[1])
+    return {"loaded": loaded == "1", "parameters": values}
+
+
+def mounted_aliases():
+    names = {"nvidiactl", "nvidia-uvm", "nvidia-modeset"}
+    names.update(path.name for path in DEV_DIR.glob("nvidia[0-9]*") if ALIAS.fullmatch(path.name))
+    result = []
+    for name in sorted(names):
+        rc = command(["mountpoint", "-q", str(DEV_DIR / name)], capture=True, check=False).returncode
+        if rc == 0:
+            result.append(name)
+        elif rc not in (1, 32):
+            raise Refusal("cannot inspect standard device aliases")
+    return result
+
+
+def create_plan(args):
+    if read_plan(args.bdf) is not None:
+        raise Refusal("refusing to overwrite an existing recovery journal")
+    bdf, boot, kernel = identity(args.bdf)
+    if args.persisted not in ("0", "1"):
+        raise Refusal("invalid persistence-service snapshot")
+    data = {
+        "schema": 1, "bdf": bdf, "boot_id": boot, "kernel_release": kernel,
+        "modules": {
+            "modeset": module_data("modeset", args.modeset, args.modeset_args),
+            "drm": module_data("drm", args.drm, args.drm_args),
+        },
+        "aliases": sorted(args.aliases.split()),
+        "persistence_active": args.persisted == "1",
+    }
+    validate(data, args.bdf)
+    encoded = (json.dumps(data, sort_keys=True, indent=2) + "\n").encode()
+    if len(encoded) > MAX_BYTES:
+        raise Refusal("recovery snapshot is too large")
+    dfd = directory()
+    temporary = ".journal-" + secrets.token_hex(12)
+    try:
+        fd = os.open(temporary, os.O_WRONLY | os.O_CREAT | os.O_EXCL | os.O_NOFOLLOW | os.O_CLOEXEC,
+                     0o600, dir_fd=dfd)
+        with os.fdopen(fd, "wb") as stream:
+            stream.write(encoded)
+            stream.flush()
+            os.fsync(stream.fileno())
+        os.replace(temporary, "journal.json", src_dir_fd=dfd, dst_dir_fd=dfd)
+        os.fsync(dfd)
+    finally:
+        try:
+            os.unlink(temporary, dir_fd=dfd)
+        except FileNotFoundError:
+            pass
+        os.close(dfd)
+
+
+def print_plan(data):
+    for name in ("modeset", "drm"):
+        item = data["modules"][name]
+        print(int(item["loaded"]))
+        print(" ".join(f"{key}={value}" for key, value in sorted(item["parameters"].items())))
+    print(" ".join(data["aliases"]))
+    print(int(data["persistence_active"]))
+
+
+def restore_aliases(bdf):
+    data = read_plan(bdf, required=True)
+    wanted = set(data["aliases"])
+    if not wanted:
+        return
+    present = set(mounted_aliases())
+    if not present <= wanted:
+        raise Refusal("unexpected mounted aliases appeared during recovery")
+    try:
+        command(["bash", "tools/bind_dev_nodes.sh", "--bind"])
+    finally:
+        # A partially failed --bind can also create extra mounts. Remove only
+        # this attempt's additions so the next retry can use the same origin.
+        after = set(mounted_aliases())
+        for name in sorted(after - wanted):
+            target = DEV_DIR / name
+            command(["umount", "--", str(target)])
+            try:
+                info = target.lstat()
+            except FileNotFoundError:
+                continue
+            if stat.S_ISREG(info.st_mode) and info.st_size == 0 and info.st_nlink == 1:
+                target.unlink()
+    if set(mounted_aliases()) != wanted:
+        raise Refusal("device alias restoration is incomplete")
+
+
+def clear_plan(bdf):
+    read_plan(bdf, required=True)
+    dfd = directory()
+    try:
+        os.unlink("journal.json", dir_fd=dfd)
+        os.fsync(dfd)
+    finally:
+        os.close(dfd)
+
+
+def supervise(args):
+    require_root()
+    if not BDF.fullmatch(args.bdf):
+        raise Refusal("invalid reload BDF")
+    os.umask(0o077)
+    dfd = directory(create=True)
+    fd = None
+    commands = None
+    try:
+        fd = os.open("lock", os.O_RDWR | os.O_CREAT | os.O_NOFOLLOW | os.O_CLOEXEC,
+                     0o600, dir_fd=dfd)
+        check_stat(os.fstat(fd), stat.S_ISREG, 0o600)
+        try:
+            fcntl.flock(fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
+        except BlockingIOError:
+            raise Refusal("another reload transaction is still running")
+        # sudo normally closes inherited descriptors. This private exec-only
+        # shim preserves the lock in the already-root transaction's descendants.
+        commands = Path(tempfile.mkdtemp(prefix="commands-", dir=STATE_DIR))
+        shim = commands / "sudo"
+        shim.write_text("#!/bin/sh\n"
+                        "while [ \"$#\" -gt 0 ]; do case \"$1\" in -n|--) shift ;; *) break ;; esac; done\n"
+                        "[ \"$#\" -gt 0 ] || exit 2\n"
+                        "case \"$1\" in -*) exit 2 ;; esac\n"
+                        "exec \"$@\"\n")
+        shim.chmod(0o700)
+        env = dict(os.environ)
+        env[LOCK_ENV] = str(fd)
+        env["NV_RS_DEV_RELOAD_BDF"] = args.bdf
+        if args.cuda_libdir:
+            env["NV_RS_CUDA_LIBDIR"] = args.cuda_libdir
+        else:
+            env.pop("NV_RS_CUDA_LIBDIR", None)
+        env["PATH"] = str(commands) + os.pathsep + SYSTEM_PATH
+        arguments = args.arguments
+        if arguments[:1] == ["--"]:
+            arguments = arguments[1:]
+        script = Path(__file__).resolve().with_name("dev_reload.sh")
+        child = None
+        interrupted = 0
+
+        def forward(signum, _frame):
+            nonlocal interrupted
+            interrupted = interrupted or signum
+            if child is not None and child.poll() is None:
+                try:
+                    os.killpg(child.pid, signum)
+                except ProcessLookupError:
+                    pass
+
+        signals = (signal.SIGHUP, signal.SIGINT, signal.SIGTERM)
+        previous = {item: signal.signal(item, forward) for item in signals}
+        try:
+            child = subprocess.Popen(["sh", str(script), "--nv-rs-locked", *arguments],
+                                     cwd=script.parent.parent, env=env, pass_fds=(fd,),
+                                     start_new_session=True)
+            if interrupted:
+                forward(interrupted, None)
+            result = child.wait()
+            if interrupted:
+                return 128 + interrupted
+            return result if result >= 0 else 128 - result
+        finally:
+            for item, handler in previous.items():
+                signal.signal(item, handler)
+    finally:
+        if commands is not None:
+            (commands / "sudo").unlink(missing_ok=True)
+            commands.rmdir()
+        if fd is not None:
+            os.close(fd)
+        os.close(dfd)
+
+
+def main():
+    parser = argparse.ArgumentParser(description=__doc__)
+    sub = parser.add_subparsers(dest="action", required=True)
+    run = sub.add_parser("run")
+    run.add_argument("bdf")
+    run.add_argument("cuda_libdir")
+    run.add_argument("arguments", nargs=argparse.REMAINDER)
+    sub.add_parser("check-lock")
+    sub.add_parser("aliases")
+    for action in ("load", "clear", "restore-aliases"):
+        sub.add_parser(action).add_argument("bdf")
+    create = sub.add_parser("create")
+    for name in ("bdf", "modeset", "modeset_args", "drm", "drm_args", "aliases", "persisted"):
+        create.add_argument(name)
+    args = parser.parse_args()
+    try:
+        if args.action == "run":
+            return supervise(args)
+        inherited_lock()
+        if args.action == "check-lock":
+            return 0
+        if args.action == "aliases":
+            print(" ".join(mounted_aliases()))
+        elif args.action == "load":
+            data = read_plan(args.bdf)
+            if data is not None:
+                print_plan(data)
+        elif args.action == "create":
+            create_plan(args)
+        elif args.action == "clear":
+            clear_plan(args.bdf)
+        elif args.action == "restore-aliases":
+            restore_aliases(args.bdf)
+        return 0
+    except (Refusal, OSError, ValueError, UnicodeError, RecursionError) as error:
+        print(f"reload recovery refused: {error}", file=sys.stderr)
+        return 2
+
+
+if __name__ == "__main__":
+    raise SystemExit(main())

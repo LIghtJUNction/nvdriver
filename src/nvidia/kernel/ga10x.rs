@@ -169,6 +169,11 @@ impl Ga10xGpu {
         unsafe { (*self.gsp).boot_id }
     }
 
+    /// True if `NV_FUSE_STATUS_OPT_DISPLAY` reported display fused off during GSP boot.
+    pub fn display_fused_off(&self) -> bool {
+        !self.gsp.is_null() && unsafe { (*self.gsp).display_fused_off }
+    }
+
     /// Exact per-GPU `(main, pm, patch)` GR context buffer sizes matching 580.178.04
     /// `kgraphicsGetMainCtxBufferSize_IMPL` + `kgrctxAlloc{MainCtx,Pm,Patch}Buffer_IMPL`:
     /// `0x20800a32` (`gr_size[0]`, `gr_size[9]`, `gr_size[0x10]`), plus the per-subcontext header
@@ -1061,6 +1066,7 @@ impl Ga10xGpu {
             self.boot_id().arch_family(),
             Some(
                 nv_rs_core::gpu::chip_arch::ArchFamily::Turing
+                    | nv_rs_core::gpu::chip_arch::ArchFamily::Ada
                     | nv_rs_core::gpu::chip_arch::ArchFamily::Blackwell2
             )
         );
@@ -1582,16 +1588,28 @@ pub(crate) fn end(gpu_id: u32) -> Result<(), i32> {
     Ok(())
 }
 
+/// Whether a retired runtime worker left an owner awaiting teardown.
+/// This reads only the published slot state; it does not retry firmware work.
+#[unsafe(no_mangle)]
+pub extern "C" fn nv_rs_ga10x_runtime_stop_pending(gpu_id: u32) -> bool {
+    SLOTS.iter().any(|slot| {
+        slot.state.load(Ordering::Acquire) == ENDING
+            && slot.gpu_id.load(Ordering::Relaxed) == gpu_id
+    })
+}
+
 /// Retry only a GA10x teardown that still owns an ending slot.
 #[unsafe(no_mangle)]
 pub extern "C" fn nv_rs_ga10x_retry_runtime_stop(gpu_id: u32, previous_error: i32) -> i32 {
     unsafe { nv_rs_rmapi_node_lock() };
-    let pending = SLOTS.iter().any(|slot| {
-        slot.state.load(Ordering::Acquire) == ENDING
-            && slot.gpu_id.load(Ordering::Relaxed) == gpu_id
-    });
-    let result = if pending {
-        end(gpu_id).err().unwrap_or(0)
+    let result = if nv_rs_ga10x_runtime_stop_pending(gpu_id) {
+        match end(gpu_id) {
+            Ok(()) => {
+                crate::gsp_route::forget_gpu(gpu_id, None);
+                0
+            }
+            Err(error) => error,
+        }
     } else {
         previous_error
     };

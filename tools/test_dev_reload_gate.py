@@ -4,21 +4,27 @@
 Usage: python3 tools/test_dev_reload_gate.py [tools/dev_reload.sh]
 
 The production shell script runs unchanged apart from relocating /sys/, /proc/
-and /dev/ into a temporary directory. Its companion scripts and privileged
-commands are fixtures. No real sudo, service or kernel-module command is run.
+and /dev/. The real state helper owns real flock descriptors and atomically
+writes real journal files; its UID and filesystem/PATH roots are relocated in
+memory. Health, device aliases and privileged commands are fixtures. No real
+sudo, service, kernel-module command or device operation is run.
 """
 
 from __future__ import annotations
 
 import argparse
+import copy
+import fcntl
 import json
 import os
 from pathlib import Path
 import re
 import shutil
+import signal
 import subprocess
 import sys
 import tempfile
+import time
 import unittest
 
 
@@ -28,18 +34,23 @@ SOURCE = Path(__file__).resolve().parents[1] / "tools" / "dev_reload.sh"
 # One executable serves the fake privileged commands. Every filesystem mutation
 # below names a fixed fixture path or first verifies containment in the fixture.
 FIXTURE = r'''
+import importlib.util
 import json
 import os
 from pathlib import Path
+import re
 import shutil
+import signal
 import subprocess
 import sys
+import time
 
 root = Path(os.environ["NV_RELOAD_FIXTURE_ROOT"]).resolve()
 case = os.environ["NV_RELOAD_FIXTURE_CASE"]
 bdf = "0000:01:00.0"
 driver = root / "sys/bus/pci/drivers/nvidia_rs"
 device = driver / bdf
+aliases = re.compile(r"nvidia(?:ctl|-uvm|-modeset|[0-9]+)")
 
 def record(event):
     with (root / "events.jsonl").open("a") as f:
@@ -56,47 +67,135 @@ def inside(path):
         raise RuntimeError("path outside fixture: " + str(path))
     return result
 
+def children(argv, **kwargs):
+    inherited = os.environ.get("NV_RS_DEV_RELOAD_LOCK_FD")
+    keep = (int(inherited),) if inherited is not None else ()
+    return subprocess.run(argv, check=False, pass_fds=keep, **kwargs).returncode
+
+def before_mutation():
+    # The actual journal must already exist before any service/module change.
+    path = root / "run/nvidia-rs-dev-reload/journal.json"
+    if not path.is_file():
+        raise RuntimeError("mutation before durable journal")
+    if not (root / "first-origin.json").exists():
+        (root / "first-origin.json").write_bytes(path.read_bytes())
+    elif path.read_bytes() != (root / "first-origin.json").read_bytes():
+        raise RuntimeError("original recovery plan overwritten")
+
 def run(name, args):
     if name == "sudo":
-        if args[:1] == ["-n"]:
+        while args[:1] in (["-n"], ["--"]):
             args = args[1:]
-        if not args or args[0] not in {"timeout", "true", "cat", "ls", "bash", "journalctl", "systemctl"}:
+        if not args or args[0] not in {"timeout", "true", "cat", "bash", "journalctl", "systemctl", "sh", "python3"}:
             return refuse("sudo arguments " + repr(args))
         return run(args[0], args[1:])
+    if name == "python3":
+        if not args or inside(args[0]) != root / "tools/dev_reload_state.py":
+            return refuse("python helper arguments " + repr(args))
+        spec = importlib.util.spec_from_file_location("reload_state_fixture", args[0])
+        helper = importlib.util.module_from_spec(spec)
+        spec.loader.exec_module(helper)
+        # Production code stays byte-for-byte unchanged. Only privilege identity
+        # and filesystem/PATH roots are relocated in this isolated process.
+        helper.OWNER_UID = os.geteuid()
+        helper.STATE_DIR = root / "run/nvidia-rs-dev-reload"
+        helper.BOOT_ID = root / "proc/sys/kernel/random/boot_id"
+        helper.DEV_DIR = root / "dev"
+        helper.SYSTEM_PATH = str(root / "bin")
+        sys.argv = [args[0], *args[1:]]
+        return helper.main()
     if name == "true":
         return 0
     if name == "timeout":
         if len(args) < 4 or args[:2] != ["-k", "5"] or args[2] not in {"30", "60"}:
             return refuse("timeout arguments " + repr(args))
-        if args[3] not in {"systemctl", "sh", "rmmod"}:
+        if args[3] not in {"systemctl", "sh", "rmmod", "insmod"}:
             return refuse("timeout command " + repr(args[3:]))
         return run(args[3], args[4:])
-    if name in {"cat", "ls"}:
+    if name in {"ls", "readlink"}:
+        if name == "ls" and args[:1] == ["-l"]:
+            for path in args[1:]:
+                inside(path)
+            return children([str(root / "bin/real-ls"), *args])
+        if name == "ls" and args != ["-1", str(root / "proc/123/fd")]:
+            return refuse("unexpected fd listing")
         if name == "ls" and case == "holder_inspection_failure":
             return 1
-        paths = args[1:] if name == "ls" and args[:1] == ["-l"] else args
-        if not paths:
-            return refuse("missing read path")
-        for path in paths:
-            inside(path)
-        return subprocess.run([str(root / "bin" / name), *args], check=False).returncode
+        path = Path(args[-1])
+        inside(path.parent)
+        if name == "readlink" and case == "transient_fd" and path.name == "8":
+            path.unlink()
+        return children([str(root / "bin" / ("real-" + name)), *args])
+    if name == "cat":
+        inside(args[-1])
+        return children([str(root / "bin/cat"), *args])
     if name == "bash":
-        if args != ["tools/bind_dev_nodes.sh", "--unbind"]:
+        if args not in (["tools/bind_dev_nodes.sh", "--unbind"], ["tools/bind_dev_nodes.sh", "--bind"]):
             return refuse("bash arguments " + repr(args))
-        return subprocess.run([str(root / "bin/sh"), *args], cwd=root, check=False).returncode
+        return children([str(root / "bin/sh"), *args], cwd=root)
     if name == "systemctl":
         if args == ["show", "-p", "LoadState", "--value", "nvidia-persistenced"]:
-            print("not-found" if case == "missing_service" else "loaded")
+            if case == "service_query_failure":
+                return 6
+            print("not-found" if case == "missing_service" else "masked" if case == "masked_active" else "loaded")
+            return 0
+        if args == ["show", "-p", "ActiveState", "--value", "nvidia-persistenced"]:
+            if case == "service_activity_failure":
+                return 6
+            print("activating" if case == "service_transient" else (root / "service-state").read_text().strip())
             return 0
         if args == ["is-active", "--quiet", "nvidia-persistenced"]:
-            return int(case == "missing_service")
+            return int((root / "service-state").read_text().strip() != "active")
         if args in (["stop", "nvidia-persistenced"], ["start", "nvidia-persistenced"]):
+            before_mutation()
             record("service_" + args[0])
-            return 5 if case == "service_stop_failure" and args[0] == "stop" else 0
+            if args[0] == "stop":
+                if case == "service_stop_failure":
+                    return 5
+                (root / "service-state").write_text("inactive\n")
+                if case == "block_service_stop":
+                    (root / "blocked-pid").write_text(str(os.getpid()))
+                    (root / "blocked-ready").touch()
+                    while not (root / "release-block").exists():
+                        time.sleep(0.02)
+            else:
+                if case == "service_start_failure":
+                    return 5
+                if case != "service_start_inactive":
+                    (root / "service-state").write_text("active\n")
+            return 0
         return refuse("systemctl arguments " + repr(args))
     if name == "mountpoint":
-        if len(args) != 2 or args[0] != "-q" or inside(args[1]) != root / "dev/nvidiactl":
+        if len(args) != 2 or args[0] != "-q":
             return refuse("mountpoint arguments " + repr(args))
+        path = inside(args[1])
+        if path.parent != root / "dev" or not aliases.fullmatch(path.name):
+            return refuse("mountpoint outside alias set")
+        return int(not path.exists())
+    if name == "umount":
+        if len(args) != 2 or args[0] != "--":
+            return refuse("umount arguments " + repr(args))
+        path = inside(args[1])
+        if path.parent != root / "dev" or not aliases.fullmatch(path.name):
+            return refuse("umount outside alias set")
+        before_mutation()
+        path.unlink()
+        return 0
+    if name == "udevadm" and args == ["settle"]:
+        return 0
+    if name == "modinfo":
+        if args[:1] == ["-n"]:
+            image = root / "installed" / (args[1] + ".ko.zst")
+            print(image)
+        elif args[:2] == ["-F", "name"]:
+            print(inside(args[2]).name.split(".")[0])
+        elif args[:2] == ["-F", "vermagic"]:
+            print("fixture-kernel SMP")
+        else:
+            return refuse("modinfo " + repr(args))
+        return 0
+    if name == "uname" and args == ["-r"]:
+        print("fixture-kernel")
         return 0
     if name == "journalctl":
         print("fixture kernel log")
@@ -108,45 +207,101 @@ def run(name, args):
         if args == ["health", "pre-unbind", bdf]:
             record("health_pre_unbind")
             return 1 if case == "health_pre_unbind_failure" else 0
+        if args == ["health", "post"]:
+            record("health_post")
+            return 1 if case == "post_health_failure" else 0
         if args == ["alias", "--unbind"]:
+            before_mutation()
             record("alias_unbind")
-            (root / "dev/nvidiactl").unlink()
+            for path in (root / "dev").iterdir():
+                if aliases.fullmatch(path.name):
+                    path.unlink()
+            if case in {"alias_failure", "ada_alias_failure"}:
+                return 7
+            if case == "late_target_bind":
+                device.symlink_to(root / "sys/bus/pci/devices" / bdf, target_is_directory=True)
+            if case == "reopened_binding":
+                (device / "prepare_reload_state").write_text("open\n")
             return 0
+        if args == ["alias", "--bind"]:
+            before_mutation()
+            record("alias_bind")
+            for name in ("nvidiactl", "nvidia-uvm", "nvidia0"):
+                (root / "dev" / name).write_text("fixture alias\n")
+            if (root / "sys/module/nvidia_rs_modeset").is_dir():
+                (root / "dev/nvidia-modeset").write_text("fixture alias\n")
+            return 7 if case == "alias_bind_failure" else 0
         return refuse("fixture step " + repr(args))
     if name == "sh":
+        if args == ["-s"]:
+            return children([str(root / "bin/sh"), *args])
         if len(args) == 4 and args[:3] == ["-c", 'printf "1\\n" > "$1"', "sh"]:
             if inside(args[3]) != inside(device / "prepare_reload"):
                 return refuse("unexpected prepare path")
+            before_mutation()
             record("prepare")
-            if case in {"prepare_failure", "prepare_refused"}:
+            if case in {"prepare_failure", "prepare_frozen_failure", "prepare_timeout"}:
+                (device / "prepare_reload_state").write_text("frozen\n")
+                return 124 if case == "prepare_timeout" else 5
+            if case == "prepare_refused":
                 return 5
-            if case == "prepare_timeout":
-                return 124
-            result = subprocess.run([str(root / "bin/sh"), *args], check=False).returncode
+            result = children([str(root / "bin/sh"), *args])
             if result == 0:
+                (device / "prepare_reload_state").write_text("frozen\n")
                 record("prepare_complete")
             return result
         if len(args) == 5 and args[:3] == ["-c", 'printf "%s\\n" "$1" > "$2"', "sh"]:
             if args[3] != bdf or inside(args[4]) != driver / "unbind":
                 return refuse("unexpected unbind target")
+            before_mutation()
             record("unbind")
-            result = subprocess.run([str(root / "bin/sh"), *args], check=False).returncode
+            if case == "unbind_failure":
+                return 8
+            result = children([str(root / "bin/sh"), *args])
             if result == 0:
                 device.unlink()
+                if case == "second_gpu_bind":
+                    (driver / "0000:02:00.0").symlink_to(root / "sys/bus/pci/devices" / bdf)
             return result
         return refuse("shell payload " + repr(args))
     if name == "rmmod":
+        before_mutation()
         if args in (["nvidia_rs_drm"], ["nvidia_rs_modeset"]):
             module = args[0]
             record("rmmod_" + module)
             if case == "drm_timeout" and module == "nvidia_rs_drm":
                 return 124
+            if case in {"modeset_failure", "rollback_failure"} and module == "nvidia_rs_modeset":
+                return 6
             shutil.rmtree(root / "sys/module" / module)
             return 0
         if args != ["nvidia_rs"] or device.exists():
             return refuse("rmmod before unbind or wrong module")
         record("rmmod")
         shutil.rmtree(root / "sys/module/nvidia_rs")
+        return 0
+    if name == "insmod":
+        before_mutation()
+        image = inside(args[0])
+        if not image.is_file() or image.parent not in (root / "installed", root / "kernel-open"):
+            return refuse("unexpected module image")
+        module = image.name.split(".")[0]
+        record("insmod_" + module)
+        if case == "rollback_failure" or (case == "core_insmod_failure" and module == "nvidia_rs"):
+            return 9
+        path = root / "sys/module" / module
+        path.mkdir()
+        params = path / "parameters"
+        params.mkdir()
+        for argument in args[1:]:
+            name, value = argument.split("=", 1)
+            if not re.fullmatch(r"[a-z_]+", name):
+                return refuse("unexpected module parameter")
+            (params / name).write_text(value + "\n")
+        if module == "nvidia_rs":
+            device.symlink_to(root / "sys/bus/pci/devices" / bdf)
+            (device / "prepare_reload_state").write_text("open\n")
+            (path / "initstate").write_text("live\n")
         return 0
     return refuse("unexpected command " + name)
 
@@ -165,7 +320,7 @@ class ReloadGateTests(unittest.TestCase):
         # Literal path relocation must remain valid in the script's unquoted
         # variable assignments as well as its quoted filenames.
         self.assertRegex(str(self.root), r"^[A-Za-z0-9_./-]+$")
-        for name in ("tools", "bin", "dev", "proc/123/fd", "sys/module/nvidia_rs/parameters"):
+        for name in ("tools", "bin", "dev", "installed", "kernel-open", "run", "proc/123/fd", "proc/sys/kernel/random", "sys/module/nvidia_rs/parameters"):
             (self.root / name).mkdir(parents=True)
         self.driver = self.root / "sys/bus/pci/drivers/nvidia_rs"
         self.driver.mkdir(parents=True)
@@ -174,10 +329,16 @@ class ReloadGateTests(unittest.TestCase):
         (self.driver / BDF).symlink_to(self.device, target_is_directory=True)
         (self.device / "device").write_text("0x28a0\n")
         (self.device / "prepare_reload").write_text("")
+        (self.device / "prepare_reload_state").write_text("open\n")
         (self.driver / "unbind").write_text("")
         (self.root / "sys/module/nvidia_rs/initstate").write_text("live\n")
         (self.root / "proc/123/comm").write_text("cuda-holder\n")
         (self.root / "dev/nvidiactl").write_text("fixture alias\n")
+        (self.root / "service-state").write_text("active\n")
+        (self.root / "proc/sys/kernel/random/boot_id").write_text("00000000-1111-2222-3333-444444444444\n")
+        self.journal = self.root / "run/nvidia-rs-dev-reload/journal.json"
+        for name in ("nvidia_rs", "nvidia_rs_modeset", "nvidia_rs_drm"):
+            (self.root / "kernel-open" / (name + ".ko")).touch()
 
         source = SOURCE.read_text()
         # Fail closed if a future version bypasses PATH with a system executable.
@@ -186,40 +347,46 @@ class ReloadGateTests(unittest.TestCase):
         for name in ("sys", "proc", "dev"):
             source = source.replace(f"/{name}/", f"{self.root}/{name}/")
         (self.root / "tools/dev_reload.sh").write_text(source)
+        shutil.copyfile(SOURCE.with_name("dev_reload_state.py"), self.root / "tools/dev_reload_state.py")
         (self.root / "tools/dev_health.sh").write_text('#!/bin/sh\nexec fixture-step health "$@"\n')
         (self.root / "tools/bind_dev_nodes.sh").write_text('#!/bin/sh\nexec fixture-step alias "$@"\n')
 
         fixture = self.root / "fixture.py"
         fixture.write_text(f"#!{sys.executable}\n" + FIXTURE)
         fixture.chmod(0o700)
-        for name in ("sudo", "timeout", "systemctl", "mountpoint", "journalctl", "rmmod", "fixture-step"):
+        for name in ("sudo", "timeout", "systemctl", "mountpoint", "journalctl", "rmmod", "insmod",
+                     "modinfo", "uname", "ls", "readlink", "fixture-step", "python3", "bash", "umount", "udevadm"):
             (self.root / "bin" / name).symlink_to(fixture)
         # Only explicit, nonprivileged shell/read utilities reach the host.
-        for name in ("sh", "dirname", "date", "grep", "cat", "ls", "sed", "tail"):
+        for name in ("sh", "dirname", "date", "grep", "cat", "ls", "readlink", "tail"):
             command = shutil.which(name)
             if command is None:
                 self.fail(f"required utility unavailable: {name}")
-            (self.root / "bin" / name).symlink_to(command)
+            fixture_name = "real-" + name if name in {"ls", "readlink"} else name
+            (self.root / "bin" / fixture_name).symlink_to(command)
 
-    def run_case(self, case: str, *options: str) -> tuple[subprocess.CompletedProcess[str], list[str]]:
-        result = subprocess.run(
-            [str(self.root / "bin/sh"), "tools/dev_reload.sh", *options, "--unload-only"],
-            cwd=self.root,
-            env={
-                "PATH": str(self.root / "bin"),
-                "LC_ALL": "C",
-                "PYTHONNOUSERSITE": "1",
-                "NV_RS_DEV_RELOAD_BDF": BDF,
-                "NV_RELOAD_FIXTURE_ROOT": str(self.root),
-                "NV_RELOAD_FIXTURE_CASE": case,
-            },
-            text=True,
-            capture_output=True,
-            timeout=10,
-            check=False,
-        )
+    def environment(self, case: str) -> dict[str, str]:
+        return {
+            "PATH": str(self.root / "bin"), "LC_ALL": "C", "PYTHONNOUSERSITE": "1",
+            "NV_RS_DEV_RELOAD_BDF": BDF, "NV_RELOAD_FIXTURE_ROOT": str(self.root),
+            "NV_RELOAD_FIXTURE_CASE": case,
+        }
+
+    def events(self) -> list[str]:
         log = self.root / "events.jsonl"
-        events = [json.loads(line) for line in log.read_text().splitlines()] if log.exists() else []
+        return [json.loads(line) for line in log.read_text().splitlines()] if log.exists() else []
+
+    def run_case(self, case: str, *options: str, unload_only: bool = True) -> tuple[subprocess.CompletedProcess[str], list[str]]:
+        # The entire production supervisor, flock and journal execute for each
+        # invocation. Only privileged commands and OS namespace roots are fake.
+        result = subprocess.run(
+            [str(self.root / "bin/sh"), "tools/dev_reload.sh", *options,
+             *(["--unload-only"] if unload_only else [])],
+            cwd=self.root, env=self.environment(case), text=True, capture_output=True,
+            timeout=20, check=False,
+        )
+        events = self.events()
+        (self.root / "events.jsonl").unlink(missing_ok=True)
         self.assertFalse(
             [event for event in events if event.startswith("fixture_refusal:")],
             f"unexpected fixture operation: {events}\n{result.stdout}{result.stderr}",
@@ -232,6 +399,16 @@ class ReloadGateTests(unittest.TestCase):
         self.assertEqual((self.root / "dev/nvidiactl").read_text(), "fixture alias\n")
         self.assertEqual((self.driver / "unbind").read_text(), "")
         self.assertTrue({"alias_unbind", "unbind", "rmmod"}.isdisjoint(events), events)
+
+    def load_display_modules(self) -> None:
+        for module in ("nvidia_rs_drm", "nvidia_rs_modeset"):
+            (self.root / "sys/module" / module).mkdir()
+            (self.root / "installed" / (module + ".ko.zst")).touch()
+
+    def use_non_ada_device(self) -> None:
+        (self.device / "device").write_text("0x1db4\n")
+        (self.device / "prepare_reload").unlink()
+        (self.device / "prepare_reload_state").unlink()
 
     def test_unified_ada_prepares_before_unbind_and_unload(self) -> None:
         self.assertFalse((self.root / "sys/module/nvidia_rs/parameters/experimental_r620_ada").exists())
@@ -275,11 +452,98 @@ class ReloadGateTests(unittest.TestCase):
         self.assert_bound(events)
 
     def test_prepare_refusal_with_open_admission_restores_the_service(self) -> None:
-        (self.device / "prepare_reload_state").write_text("open\n")
+        self.load_display_modules()
         result, events = self.run_case("prepare_refused")
         self.assertEqual(result.returncode, 5, result.stdout + result.stderr)
-        self.assertEqual(events, ["health_pre", "health_pre_unbind", "service_stop", "prepare", "service_start"])
+        self.assertEqual(events[-4:], ["prepare", "insmod_nvidia_rs_modeset", "insmod_nvidia_rs_drm", "service_start"])
         self.assert_bound(events)
+
+    def test_missing_rollback_image_refuses_before_teardown(self) -> None:
+        self.load_display_modules()
+        (self.root / "installed/nvidia_rs_drm.ko.zst").unlink()
+        result, events = self.run_case("missing_image")
+        self.assertEqual(result.returncode, 2)
+        self.assertIn("no usable rollback image for nvidia_rs_drm", result.stderr)
+        self.assertEqual(events, [])
+        self.assert_bound(events)
+
+    def test_modeset_failure_uses_installed_drm_for_unload_rollback(self) -> None:
+        self.load_display_modules()
+        result, events = self.run_case("modeset_failure")
+        self.assertEqual(result.returncode, 6, result.stdout + result.stderr)
+        self.assertEqual(events[-4:], ["rmmod_nvidia_rs_drm", "rmmod_nvidia_rs_modeset",
+                                      "insmod_nvidia_rs_drm", "service_start"])
+        self.assert_bound(events)
+
+    def test_persistence_restore_is_attempted_when_drm_restore_fails(self) -> None:
+        self.load_display_modules()
+        result, events = self.run_case("rollback_failure")
+        self.assertEqual(result.returncode, 6, result.stdout + result.stderr)
+        self.assertIn("failed (exit 9)", result.stderr)
+        self.assertEqual(events[-2:], ["insmod_nvidia_rs_drm", "service_start"])
+        self.assert_bound(events)
+
+    def test_non_ada_alias_failure_rolls_back_partial_unmount(self) -> None:
+        self.use_non_ada_device()
+        self.load_display_modules()
+        result, events = self.run_case("alias_failure")
+        self.assertEqual(result.returncode, 7, result.stdout + result.stderr)
+        self.assertEqual(events[-5:], ["alias_unbind", "insmod_nvidia_rs_modeset",
+                                      "insmod_nvidia_rs_drm", "alias_bind", "service_start"])
+        self.assertTrue((self.root / "dev/nvidiactl").exists())
+        self.assertTrue({"unbind", "rmmod"}.isdisjoint(events))
+
+    def test_frozen_ada_retry_repeats_prepare_after_teardown_failure(self) -> None:
+        for case, error in (("ada_alias_failure", 7), ("unbind_failure", 8)):
+            with self.subTest(case=case):
+                # Keep both attempts in the same fixture to exercise on-disk admission.
+                (self.root / "first-origin.json").unlink(missing_ok=True)
+                (self.device / "prepare_reload_state").write_text("open\n")
+                (self.root / "dev/nvidiactl").touch()
+                if not (self.driver / BDF).is_symlink():
+                    (self.driver / BDF).symlink_to(self.device)
+                    (self.root / "sys/module/nvidia_rs").mkdir()
+                result, events = self.run_case(case)
+                self.assertEqual(result.returncode, error, result.stdout + result.stderr)
+                self.assertIn("prepare_complete", events)
+                self.assertNotIn("service_start", events)
+                result, events = self.run_case("success")
+                self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
+                self.assertNotIn("health_pre_unbind", events)
+                self.assertLess(events.index("prepare_complete"), events.index("unbind"))
+
+    def test_frozen_admission_alone_never_authorizes_unbind(self) -> None:
+        (self.device / "prepare_reload_state").write_text("frozen\n")
+        result, events = self.run_case("prepare_frozen_failure")
+        self.assertEqual(result.returncode, 5)
+        self.assertEqual(events, ["health_pre", "service_stop", "prepare"])
+        self.assert_bound(events)
+
+    def test_refuses_selected_gpu_that_bound_after_discovery(self) -> None:
+        (self.driver / BDF).unlink()
+        result, events = self.run_case("late_target_bind")
+        self.assertEqual(result.returncode, 1)
+        self.assertIn("bound during reload", result.stderr)
+        self.assertTrue({"prepare", "unbind", "rmmod"}.isdisjoint(events))
+
+    def test_refuses_ada_if_the_binding_reopened_admission(self) -> None:
+        result, events = self.run_case("reopened_binding")
+        self.assertEqual(result.returncode, 1)
+        self.assertIn("shutdown gate no longer covers", result.stderr)
+        self.assertTrue({"unbind", "rmmod", "service_start"}.isdisjoint(events))
+
+    def test_refuses_core_unload_if_a_second_gpu_bound_during_unbind(self) -> None:
+        result, events = self.run_case("second_gpu_bind")
+        self.assertEqual(result.returncode, 2)
+        self.assertIn("0000:02:00.0", result.stderr)
+        self.assertIn("unbind", events)
+        self.assertNotIn("rmmod", events)
+
+    def test_closing_an_unrelated_fd_does_not_abort_the_scan(self) -> None:
+        (self.root / "proc/123/fd/8").symlink_to(self.root / "dev/null")
+        result, events = self.run_case("transient_fd")
+        self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
+        self.assertIn("rmmod", events)
 
     def test_holder_refuses_prepare_and_restores_service(self) -> None:
         (self.root / "dev/nvidia-rs0").write_text("")
@@ -291,8 +555,7 @@ class ReloadGateTests(unittest.TestCase):
         self.assert_bound(events)
 
     def test_display_modules_stop_before_firmware_shutdown(self) -> None:
-        for module in ("nvidia_rs_drm", "nvidia_rs_modeset"):
-            (self.root / "sys/module" / module).mkdir()
+        self.load_display_modules()
         result, events = self.run_case("display")
         self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
         self.assertEqual(
@@ -302,7 +565,7 @@ class ReloadGateTests(unittest.TestCase):
         )
 
     def test_display_unload_timeout_leaves_firmware_and_binding_in_place(self) -> None:
-        (self.root / "sys/module/nvidia_rs_drm").mkdir()
+        self.load_display_modules()
         result, events = self.run_case("drm_timeout")
         self.assertEqual(result.returncode, 124, result.stdout + result.stderr)
         self.assertEqual(events, ["health_pre", "health_pre_unbind", "service_stop", "rmmod_nvidia_rs_drm"])
@@ -329,7 +592,7 @@ class ReloadGateTests(unittest.TestCase):
         self.assertEqual((self.device / "prepare_reload").read_text(), "")
 
     def test_pre_unbind_failure_precedes_service_or_display_changes(self) -> None:
-        (self.root / "sys/module/nvidia_rs_drm").mkdir()
+        self.load_display_modules()
         result, events = self.run_case("health_pre_unbind_failure")
         self.assertEqual(result.returncode, 1)
         self.assertEqual(events, ["health_pre", "health_pre_unbind"])
@@ -348,6 +611,353 @@ class ReloadGateTests(unittest.TestCase):
         self.assertIn("health check failed", result.stdout + result.stderr)
         self.assertEqual(events, ["health_pre"])
         self.assert_bound(events)
+
+
+    def load_original_display(self) -> dict[str, dict[str, str]]:
+        self.load_display_modules()
+        expected = {
+            "nvidia_rs_modeset": {"virtual_display": "1", "max_alloc_mb": "96"},
+            "nvidia_rs_drm": {"modeset": "1", "fbdev": "0", "compat_drm_name": "1"},
+        }
+        for module, values in expected.items():
+            parameters = self.root / "sys/module" / module / "parameters"
+            parameters.mkdir()
+            for key, value in values.items():
+                parameters.joinpath(key).write_text(value + "\n")
+        return expected
+
+    def pending_reload(self, case: str = "prepare_failure") -> tuple[bytes, dict[str, dict[str, str]]]:
+        expected = self.load_original_display()
+        result, events = self.run_case(case, unload_only=False)
+        self.assertNotEqual(result.returncode, 0, result.stdout + result.stderr)
+        self.assertIn("service_stop", events)
+        self.assertTrue(self.journal.is_file())
+        saved = self.journal.read_bytes()
+        plan = json.loads(saved)
+        self.assertTrue(plan["persistence_active"])
+        self.assertTrue(plan["modules"]["modeset"]["loaded"])
+        self.assertTrue(plan["modules"]["drm"]["loaded"])
+        self.assertEqual(self.journal.stat().st_mode & 0o777, 0o600)
+        self.assertEqual(self.journal.parent.stat().st_mode & 0o777, 0o700)
+        self.assertEqual((self.journal.parent / "lock").stat().st_mode & 0o777, 0o600)
+        return saved, expected
+
+    def assert_original_restored(self, expected: dict[str, dict[str, str]]) -> None:
+        self.assertFalse(self.journal.exists())
+        self.assertEqual((self.root / "service-state").read_text(), "active\n")
+        self.assertTrue((self.driver / BDF).is_symlink())
+        for module, values in expected.items():
+            for name, value in values.items():
+                self.assertEqual((self.root / "sys/module" / module / "parameters" / name).read_text(), value + "\n")
+        self.assertEqual({p.name for p in (self.root / "dev").iterdir() if re.fullmatch(r"nvidia(?:ctl|-uvm|-modeset|[0-9]+)", p.name)}, {"nvidiactl"})
+
+    def recovery_after_prepare_failure(self, case: str) -> None:
+        saved, expected = self.pending_reload(case)
+        self.assertEqual((self.root / "service-state").read_text(), "inactive\n")
+        self.assertFalse((self.root / "sys/module/nvidia_rs_drm").exists())
+        self.assertFalse((self.root / "sys/module/nvidia_rs_modeset").exists())
+        result, events = self.run_case("success", unload_only=False)
+        self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
+        self.assertNotIn("health_pre_unbind", events)
+        self.assertLess(events.index("prepare_complete"), events.index("unbind"))
+        self.assertEqual(saved, (self.root / "first-origin.json").read_bytes())
+        self.assert_original_restored(expected)
+
+    def test_second_invocation_recovers_original_state_after_frozen_failure(self) -> None:
+        self.recovery_after_prepare_failure("prepare_failure")
+
+    def test_second_invocation_recovers_original_state_after_prepare_timeout(self) -> None:
+        self.recovery_after_prepare_failure("prepare_timeout")
+
+    def test_second_invocation_recovers_when_core_is_already_absent(self) -> None:
+        saved, expected = self.pending_reload("core_insmod_failure")
+        self.assertFalse((self.root / "sys/module/nvidia_rs").exists())
+        self.assertFalse((self.root / "dev/nvidiactl").exists())
+        result, events = self.run_case("success", unload_only=False)
+        self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
+        self.assertNotIn("prepare", events)
+        self.assertNotIn("service_stop", events)
+        self.assertEqual(saved, (self.root / "first-origin.json").read_bytes())
+        self.assert_original_restored(expected)
+
+    def test_normal_success_restores_the_original_active_service(self) -> None:
+        expected = self.load_original_display()
+        result, events = self.run_case("success", unload_only=False)
+        self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
+        self.assertLess(events.index("service_stop"), events.index("service_start"))
+        self.assertLess(events.index("service_start"), events.index("health_post"))
+        self.assert_original_restored(expected)
+
+    def test_original_inactive_service_is_not_started(self) -> None:
+        (self.root / "service-state").write_text("inactive\n")
+        result, events = self.run_case("success", unload_only=False)
+        self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
+        self.assertNotIn("service_start", events)
+        self.assertEqual((self.root / "service-state").read_text(), "inactive\n")
+        self.assertFalse(json.loads((self.root / "first-origin.json").read_text())["persistence_active"])
+        self.assertFalse(self.journal.exists())
+
+    def recovery_after_restore_failure(self, case: str) -> None:
+        saved, expected = self.pending_reload(case)
+        result, events = self.run_case("success", unload_only=False)
+        self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
+        self.assertIn("service_start", events)
+        self.assertEqual(saved, (self.root / "first-origin.json").read_bytes())
+        self.assert_original_restored(expected)
+
+    def test_service_start_failure_keeps_origin_for_the_next_invocation(self) -> None:
+        self.recovery_after_restore_failure("service_start_failure")
+
+    def test_start_success_without_active_service_keeps_origin(self) -> None:
+        self.recovery_after_restore_failure("service_start_inactive")
+
+    def test_post_health_failure_keeps_origin_for_the_next_invocation(self) -> None:
+        self.recovery_after_restore_failure("post_health_failure")
+
+    def test_gpu_only_alias_is_restored_without_adding_ctl_or_uvm(self) -> None:
+        (self.root / "dev/nvidiactl").unlink()
+        (self.root / "dev/nvidia0").write_text("fixture alias\n")
+        result, _ = self.run_case("core_insmod_failure", unload_only=False)
+        self.assertEqual(result.returncode, 9, result.stdout + result.stderr)
+        self.assertEqual(json.loads(self.journal.read_text())["aliases"], ["nvidia0"])
+        result, events = self.run_case("success", unload_only=False)
+        self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
+        self.assertIn("alias_bind", events)
+        self.assertEqual({p.name for p in (self.root / "dev").iterdir() if re.fullmatch(r"nvidia(?:ctl|-uvm|-modeset|[0-9]+)", p.name)}, {"nvidia0"})
+        self.assertFalse(self.journal.exists())
+
+    def test_partial_alias_bind_prunes_new_extras_and_allows_retry(self) -> None:
+        (self.root / "dev/nvidiactl").unlink()
+        (self.root / "dev/nvidia0").write_text("fixture alias\n")
+        result, events = self.run_case("alias_bind_failure", unload_only=False)
+        self.assertNotEqual(result.returncode, 0)
+        self.assertIn("alias_bind", events)
+        saved = self.journal.read_bytes()
+        self.assertEqual({p.name for p in (self.root / "dev").iterdir() if re.fullmatch(r"nvidia(?:ctl|-uvm|-modeset|[0-9]+)", p.name)}, {"nvidia0"})
+        result, _ = self.run_case("success", unload_only=False)
+        self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
+        self.assertFalse(self.journal.exists())
+        self.assertEqual(saved, (self.root / "first-origin.json").read_bytes())
+        self.assertEqual({p.name for p in (self.root / "dev").iterdir() if re.fullmatch(r"nvidia(?:ctl|-uvm|-modeset|[0-9]+)", p.name)}, {"nvidia0"})
+
+    def test_check_does_not_replace_or_delete_a_pending_journal(self) -> None:
+        saved, _ = self.pending_reload()
+        result, events = self.run_case("success", "--check", unload_only=False)
+        self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
+        self.assertEqual(events, ["health_pre"])
+        self.assertEqual(self.journal.read_bytes(), saved)
+        self.assertEqual((self.root / "service-state").read_text(), "inactive\n")
+
+    def test_explicit_unload_completes_recovery_without_missing_images(self) -> None:
+        self.pending_reload("core_insmod_failure")
+        shutil.rmtree(self.root / "kernel-open")
+        shutil.rmtree(self.root / "installed")
+        result, events = self.run_case("success")
+        self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
+        self.assertEqual(events, ["health_pre", "alias_unbind"])
+        self.assertFalse(self.journal.exists())
+        self.assertFalse((self.root / "sys/module/nvidia_rs").exists())
+        self.assertEqual((self.root / "service-state").read_text(), "inactive\n")
+
+    def test_recovery_missing_image_fails_before_more_teardown(self) -> None:
+        saved, _ = self.pending_reload()
+        (self.root / "kernel-open/nvidia_rs_drm.ko").unlink()
+        result, events = self.run_case("success", unload_only=False)
+        self.assertEqual(result.returncode, 2, result.stdout + result.stderr)
+        self.assertEqual(events, [])
+        self.assertEqual(self.journal.read_bytes(), saved)
+
+    def test_unconfirmed_or_unrestorable_service_state_precedes_journal_and_teardown(self) -> None:
+        for case in ("service_query_failure", "service_activity_failure", "service_transient", "masked_active"):
+            with self.subTest(case=case):
+                result, events = self.run_case(case, unload_only=False)
+                self.assertNotEqual(result.returncode, 0, result.stdout + result.stderr)
+                self.assertEqual(events, ["health_pre", "health_pre_unbind"])
+                self.assertFalse(self.journal.exists())
+                self.assert_bound(events)
+                self.assertEqual((self.root / "service-state").read_text(), "active\n")
+
+    def test_inherited_journal_lock_fd_is_not_a_device_holder(self) -> None:
+        (self.root / "proc/123/fd/7").symlink_to(self.journal.parent / "lock")
+        result, events = self.run_case("success")
+        self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
+        self.assertIn("rmmod", events)
+
+    def test_invalid_journal_data_is_never_executed_or_replaced(self) -> None:
+        saved, _ = self.pending_reload()
+        valid = json.loads(saved)
+        variants = []
+        for field, value in (("schema", True), ("bdf", "0000:02:00.0"), ("boot_id", "wrong-boot"),
+                             ("kernel_release", "other-kernel"), ("persistence_active", 1),
+                             ("aliases", ["../escape"]), ("aliases", ["nvidiactl", "nvidiactl"])):
+            changed = copy.deepcopy(valid)
+            changed[field] = value
+            variants.append(json.dumps(changed).encode())
+        for field, value in (("loaded", 1), ("parameters", {"virtual_display": True}),
+                             ("parameters", {"max_alloc_mb": -1}), ("parameters", {"virtual_display": 2}),
+                             ("parameters", {"extra": "$(touch pwned)"})):
+            changed = copy.deepcopy(valid)
+            changed["modules"]["modeset"][field] = value
+            variants.append(json.dumps(changed).encode())
+        changed = copy.deepcopy(valid)
+        changed["command"] = "touch pwned"
+        variants.extend([json.dumps(changed).encode(), saved.replace(b'"schema": 1', b'"schema": 1, "schema": 1'),
+                         b'{"schema":1', b' ' * 16385, b'\xff', b'[' * 2000])
+        for index, invalid in enumerate(variants):
+            with self.subTest(index=index):
+                self.journal.write_bytes(invalid)
+                result, events = self.run_case("success", unload_only=False)
+                self.assertNotEqual(result.returncode, 0, result.stdout + result.stderr)
+                self.assertEqual(events, [])
+                self.assertEqual(self.journal.read_bytes(), invalid)
+                self.assertFalse((self.root / "pwned").exists())
+
+    def test_unsafe_journal_files_refuse_without_mutation_or_fifo_wait(self) -> None:
+        saved, _ = self.pending_reload()
+        for kind in ("mode", "symlink", "hardlink", "fifo"):
+            with self.subTest(kind=kind):
+                self.journal.unlink()
+                outside = self.root / "untrusted-journal"
+                outside.unlink(missing_ok=True)
+                outside.write_bytes(saved)
+                if kind == "mode":
+                    self.journal.write_bytes(saved)
+                    self.journal.chmod(0o666)
+                elif kind == "symlink":
+                    self.journal.symlink_to(outside)
+                elif kind == "hardlink":
+                    outside.chmod(0o600)
+                    os.link(outside, self.journal)
+                else:
+                    os.mkfifo(self.journal, 0o600)
+                before = time.monotonic()
+                result, events = self.run_case("success", unload_only=False)
+                self.assertNotEqual(result.returncode, 0, result.stdout + result.stderr)
+                self.assertEqual(events, [])
+                self.assertLess(time.monotonic() - before, 3, "invalid journal must fail before blocking reads")
+                self.assertEqual(outside.read_bytes(), saved)
+
+    def test_unsafe_lock_and_state_directory_refuse_before_operations(self) -> None:
+        self.journal.parent.mkdir(mode=0o700)
+        lock = self.journal.parent / "lock"
+        for kind in ("lock-mode", "lock-symlink", "directory-mode"):
+            with self.subTest(kind=kind):
+                lock.unlink(missing_ok=True)
+                lock.write_text("")
+                lock.chmod(0o600)
+                self.journal.parent.chmod(0o700)
+                if kind == "lock-mode":
+                    lock.chmod(0o666)
+                elif kind == "lock-symlink":
+                    lock.unlink()
+                    target = self.root / "untrusted-lock"
+                    target.write_text("")
+                    target.chmod(0o600)
+                    lock.symlink_to(target)
+                else:
+                    self.journal.parent.chmod(0o755)
+                result, events = self.run_case("success")
+                self.assertNotEqual(result.returncode, 0, result.stdout + result.stderr)
+                self.assertEqual(events, [])
+                self.assertFalse(self.journal.exists())
+        self.journal.parent.chmod(0o700)
+
+    def start_blocked(self) -> tuple[subprocess.Popen, int]:
+        output = (self.root / "blocked-output").open("w")
+        self.addCleanup(output.close)
+        process = subprocess.Popen([str(self.root / "bin/sh"), "tools/dev_reload.sh"],
+                                   cwd=self.root, env=self.environment("block_service_stop"),
+                                   stdout=output, stderr=subprocess.STDOUT, start_new_session=True)
+        def cleanup():
+            if process.poll() is None:
+                process.terminate()
+                try:
+                    process.wait(timeout=5)
+                except subprocess.TimeoutExpired:
+                    process.kill()
+                    process.wait(timeout=5)
+        self.addCleanup(cleanup)
+        deadline = time.monotonic() + 8
+        while not (self.root / "blocked-ready").exists():
+            if process.poll() is not None or time.monotonic() > deadline:
+                self.fail("blocked transaction did not start: " + (self.root / "blocked-output").read_text())
+            time.sleep(0.02)
+        group = os.getpgid(int((self.root / "blocked-pid").read_text()))
+        def stop_group():
+            try:
+                os.killpg(group, signal.SIGTERM)
+            except ProcessLookupError:
+                pass
+        self.addCleanup(stop_group)
+        (self.root / "events.jsonl").unlink()
+        return process, group
+
+    def assert_lock_held(self) -> None:
+        with (self.journal.parent / "lock").open("r+") as lock:
+            with self.assertRaises(BlockingIOError):
+                fcntl.flock(lock.fileno(), fcntl.LOCK_EX | fcntl.LOCK_NB)
+
+    def test_global_lock_blocks_another_bdf_until_the_first_transaction_exits(self) -> None:
+        process, _ = self.start_blocked()
+        self.assert_lock_held()
+        env = self.environment("success")
+        env["NV_RS_DEV_RELOAD_BDF"] = "0000:02:00.0"
+        second = subprocess.run([str(self.root / "bin/sh"), "tools/dev_reload.sh", "--unload-only"],
+                                cwd=self.root, env=env, text=True, capture_output=True, timeout=5)
+        self.assertEqual(second.returncode, 2, second.stdout + second.stderr)
+        self.assertIn("another reload transaction", second.stderr)
+        self.assertEqual(self.events(), [])
+        self.assert_lock_held()
+        (self.root / "release-block").touch()
+        self.assertEqual(process.wait(timeout=8), 0, (self.root / "blocked-output").read_text())
+        self.assertFalse(self.journal.exists())
+        self.assertTrue((self.journal.parent / "lock").exists())
+
+    def test_sigterm_supervisor_stops_body_and_keeps_original_plan(self) -> None:
+        process, _ = self.start_blocked()
+        saved = self.journal.read_bytes()
+        process.terminate()
+        self.assertEqual(process.wait(timeout=5), 128 + signal.SIGTERM)
+        self.assertEqual(self.events(), [])
+        self.assertEqual(self.journal.read_bytes(), saved)
+        self.assertEqual((self.root / "service-state").read_text(), "inactive\n")
+        self.assertTrue((self.root / "sys/module/nvidia_rs").is_dir())
+        result, events = self.run_case("success", unload_only=False)
+        self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
+        self.assertIn("service_start", events)
+        self.assertFalse(self.journal.exists())
+
+    def test_killed_supervisor_does_not_unlock_a_surviving_command(self) -> None:
+        process, group = self.start_blocked()
+        saved = self.journal.read_bytes()
+        process.kill()
+        self.assertEqual(process.wait(timeout=5), -signal.SIGKILL)
+        self.assert_lock_held()
+        result, events = self.run_case("success")
+        self.assertEqual(result.returncode, 2, result.stdout + result.stderr)
+        self.assertIn("another reload transaction", result.stderr)
+        self.assertEqual(events, [])
+        self.assert_lock_held()
+        os.killpg(group, signal.SIGTERM)
+        deadline = time.monotonic() + 5
+        while True:
+            try:
+                with (self.journal.parent / "lock").open("r+") as lock:
+                    fcntl.flock(lock.fileno(), fcntl.LOCK_EX | fcntl.LOCK_NB)
+                break
+            except BlockingIOError:
+                if time.monotonic() > deadline:
+                    self.fail("terminated descendants retained the reload lock")
+                time.sleep(0.02)
+        self.assertEqual(self.journal.read_bytes(), saved)
+        self.assertEqual(self.events(), [])
+
+    def test_installers_include_the_companion_state_helper(self) -> None:
+        root = SOURCE.parent.parent
+        for name in ("install.sh", "packaging/arch/build-release.sh"):
+            content = root.joinpath(name).read_text()
+            self.assertIn("dev_reload.sh dev_reload_state.py", content)
+
 
 
 if __name__ == "__main__":

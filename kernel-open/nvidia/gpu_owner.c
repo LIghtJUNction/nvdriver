@@ -25,6 +25,7 @@
 #include "gpu_owner.h"
 #include "rmapi_node.h"
 #ifndef NV_RS_PCI_TEST_EDU
+extern bool nv_rs_ga10x_runtime_stop_pending(u32 gpu_id);
 extern int nv_rs_ga10x_retry_runtime_stop(u32 gpu_id, int previous_error);
 #endif
 struct nv_rs_gpu_owner {
@@ -372,7 +373,7 @@ u32 nv_rs_v100_p0_volt_uv(void) {
  * observed on one card, not yet REA-confirmed. */
 static bool v100_pmu_power = false;
 module_param(v100_pmu_power, bool, 0444);
-MODULE_PARM_DESC(v100_pmu_power, "GV100: build the PMU PERF/PMGR groups from the VBIOS for live board power and power capping (#136; default: 0)");
+MODULE_PARM_DESC(v100_pmu_power, "GV100: force PMU PERF/PMGR groups from VBIOS for live board power even when INA3221 is present (#136/#484; automatic fallback when INA3221 is absent)");
 bool nv_rs_v100_pmu_power(void) { return v100_pmu_power; }
 void nv_rs_pmu_power_log(u32 gpu_id, u32 stage, u32 a, u32 b, u32 c)
 {
@@ -807,7 +808,9 @@ int nv_rs_runtime_park_wait(struct nv_rs_pci *pci)
         nv_rs_rm_api_unlock();
         complete(&owner->runtime_ready);
     }
-    /* A parked runtime worker owns a session but has no work until signaled. */
+    /* Park in TASK_IDLE (TASK_UNINTERRUPTIBLE | TASK_NOLOAD) so idle nvidia_rs_rtN
+     * workers do not inflate system load average by +1 per GPU or appear as D-state
+     * tasks while retaining identical wake_up() and signal-ignoring semantics. */
     wait_event_idle_timeout(owner->runtime_wq,
                             READ_ONCE(owner->runtime_stop_req) ||
                                 READ_ONCE(owner->runtime_gr_reset_req) ||
@@ -923,7 +926,7 @@ static bool nv_rs_gpu_owner_runtime_reclaim_locked(struct nv_rs_gpu_owner *owner
     struct task_struct *task = READ_ONCE(owner->runtime_task);
 
     if (!task)
-        return !owner->runtime_stopping;
+        return !owner->runtime_stopping && !owner->runtime_stop_error;
     if (!try_wait_for_completion(&owner->runtime_stopped))
         return false;
     kthread_stop(task);
@@ -1026,11 +1029,20 @@ int nv_rs_gpu_owner_runtime_start(struct nv_rs_gpu_owner *owner)
     wait_for_completion(&owner->runtime_ready);
     err = owner->runtime_error;
     if (err) {
+        bool teardown_pending = false;
+
         wait_for_completion(&owner->runtime_stopped);
         kthread_stop(task);
         put_task_struct(task);
+#ifndef NV_RS_PCI_TEST_EDU
+        teardown_pending = nv_rs_ga10x_runtime_stop_pending(nv_rs_pci_gpu_id(pci));
+#endif
+        /* A boot error alone does not own DMA. Keep admission closed only
+         * while Rust retained an ENDING slot for a later teardown retry.
+         * Publish stopping before dropping the task admission guard. */
+        owner->runtime_stop_error = teardown_pending ? err : 0;
+        smp_store_release(&owner->runtime_stopping, teardown_pending);
         WRITE_ONCE(owner->runtime_task, NULL);
-        owner->runtime_stop_error = 0;
     } else {
         smp_store_release(&owner->runtime_started, true);
     }

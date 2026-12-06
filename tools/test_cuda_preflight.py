@@ -2,6 +2,7 @@
 """Compatibility scenarios for read-only CUDA restart preflight."""
 
 import importlib.util
+import copy
 import json
 from pathlib import Path
 import struct
@@ -12,6 +13,13 @@ import unittest
 spec = importlib.util.spec_from_file_location("cuda_preflight", Path(__file__).with_name("cuda_preflight.py"))
 preflight = importlib.util.module_from_spec(spec)
 spec.loader.exec_module(preflight)
+
+
+def golden_fixture(driver="stock 580.178.04"):
+    return {"driver": driver, "workloads": {
+        name: [{"kind": "ioctl", "node": "ctl", "nr": 210, "status": "ok"}]
+        for name in ("nvidia-smi-L", "nvidia-smi", "cuda-basic")
+    }}
 
 
 def matched():
@@ -94,7 +102,7 @@ class CompatibilityTests(unittest.TestCase):
             for driver in (None, "stock 620.73.04", "ours 580.178.04", "stock 580.65.06"):
                 with self.subTest(driver=driver):
                     path = Path(tmp) / "golden.json"
-                    path.write_text(json.dumps({"driver": driver}))
+                    path.write_text(json.dumps(golden_fixture(driver)))
                     data = matched()
                     data["golden"] = preflight.load_golden(path)
                     self.assertIn("golden_mismatch", codes(preflight.evaluate(data)))
@@ -108,6 +116,92 @@ class CompatibilityTests(unittest.TestCase):
         self.assertEqual(preflight.evaluate(data)["blockers"], [])
         data["golden"]["driver"] = "stock 580.178.040 (fixture)"
         self.assertIn("golden_mismatch", codes(preflight.evaluate(data)))
+
+    def test_load_golden_requires_complete_comparable_workloads(self):
+        invalid = [None, [], "not an object", {"driver": "stock 580.178.04"},
+                   {"driver": "stock 580.178.04", "workloads": []}]
+        for name in golden_fixture()["workloads"]:
+            missing = golden_fixture()
+            del missing["workloads"][name]
+            invalid.append(missing)
+            for steps in ([], {}, "not steps", [None], [1], [{}],
+                          [{"kind": "free"}], [{"kind": 7, "status": 0}]):
+                value = golden_fixture()
+                value["workloads"][name] = steps
+                invalid.append(value)
+        with tempfile.TemporaryDirectory() as tmp:
+            path = Path(tmp) / "golden.json"
+            for value in invalid:
+                with self.subTest(golden=value):
+                    path.write_text(json.dumps(value))
+                    loaded = preflight.load_golden(path)
+                    self.assertIsNotNone(loaded["error"])
+                    data = matched()
+                    data["golden"] = loaded
+                    self.assertIn("golden_mismatch", codes(preflight.evaluate(data)))
+
+    def test_load_golden_accepts_real_comparator_step_kinds_without_mutation(self):
+        value = golden_fixture()
+        value["workloads"]["nvidia-smi-L"] = [
+            {"kind": "control", "cmd": 0x2080014B, "size": 5, "status": 0,
+             "inforom_object": "4f454d"},
+            {"kind": "alloc", "class": 0xC56F, "size": 32, "status": 0},
+            {"kind": "free", "status": 0},
+            {"kind": "ioctl", "node": "uvm", "nr": 1, "status": "ok", "rm_status": 0},
+        ]
+        original = copy.deepcopy(value)
+        self.assertIs(preflight.validate_golden(value), value)
+        self.assertEqual(value, original)
+        with tempfile.TemporaryDirectory() as tmp:
+            path = Path(tmp) / "golden.json"
+            for driver in ("stock 580.178.04 (fixture)", "stock 620.73.04 (fixture)"):
+                with self.subTest(driver=driver):
+                    value["driver"] = driver
+                    path.write_text(json.dumps(value))
+                    loaded = preflight.load_golden(path)
+                    self.assertIsNone(loaded["error"])
+                    self.assertEqual(loaded["driver"], driver)
+
+    def test_golden_rejects_malformed_normalized_step_fields(self):
+        numeric_steps = [
+            ({"kind": "control", "cmd": 1, "size": 4, "status": 0}, ("cmd", "size", "status")),
+            ({"kind": "alloc", "class": 1, "size": 4, "status": 0}, ("class", "size", "status")),
+            ({"kind": "free", "status": 0}, ("status",)),
+            ({"kind": "ioctl", "node": "ctl", "nr": 1, "status": "ok", "rm_status": 0}, ("nr", "rm_status")),
+        ]
+        invalid = [{"kind": "unknown", "status": 0}]
+        for template, fields in numeric_steps:
+            for field in fields:
+                if field != "rm_status":
+                    missing = dict(template)
+                    missing.pop(field)
+                    invalid.append(missing)
+                for value in (None, [], {}, True, False, -1, 1.5, "0"):
+                    invalid.append({**template, field: value})
+        ioctl = {"kind": "ioctl", "node": "ctl", "nr": 1, "status": "ok"}
+        for value in (None, [], {}, True, 0, "", " "):
+            invalid.append({**ioctl, "node": value})
+        for value in (None, [], {}, True, 0, "", "0", "error", "errno", "errno-1"):
+            invalid.append({**ioctl, "status": value})
+        for value in (None, [], {}, True, 0):
+            invalid.append({**numeric_steps[0][0], "inforom_object": value})
+        with tempfile.TemporaryDirectory() as tmp:
+            path = Path(tmp) / "golden.json"
+            for step in invalid:
+                with self.subTest(step=step):
+                    data = golden_fixture()
+                    data["workloads"]["nvidia-smi"] = [step]
+                    path.write_text(json.dumps(data))
+                    self.assertIsNotNone(preflight.load_golden(path)["error"])
+
+    def test_golden_accepts_normalized_errno_and_nonzero_rm_status(self):
+        data = golden_fixture()
+        data["workloads"]["cuda-basic"] = [
+            {"kind": "ioctl", "node": "uvm", "nr": 1, "status": "errno22"},
+            {"kind": "ioctl", "node": "uvm", "nr": 2, "status": "ok", "rm_status": 86},
+            {"kind": "control", "cmd": 1, "size": 0, "status": 87},
+        ]
+        self.assertIs(preflight.validate_golden(data), data)
 
     def test_obsolete_boot_parameter_and_abi_are_reported_without_mutation(self):
         config = """options unrelated secret=do-not-retain

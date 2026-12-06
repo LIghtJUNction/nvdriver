@@ -44,6 +44,23 @@ CAPTURE_DIR=ours
 BASELINE_DIR=baseline
 LIBDIR=
 SMI=nvidia-smi
+validate_golden() {
+    python3 - "$GOLDEN" "${1:-}" <<'PY'
+import sys
+
+sys.path.insert(0, "tools")
+from cuda_preflight import load_golden, stock_version
+
+path, required_version = sys.argv[1:]
+baseline = load_golden(path)
+if baseline["error"]:
+    sys.exit(f"refusing CUDA replay: cannot read baseline {path!r}: {baseline['error']}")
+driver = baseline["driver"]
+if required_version and stock_version(driver) != required_version:
+    sys.exit(f"refusing CUDA replay: baseline driver metadata must identify stock {required_version}; got {driver!r} in {path!r}")
+print(f"replay baseline: {path!r}; driver metadata: {driver!r}")
+PY
+}
 PARAMS=/sys/module/nvidia_rs/parameters
 ga10x=N
 if [ -f "$PARAMS/ga10x_gsp" ]; then
@@ -68,25 +85,7 @@ case "$ga10x" in
             echo "refusing CUDA replay: unified ga10x needs an explicit stock 580 baseline; set NV_RS_REPLAY_GOLDEN to its JSON file (the default baseline is stock 620)" >&2
             exit 1
         fi
-        if ! python3 - "$GOLDEN" <<'PY'
-import json
-import re
-import sys
-
-path = sys.argv[1]
-try:
-    with open(path, encoding="utf-8") as stream:
-        baseline = json.load(stream)
-except (OSError, UnicodeError, ValueError) as error:
-    sys.exit(f"refusing CUDA replay: cannot read baseline {path!r}: {error}")
-driver = baseline.get("driver") if isinstance(baseline, dict) else None
-if not isinstance(driver, str) or re.match(r"^stock 580\.178\.04(?:\s|$)", driver) is None:
-    sys.exit(f"refusing CUDA replay: baseline driver metadata must identify stock 580.178.04; got {driver!r} in {path!r}")
-print(f"replay baseline: {path!r}; driver metadata: {driver!r}")
-PY
-        then
-            exit 1
-        fi
+        validate_golden 580.178.04 || exit 1
         expected_module=${NV_RS_REPLAY_MODULE:-kernel-open/nvidia_rs.ko}
         LIBDIR=${NV_RS_CUDA_LIBDIR:-}
         if [ -n "$LIBDIR" ]; then
@@ -103,12 +102,12 @@ PY
         CAPTURE_DIR=ours-580
         BASELINE_DIR=baseline-580
         ;;
-    *) echo "replay baseline: $GOLDEN" ;;
+    *) validate_golden || exit 1 ;;
 esac
 [ ! -f tools/dev_health.sh ] || sh tools/dev_health.sh pre >/dev/null 2>&1 || { echo "dev_health pre failed; not replaying"; exit 1; }
 UPDATE=
-[ "${1:-}" = "--update" ] && UPDATE=--update-baseline
-mkdir -p "captures/$CAPTURE_DIR" "captures/$BASELINE_DIR"
+[ "${1:-}" = "--update" ] && UPDATE=1
+mkdir -p "captures/$CAPTURE_DIR" || exit 1
 rc=0
 for name in nvidia-smi-L nvidia-smi cuda-basic; do
     case "$name" in
@@ -132,18 +131,17 @@ for name in nvidia-smi-L nvidia-smi cuda-basic; do
         rc=1
     fi
 done
-if [ "$rc" -ne 0 ]; then
-    UPDATE=
+if [ "$rc" -eq 0 ] && [ -n "$UPDATE" ]; then
+    python3 tools/ioctl_capture/replay_diff.py update-baselines "$GOLDEN" \
+        "captures/$CAPTURE_DIR" "captures/$BASELINE_DIR"
+    exit "$?"
 fi
 for name in nvidia-smi-L nvidia-smi cuda-basic; do
     [ -s "captures/$CAPTURE_DIR/$name.jsonl" ] || continue
     baseline="captures/$BASELINE_DIR/$name.json"
     set --
-    if [ -f "$baseline" ] || [ -n "$UPDATE" ]; then
+    if [ -f "$baseline" ]; then
         set -- --baseline "$baseline"
-    fi
-    if [ -n "$UPDATE" ]; then
-        set -- "$@" "$UPDATE"
     fi
     python3 tools/ioctl_capture/replay_diff.py diff "$GOLDEN" "$name" \
         "captures/$CAPTURE_DIR/$name.jsonl" "$@" || rc=1

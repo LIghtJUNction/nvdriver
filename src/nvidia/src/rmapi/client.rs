@@ -274,7 +274,10 @@ impl VersionStore {
     pub fn prefer_pre_gsp_auto_default(&self) -> bool {
         // A negotiation that happened to pick the configured version is indistinguishable
         // from the default by value, so it is tracked separately.
-        if !self.is_auto_mode() || self.auto_negotiated.load(Ordering::Acquire) {
+        if !self.is_auto_mode()
+            || self.auto_negotiated.load(Ordering::Acquire)
+            || !matches!(self.client_abi.load(Ordering::Acquire), 0 | 580)
+        {
             return false;
         }
         let mut cur = [0u8; 64];
@@ -451,8 +454,8 @@ impl VersionStore {
                 }
                 request.version_string[expected.len()] == 0
             };
-            let mut echoed_match = matches_cstr(active_ver);
-            if !echoed_match && !self.is_auto_mode() {
+            let mut echoed_match = compatible && matches_cstr(active_ver);
+            if compatible && !echoed_match && !self.is_auto_mode() {
                 let mut cfg_buf = [0u8; 64];
                 let cfg_len = self.copy_configured(&mut cfg_buf);
                 echoed_match = matches_cstr(&cfg_buf[..cfg_len]);
@@ -2043,6 +2046,55 @@ pub(crate) mod tests {
     }
 
     #[test]
+    fn version_echo_cannot_bypass_selected_uvm_abi() {
+        for (abi, matching, other) in [
+            (580, &b"580.178.04"[..], &b"620.73.04"[..]),
+            (620, &b"620.73.04"[..], &b"580.178.04"[..]),
+        ] {
+            for auto in [false, true] {
+                for command in [0, b'1' as u32] {
+                    for (active, configured) in
+                        [(other, other), (matching, other), (other, matching)]
+                    {
+                        let store = VersionStore::new();
+                        store.set_client_abi(abi);
+                        store.set_auto_mode(auto);
+                        store.set_configured(configured);
+                        store.set_override(active);
+                        let mut request = make_version_ioctl(command, other);
+                        assert_eq!(
+                            store.perform_version_check(&mut request, None, |_| {
+                                panic!("cross-ABI echo must not negotiate")
+                            }),
+                            -22
+                        );
+                    }
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn pre_gsp_auto_default_preserves_r620_client_abi() {
+        let store = VersionStore::new();
+        store.set_client_abi(620);
+        store.set_auto_mode(true);
+        store.set_configured(b"620.73.04");
+        store.set_override(b"620.73.04");
+        assert!(!store.prefer_pre_gsp_auto_default());
+        let mut version = [0u8; 64];
+        let len = store.copy_version(&mut version);
+        assert_eq!(&version[..len], b"620.73.04");
+        let mut request = make_version_ioctl(0, b"580.178.04");
+        assert_eq!(
+            store.perform_version_check(&mut request, None, |_| {
+                panic!("pre-GSP discovery must not change the selected ABI")
+            }),
+            -22
+        );
+    }
+
+    #[test]
     fn pre_gsp_auto_default_reports_580_until_negotiated() {
         let read = |store: &VersionStore| {
             let mut out = [0u8; 64];
@@ -2054,8 +2106,9 @@ pub(crate) mod tests {
             let len = store.copy_configured(&mut out);
             out[..len].to_vec()
         };
-        // auto, gsp_abi=620 default, nothing negotiated: switches, configured untouched.
+        // An R580 client ABI may select the pre-GSP default independently of GSP firmware.
         let store = VersionStore::new();
+        store.set_client_abi(580);
         store.set_auto_mode(true);
         store.set_configured(b"620.73.04");
         store.set_override(b"620.73.04");

@@ -120,8 +120,13 @@ run)
         fi
     fi
     timeout_s=${CAPTURE_TIMEOUT:-30}
+    # GNU timeout disables its limit for any all-zero duration.
     case "$timeout_s" in
-    ""|*[!0-9]*|0)
+    *[!0-9]*)
+        echo "invalid CAPTURE_TIMEOUT=$timeout_s (expected positive integer seconds)" >&2
+        exit 2 ;;
+    *[1-9]*) ;;
+    *)
         echo "invalid CAPTURE_TIMEOUT=$timeout_s (expected positive integer seconds)" >&2
         exit 2 ;;
     esac
