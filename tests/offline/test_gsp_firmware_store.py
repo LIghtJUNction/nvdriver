@@ -10,6 +10,7 @@ import shutil
 import subprocess
 import sys
 import tempfile
+from types import SimpleNamespace
 import unittest
 from unittest import mock
 
@@ -162,7 +163,7 @@ class FirmwareStoreTests(unittest.TestCase):
             return plan
 
         with mock.patch.object(installer, "plan_archive", side_effect=changed_plan):
-            with self.assertRaisesRegex(ValueError, "verification failed"):
+            with self.assertRaisesRegex(ValueError, "verification failed|not root-controlled"):
                 installer.install_archives(archives, self.dest)
         installed = {path.relative_to(self.dest): path.read_bytes()
                      for path in self.dest.rglob("*") if path.is_file()}
@@ -188,6 +189,102 @@ class FirmwareStoreTests(unittest.TestCase):
 
     def test_manifest_change_after_planning_is_rejected(self):
         self.assert_changed_source_rejected("manifest.json")
+
+    def root_owned_tree(self, owner_path=None, writable_path=None):
+        lstat = Path.lstat
+
+        def metadata(path):
+            info = lstat(path)
+            return SimpleNamespace(
+                st_uid=1000 if path == owner_path else 0,
+                st_mode=info.st_mode | (0o020 if path == writable_path else 0),
+            )
+
+        return mock.patch.object(Path, "lstat", autospec=True, side_effect=metadata)
+
+    def test_privileged_install_accepts_root_owned_inputs_under_sticky_parent(self):
+        source = self.archive("580.178.04")
+        with mock.patch.object(installer.os, "geteuid", return_value=0), self.root_owned_tree():
+            self.assertEqual(installer.install_archives([source], self.dest), ["580.178.04"])
+
+    def test_privileged_install_rejects_untrusted_input_owner(self):
+        source = self.archive("580.178.04")
+        manifest = source / "manifest.json"
+        for path in (self.root, source, manifest, source / "files/firmware/gsp_ga10x.bin"):
+            with self.subTest(path=path):
+                with mock.patch.object(installer.os, "geteuid", return_value=0), \
+                        self.root_owned_tree(owner_path=path), \
+                        mock.patch.object(Path, "read_bytes", autospec=True,
+                                          side_effect=Path.read_bytes) as read:
+                    with self.assertRaisesRegex(ValueError, "not root-controlled"):
+                        installer.install_archives([source], self.dest)
+                    if path in (self.root, source, manifest):
+                        read.assert_not_called()
+                self.assertFalse(self.dest.exists())
+
+    def test_privileged_install_rejects_writable_inputs(self):
+        source = self.archive("580.178.04")
+        for path in (self.root, source, source / "manifest.json",
+                     source / "files/firmware/gsp_ga10x.bin"):
+            with self.subTest(path=path):
+                with mock.patch.object(installer.os, "geteuid", return_value=0), \
+                        self.root_owned_tree(writable_path=path):
+                    with self.assertRaisesRegex(ValueError, "not root-controlled"):
+                        installer.install_archives([source], self.dest)
+                self.assertFalse(self.dest.exists())
+
+    def test_privileged_install_rejects_manifest_symlink(self):
+        source = self.archive("580.178.04")
+        manifest = source / "manifest.json"
+        manifest.rename(source / "original-manifest.json")
+        manifest.symlink_to("original-manifest.json")
+        with mock.patch.object(installer.os, "geteuid", return_value=0), self.root_owned_tree():
+            with self.assertRaisesRegex(ValueError, "not root-controlled"):
+                installer.install_archives([source], self.dest)
+        self.assertFalse(self.dest.exists())
+
+    def test_privileged_install_rejects_source_symlink(self):
+        source = self.archive("580.178.04")
+        link = self.root / "linked-source"
+        link.symlink_to(source, target_is_directory=True)
+        with mock.patch.object(installer.os, "geteuid", return_value=0), self.root_owned_tree():
+            with self.assertRaisesRegex(ValueError, "not root-controlled"):
+                installer.install_archives([link], self.dest)
+        self.assertFalse(self.dest.exists())
+
+    def test_unprivileged_package_staging_accepts_user_owned_source(self):
+        source = self.archive("580.178.04")
+        with mock.patch.object(installer.os, "geteuid", return_value=1000):
+            self.assertEqual(installer.install_archives([source], self.dest), ["580.178.04"])
+
+    def test_partial_gsp_archive_rejected_before_installation(self):
+        for image in sorted(installer.GSP_IMAGES):
+            with self.subTest(image=image):
+                source = self.archive("580.178.04")
+                path = source / "manifest.json"
+                manifest = json.loads(path.read_text())
+                manifest["files"] = [record for record in manifest["files"]
+                                     if Path(record["path"]).name != image]
+                path.write_text(json.dumps(manifest))
+                with self.assertRaisesRegex(ValueError, "incomplete GSP archive"):
+                    installer.install_archives([source], self.dest)
+                self.assertFalse(self.dest.exists())
+
+    def test_partial_reinstall_preserves_installed_release(self):
+        source = self.archive("580.178.04")
+        installer.install_archives([source], self.dest)
+        before = {path.relative_to(self.dest): path.read_bytes()
+                  for path in self.dest.rglob("*") if path.is_file()}
+        path = source / "manifest.json"
+        manifest = json.loads(path.read_text())
+        manifest["files"] = [record for record in manifest["files"]
+                             if Path(record["path"]).name != "gsp_tu10x.bin"]
+        path.write_text(json.dumps(manifest))
+        with self.assertRaisesRegex(ValueError, "incomplete GSP archive"):
+            installer.install_archives([source], self.dest)
+        after = {path.relative_to(self.dest): path.read_bytes()
+                 for path in self.dest.rglob("*") if path.is_file()}
+        self.assertEqual(after, before)
 
     def test_missing_image_rejected_before_installation(self):
         source = self.archive("580.178.04")

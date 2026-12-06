@@ -7,10 +7,23 @@ import json
 import os
 from pathlib import Path, PurePosixPath
 import re
+import stat
 import tempfile
 
 
 GSP_IMAGES = {"gsp_tu10x.bin", "gsp_ga10x.bin"}
+
+
+def check_privileged_source(path):
+    if os.geteuid() != 0:
+        return
+    path = path.absolute()
+    for entry in reversed((path, *path.parents)):
+        info = entry.lstat()
+        sticky_directory = stat.S_ISDIR(info.st_mode) and info.st_mode & stat.S_ISVTX
+        if (info.st_uid != 0 or stat.S_ISLNK(info.st_mode) or
+                (info.st_mode & 0o022 and not sticky_directory)):
+            raise ValueError(f"privileged firmware input is not root-controlled: {entry}")
 
 
 def verified_file(source, record):
@@ -18,6 +31,7 @@ def verified_file(source, record):
     if relative.is_absolute() or ".." in relative.parts:
         raise ValueError(f"invalid archive path: {relative}")
     path = source / relative
+    check_privileged_source(path)
     if not path.resolve().is_relative_to(source.resolve()) or not path.is_file():
         raise ValueError(f"missing archive file: {relative}")
     expected = record["sha256"]
@@ -34,6 +48,8 @@ def verified_file(source, record):
 
 def plan_archive(source):
     manifest_path = source / "manifest.json"
+    check_privileged_source(source)
+    check_privileged_source(manifest_path)
     manifest_bytes = manifest_path.read_bytes()
     manifest = json.loads(manifest_bytes)
     version = manifest.get("version", "")
@@ -65,8 +81,10 @@ def plan_archive(source):
             licenses.append((verified_file(source, record),
                              Path("usr/share/licenses/nvdriver-firmware") / version /
                              Path(*relative.parts[1:]), record["size"], record["sha256"]))
-    if not images:
-        raise ValueError(f"{version}: no GSP images in archive")
+    image_names = {destination.name for _, destination, _, _ in images}
+    if image_names != GSP_IMAGES:
+        missing = ", ".join(sorted(GSP_IMAGES - image_names))
+        raise ValueError(f"{version}: incomplete GSP archive; missing {missing}")
     notices = manifest.get("redistribution_notices")
     if (not licenses or not isinstance(notices, list) or not notices or
             any(not isinstance(notice, str) or notice not in license_sources for notice in notices)):
@@ -99,6 +117,7 @@ def install_archives(sources, destdir):
                 temporary = Path(staged.name)
                 staged_files.append((temporary, destination))
                 size, digest = 0, hashlib.sha256()
+                check_privileged_source(source_file)
                 with source_file.open("rb") as stream:
                     for chunk in iter(lambda: stream.read(1024 * 1024), b""):
                         staged.write(chunk)
