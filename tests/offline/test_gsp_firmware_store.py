@@ -1,6 +1,7 @@
 #!/usr/bin/env python3
 """Exercise the production lookup, installer and initramfs drop-in."""
 import errno
+import contextlib
 import hashlib
 import importlib.util
 import json
@@ -22,6 +23,19 @@ INSTALLER = ROOT / "tools/install_gsp_firmware.py"
 SPEC = importlib.util.spec_from_file_location("install_gsp_firmware", INSTALLER)
 installer = importlib.util.module_from_spec(SPEC)
 SPEC.loader.exec_module(installer)
+STORE_LOCK = Path("usr/lib/firmware/nvdriver/.install.lock")
+REAL_FSTAT = os.fstat
+REAL_EUID = os.geteuid()
+
+
+def install_and_report(source, destination, report, directory_fd):
+    os.close(directory_fd)
+    try:
+        report.send((installer.install_archives([source], destination), None))
+    except Exception:
+        report.send((None, traceback.format_exc()))
+    finally:
+        report.close()
 
 
 def synchronized_install(source, destination, role, events, results):
@@ -117,6 +131,12 @@ class FirmwareStoreTests(unittest.TestCase):
         path.parent.mkdir(parents=True, exist_ok=True)
         path.write_bytes(data)
         return path
+
+    def installed_files(self, destination=None):
+        destination = self.dest if destination is None else destination
+        return {path.relative_to(destination): path.read_bytes()
+                for path in destination.rglob("*")
+                if path.is_file() and path.relative_to(destination) != STORE_LOCK}
 
     def request(self, name, error=0):
         output = subprocess.check_output([self.loader, self.firmware, name, str(error)], text=True)
@@ -217,8 +237,7 @@ class FirmwareStoreTests(unittest.TestCase):
         with mock.patch.object(installer, "plan_archive", side_effect=changed_plan):
             with self.assertRaisesRegex(ValueError, "verification failed|not root-controlled"):
                 installer.install_archives(archives, self.dest)
-        installed = {path.relative_to(self.dest): path.read_bytes()
-                     for path in self.dest.rglob("*") if path.is_file()}
+        installed = self.installed_files()
         self.assertEqual(installed, {old.relative_to(self.dest): b"installed"})
 
     def test_same_size_image_change_after_planning_is_rejected(self):
@@ -242,8 +261,10 @@ class FirmwareStoreTests(unittest.TestCase):
     def test_manifest_change_after_planning_is_rejected(self):
         self.assert_changed_source_rejected("manifest.json")
 
+    @contextlib.contextmanager
     def root_owned_tree(self, owner_path=None, writable_path=None):
         lstat = Path.lstat
+        fstat = os.fstat
 
         def metadata(path):
             info = lstat(path)
@@ -252,7 +273,19 @@ class FirmwareStoreTests(unittest.TestCase):
                 st_mode=info.st_mode | (0o020 if path == writable_path else 0),
             )
 
-        return mock.patch.object(Path, "lstat", new=metadata)
+        def descriptor_metadata(fd):
+            info = fstat(fd)
+            # Translate only this caller's fixture ownership in simulated root mode.
+            # Foreign owners and all real descriptor type/permission bits survive.
+            if os.geteuid() == 0 and info.st_uid == REAL_EUID:
+                fields = list(info)
+                fields[4] = 0
+                return os.stat_result(fields)
+            return info
+
+        with mock.patch.object(Path, "lstat", new=metadata), \
+                mock.patch.object(os, "fstat", new=descriptor_metadata):
+            yield
 
     def test_privileged_install_accepts_root_owned_inputs_under_sticky_parent(self):
         source = self.archive("580.178.04")
@@ -338,8 +371,7 @@ class FirmwareStoreTests(unittest.TestCase):
                             writable_path=entry if kind == "writable" else None):
                     with self.assertRaisesRegex(ValueError, "not root-controlled"):
                         installer.install_archives([source], destination)
-                files = {path.relative_to(destination): path.read_bytes()
-                         for path in destination.rglob("*") if path.is_file()}
+                files = self.installed_files(destination)
                 self.assertEqual(files, {Path("installed"): b"unchanged"})
                 if kind == "symlink":
                     self.assertEqual(list(outside.iterdir()), [])
@@ -360,12 +392,107 @@ class FirmwareStoreTests(unittest.TestCase):
 
     def test_failed_staging_releases_store_lock(self):
         self.assert_changed_source_rejected("files/firmware/gsp_ga10x.bin")
-        store = self.dest / "usr/lib/firmware/nvdriver"
-        fd = os.open(store, os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW)
+        fd = os.open(self.dest / STORE_LOCK, os.O_RDWR | os.O_NOFOLLOW)
         try:
             installer.fcntl.flock(fd, installer.fcntl.LOCK_EX | installer.fcntl.LOCK_NB)
         finally:
             os.close(fd)
+
+    def test_public_directory_lock_does_not_block_installation(self):
+        source = self.archive("580.178.04")
+        store = (self.dest / STORE_LOCK).parent
+        store.mkdir(parents=True, mode=0o755)
+        store.chmod(0o755)
+        directory_fd = os.open(store, os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW)
+        context = multiprocessing.get_context("fork")
+        receive, report = context.Pipe(duplex=False)
+        process = context.Process(target=install_and_report,
+                                  args=(source, self.dest, report, directory_fd))
+        try:
+            installer.fcntl.flock(directory_fd, installer.fcntl.LOCK_EX | installer.fcntl.LOCK_NB)
+            process.start()
+            report.close()
+            self.assertTrue(receive.poll(10), "installer waited for the public directory lock")
+            versions, error = receive.recv()
+            self.assertIsNone(error, error)
+            self.assertEqual(versions, ["580.178.04"])
+            process.join(10)
+            self.assertEqual(process.exitcode, 0)
+        finally:
+            if process.pid is not None:
+                if process.is_alive():
+                    process.terminate()
+                process.join(10)
+            os.close(directory_fd)
+            receive.close()
+            report.close()
+
+    def test_private_lock_keeps_mode_and_inode_across_reinstall(self):
+        source = self.archive("580.178.04")
+        installer.install_archives([source], self.dest)
+        lock = self.dest / STORE_LOCK
+        first = lock.stat()
+        self.assertEqual(first.st_mode & 0o777, 0o600)
+        self.assertEqual(first.st_uid, REAL_EUID)
+        lock.write_bytes(b"persistent coordination file")
+        installer.install_archives([source], self.dest)
+        second = lock.stat()
+        self.assertEqual((second.st_dev, second.st_ino), (first.st_dev, first.st_ino))
+        self.assertEqual(second.st_mode & 0o777, 0o600)
+        self.assertEqual(lock.read_bytes(), b"persistent coordination file")
+
+    def test_unsafe_existing_lock_rejected_before_locking(self):
+        source = self.archive("580.178.04")
+        cases = (0o644, 0o660, 0o601, "fifo", "symlink")
+        for index, kind in enumerate(cases):
+            with self.subTest(kind=kind):
+                destination = self.root / f"unsafe-lock-{index}"
+                lock = destination / STORE_LOCK
+                lock.parent.mkdir(parents=True)
+                if kind == "fifo":
+                    os.mkfifo(lock, 0o600)
+                elif kind == "symlink":
+                    target = self.root / "lock-target"
+                    target.write_bytes(b"unchanged")
+                    target.chmod(0o600)
+                    lock.symlink_to(target)
+                else:
+                    lock.write_bytes(b"unchanged")
+                    lock.chmod(kind)
+                    previous = lock.stat()
+                with mock.patch.object(installer.fcntl, "flock") as acquire:
+                    with self.assertRaises((ValueError, OSError)):
+                        installer.install_archives([source], destination)
+                    acquire.assert_not_called()
+                if isinstance(kind, int):
+                    self.assertEqual(lock.read_bytes(), b"unchanged")
+                    self.assertEqual(lock.stat().st_mode & 0o777, kind)
+                    self.assertEqual(lock.stat().st_ino, previous.st_ino)
+                elif kind == "symlink":
+                    self.assertTrue(lock.is_symlink())
+                    self.assertEqual(target.read_bytes(), b"unchanged")
+                else:
+                    self.assertTrue(lock.is_fifo())
+                self.assertEqual(self.installed_files(destination), {})
+
+    def test_foreign_lock_owner_rejected_using_real_fstat(self):
+        source = self.archive("580.178.04")
+        lock = self.dest / STORE_LOCK
+        lock.parent.mkdir(parents=True)
+        lock.write_bytes(b"unchanged")
+        lock.chmod(0o600)
+        self.assertEqual(lock.stat().st_uid, REAL_EUID)
+        other_uid = 0 if REAL_EUID != 0 else 1
+        with self.root_owned_tree(), \
+                mock.patch.object(installer.os, "geteuid", return_value=other_uid), \
+                mock.patch.object(installer.os, "fstat", wraps=REAL_FSTAT) as descriptor, \
+                mock.patch.object(installer.fcntl, "flock") as acquire:
+            with self.assertRaisesRegex(ValueError, "unsafe firmware store lock"):
+                installer.install_archives([source], self.dest)
+            descriptor.assert_called_once()
+            acquire.assert_not_called()
+        self.assertEqual(lock.read_bytes(), b"unchanged")
+        self.assertEqual(self.installed_files(), {})
 
     def test_concurrent_installs_serialize_staging_and_publication(self):
         version = "580.178.04"
@@ -439,8 +566,7 @@ class FirmwareStoreTests(unittest.TestCase):
             (second / "licenses/LICENSE").read_bytes()
         expected[Path("usr/share/nvdriver/firmware") / version / "manifest.json"] = \
             manifest_path.read_bytes()
-        actual = {path.relative_to(self.dest): path.read_bytes()
-                  for path in self.dest.rglob("*") if path.is_file()}
+        actual = self.installed_files()
         self.assertEqual(actual, expected)
 
     def test_partial_gsp_archive_rejected_before_installation(self):
@@ -459,8 +585,7 @@ class FirmwareStoreTests(unittest.TestCase):
     def test_partial_reinstall_preserves_installed_release(self):
         source = self.archive("580.178.04")
         installer.install_archives([source], self.dest)
-        before = {path.relative_to(self.dest): path.read_bytes()
-                  for path in self.dest.rglob("*") if path.is_file()}
+        before = self.installed_files()
         path = source / "manifest.json"
         manifest = json.loads(path.read_text())
         manifest["files"] = [record for record in manifest["files"]
@@ -468,8 +593,7 @@ class FirmwareStoreTests(unittest.TestCase):
         path.write_text(json.dumps(manifest))
         with self.assertRaisesRegex(ValueError, "incomplete GSP archive"):
             installer.install_archives([source], self.dest)
-        after = {path.relative_to(self.dest): path.read_bytes()
-                 for path in self.dest.rglob("*") if path.is_file()}
+        after = self.installed_files()
         self.assertEqual(after, before)
 
     def test_missing_image_rejected_before_installation(self):
@@ -547,12 +671,10 @@ class RootFirmwareStoreTests(FirmwareStoreTests):
 
     def setUp(self):
         super().setUp()
-        ownership = self.root_owned_tree()
-        ownership.start()
-        self.addCleanup(ownership.stop)
-        privilege = mock.patch.object(installer.os, "geteuid", return_value=0)
-        privilege.start()
-        self.addCleanup(privilege.stop)
+        contexts = contextlib.ExitStack()
+        self.addCleanup(contexts.close)
+        contexts.enter_context(self.root_owned_tree())
+        contexts.enter_context(mock.patch.object(installer.os, "geteuid", return_value=0))
 
 
 if __name__ == "__main__":
