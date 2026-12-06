@@ -4181,14 +4181,18 @@ fn vulkan_rm_escapes_controls_and_usermode_bar0_parity() {
         status::OK.0
     );
 
-    // 6. NV01_MEMORY_LOCAL_PRIVILEGED (0x3f) rejects non-admin callers and succeeds for admin.
+    // 6. NV01_MEMORY_LOCAL_PRIVILEGED (0x3f): the BAR0 register window, allowed for
+    //    unprivileged callers too. The stock userspace GL driver issues exactly this
+    //    RM_ALLOC_MEMORY (class 0x3f, 0x10000 B) inside eglCreateContext as a normal
+    //    user, and stock RM permits it ([O] ioctl trace, round 38: root status 0x0;
+    //    uid-1000 got 0x1b here and eglCreateContext failed with EGL_BAD_ALLOC).
     assert_eq!(
         alloc_obj(&mut node, c, cl, dev, 0x5000_003f, 0x3f, &[]),
-        status::INSUFFICIENT_PERMISSIONS.0
+        status::OK.0
     );
     let admin = caller(0x9001, true, 1);
     assert_eq!(
-        alloc_obj(&mut node, admin, cl, dev, 0x5000_003f, 0x3f, &[]),
+        alloc_obj(&mut node, admin, cl, dev, 0x5000_0040, 0x3f, &[]),
         status::OK.0
     );
 
@@ -5888,6 +5892,7 @@ fn gsp_rm_desktop_classes_and_bar0_windows_allocate_cleanly() {
                 bytes: 0x1000,
                 write_only: false,
                 bar1: false,
+                compat_window: false,
             }
         );
 
@@ -5916,6 +5921,7 @@ fn gsp_rm_desktop_classes_and_bar0_windows_allocate_cleanly() {
                 bytes: 0x1_0000,
                 write_only: true,
                 bar1: false,
+                compat_window: false,
             }
         );
     }
@@ -5959,6 +5965,7 @@ fn gsp_rm_desktop_classes_and_bar0_windows_allocate_cleanly() {
                 bytes: 0x1000,
                 write_only: false,
                 bar1: false,
+                compat_window: false,
             }
         );
         let (st, disp_caps) = alloc(&mut node, &who, disp, 0xc773, &[]);
@@ -5970,6 +5977,7 @@ fn gsp_rm_desktop_classes_and_bar0_windows_allocate_cleanly() {
                 bytes: 0x1000,
                 write_only: false,
                 bar1: false,
+                compat_window: false,
             }
         );
     }
@@ -6016,6 +6024,7 @@ fn gsp_rm_desktop_classes_and_bar0_windows_allocate_cleanly() {
                 bytes: 0x1000,
                 write_only: false,
                 bar1: false,
+                compat_window: false,
             }
         );
         // Blackwell CA DispCapabilities (0xca73) maps BAR0 0x640000 (4 KiB).
@@ -6028,6 +6037,7 @@ fn gsp_rm_desktop_classes_and_bar0_windows_allocate_cleanly() {
                 bytes: 0x1000,
                 write_only: false,
                 bar1: false,
+                compat_window: false,
             }
         );
 
@@ -6041,6 +6051,7 @@ fn gsp_rm_desktop_classes_and_bar0_windows_allocate_cleanly() {
                 bytes: 0x1_0000,
                 write_only: true,
                 bar1: false,
+                compat_window: false,
             }
         );
 
@@ -6108,6 +6119,7 @@ fn desktop_usermode_zbc_mapper_and_fb_info_v1_match_stock_ga102() {
                 bytes: 0x1_0000,
                 write_only: true,
                 bar1: false,
+                compat_window: false,
             }
         );
 
@@ -6571,6 +6583,16 @@ fn semsurf_ref_memory_dup_and_kernel_bar1_phys_map() {
         }
         fn kernel_unmap_io(&mut self, _: u64) {
             self.unmapped_io += 1;
+        }
+        fn map_register(
+            &mut self,
+            _: u32,
+            offset: u64,
+            _: u64,
+            _: bool,
+            _: i32,
+        ) -> Result<u64, NvStatus> {
+            Ok(0xffff_8880_0200_0000 + offset)
         }
         fn kernel_read_u64(&self, _: OsToken, offset: u64) -> Option<u64> {
             let off = offset as usize;
@@ -7164,6 +7186,90 @@ fn semsurf_ref_memory_dup_and_kernel_bar1_phys_map() {
     );
     assert_eq!(u32::from_le_bytes(unmap_top[24..28].try_into().unwrap()), 0);
     assert_eq!(os.unmapped_io, 0);
+
+    // Kernel-mode NVOS64 with a null/undersized parameter block must answer
+    // INVALID_PARAM_STRUCT, not index the empty slice while deriving attrs.
+    let mut short_alloc = [0u8; 48];
+    short_alloc[0..4].copy_from_slice(&uclient.to_le_bytes());
+    short_alloc[4..8].copy_from_slice(&0x101u32.to_le_bytes());
+    short_alloc[8..12].copy_from_slice(&0x208u32.to_le_bytes());
+    short_alloc[12..16].copy_from_slice(&memory::CLASS_SYSTEM.to_le_bytes());
+    let kernel_call = Call {
+        caller: user,
+        escape: escape::RM_ALLOC,
+        control_node: true,
+    };
+    node.execute_full_kernel(
+        &mut os,
+        &mut engine,
+        &kernel_call,
+        &mut short_alloc,
+        &mut [],
+        &mut [],
+        &mut writes,
+    );
+    assert_eq!(
+        u32::from_le_bytes(short_alloc[40..44].try_into().unwrap()),
+        status::INVALID_PARAM_STRUCT.0
+    );
+
+    // Class 0x3f (NV01_MEMORY_LOCAL_PRIVILEGED): a non-admin client may allocate it
+    // (the GL eglCreateContext path) but may only map the 64 KiB compatibility
+    // window, not the whole BAR0 aperture.
+    assert_eq!(
+        alloc_obj(
+            &mut node,
+            &mut os,
+            &mut engine,
+            user,
+            uclient,
+            0x101,
+            0x207,
+            0x3f,
+            &mut [],
+            &mut writes
+        ),
+        0
+    );
+    let non_admin = caller(10, false, 1);
+    let mut reg_map = [0u8; 56];
+    reg_map[0..4].copy_from_slice(&uclient.to_le_bytes());
+    reg_map[4..8].copy_from_slice(&0x101u32.to_le_bytes());
+    reg_map[8..12].copy_from_slice(&0x207u32.to_le_bytes());
+    reg_map[16..24].copy_from_slice(&0u64.to_le_bytes());
+    reg_map[24..32].copy_from_slice(&0x1_0000u64.to_le_bytes());
+    exec(
+        &mut node,
+        &mut os,
+        &mut engine,
+        non_admin,
+        escape::RM_MAP_MEMORY,
+        &mut reg_map,
+        &mut [],
+        &mut writes,
+    );
+    assert_eq!(u32::from_le_bytes(reg_map[40..44].try_into().unwrap()), 0);
+    // Anything past the 64 KiB window is refused for the non-admin client.
+    let mut reg_high = [0u8; 56];
+    reg_high[0..4].copy_from_slice(&uclient.to_le_bytes());
+    reg_high[4..8].copy_from_slice(&0x101u32.to_le_bytes());
+    reg_high[8..12].copy_from_slice(&0x207u32.to_le_bytes());
+    reg_high[16..24].copy_from_slice(&0x1_0000u64.to_le_bytes());
+    reg_high[24..32].copy_from_slice(&0x1000u64.to_le_bytes());
+    exec(
+        &mut node,
+        &mut os,
+        &mut engine,
+        non_admin,
+        escape::RM_MAP_MEMORY,
+        &mut reg_high,
+        &mut [],
+        &mut writes,
+    );
+    assert_eq!(
+        u32::from_le_bytes(reg_high[40..44].try_into().unwrap()),
+        status::INSUFFICIENT_PERMISSIONS.0
+    );
 
     // NVOS32_TYPE_DEPTH (kind=1): plain request with attr=0 is refused (0x1f), while
     // GNOME Shell's 4K Z24S8 depth buffer (attr=0x000a2004, DEPTH_32 + ZS_PACKING=1)
@@ -9373,4 +9479,140 @@ fn userspace_and_non_linux_controls_match_stock_580_not_supported() {
         status::NOT_SUPPORTED.0,
         "subdevice control 0x20801321 must return NOT_SUPPORTED like stock 580"
     );
+}
+
+/// A Tesla P100 PCIe (`GP100`, 10de:15f8) node with one client and subdevice.
+struct Gp100Subdevice {
+    node: Box<Node>,
+    who: Caller,
+    client: u32,
+    subdevice: u32,
+}
+
+impl Gp100Subdevice {
+    const GPU_ID: u32 = 0xb300;
+
+    fn new() -> Self {
+        Self::with_chip(0x1300_00a1, 0x15f8_10de)
+    }
+
+    /// The same node for another chip (`boot0`, PCI device/vendor word), for the
+    /// "other chips unchanged" checks.
+    fn with_chip(boot0: u32, pci: u32) -> Self {
+        const BAD: u32 = 0xbadf_5040;
+        let mut node = Box::new(Node::new());
+        let mut gpu = v100(0);
+        gpu.card.pci_info.device_id = (pci >> 16) as u16;
+        gpu.facts = Some(GpuFacts::new(boot0, pci, 0x118f_10de, 0xa1));
+        node.gpus.add(gpu).unwrap();
+        node.gpu_open(0).unwrap();
+        let mut values = [BAD; super::node::ATTACH_REGISTERS.len()];
+        values[0] = 0xa;
+        values[1] = 1;
+        node.gpu_attach_registers(0, &values).unwrap();
+        let who = caller(0, true, 1);
+        let client = root(&mut node, &who);
+        let (rc, device) = alloc(&mut node, &who, client, CLASS_DEVICE, &device_block(client));
+        assert_eq!(rc, 0);
+        let (rc, subdevice) = alloc(&mut node, &who, device, CLASS_SUBDEVICE, &[0; 4]);
+        assert_eq!(rc, 0);
+        Self {
+            node,
+            who,
+            client,
+            subdevice,
+        }
+    }
+
+    fn facts(&mut self) -> &mut GpuFacts {
+        self.node.gpus.facts_mut(Self::GPU_ID).unwrap()
+    }
+
+    /// Runs one subdevice control; returns its RM status.
+    fn control(&mut self, cmd: u32, params: &mut Vec<u8>) -> u32 {
+        let mut request = [0u8; 0x20];
+        request[0..4].copy_from_slice(&self.client.to_le_bytes());
+        request[4..8].copy_from_slice(&self.subdevice.to_le_bytes());
+        request[8..12].copy_from_slice(&cmd.to_le_bytes());
+        request[16..24].copy_from_slice(&0x1000u64.to_le_bytes());
+        request[24..28].copy_from_slice(&(params.len() as u32).to_le_bytes());
+        let call = Call {
+            caller: self.who,
+            escape: escape::RM_CONTROL,
+            control_node: true,
+        };
+        let (rc, reply) = escape_call(&mut self.node, &call, &request, params);
+        assert_eq!(rc, 0);
+        word(&reply, 28)
+    }
+}
+
+/// `0x2080a097` on GP100: nvidia-smi 580.178.04 asks a Tesla P100 for utilization.gpu as
+/// domain 0x1000 and utilization.memory as 0x10. Stock answers each with the percentage and
+/// two more words (40, 20 and 58, 29), and the tail `samplingPeriodUs` 167000, `bValid` 0
+/// [O]. Domain 1 is still answered. GV100 keeps 0 for domain 0x1000 and its own tail.
+#[test]
+fn gp100_utilization_v2_answers_the_domains_nvidia_smi_asks() {
+    let query = |sub: &mut Gp100Subdevice| {
+        let mut util = std::vec![0u8; 1168];
+        util[0] = 2;
+        util[4..8].copy_from_slice(&0x1000u32.to_le_bytes());
+        util[20..24].copy_from_slice(&0x10u32.to_le_bytes());
+        assert_eq!(sub.control(CMD_PERF_GET_UTILIZATION_V2, &mut util), 0);
+        util
+    };
+    let entry = |util: &[u8], at: usize| {
+        (
+            word(util, at),
+            word(util, at + 4),
+            word(util, at + 8),
+            word(util, at + 12),
+        )
+    };
+    let mut p100 = Gp100Subdevice::new();
+    p100.facts().live_gpu_util_pct = 99;
+    p100.facts().live_mem_util_pct = 61;
+    let util = query(&mut p100);
+    assert_eq!(entry(&util, 4), (0x1000, 99, 40, 20));
+    assert_eq!(entry(&util, 20), (0x10, 61, 58, 29));
+    assert_eq!((word(&util, 0x488), word(&util, 0x48c)), (167_000, 0));
+    let mut gr = std::vec![0u8; 1168];
+    gr[0] = 1;
+    gr[4] = 1;
+    assert_eq!(p100.control(CMD_PERF_GET_UTILIZATION_V2, &mut gr), 0);
+    assert_eq!((word(&gr, 8), word(&gr, 12)), (99, 0));
+
+    let mut v100 = Gp100Subdevice::with_chip(0x1400_00a1, 0x1db5_10de);
+    v100.facts().live_gpu_util_pct = 99;
+    v100.facts().live_mem_util_pct = 61;
+    let util = query(&mut v100);
+    assert_eq!(entry(&util, 4), (0x1000, 0, 0, 0));
+    assert_eq!(entry(&util, 20), (0x10, 61, 0, 0));
+    assert_eq!((word(&util, 0x488), word(&util, 0x48c)), (166_667, 1));
+}
+
+/// GP100: stock 580.178.04 shows "GPU Max Operating Temp", "Memory Max Operating Temp" and
+/// "Memory Current Temp" N/A on a Tesla P100 [O]. The thermal policy controls (0x2080852a,
+/// 0x2080852c) are not supported and the channel info (0x2080853a) lists GPU_AVG and GPU_MAX
+/// only. GV100 keeps its tables and its memory channel.
+#[test]
+fn gp100_thermal_has_no_policy_and_no_memory_channel_gv100_unchanged() {
+    let mut p100 = Gp100Subdevice::new();
+    let mut v100 = Gp100Subdevice::with_chip(0x1400_00a1, 0x1db5_10de);
+    for (cmd, size) in [(0x2080_852a, 1784), (0x2080_852c, 1440)] {
+        let mut params = std::vec![0u8; size];
+        assert_eq!(p100.control(cmd, &mut params), status::NOT_SUPPORTED.0);
+        let mut params = std::vec![0u8; size];
+        assert_eq!(v100.control(cmd, &mut params), status::OK.0, "{cmd:#x}");
+    }
+    let mut params = std::vec![0u8; 1456];
+    assert_eq!(p100.control(0x2080_853a, &mut params), status::OK.0);
+    assert_eq!(word(&params, 0x004), 0x3, "GPU_AVG and GPU_MAX only");
+    assert_eq!(params[0x027], 0xff, "no memory primary channel");
+    assert_eq!((word(&params, 0x030), word(&params, 0x05c)), (0x1, 0x101));
+    assert!(params[0x500..0x528].iter().all(|&b| b == 0));
+    let mut params = std::vec![0u8; 1456];
+    assert_eq!(v100.control(0x2080_853a, &mut params), status::OK.0);
+    assert_eq!(word(&params, 0x004), 0x1000_0003);
+    assert_eq!(params[0x027], 0x1c);
 }
