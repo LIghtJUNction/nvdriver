@@ -80,6 +80,24 @@ directory or nvidia-utils-owned paths. Adding or reinstalling a release
 preserves other releases. Package maintainers can include the staged tree
 in a standalone firmware package or nvdriver-git.
 
+Staging and host deployment are separate operations: the staging root's lock
+does not protect a later copy into the host store. A package manager that deploys
+the staged tree without the host installer protocol must prevent concurrent
+host firmware publishers and all automatic or manual initramfs builds for the
+entire package transaction. Finish the transaction successfully before starting
+an image build; repair or complete an interrupted deployment first. Configure
+automatic image builds as post-transaction hooks and apply the same ordering to
+manual builds.
+
+A publisher that needs to coexist with initramfs builds must preserve the
+existing host `.install.lock` inode and take its exclusive lock before host
+staging or publication. It must create host markers for every affected release
+before the first replacement and clear them only after the complete verified
+batch is published, leaving markers after interrupted publication. Replacing
+the host lock or markers with copies from a staging tree does not implement this
+protocol. Running the installer against the actual host with `--destdir /`
+implements the protocol; only rebuild after it returns successfully.
+
 Concurrent installer invocations into the same firmware store wait for an
 exclusive lock on the store's persistent `.install.lock` file. A new lock file
 is created with mode 0600, subject to the process umask; an existing one must
