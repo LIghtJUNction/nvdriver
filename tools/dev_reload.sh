@@ -221,8 +221,8 @@ unbind_saved_aliases() (
 restore_removed_caps() (
     [ -n "$CAPS_REMOVED" ] || exit 0
     set -f
-    # The helper emits only successfully removed fixed minors. Its restore
-    # mode validates the selection and never replaces existing foreign paths.
+    # The helper emits metadata receipts for completed removals. Its restore
+    # mode validates ownership, permissions and directory identity before use.
     # shellcheck disable=SC2086
     set -- $CAPS_REMOVED
     sudo -n bash tools/bind_dev_nodes.sh --restore-caps "$@"

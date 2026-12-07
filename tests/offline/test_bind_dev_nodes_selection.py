@@ -15,27 +15,34 @@ import unittest
 ROOT = Path(__file__).resolve().parents[2]
 SOURCE = Path(os.environ.get("NV_BIND_NODE_SCRIPT", str(ROOT / "tools/bind_dev_nodes.sh")))
 COMMAND = r'''
-import json, os, subprocess, sys
+import json, os, stat, subprocess, sys, tempfile
 from pathlib import Path
 root = Path(os.environ["NODE_FIXTURE_ROOT"])
 name, args = Path(sys.argv[0]).name, sys.argv[1:]
 state = root / "mounts.json"
 chars_file = root / "chars.json"
+metadata_file = root / "metadata.json"
+mount_ids_file = root / "mount-identities.json"
 mounts = json.loads(state.read_text()) if state.exists() else {}
 chars = json.loads(chars_file.read_text()) if chars_file.exists() else {}
+metadata = json.loads(metadata_file.read_text()) if metadata_file.exists() else {}
+mount_ids = json.loads(mount_ids_file.read_text()) if mount_ids_file.exists() else {}
 with (root / "commands.jsonl").open("a") as stream:
     stream.write(json.dumps([name, *args]) + "\n")
 def path(value, write=False):
-    result = Path(value)
-    if not result.is_absolute() or not result.parent.resolve().is_relative_to(root):
+    result = Path(os.path.abspath(value))
+    if not result.is_relative_to(root) or not result.parent.resolve().is_relative_to(root):
         raise RuntimeError("path outside fixture")
     if write:
         caps_dir = root / "dev/nvidia-caps"
-        if caps_dir.is_symlink() and (result == caps_dir or result.parent == caps_dir):
+        if caps_dir.is_symlink() and result.is_relative_to(caps_dir):
             raise RuntimeError("write through linked capability directory")
         allowed = result.parent == root / "dev" or (
-            result.parent == root / "dev/nvidia-caps" and
-            result.name in ("nvidia-cap1", "nvidia-cap2", "nvidia-cap4323"))
+            result.parent == caps_dir and
+            (result.name in ("nvidia-cap1", "nvidia-cap2", "nvidia-cap4323") or
+             result.name.startswith(".nvdriver-caps."))) or (
+            result.parent.parent == caps_dir and
+            result.parent.name.startswith(".nvdriver-caps.") and result.name == "node")
         if not allowed or result.name.startswith("nvidia-rs-"):
             raise RuntimeError("unexpected device mutation")
     return result
@@ -45,15 +52,57 @@ def mark_char(target):
     marker = flag(target)
     marker.parent.mkdir(parents=True, exist_ok=True)
     marker.touch()
-def char_id(target):
+def attributes(target):
     resolved = target.resolve()
-    if str(resolved) in chars and target.exists():
-        return chars[str(resolved)]
     info = target.stat()
-    return f"{os.major(info.st_rdev):x}:{os.minor(info.st_rdev):x}"
+    stored = metadata.get(str(resolved), {})
+    return {"rdev": chars.get(str(resolved), f"{os.major(info.st_rdev):x}:{os.minor(info.st_rdev):x}"),
+            "device": info.st_dev, "inode": info.st_ino,
+            "mode": stored.get("mode", stat.S_IMODE(info.st_mode)),
+            "uid": stored.get("uid", info.st_uid), "gid": stored.get("gid", info.st_gid)}
 def save():
     state.write_text(json.dumps(mounts))
     chars_file.write_text(json.dumps(chars))
+    metadata_file.write_text(json.dumps(metadata))
+    mount_ids_file.write_text(json.dumps(mount_ids))
+def fail_stage(operation):
+    marker = root / ("stage-failed-" + operation)
+    if os.environ.get("NODE_STAGE_FAIL_ONCE") == operation and not marker.exists():
+        marker.touch()
+        return True
+    return False
+def change_major(major):
+    devices = root / "proc/devices"
+    devices.write_text("\n".join(
+        str(major) + " nvidia-caps" if line.split()[1:] == ["nvidia-caps"] else line
+        for line in devices.read_text().splitlines()) + "\n")
+def after_cap_removal(target):
+    action = os.environ.get("NODE_CHANGE_AFTER_FIRST_CAP_RM")
+    if target.name != "nvidia-cap1" or not action:
+        return
+    replacement = root / "dev/nvidia-caps/nvidia-cap2"
+    if action in ("device", "link"):
+        retained = root / "retained-before-removal"
+        replacement.rename(retained)
+        chars[str(retained)] = chars.pop(str(replacement))
+        metadata[str(retained)] = metadata.pop(str(replacement))
+        flag(replacement).unlink()
+        mark_char(retained)
+        if action == "link":
+            replacement.symlink_to(retained)
+        else:
+            replacement.touch()
+            chars[str(replacement)] = "f1:2"
+            metadata[str(replacement)] = {"mode": 0o444, "uid": 0, "gid": 0}
+            mark_char(replacement)
+    elif action == "mount":
+        mounts[replacement.name] = str(replacement)
+        mount_ids[replacement.name] = attributes(replacement)
+    elif action == "major":
+        change_major(241)
+    else:
+        raise RuntimeError("unknown removal injection")
+    save()
 def run():
     if name == "mountpoint":
         target = path(args[-1])
@@ -66,8 +115,28 @@ def run():
         target = path(args[-1])
         if target.name == os.environ.get("NODE_STAT_ERROR"):
             return 1
-        target = Path(mounts.get(target.name, str(target)))
-        print(char_id(target))
+        values = mount_ids.get(target.name)
+        if values is None:
+            values = attributes(Path(mounts.get(target.name, str(target))))
+        major, minor = values["rdev"].split(":")
+        fields = {"%t": major, "%T": minor, "%d": str(values["device"]),
+                  "%i": str(values["inode"]), "%a": format(values["mode"], "o"),
+                  "%u": str(values["uid"]), "%g": str(values["gid"])}
+        formats = [arg for arg in args[:-1] if arg.startswith("%")]
+        assert len(formats) == 1
+        output = formats[0]
+        for field, value in fields.items():
+            output = output.replace(field, value)
+        assert "%" not in output
+        print(output)
+        once = root / "stat-relink-done"
+        if target.name == os.environ.get("NODE_RELINK_CAPS_AFTER_STAT") and not once.exists():
+            once.touch()
+            caps_dir = root / "dev/nvidia-caps"
+            assert caps_dir.is_symlink()
+            alternate = path(os.environ["NODE_STAT_CAPS_TARGET"])
+            caps_dir.unlink()
+            caps_dir.symlink_to(alternate)
         return 0
     if name == "mount":
         assert len(args) == 3 and args[0] == "--bind"
@@ -77,6 +146,7 @@ def run():
             once.touch()
             return 7
         mounts[target.name] = str(source)
+        mount_ids[target.name] = attributes(source)
         mark_char(target)
         save()
         if target.name == os.environ.get("NODE_DROP_AFTER_MOUNT"):
@@ -88,18 +158,14 @@ def run():
             caps_dir.rename(root / "original-caps")
             caps_dir.symlink_to(root / "replacement-caps")
         if target.name == os.environ.get("NODE_CHANGE_CAPS_MAJOR_AFTER_MOUNT"):
-            devices = root / "proc/devices"
-            lines = devices.read_text().splitlines()
-            devices.write_text("\n".join(
-                os.environ["NODE_NEW_CAPS_MAJOR"] + " nvidia-caps"
-                if line.split()[1:] == ["nvidia-caps"] else line
-                for line in lines) + "\n")
+            change_major(os.environ["NODE_NEW_CAPS_MAJOR"])
         return 0
     if name == "umount":
         target = path(args[-1], True)
         if target.name not in mounts:
             return 32
         del mounts[target.name]
+        mount_ids.pop(target.name, None)
         flag(target).unlink(missing_ok=True)
         save()
         return 0
@@ -118,6 +184,8 @@ def run():
                     return 1
                 flag(target).unlink(missing_ok=True)
                 chars.pop(str(target), None)
+                metadata.pop(str(target), None)
+                after_cap_removal(target)
         save()
         return 0
     if name == "mkdir":
@@ -127,22 +195,73 @@ def run():
         return 0
     if name == "rmdir":
         target = path(args[-1], True)
-        assert target == root / "dev/nvidia-caps"
+        assert target == root / "dev/nvidia-caps" or target.name.startswith(".nvdriver-caps.")
         try:
             target.rmdir()
         except OSError:
             return 1
         return 0
+    if name == "mktemp":
+        assert args == ["-d", "--", ".nvdriver-caps.XXXXXXXX"]
+        directory = path(os.getcwd())
+        assert directory == root / "dev/nvidia-caps" and not directory.is_symlink()
+        if fail_stage("mktemp"):
+            return 7
+        stage = Path(tempfile.mkdtemp(prefix=".nvdriver-caps.", dir=directory))
+        print(stage.name)
+        return 0
     if name == "mknod":
         assert args[-3] == "c"
         target = path(args[-4], True)
-        if target.name == os.environ.get("NODE_MKNOD_FAIL"):
+        logical_name = "nvidia-cap" + args[-1] if target.name == "node" else target.name
+        if logical_name == os.environ.get("NODE_MKNOD_FAIL") or (target.name == "node" and fail_stage("mknod")):
             return 7
         if target.exists() or target.is_symlink():
             return 1
         target.touch()
         chars[str(target)] = f"{int(args[-2]):x}:{int(args[-1]):x}"
+        mode = int(args[args.index("-m") + 1], 8)
+        metadata[str(target)] = {"mode": mode, "uid": 0, "gid": 0}
+        target.chmod(mode)
         mark_char(target)
+        save()
+        return 0
+    if name == "chmod":
+        target = path(args[-1], True)
+        if target.name == "node" and fail_stage("chmod"):
+            return 7
+        mode = int(args[0], 8)
+        target.chmod(mode)
+        if str(target) in metadata:
+            metadata[str(target)]["mode"] = mode
+        save()
+        return 0
+    if name == "chown":
+        target = path(args[-1], True)
+        assert args[:2] == ["--no-dereference", "--"] and target.name == "node"
+        if fail_stage("chown"):
+            return 7
+        uid, gid = map(int, args[-2].split(":"))
+        metadata[str(target)].update(uid=uid, gid=gid)
+        save()
+        return 0
+    if name == "ln":
+        assert args[:2] == ["-T", "--"]
+        source, target = path(args[-2]), path(args[-1], True)
+        assert source.name == "node" and source.parent.name.startswith(".nvdriver-caps.")
+        if fail_stage("ln"):
+            return 7
+        if target.name == os.environ.get("NODE_CONFLICT_BEFORE_LN"):
+            target.write_text("concurrent owner")
+        try:
+            os.link(source, target, follow_symlinks=False)
+        except FileExistsError:
+            return 1
+        chars[str(target)] = chars[str(source)]
+        metadata[str(target)] = metadata[str(source)].copy()
+        mark_char(target)
+        with (root / "published.jsonl").open("a") as stream:
+            stream.write(json.dumps({"target": str(target), **attributes(target)}) + "\n")
         save()
         return 0
     if name in ("grep", "awk", "cat"):
@@ -188,7 +307,8 @@ class AliasSelectionTests(unittest.TestCase):
         command.write_text(f"#!{sys.executable}\n" + COMMAND)
         command.chmod(0o755)
         for name in ("mountpoint", "stat", "mount", "umount", "touch", "rm",
-                     "grep", "awk", "cat", "mkdir", "mknod", "rmdir"):
+                     "grep", "awk", "cat", "mkdir", "mknod", "rmdir", "mktemp",
+                     "chmod", "chown", "ln"):
             (self.root / "bin" / name).symlink_to(command)
         self.env = dict(os.environ, PATH=str(self.root / "bin"), NODE_FIXTURE_ROOT=str(self.root),
                         NODE_REAL_MOUNTPOINT=self.mountpoint,
@@ -205,15 +325,15 @@ class AliasSelectionTests(unittest.TestCase):
             '    if builtin [ "$#" -eq 3 ] && '
             'builtin [ "$3" = "]" ] && '
             '{ builtin [ "$1" = "-c" ] || builtin [ "$1" = "-f" ]; }; then\n'
-            '        case "$2" in "$NODE_FIXTURE_ROOT"/dev/*)\n'
             '            if builtin [ -e "$2" ]; then\n'
             '                local node_predicate_path\n'
             '                node_predicate_path=$("$NODE_REAL_READLINK" -f -- "$2")\n'
+            '                case "$node_predicate_path" in "$NODE_FIXTURE_ROOT"/*)\n'
             '                if builtin [ -e "$NODE_FIXTURE_ROOT/char-flags$node_predicate_path" ]; then\n'
             '                    builtin [ "$1" = "-c" ]; return "$?"\n'
             '                fi\n'
+            '                esac\n'
             '            fi\n'
-            '        esac\n'
             '    fi\n'
             '    builtin [ "$@"\n'
             '}\n'
@@ -256,14 +376,25 @@ class AliasSelectionTests(unittest.TestCase):
         state = self.root / "chars.json"
         return json.loads(state.read_text()) if state.exists() else {}
 
-    def create_fake_char(self, name, major, minor):
-        target = self.root / "dev/nvidia-caps" / name
+    def fake_metadata(self):
+        state = self.root / "metadata.json"
+        return json.loads(state.read_text()) if state.exists() else {}
+
+    def create_fake_char(self, name, major, minor, *, mode=None, uid=0, gid=0, directory=None):
+        target = (directory or self.root / "dev/nvidia-caps") / name
+        target.parent.mkdir(parents=True, exist_ok=True)
         target.unlink(missing_ok=True)
         target.touch()
         resolved = target.resolve()
+        if mode is None:
+            mode = 0o400 if minor in (1, 4323) else 0o444
+        target.chmod(mode)
         chars = self.fake_chars()
         chars[str(resolved)] = f"{major:x}:{minor:x}"
         (self.root / "chars.json").write_text(json.dumps(chars))
+        metadata = self.fake_metadata()
+        metadata[str(resolved)] = {"mode": mode, "uid": uid, "gid": gid}
+        (self.root / "metadata.json").write_text(json.dumps(metadata))
         marker = Path(str(self.root / "char-flags") + str(resolved))
         marker.parent.mkdir(parents=True, exist_ok=True)
         marker.touch()
@@ -274,6 +405,9 @@ class AliasSelectionTests(unittest.TestCase):
         chars = self.fake_chars()
         chars.pop(str(resolved), None)
         (self.root / "chars.json").write_text(json.dumps(chars))
+        metadata = self.fake_metadata()
+        metadata.pop(str(resolved), None)
+        (self.root / "metadata.json").write_text(json.dumps(metadata))
         Path(str(self.root / "char-flags") + str(resolved)).unlink(missing_ok=True)
         target.unlink(missing_ok=True)
 
@@ -284,6 +418,9 @@ class AliasSelectionTests(unittest.TestCase):
         target.rename(destination)
         chars[str(destination)] = chars.pop(old)
         (self.root / "chars.json").write_text(json.dumps(chars))
+        metadata = self.fake_metadata()
+        metadata[str(destination)] = metadata.pop(old)
+        (self.root / "metadata.json").write_text(json.dumps(metadata))
         Path(str(self.root / "char-flags") + old).unlink(missing_ok=True)
         marker = Path(str(self.root / "char-flags") + str(destination))
         marker.parent.mkdir(parents=True, exist_ok=True)
@@ -295,15 +432,18 @@ class AliasSelectionTests(unittest.TestCase):
         directory.rename(owned)
         directory.symlink_to(owned)
         chars = self.fake_chars()
+        metadata = self.fake_metadata()
         for path in list(chars):
             if Path(path).parent == directory:
                 replacement = str(owned / Path(path).name)
                 chars[replacement] = chars.pop(path)
+                metadata[replacement] = metadata.pop(path)
                 Path(str(self.root / "char-flags") + path).unlink(missing_ok=True)
                 marker = Path(str(self.root / "char-flags") + replacement)
                 marker.parent.mkdir(parents=True, exist_ok=True)
                 marker.touch()
         (self.root / "chars.json").write_text(json.dumps(chars))
+        (self.root / "metadata.json").write_text(json.dumps(metadata))
         return owned
 
     def create_current_caps(self, major=240):
@@ -311,9 +451,28 @@ class AliasSelectionTests(unittest.TestCase):
                 for minor in (1, 2, 4323)]
 
     def caps_mutations(self):
-        return [call for name in ("rm", "mknod", "mkdir", "rmdir", "umount", "mount")
+        return [call for name in ("rm", "mknod", "mkdir", "rmdir", "umount", "mount",
+                                  "mktemp", "chmod", "chown", "ln")
                 for call in self.calls(name)
-                if any(str(self.root / "dev/nvidia-caps") in arg for arg in call[1:])]
+                if any(str(self.root / "dev/nvidia-caps") in arg or
+                       arg.startswith(("./nvidia-cap", ".nvdriver-caps.")) for arg in call[1:])]
+
+    def final_caps_removals(self):
+        return [call for call in self.calls("rm")
+                if Path(call[-1]).name in ("nvidia-cap1", "nvidia-cap2", "nvidia-cap4323")]
+
+    def receipt(self, minor, *, mode=None, uid=0, gid=0):
+        directory = (self.root / "dev/nvidia-caps").stat()
+        if mode is None:
+            mode = 0o400 if minor in (1, 4323) else 0o444
+        return f"{minor}:{mode:04o}:{uid}:{gid}:{directory.st_dev}:{directory.st_ino}"
+
+    def published(self):
+        log = self.root / "published.jsonl"
+        return [json.loads(line) for line in log.read_text().splitlines()] if log.exists() else []
+
+    def assert_no_staging_left(self):
+        self.assertEqual(list((self.root / "dev/nvidia-caps").glob(".nvdriver-caps.*")), [])
 
     def unrelated_caps_link(self):
         link = self.root / "dev/nvidia-caps/unrelated-link"
@@ -528,7 +687,9 @@ class AliasSelectionTests(unittest.TestCase):
                           ("--bind", "--reconcile-caps"),
                           ("--unbind-caps", "--only", "nvidia0"),
                           ("--unbind-caps", "nvidia0"),
-                          ("--unbind", "--unbind-caps")):
+                          ("--unbind", "--unbind-caps"),
+                          ("--check-layout", "--only", "nvidia0"),
+                          ("--check-layout", "nvidia0")):
             with self.subTest(arguments=arguments):
                 result = self.invoke(*arguments)
                 self.assertNotEqual(result.returncode, 0)
@@ -657,7 +818,7 @@ class AliasSelectionTests(unittest.TestCase):
         foreign = self.create_fake_char("nvidia-cap2", 241, 2)
         foreign_inode = foreign.lstat().st_ino
         result = self.invoke("--unbind")
-        self.assertEqual(result.returncode, 0, result.stderr)
+        self.assertNotEqual(result.returncode, 0)
         self.assertEqual(result.stdout, "")
         self.assertFalse(matching.exists())
         self.assertEqual(foreign.lstat().st_ino, foreign_inode)
@@ -814,10 +975,11 @@ class AliasSelectionTests(unittest.TestCase):
 
     def test_unbind_caps_partial_failure_reports_only_removed_minors(self):
         paths = self.create_current_caps()
+        receipt = self.receipt(1)
         self.env["NODE_RM_FAIL"] = "nvidia-cap2"
         result = self.invoke("--unbind-caps")
         self.assertNotEqual(result.returncode, 0)
-        self.assertEqual(result.stdout, "1\n")
+        self.assertEqual(result.stdout, receipt + "\n")
         self.assertFalse(paths[0].exists())
         self.assertTrue(paths[1].exists())
         self.assertTrue(paths[2].exists())
@@ -830,7 +992,7 @@ class AliasSelectionTests(unittest.TestCase):
         extra, inode = self.unrelated_caps_link()
         unrelated_mount = self.create_fake_char("nvidia-cap9", 240, 9)
         (self.root / "mounts.json").write_text(json.dumps({unrelated_mount.name: str(unrelated_mount)}))
-        result = self.invoke("--restore-caps", "2")
+        result = self.invoke("--restore-caps", self.receipt(2))
         self.assertEqual(result.returncode, 0, result.stderr)
         recreated = self.root / "dev/nvidia-caps/nvidia-cap2"
         self.assertEqual(self.fake_chars()[str(recreated)], "f0:2")
@@ -838,41 +1000,43 @@ class AliasSelectionTests(unittest.TestCase):
         self.assertEqual(self.fake_chars()[str(external)], "f1:1")
         self.assertFalse((self.root / "dev/nvidia-caps/nvidia-cap4323").exists())
         self.assertEqual(set(self.mounted()), {"nvidia-cap9"})
-        self.assertFalse(self.calls("rm") + self.calls("mkdir") + self.calls("umount"))
-        self.assertEqual([Path(call[-4]).name for call in self.calls("mknod")], ["nvidia-cap2"])
+        self.assertFalse(self.final_caps_removals() + self.calls("mkdir") + self.calls("umount"))
+        self.assertEqual([Path(call[-1]).name for call in self.calls("ln")], ["nvidia-cap2"])
+        self.assert_no_staging_left()
         self.assert_unrelated_link(extra, inode)
 
     def test_restore_caps_conflict_does_not_prevent_other_requested_restore(self):
         conflict = self.create_fake_char("nvidia-cap1", 241, 1)
         inode = conflict.lstat().st_ino
-        result = self.invoke("--restore-caps", "1", "2")
+        result = self.invoke("--restore-caps", self.receipt(1), self.receipt(2))
         self.assertNotEqual(result.returncode, 0)
         self.assertEqual(conflict.lstat().st_ino, inode)
         self.assertEqual(self.fake_chars()[str(conflict)], "f1:1")
         self.assertEqual(self.fake_chars()[str(self.root / "dev/nvidia-caps/nvidia-cap2")], "f0:2")
-        self.assertFalse(self.calls("rm") + self.calls("mkdir"))
-        self.assertEqual([Path(call[-4]).name for call in self.calls("mknod")], ["nvidia-cap2"])
+        self.assertFalse(self.final_caps_removals() + self.calls("mkdir"))
+        self.assertEqual([Path(call[-1]).name for call in self.calls("ln")], ["nvidia-cap2"])
 
     def test_restore_caps_stat_failure_still_restores_other_requested_paths(self):
         existing = self.create_fake_char("nvidia-cap1", 240, 1)
         inode = existing.lstat().st_ino
         self.env["NODE_STAT_ERROR"] = "nvidia-cap1"
-        result = self.invoke("--restore-caps", "1", "2")
+        result = self.invoke("--restore-caps", self.receipt(1), self.receipt(2))
         self.assertNotEqual(result.returncode, 0)
         self.assertEqual(existing.lstat().st_ino, inode)
         self.assertEqual(self.fake_chars()[str(self.root / "dev/nvidia-caps/nvidia-cap2")], "f0:2")
-        self.assertFalse(self.calls("rm") + self.calls("mkdir"))
+        self.assertFalse(self.final_caps_removals() + self.calls("mkdir"))
 
     def test_restore_caps_mknod_failure_still_restores_other_requested_paths(self):
         self.cap.unlink()
         self.env["NODE_MKNOD_FAIL"] = "nvidia-cap1"
-        result = self.invoke("--restore-caps", "1", "2")
+        result = self.invoke("--restore-caps", self.receipt(1), self.receipt(2))
         self.assertNotEqual(result.returncode, 0)
         self.assertFalse(self.cap.exists())
         self.assertEqual(self.fake_chars()[str(self.root / "dev/nvidia-caps/nvidia-cap2")], "f0:2")
-        self.assertFalse(self.calls("rm") + self.calls("mkdir"))
-        self.assertEqual([Path(call[-4]).name for call in self.calls("mknod")],
-                         ["nvidia-cap1", "nvidia-cap2"])
+        self.assertFalse(self.final_caps_removals() + self.calls("mkdir"))
+        self.assertEqual([call[-1] for call in self.calls("mknod")], ["1", "2"])
+        self.assertEqual([Path(call[-1]).name for call in self.calls("ln")], ["nvidia-cap2"])
+        self.assert_no_staging_left()
 
     def test_restore_caps_accepts_existing_correct_nodes_links_and_mounts_read_only(self):
         paths = self.create_current_caps()
@@ -881,7 +1045,7 @@ class AliasSelectionTests(unittest.TestCase):
         paths[0].symlink_to(owned)
         (self.root / "mounts.json").write_text(json.dumps({paths[1].name: str(paths[1])}))
         before = [path.lstat().st_ino for path in paths]
-        result = self.invoke("--restore-caps", "1", "2", "4323")
+        result = self.invoke("--restore-caps", *(self.receipt(minor) for minor in (1, 2, 4323)))
         self.assertEqual(result.returncode, 0, result.stderr)
         self.assertEqual(before, [path.lstat().st_ino for path in paths])
         self.assertEqual(paths[0].readlink(), owned)
@@ -889,8 +1053,9 @@ class AliasSelectionTests(unittest.TestCase):
         self.assertFalse(self.caps_mutations())
 
     def test_restore_caps_requires_registration_and_real_existing_directory(self):
+        receipt = self.receipt(2)
         self.write_devices(None)
-        result = self.invoke("--restore-caps", "2")
+        result = self.invoke("--restore-caps", receipt)
         self.assertNotEqual(result.returncode, 0)
         self.assertFalse(self.caps_mutations())
         self.assertEqual(self.unselected(), self.original)
@@ -899,7 +1064,7 @@ class AliasSelectionTests(unittest.TestCase):
         self.cap.unlink()
         directory = self.root / "dev/nvidia-caps"
         directory.rmdir()
-        result = self.invoke("--restore-caps", "2")
+        result = self.invoke("--restore-caps", receipt)
         self.assertNotEqual(result.returncode, 0)
         self.assertFalse(directory.exists())
         self.assertFalse(self.caps_mutations())
@@ -909,19 +1074,35 @@ class AliasSelectionTests(unittest.TestCase):
         marker = owned / "nvidia-cap2"
         marker.write_text("other owner")
         directory.symlink_to(owned)
-        result = self.invoke("--restore-caps", "2")
+        result = self.invoke("--restore-caps", receipt)
         self.assertNotEqual(result.returncode, 0)
         self.assertTrue(directory.is_symlink())
         self.assertEqual(marker.read_text(), "other owner")
         self.assertFalse(self.caps_mutations())
 
-    def test_restore_caps_rejects_invalid_minor_arguments_before_mutation(self):
-        for minors in ((), ("1", "1"), ("-1",), ("01",), ("0",), ("9",),
-                       ("2", "--only", "1")):
-            with self.subTest(minors=minors):
-                result = self.invoke("--restore-caps", *minors)
+    def test_restore_caps_rejects_invalid_receipts_before_io(self):
+        receipt = self.receipt(1)
+        pieces = receipt.split(":")
+        invalid = [(), ("1",), ("-1",), ("01",), ("0",), ("9",),
+                   (receipt, receipt), (receipt, "--only", "1"),
+                   (receipt, self.receipt(2) + ":extra"),
+                   (receipt, ":".join(["2", *pieces[1:-1], str(int(pieces[-1]) + 1)]))]
+        for index, values in ((0, ("01", "-1", "9")),
+                              (1, ("400", "00400", "0888", "-400")),
+                              (2, ("-1", "01", "4294967295")),
+                              (3, ("-1", "00", "4294967295")),
+                              (4, ("-1", "01", "18446744073709551616")),
+                              (5, ("0", "01", "-1", "18446744073709551616"))):
+            for value in values:
+                altered = pieces.copy()
+                altered[index] = value
+                invalid.append((":".join(altered),))
+        for receipts in invalid:
+            with self.subTest(receipts=receipts):
+                result = self.invoke("--restore-caps", *receipts)
                 self.assertNotEqual(result.returncode, 0)
                 self.assertFalse(self.caps_mutations())
+                self.assertFalse((self.root / "commands.jsonl").exists(), "arguments must be checked before filesystem or device-table commands")
                 self.assertEqual(self.unselected(), self.original)
 
     def test_partial_caps_removal_receipt_restores_only_owned_removed_node(self):
@@ -929,14 +1110,15 @@ class AliasSelectionTests(unittest.TestCase):
         removed = self.create_fake_char("nvidia-cap2", 240, 2)
         retained = self.create_fake_char("nvidia-cap4323", 240, 4323)
         external_inode, retained_inode = external.lstat().st_ino, retained.lstat().st_ino
+        receipt = self.receipt(2)
         self.env["NODE_RM_FAIL"] = "nvidia-cap4323"
         failed = self.invoke("--unbind-caps")
         self.assertNotEqual(failed.returncode, 0)
-        self.assertEqual(failed.stdout, "2\n")
+        self.assertEqual(failed.stdout, receipt + "\n")
         self.assertFalse(removed.exists())
         self.assertEqual(external.lstat().st_ino, external_inode)
         self.assertEqual(retained.lstat().st_ino, retained_inode)
-        rm_count = len(self.calls("rm"))
+        rm_count = len(self.final_caps_removals())
 
         self.env.pop("NODE_RM_FAIL")
         result = self.invoke("--restore-caps", *failed.stdout.splitlines())
@@ -944,8 +1126,236 @@ class AliasSelectionTests(unittest.TestCase):
         self.assertEqual(self.fake_chars()[str(removed)], "f0:2")
         self.assertEqual(external.lstat().st_ino, external_inode)
         self.assertEqual(retained.lstat().st_ino, retained_inode)
-        self.assertEqual(len(self.calls("rm")), rm_count)
-        self.assertEqual([Path(call[-4]).name for call in self.calls("mknod")], ["nvidia-cap2"])
+        self.assertEqual(len(self.final_caps_removals()), rm_count)
+        self.assertEqual([Path(call[-1]).name for call in self.calls("ln")], ["nvidia-cap2"])
+        self.assert_no_staging_left()
+
+    def test_reconcile_caps_applies_policy_before_publishing_new_nodes(self):
+        with Path(self.env["BASH_ENV"]).open("a") as stream:
+            stream.write("\numask 077\n")
+        result = self.invoke("--reconcile-caps")
+        self.assertEqual(result.returncode, 0, result.stderr)
+        expected = {"nvidia-cap1": 0o400, "nvidia-cap2": 0o444, "nvidia-cap4323": 0o400}
+        published = self.published()
+        self.assertEqual({Path(item["target"]).name: item["mode"] for item in published}, expected)
+        self.assertTrue(all(item["uid"] == item["gid"] == 0 for item in published))
+        for call in self.calls("mknod"):
+            self.assertEqual(int(call[call.index("-m") + 1], 8), 0)
+            self.assertEqual(Path(call[-4]).name, "node")
+        self.assertEqual(len(self.calls("chown")), 3)
+        self.assert_no_staging_left()
+
+    def test_receipts_restore_original_owners_and_only_policy_allowed_permissions(self):
+        originals = {1: (0o640, 120, 220), 2: (0o600, 121, 221), 4323: (0o100, 122, 222)}
+        for minor, (mode, uid, gid) in originals.items():
+            self.create_fake_char(f"nvidia-cap{minor}", 240, minor, mode=mode, uid=uid, gid=gid)
+        expected_receipts = [self.receipt(minor, mode=mode, uid=uid, gid=gid)
+                             for minor, (mode, uid, gid) in originals.items()]
+        removed = self.invoke("--unbind-caps")
+        self.assertEqual(removed.returncode, 0, removed.stderr)
+        self.assertEqual(removed.stdout.splitlines(), expected_receipts)
+        self.write_devices(241)
+        result = self.invoke("--restore-caps", *removed.stdout.splitlines())
+        self.assertEqual(result.returncode, 0, result.stderr)
+        for minor, (mode, uid, gid) in originals.items():
+            target = self.root / "dev/nvidia-caps" / f"nvidia-cap{minor}"
+            policy = 0o444 if minor == 2 else 0o400
+            self.assertEqual(self.fake_metadata()[str(target)], {"mode": mode & policy, "uid": uid, "gid": gid})
+            self.assertEqual(self.fake_chars()[str(target)], f"f1:{minor:x}")
+        self.assertEqual([item["mode"] for item in self.published()], [0o400, 0o400, 0])
+        self.assert_no_staging_left()
+
+    def test_restore_receipt_refuses_a_replacement_directory(self):
+        receipt = self.receipt(2)
+        directory = self.root / "dev/nvidia-caps"
+        original = self.root / "retired-caps"
+        directory.rename(original)
+        directory.mkdir()
+        self.assertNotEqual(directory.stat().st_ino, original.stat().st_ino)
+        result = self.invoke("--restore-caps", receipt)
+        self.assertNotEqual(result.returncode, 0)
+        self.assertEqual(list(directory.iterdir()), [])
+        self.assertTrue((original / "nvidia-cap1").is_symlink())
+        self.assertFalse(self.caps_mutations())
+
+    def test_restore_existing_metadata_accepts_stricter_permissions_and_rejects_conflicts(self):
+        receipt = self.receipt(2)
+        for mode, uid, gid, success in ((0o400, 0, 0, True), (0, 0, 0, True),
+                                        (0o644, 0, 0, False), (0o444, 1, 0, False),
+                                        (0o444, 0, 1, False)):
+            with self.subTest(mode=oct(mode), uid=uid, gid=gid):
+                target = self.create_fake_char("nvidia-cap2", 240, 2, mode=mode, uid=uid, gid=gid)
+                inode = target.stat().st_ino
+                result = self.invoke("--restore-caps", receipt)
+                self.assertEqual(result.returncode == 0, success, result.stderr)
+                self.assertEqual(target.stat().st_ino, inode)
+                self.assertEqual(self.fake_metadata()[str(target)], {"mode": mode, "uid": uid, "gid": gid})
+                self.assertFalse(self.caps_mutations())
+
+    def test_restore_staging_failures_leave_target_absent_and_allow_retry(self):
+        receipt = self.receipt(2, mode=0o640, uid=123, gid=456)
+        target = self.root / "dev/nvidia-caps/nvidia-cap2"
+        for operation in ("mktemp", "mknod", "chown", "chmod", "ln"):
+            with self.subTest(operation=operation):
+                self.env["NODE_STAGE_FAIL_ONCE"] = operation
+                before = len(self.published())
+                failed = self.invoke("--restore-caps", receipt)
+                self.assertNotEqual(failed.returncode, 0)
+                self.assertFalse(target.exists() or target.is_symlink())
+                self.assertEqual(len(self.published()), before)
+                self.assert_no_staging_left()
+                retry = self.invoke("--restore-caps", receipt)
+                self.assertEqual(retry.returncode, 0, retry.stderr)
+                self.assertEqual(self.fake_metadata()[str(target)], {"mode": 0o440, "uid": 123, "gid": 456})
+                self.assertEqual(len(self.published()), before + 1)
+                self.assert_no_staging_left()
+                self.forget_fake_char(target)
+        self.assertFalse(self.final_caps_removals())
+
+    def test_restore_publication_never_overwrites_a_concurrent_target(self):
+        self.env["NODE_CONFLICT_BEFORE_LN"] = "nvidia-cap2"
+        result = self.invoke("--restore-caps", self.receipt(2))
+        self.assertNotEqual(result.returncode, 0)
+        target = self.root / "dev/nvidia-caps/nvidia-cap2"
+        self.assertEqual(target.read_text(), "concurrent owner")
+        self.assertNotIn(str(target), self.fake_chars())
+        self.assertFalse(self.published())
+        self.assertFalse(self.final_caps_removals())
+        self.assert_no_staging_left()
+
+    def test_unbind_rechecks_second_node_and_registration_before_removal(self):
+        for change in ("device", "link", "mount", "major"):
+            with self.subTest(change=change):
+                self.write_devices(240)
+                (self.root / "mounts.json").write_text("{}")
+                (self.root / "mount-identities.json").write_text("{}")
+                paths = self.create_current_caps()
+                receipt = self.receipt(1)
+                before = len(self.final_caps_removals())
+                self.env["NODE_CHANGE_AFTER_FIRST_CAP_RM"] = change
+                result = self.invoke("--unbind-caps")
+                self.assertNotEqual(result.returncode, 0)
+                self.assertEqual(result.stdout, receipt + "\n")
+                self.assertFalse(paths[0].exists())
+                self.assertTrue(paths[1].exists())
+                self.assertTrue(paths[2].exists())
+                self.assertEqual([Path(call[-1]).name for call in self.final_caps_removals()[before:]], ["nvidia-cap1"])
+
+    def test_unbind_refuses_matching_live_capability_symlink_before_any_removal(self):
+        paths = self.create_current_caps()
+        retained = self.root / "retained-live-cap2"
+        self.move_fake_char(paths[1], retained)
+        paths[1].symlink_to(retained)
+        before = [path.lstat().st_ino for path in paths]
+        result = self.invoke("--unbind-caps")
+        self.assertNotEqual(result.returncode, 0)
+        self.assertEqual(result.stdout, "")
+        self.assertEqual(before, [path.lstat().st_ino for path in paths])
+        self.assertEqual(paths[1].readlink(), retained)
+        self.assertFalse(self.caps_mutations())
+
+    def test_full_unbind_reports_unowned_remaining_nodes_without_registration(self):
+        paths = self.create_current_caps()
+        before = [path.lstat().st_ino for path in paths]
+        self.write_devices(None)
+        result = self.invoke("--unbind")
+        self.assertNotEqual(result.returncode, 0)
+        self.assertEqual(result.stdout, "")
+        self.assertEqual(before, [path.lstat().st_ino for path in paths])
+        self.assertFalse(self.caps_mutations())
+
+    def test_same_device_number_with_new_source_inode_forces_alias_rebind(self):
+        source = self.create_fake_char("nvidia-rs-rmapi-gpu0", 10, 1, directory=self.root / "dev")
+        first_inode = source.stat().st_ino
+        first = self.run_helper("nvidia0")
+        self.assertEqual(first.returncode, 0, first.stderr)
+        self.assertEqual(json.loads((self.root / "mount-identities.json").read_text())["nvidia0"]["inode"], first_inode)
+        self.move_fake_char(source, self.root / "previous-source-node")
+        source = self.create_fake_char("nvidia-rs-rmapi-gpu0", 10, 1, directory=self.root / "dev")
+        self.assertNotEqual(first_inode, source.stat().st_ino)
+        result = self.run_helper("nvidia0")
+        self.assertEqual(result.returncode, 0, result.stderr)
+        self.assertEqual([Path(call[-1]).name for call in self.calls("mount")], ["nvidia0", "nvidia0"])
+        self.assertEqual([Path(call[-1]).name for call in self.calls("umount")], ["nvidia0"])
+        self.assertEqual(json.loads((self.root / "mount-identities.json").read_text())["nvidia0"]["inode"], source.stat().st_ino)
+        self.assertEqual(self.unselected(), self.original)
+
+    def test_linked_directory_switch_cannot_mix_successful_node_inspections(self):
+        self.create_current_caps()
+        for minor in (2, 4323):
+            self.create_fake_char(f"nvidia-cap{minor}", 241, minor)
+        original = self.linked_caps_directory()
+        alternate = self.root / "alternate-caps"
+        for minor in (1, 2, 4323):
+            self.create_fake_char(f"nvidia-cap{minor}", 241 if minor == 1 else 240, minor, directory=alternate)
+        before = {path: path.stat().st_ino for directory in (original, alternate) for path in directory.iterdir()}
+        self.env["NODE_RELINK_CAPS_AFTER_STAT"] = "nvidia-cap1"
+        self.env["NODE_STAT_CAPS_TARGET"] = str(alternate)
+        result = self.invoke("--bind")
+        self.assertNotEqual(result.returncode, 0)
+        self.assertTrue((self.root / "stat-relink-done").exists(), "must change links between node inspections")
+        self.assertEqual((self.root / "dev/nvidia-caps").readlink(), alternate)
+        self.assertEqual(before, {path: path.stat().st_ino for path in before})
+        self.assertFalse(self.calls("mount") + self.calls("rm") + self.calls("mknod"))
+        self.assertEqual(self.ctl.lstat().st_ino, self.original[0])
+
+    def test_check_layout_is_read_only_and_independent_of_registration_and_driver(self):
+        (self.root / "dev/nvidia-rs-rmapi-ctl").unlink()
+        (self.root / "proc/devices").unlink()
+        (self.root / "sys/module/nvidia").mkdir(parents=True)
+        result = self.invoke("--check-layout")
+        self.assertEqual(result.returncode, 0, result.stderr)
+        self.assertFalse(self.calls("awk") + self.calls("grep") + self.calls("cat"))
+        self.assertFalse(self.caps_mutations())
+        self.assertEqual(self.unselected(), self.original)
+
+    def test_check_layout_refuses_nonretirable_managed_paths_and_inspection_errors(self):
+        self.cap.unlink()
+        for layout in ("directory", "character-link", "mounted", "inspection-error"):
+            with self.subTest(layout=layout):
+                (self.root / "mounts.json").write_text("{}")
+                self.env.pop("NODE_MOUNTPOINT_ERROR", None)
+                target = self.create_fake_char("nvidia-cap1", 240, 1)
+                if layout == "directory":
+                    self.forget_fake_char(target)
+                    target.mkdir()
+                elif layout == "character-link":
+                    retained = self.root / "layout-retained-cap1"
+                    self.move_fake_char(target, retained)
+                    target.symlink_to(retained)
+                elif layout == "mounted":
+                    (self.root / "mounts.json").write_text(json.dumps({target.name: str(target)}))
+                else:
+                    self.env["NODE_MOUNTPOINT_ERROR"] = target.name
+                inode = target.lstat().st_ino
+                result = self.invoke("--check-layout")
+                self.assertNotEqual(result.returncode, 0)
+                self.assertEqual(target.lstat().st_ino, inode)
+                self.assertFalse(self.caps_mutations())
+                if target.is_dir():
+                    target.rmdir()
+                elif target.is_symlink():
+                    target.unlink()
+                else:
+                    self.forget_fake_char(target)
+
+    def test_check_layout_accepts_absent_directory_and_rejects_links_or_non_directory(self):
+        directory = self.root / "dev/nvidia-caps"
+        retained = self.root / "layout-retained-directory"
+        directory.rename(retained)
+        result = self.invoke("--check-layout")
+        self.assertEqual(result.returncode, 0, result.stderr)
+        self.assertFalse(directory.exists())
+        directory.symlink_to(retained)
+        result = self.invoke("--check-layout")
+        self.assertNotEqual(result.returncode, 0)
+        self.assertTrue(directory.is_symlink())
+        directory.unlink()
+        directory.write_text("keep non-directory")
+        result = self.invoke("--check-layout")
+        self.assertNotEqual(result.returncode, 0)
+        self.assertEqual(directory.read_text(), "keep non-directory")
+        self.assertFalse(self.caps_mutations())
 
 
 if __name__ == "__main__":

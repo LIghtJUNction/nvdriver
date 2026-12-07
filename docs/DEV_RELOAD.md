@@ -74,10 +74,13 @@ Before module teardown, reload runs `bind_dev_nodes.sh --unbind-caps` while the
 old `nvidia-caps` major is still registered. It removes only non-symlink character
 nodes at `nvidia-cap1`, `nvidia-cap2` and `nvidia-cap4323` whose major and minor
 match that registration. Mounted matching nodes are refused; other device
-numbers, links and unrelated entries are preserved. The helper reports the
-minors it actually removed, including when a later deletion fails. Safe rollback
-passes only that list to `--restore-caps MINOR...`, which creates missing nodes
-without replacing existing entries. It does not create unselected nodes.
+numbers, links and unrelated entries are preserved. The helper reports each
+completed removal with its minor, mode, owner, group and directory identity,
+including when a later deletion fails. Safe rollback passes only those receipts
+to `--restore-caps RECEIPT...`. It restores missing selected nodes in the same
+directory, retains the original ownership, and applies permissions no broader
+than the saved mode or the driver's per-minor policy. It never replaces an
+existing conflicting entry or creates an unselected node.
 
 After loading the modules and settling device creation, reload separately runs
 `bind_dev_nodes.sh --reconcile-caps` to create or refresh those three capability
@@ -93,3 +96,6 @@ read-only use when all three nodes already have the expected device numbers.
 Neither binding nor reconciliation repairs nodes through that directory link;
 a missing or mismatched node causes refusal. Capability teardown still requires
 a real directory because it removes nodes before the registration disappears.
+
+New capability nodes use the driver's access modes: `0400` for cap1 and cap4323,
+and `0444` for cap2. Rollback can retain a more restrictive original mode.

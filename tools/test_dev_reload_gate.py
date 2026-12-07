@@ -21,6 +21,7 @@ from pathlib import Path
 import re
 import shutil
 import signal
+import stat
 import subprocess
 import sys
 import tempfile
@@ -41,6 +42,7 @@ from pathlib import Path
 import re
 import shutil
 import signal
+import stat
 import subprocess
 import sys
 import time
@@ -137,8 +139,9 @@ def run(name, args):
         if len(args) < 2 or args[0] != "tools/bind_dev_nodes.sh" or args[1] not in {"--bind", "--unbind", "--reconcile-caps", "--unbind-caps", "--restore-caps"}:
             return refuse("bash arguments " + repr(args))
         if args[1] == "--restore-caps":
-            if len(args) < 3 or any(value not in {"1", "2", "4323"} for value in args[2:]):
-                return refuse("capability selector " + repr(args))
+            receipt = r"(?:1|2|4323):[0-7]{4}(?::(?:0|[1-9][0-9]*)){4}"
+            if len(args) < 3 or any(not re.fullmatch(receipt, value) for value in args[2:]):
+                return refuse("capability receipt " + repr(args))
         elif len(args) > 2 and (args[2] != "--only" or len(args) < 4 or
                                 not all(aliases.fullmatch(value) for value in args[3:])):
             return refuse("alias selector " + repr(args))
@@ -238,28 +241,44 @@ def run(name, args):
                 for minor in (1, 2, 4323):
                     path = root / "dev/nvidia-caps" / f"nvidia-cap{minor}"
                     if path.is_file() and not path.is_symlink() and path.read_text() == f"{major}:{minor}\n":
+                        node_info = path.stat()
+                        dir_info = path.parent.stat()
+                        receipt = f"{minor}:{stat.S_IMODE(node_info.st_mode):04o}:{node_info.st_uid}:{node_info.st_gid}:{dir_info.st_dev}:{dir_info.st_ino}"
                         path.unlink()
-                        print(minor, flush=True)
+                        print(receipt, flush=True)
+                        if case == "caps_unbind_replaced_directory":
+                            path.parent.rename(root / "old-caps")
+                            (root / "dev/nvidia-caps").mkdir()
+                            return 8
                         if case == "caps_unbind_partial_failure":
                             return 8
             return 0
         if args[:2] == ["alias", "--restore-caps"]:
             before_mutation()
             record("caps_restore")
-            if not args[2:] or any(value not in {"1", "2", "4323"} for value in args[2:]):
-                return refuse("invalid capability restore selection")
             registration = root / "caps-registration"
             if not registration.exists():
                 return 8
             major = registration.read_text().strip()
             result = 0
-            for minor in args[2:]:
-                path = root / "dev/nvidia-caps" / f"nvidia-cap{minor}"
+            for receipt in args[2:]:
+                minor, mode, uid, gid, directory_device, directory_inode = receipt.split(":")
+                caps = root / "dev/nvidia-caps"
+                directory = caps.stat()
+                if (str(directory.st_dev), str(directory.st_ino)) != (directory_device, directory_inode):
+                    result = 8
+                    continue
+                path = caps / f"nvidia-cap{minor}"
+                allowed_mode = int(mode, 8) & (0o444 if minor == "2" else 0o400)
                 if path.exists() or path.is_symlink():
-                    if not path.is_file() or path.read_text() != f"{major}:{minor}\n":
+                    info = path.stat()
+                    if (not path.is_file() or path.read_text() != f"{major}:{minor}\n" or
+                        (info.st_uid, info.st_gid) != (int(uid), int(gid)) or
+                        stat.S_IMODE(info.st_mode) & ~allowed_mode):
                         result = 8
                 else:
                     path.write_text(f"{major}:{minor}\n")
+                    path.chmod(allowed_mode)
             return result
         if args == ["alias", "--reconcile-caps"]:
             before_mutation()
@@ -942,13 +961,18 @@ class ReloadGateTests(unittest.TestCase):
     def test_partial_capability_cleanup_restores_only_removed_nodes(self) -> None:
         caps = self.root / "dev/nvidia-caps"
         caps.mkdir()
-        (caps / "nvidia-cap1").write_text("240:1\n")
-        foreign = caps / "nvidia-cap2"
-        foreign.write_text("999:2\n")
+        owned = caps / "nvidia-cap2"
+        owned.write_text("240:2\n")
+        owned.chmod(0o400)
+        owner = owned.stat().st_uid, owned.stat().st_gid
+        foreign = caps / "nvidia-cap1"
+        foreign.write_text("999:1\n")
         original = foreign.stat().st_ino, foreign.read_bytes()
         result, events = self.run_case("caps_unbind_partial_failure", unload_only=False)
         self.assertEqual(result.returncode, 8, result.stdout + result.stderr)
-        self.assertEqual((caps / "nvidia-cap1").read_text(), "240:1\n")
+        self.assertEqual(owned.read_text(), "240:2\n")
+        self.assertEqual(stat.S_IMODE(owned.stat().st_mode), 0o400)
+        self.assertEqual((owned.stat().st_uid, owned.stat().st_gid), owner)
         self.assertEqual((foreign.stat().st_ino, foreign.read_bytes()), original)
         self.assertFalse((caps / "nvidia-cap4323").exists())
         self.assertIn("caps_restore", events)
@@ -956,6 +980,19 @@ class ReloadGateTests(unittest.TestCase):
         self.assertTrue({"prepare", "alias_unbind", "rmmod"}.isdisjoint(events))
         self.assertEqual((self.root / "service-state").read_text(), "active\n")
         self.assertFalse(self.journal.exists())
+
+    def test_capability_rollback_refuses_a_replacement_directory(self) -> None:
+        caps = self.root / "dev/nvidia-caps"
+        caps.mkdir()
+        (caps / "nvidia-cap1").write_text("240:1\n")
+        original = caps.stat().st_dev, caps.stat().st_ino
+        result, events = self.run_case("caps_unbind_replaced_directory", unload_only=False)
+        self.assertEqual(result.returncode, 8, result.stdout + result.stderr)
+        self.assertNotEqual((caps.stat().st_dev, caps.stat().st_ino), original)
+        self.assertEqual(list(caps.iterdir()), [])
+        self.assertIn("caps_restore", events)
+        self.assertTrue(self.journal.exists())
+        self.assertIn("failed to restore removed capability", result.stderr)
 
     def test_missing_uvm_source_restores_healthy_aliases_and_keeps_origin(self) -> None:
         for alias in ("nvidia0", "nvidia-uvm"):
