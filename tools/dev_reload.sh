@@ -87,7 +87,7 @@ DRM_ARGS=""
 ALIASES=""
 PERSISTED=0
 RECOVERY=0
-CAPS_TOUCHED=0
+CAPS_REMOVED=""
 RECOVERY_DATA=$(state load "$NV_RS_DEV_RELOAD_BDF") || exit "$?"
 if [ -n "$RECOVERY_DATA" ]; then
     # A fixed line protocol of validated flags, numbers and alias basenames.
@@ -218,6 +218,16 @@ unbind_saved_aliases() (
     sudo -n bash tools/bind_dev_nodes.sh --unbind --only "$@"
 )
 
+restore_removed_caps() (
+    [ -n "$CAPS_REMOVED" ] || exit 0
+    set -f
+    # The helper emits only successfully removed fixed minors. Its restore
+    # mode validates the selection and never replaces existing foreign paths.
+    # shellcheck disable=SC2086
+    set -- $CAPS_REMOVED
+    sudo -n bash tools/bind_dev_nodes.sh --restore-caps "$@"
+)
+
 restore_saved_devices() (
     restore_status=0
     if [ -n "$ALIASES" ]; then
@@ -246,11 +256,9 @@ restore_before_prepare() (
             rollback_status=1
         fi
     fi
-    if [ "$CAPS_TOUCHED" -ne 0 ]; then
-        if ! sudo -n bash tools/bind_dev_nodes.sh --reconcile-caps; then
-            echo "failed to restore capability device nodes" >&2
-            rollback_status=1
-        fi
+    if ! restore_removed_caps; then
+        echo "failed to restore removed capability device nodes" >&2
+        rollback_status=1
     fi
     if [ "$PERSISTED" -ne 0 ]; then
         if ! sudo -n timeout --foreground -k 5 30 systemctl start nvidia-persistenced; then
@@ -395,8 +403,7 @@ if [ "$LOADED" -eq 1 ]; then
     fi
     # Use the still-live registration to remove only its matching capability
     # nodes. Once the major is unregistered, filenames cannot prove ownership.
-    CAPS_TOUCHED=1
-    sudo -n bash tools/bind_dev_nodes.sh --unbind-caps || {
+    CAPS_REMOVED=$(sudo -n bash tools/bind_dev_nodes.sh --unbind-caps) || {
         result=$?
         [ "$admission" != open ] || restore_before_prepare
         exit "$result"

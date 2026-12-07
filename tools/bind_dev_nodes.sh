@@ -10,16 +10,31 @@ usage() {
     echo "Usage: $0 [--bind|--unbind]"
     echo "       $0 --bind|--unbind --only ALIAS..."
     echo "       $0 --reconcile-caps|--unbind-caps"
+    echo "       $0 --restore-caps MINOR..."
     echo "       $0 -h|--help"
     echo "Default: --bind. ALIAS is nvidiactl, nvidia-uvm, nvidia-modeset or nvidiaN."
+    echo "--unbind-caps prints removed minors; --restore-caps accepts 1, 2 and 4323."
 }
 
 MODE="${1---bind}"
+CAPS_TO_RESTORE=()
 case "$MODE" in
     --bind|--unbind) [ "$#" -eq 0 ] || shift ;;
     --reconcile-caps|--unbind-caps)
         [ "$#" -eq 1 ] || { usage >&2; exit 2; }
         shift
+        ;;
+    --restore-caps)
+        [ "$#" -ge 2 ] || { usage >&2; exit 2; }
+        shift
+        declare -A CAPS_SELECTED=()
+        for minor in "$@"; do
+            case "$minor" in 1|2|4323) ;; *) usage >&2; exit 2 ;; esac
+            [ -z "${CAPS_SELECTED[$minor]:-}" ] || { usage >&2; exit 2; }
+            CAPS_SELECTED["$minor"]=1
+            CAPS_TO_RESTORE+=("$minor")
+        done
+        set --
         ;;
     -h|--help)
         [ "$#" -eq 1 ] || { usage >&2; exit 2; }
@@ -246,7 +261,7 @@ read_caps_major() {
 
 unbind_caps() {
     local caps_dir=/dev/nvidia-caps caps_major minor cap_node want_dev current_dev
-    local -a owned_nodes=()
+    local -a owned_minors=()
     caps_major=$(read_caps_major) || return 1
     # Once the registration is gone, filenames cannot establish ownership.
     [ -n "$caps_major" ] || return 0
@@ -269,11 +284,53 @@ unbind_caps() {
         else
             [ "$?" -eq 1 ] || return 1
         fi
-        owned_nodes+=("$cap_node")
+        owned_minors+=("$minor")
     done
-    for cap_node in "${owned_nodes[@]}"; do
-        rm -f -- "$cap_node" || return 1
+    for minor in "${owned_minors[@]}"; do
+        if [ -L "$caps_dir" ] || [ ! -d "$caps_dir" ]; then
+            echo "ABORT: $caps_dir changed during capability-node removal." >&2
+            return 1
+        fi
+        cap_node="$caps_dir/nvidia-cap${minor}"
+        # Emit each completed removal immediately, including on partial failure.
+        # Without -f, an already-absent path cannot produce a false receipt.
+        rm -- "$cap_node" <&- || return 1
+        printf '%s\n' "$minor"
     done
+}
+
+restore_caps() {
+    local caps_dir=/dev/nvidia-caps caps_major minor cap_node want_dev current_dev
+    local restore_status=0
+    caps_major=$(read_caps_major) || return 1
+    if [ -z "$caps_major" ]; then
+        echo "ABORT: cannot restore capability nodes without a current registration." >&2
+        return 1
+    fi
+    for minor in "$@"; do
+        if [ -L "$caps_dir" ] || [ ! -d "$caps_dir" ]; then
+            echo "ABORT: $caps_dir must be a real directory for capability-node restoration." >&2
+            return 1
+        fi
+        cap_node="$caps_dir/nvidia-cap${minor}"
+        want_dev=$(printf '%x:%x' "$caps_major" "$minor") || return 1
+        if [ -e "$cap_node" ] || [ -L "$cap_node" ]; then
+            if [ -c "$cap_node" ]; then
+                if ! current_dev=$(stat -Lc '%t:%T' "$cap_node"); then
+                    echo "ABORT: cannot inspect existing capability node $cap_node." >&2
+                    restore_status=1
+                    continue
+                fi
+                [ "$current_dev" != "$want_dev" ] || continue
+            fi
+            echo "ABORT: refusing to replace existing capability node $cap_node during restoration." >&2
+            restore_status=1
+            continue
+        fi
+        # mknod fails if another owner creates the path; never remove or replace it.
+        mknod -m 444 -- "$cap_node" c "$caps_major" "$minor" || restore_status=1
+    done
+    return "$restore_status"
 }
 
 reconcile_caps() {
@@ -408,6 +465,10 @@ case "$MODE" in
         check_binding_environment || exit 1
         unbind_caps || exit 1
         ;;
+    --restore-caps)
+        check_binding_environment || exit 1
+        restore_caps "${CAPS_TO_RESTORE[@]}" || exit 1
+        ;;
     --unbind)
         for dst in /dev/nvidiactl /dev/nvidia-uvm /dev/nvidia-modeset /dev/nvidia[0-9]*; do
             [ -e "$dst" ] || continue
@@ -416,7 +477,7 @@ case "$MODE" in
         done
         if [ "$SELECTIVE" -eq 0 ] && [ ! -d /sys/module/nvidia ] && [ -d /dev/nvidia-caps ]; then
             check_binding_environment || exit 1
-            unbind_caps || exit 1
+            unbind_caps >/dev/null || exit 1
         fi
         ;;
 esac

@@ -74,7 +74,10 @@ Before module teardown, reload runs `bind_dev_nodes.sh --unbind-caps` while the
 old `nvidia-caps` major is still registered. It removes only non-symlink character
 nodes at `nvidia-cap1`, `nvidia-cap2` and `nvidia-cap4323` whose major and minor
 match that registration. Mounted matching nodes are refused; other device
-numbers, links and unrelated entries are preserved.
+numbers, links and unrelated entries are preserved. The helper reports the
+minors it actually removed, including when a later deletion fails. Safe rollback
+passes only that list to `--restore-caps MINOR...`, which creates missing nodes
+without replacing existing entries. It does not create unselected nodes.
 
 After loading the modules and settling device creation, reload separately runs
 `bind_dev_nodes.sh --reconcile-caps` to create or refresh those three capability
