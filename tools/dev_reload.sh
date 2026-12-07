@@ -207,6 +207,16 @@ module_step() (
     return "$result"
 )
 
+unbind_saved_aliases() (
+    [ -n "$ALIASES" ] || exit 0
+    set -f
+    # Names come from the validated original plan or current alias snapshot.
+    # Keep positional arguments local so module parameters remain unchanged.
+    # shellcheck disable=SC2086
+    set -- $ALIASES
+    sudo -n bash tools/bind_dev_nodes.sh --unbind --only "$@"
+)
+
 restore_before_prepare() (
     rollback_status=0
     if [ "$RELOAD_MODESET" -ne 0 ] && [ ! -e /sys/module/nvidia_rs_modeset ]; then
@@ -406,7 +416,7 @@ if [ "$LOADED" -eq 1 ]; then
         exit 1
     fi
     # The standard-path aliases keep the old inodes across a reload; drop them now and rebind after insmod.
-    sudo -n bash tools/bind_dev_nodes.sh --unbind || {
+    unbind_saved_aliases || {
         result=$?
         echo "failed to unbind /dev/nvidia* node aliases; aborting reload" >&2
         if [ "$admission" = open ] && [ "$bound_at_start" -ne 0 ] && [ -e "$TARGET" ]; then
@@ -455,7 +465,7 @@ if [ "$LOADED" -eq 1 ]; then
     [ -e /sys/module/nvidia_rs ] && { echo "nvidia_rs is still loaded"; exit 1; }
 elif [ "$RECOVERY" -ne 0 ] || [ -n "$ALIASES" ]; then
     # The preceding invocation may have removed the core before its load failed.
-    sudo -n bash tools/bind_dev_nodes.sh --unbind || exit "$?"
+    unbind_saved_aliases || exit "$?"
 fi
 
 if [ "$UNLOAD_ONLY" -ne 0 ]; then

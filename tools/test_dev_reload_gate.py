@@ -222,11 +222,17 @@ def run(name, args):
         if args == ["health", "post"]:
             record("health_post")
             return 1 if case == "post_health_failure" else 0
-        if args == ["alias", "--unbind"]:
+        if args[:2] == ["alias", "--unbind"]:
             before_mutation()
             record("alias_unbind")
-            for path in (root / "dev").iterdir():
-                if aliases.fullmatch(path.name) and not path.is_symlink():
+            if args[2:3] == ["--only"]:
+                names = args[3:]
+            else:
+                names = [path.name for path in (root / "dev").iterdir() if aliases.fullmatch(path.name)]
+                shutil.rmtree(root / "dev/nvidia-caps", ignore_errors=True)
+            for name in names:
+                path = root / "dev" / name
+                if path.exists() and not path.is_symlink():
                     path.unlink()
             if case in {"alias_failure", "ada_alias_failure"}:
                 return 7
@@ -809,6 +815,18 @@ class ReloadGateTests(unittest.TestCase):
 
     def test_post_health_failure_keeps_origin_for_the_next_invocation(self) -> None:
         self.recovery_after_restore_failure("post_health_failure")
+
+    def test_selected_alias_unbind_preserves_capability_nodes(self) -> None:
+        caps = self.root / "dev/nvidia-caps"
+        caps.mkdir()
+        node = caps / "nvidia-cap1"
+        node.write_bytes(b"existing capability node fixture\n")
+        original = node.lstat().st_ino, node.read_bytes()
+        result, events = self.run_case("success", unload_only=False)
+        self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
+        self.assertIn("alias_unbind", events)
+        self.assertIn("alias_bind", events)
+        self.assertEqual((node.lstat().st_ino, node.read_bytes()), original)
 
     def test_gpu_only_alias_is_restored_without_adding_ctl_or_uvm(self) -> None:
         (self.root / "dev/nvidiactl").unlink()
