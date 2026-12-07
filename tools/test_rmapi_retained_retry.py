@@ -20,6 +20,7 @@ FUNCTIONS = (
     ("bool", "nv_rs_rmapi_node_start_idle"),
     ("void", "nv_rs_rmapi_owner_open_end"),
     ("int", "nv_rs_rmapi_owner_open_begin"),
+    ("int", "nv_rs_rmapi_gpu_open_index"),
     ("int", "nv_rs_rmapi_gpu_open_file"),
     ("int", "nv_rs_rmapi_kernel_open_gpu"),
     ("void", "nv_rs_rmapi_kernel_close_gpu"),

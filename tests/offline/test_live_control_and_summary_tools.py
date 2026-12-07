@@ -38,6 +38,28 @@ class LiveControlAndSummaryToolsTest(unittest.TestCase):
         self.assertTrue(callable(runner.main))
         self.assertTrue(callable(runner.bindings))
 
+    def test_live_control_auto_version_matches_gsp_path(self):
+        live = _load("live_control_test", "tools/live_control_test.py")
+        cases = (
+            ({"driver_version": "auto"}, (b"580.178.04", True)),
+            ({"driver_version": "auto", "ga10x_gsp": "Y", "gsp_abi": "620",
+              "rm_api": "620"}, (b"580.178.04", True)),
+            ({"driver_version": "auto", "ga10x_gsp": "N", "gsp_abi": "620",
+              "rm_api": "580"}, (b"620.73.04", True)),
+            ({"driver_version": "auto", "ga10x_gsp": "N", "gsp_abi": "580"},
+             (b"580.178.04", True)),
+            ({"driver_version": ""}, (b"580.178.04", False)),
+            ({"driver_version": "(null)"}, (b"580.178.04", False)),
+            ({"driver_version": "620.85.02"}, (b"620.85.02", False)),
+            ({}, (b"580.178.04", False)),
+        )
+        for params, expected in cases:
+            with self.subTest(params=params), mock.patch.object(
+                live, "_read_optional_text",
+                side_effect=lambda path, default: params.get(path.name, default),
+            ):
+                self.assertEqual(live.version_settings(), expected)
+
     def test_live_control_closes_first_fd_when_second_open_fails(self):
         live = _load("live_control_test", "tools/live_control_test.py")
         closed = []

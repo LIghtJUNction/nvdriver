@@ -61,8 +61,12 @@ def version_settings():
     p = pathlib.Path('/sys/module/nvidia_rs/parameters')
     dv = _read_optional_text(p / 'driver_version', '580.178.04')
     if dv in ('', '(null)', 'auto'):
-        abi = _read_optional_text(p / 'rm_api', '580')
-        return (b'620.73.04' if abi == '620' else b'580.178.04'), dv == 'auto'
+        # Mirror default_auto_driver_version: the enabled GA10x GSP-RM path
+        # uses R580 regardless of the separate gsp_abi setting.
+        ga10x_gsp = _read_optional_text(p / 'ga10x_gsp', 'Y').lower() in ('y', '1', 'true')
+        abi = _read_optional_text(p / 'gsp_abi', '620')
+        version = b'580.178.04' if ga10x_gsp or abi == '580' else b'620.73.04'
+        return version, dv == 'auto'
     return dv.encode(), False
 
 
