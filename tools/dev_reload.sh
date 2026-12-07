@@ -25,7 +25,7 @@ case "$NV_RS_DEV_RELOAD_BDF" in
 esac
 [ -d "/sys/bus/pci/devices/$NV_RS_DEV_RELOAD_BDF" ] || { echo "refusing: PCI device $NV_RS_DEV_RELOAD_BDF does not exist" >&2; exit 2; }
 # Serialize the whole reload, including any background worker that outlives a
-# timeout. The root supervisor also preserves capability metadata across retries.
+# timeout. The root supervisor also preserves the original recovery plan.
 caps_state() { python3 tools/dev_reload_caps.py "$@"; }
 if [ "${1:-}" = --nv-rs-caps-locked ]; then
     shift
@@ -34,7 +34,38 @@ else
     exec sudo -- python3 tools/dev_reload_caps.py run \
         "$NV_RS_DEV_RELOAD_BDF" "${NV_RS_CUDA_LIBDIR:-}" -- "$@"
 fi
-CAPS_REMOVED=$(caps_state load "$NV_RS_DEV_RELOAD_BDF" --check-directory) || exit "$?"
+RECOVERY=0
+CLEANUP_PENDING=0
+CAPS_REMOVED=""
+SAVED_ALIASES=""
+PERSISTED=0
+RELOAD_MODESET=0
+RELOAD_DRM=0
+MODESET_ARGS=""
+DRM_ARGS=""
+load_original_plan() {
+    ORIGINAL_PLAN=$(caps_state plan "$NV_RS_DEV_RELOAD_BDF") || return "$?"
+    [ -n "$ORIGINAL_PLAN" ] || return 0
+    RECOVERY=1
+    # Seven validated data lines, never shell source. The final blank line
+    # preserves an empty DRM parameter list after command substitution.
+    {
+        IFS= read -r CLEANUP_PENDING
+        IFS= read -r PERSISTED
+        IFS= read -r SAVED_ALIASES
+        IFS= read -r RELOAD_MODESET
+        IFS= read -r MODESET_ARGS
+        IFS= read -r RELOAD_DRM
+        IFS= read -r DRM_ARGS
+    } <<EOF
+$ORIGINAL_PLAN
+
+EOF
+}
+load_original_plan || exit "$?"
+if [ "$RECOVERY" -ne 0 ] && [ "$CLEANUP_PENDING" -eq 0 ]; then
+    CAPS_REMOVED=$(caps_state load "$NV_RS_DEV_RELOAD_BDF" --check-directory) || exit "$?"
+fi
 for d in /sys/bus/pci/drivers/nvidia_rs/*:*:*.*; do
     [ -e "$d" ] || continue
     [ "${d##*/}" = "$NV_RS_DEV_RELOAD_BDF" ] || { echo "refusing: nvidia_rs is also bound to ${d##*/}; only $NV_RS_DEV_RELOAD_BDF is allowed"; exit 2; }
@@ -48,13 +79,6 @@ DRM_KO="$KO_DIR/nvidia_rs_drm.ko"
 set -- "pci_target=$NV_RS_DEV_RELOAD_BDF" runtime_engines=1 "$@"
 STAMP=$(date '+%Y-%m-%d %H:%M:%S')
 
-[ -f "$KO" ] || { echo "missing $KO (make CONFIG_DEBUG_INFO_BTF_MODULES= modules)"; exit 2; }
-
-RELOAD_MODESET=0
-RELOAD_DRM=0
-MODESET_ARGS=""
-DRM_ARGS=""
-
 read_bool_param() {
     if [ -r "$1" ]; then
         case "$(cat "$1" 2>/dev/null)" in
@@ -64,7 +88,7 @@ read_bool_param() {
     fi
 }
 
-if [ -e /sys/module/nvidia_rs_modeset ]; then
+if [ "$RECOVERY" -eq 0 ] && [ -e /sys/module/nvidia_rs_modeset ]; then
     [ -f "$MODESET_KO" ] || { echo "missing $MODESET_KO (needed to reload loaded nvidia_rs_modeset)"; exit 2; }
     RELOAD_MODESET=1
     v=$(read_bool_param /sys/module/nvidia_rs_modeset/parameters/virtual_display)
@@ -75,7 +99,7 @@ if [ -e /sys/module/nvidia_rs_modeset ]; then
     fi
 fi
 
-if [ -e /sys/module/nvidia_rs_drm ]; then
+if [ "$RECOVERY" -eq 0 ] && [ -e /sys/module/nvidia_rs_drm ]; then
     [ -f "$DRM_KO" ] || { echo "missing $DRM_KO (needed to reload loaded nvidia_rs_drm)"; exit 2; }
     RELOAD_DRM=1
     for p in modeset fbdev compat_drm_name; do
@@ -148,7 +172,7 @@ apply_saved_aliases() (
     alias_mode=$1
     [ -n "$SAVED_ALIASES" ] || exit 0
     set -f
-    # Only validated basenames enter this newline-separated snapshot.
+    # Only validated basenames enter this whitespace-separated snapshot.
     # Keep splitting and positional parameters local to this subshell.
     # shellcheck disable=SC2086
     set -- $SAVED_ALIASES
@@ -218,12 +242,49 @@ restore_persistence() {
     fi
 }
 
-SAVED_ALIASES=""
-if [ -e /sys/module/nvidia_rs ]; then
-    # A failed snapshot must precede service shutdown or alias changes.
-    SAVED_ALIASES=$(snapshot_aliases) || exit 1
-    PERSISTED=0
+if [ "$CLEANUP_PENDING" -ne 0 ]; then
+    # A new supervisor could acquire the lock only after every old holder
+    # exited. Restore independent resources from the original plan, while the
+    # uncertain capability handoff stays fenced. Never start new core teardown.
+    if [ ! -e /sys/module/nvidia_rs ] ||
+       [ ! -e "/sys/bus/pci/drivers/nvidia_rs/$NV_RS_DEV_RELOAD_BDF" ]; then
+        echo "capability cleanup was interrupted; original core is not live and bound, retaining recovery plan" >&2
+        exit 2
+    fi
+    echo "capability cleanup was interrupted; restoring saved display, aliases and persistence only" >&2
+    restore_display_modules || echo "failed to restore display modules" >&2
+    apply_saved_aliases --bind || echo "failed to restore all original device aliases" >&2
+    restore_persistence
+    exit 2
+fi
+
+[ -f "$KO" ] || { echo "missing $KO (make CONFIG_DEBUG_INFO_BTF_MODULES= modules)"; exit 2; }
+if [ "$RELOAD_MODESET" -ne 0 ] && [ ! -f "$MODESET_KO" ]; then
+    echo "missing $MODESET_KO (needed to restore original nvidia_rs_modeset)" >&2
+    exit 2
+fi
+if [ "$RELOAD_DRM" -ne 0 ] && [ ! -f "$DRM_KO" ]; then
+    echo "missing $DRM_KO (needed to restore original nvidia_rs_drm)" >&2
+    exit 2
+fi
+if [ "$RECOVERY" -eq 0 ]; then
+    # Persist the original snapshot before service stop, display removal or
+    # alias changes. Retries must not replace it with the degraded live state.
+    if [ -e /sys/module/nvidia_rs ]; then
+        SAVED_ALIASES=$(snapshot_aliases) || exit 1
+    fi
     systemctl is-active --quiet nvidia-persistenced 2>/dev/null && PERSISTED=1
+    caps_state record "$NV_RS_DEV_RELOAD_BDF" "$PERSISTED" "$SAVED_ALIASES" \
+        "$RELOAD_MODESET" "$MODESET_ARGS" "$RELOAD_DRM" "$DRM_ARGS" || exit "$?"
+    load_original_plan || exit "$?"
+    [ "$RECOVERY" -ne 0 ] || { echo "original recovery plan is missing" >&2; exit 2; }
+fi
+if [ -e /sys/module/nvidia_rs ]; then
+    REMOVE_DISPLAY=0
+    if { [ "$RELOAD_DRM" -ne 0 ] && [ -e /sys/module/nvidia_rs_drm ]; } ||
+       { [ "$RELOAD_MODESET" -ne 0 ] && [ -e /sys/module/nvidia_rs_modeset ]; }; then
+        REMOVE_DISPLAY=1
+    fi
     sudo systemctl stop nvidia-persistenced 2>/dev/null
     H=$(holders)
     if [ -n "$H" ]; then
@@ -233,12 +294,12 @@ if [ -e /sys/module/nvidia_rs ]; then
         restore_persistence
         exit 1
     fi
-    if [ "$RELOAD_DRM" -ne 0 ] || [ "$RELOAD_MODESET" -ne 0 ]; then
+    if [ "$REMOVE_DISPLAY" -ne 0 ]; then
         # A display rmmod can outlive this invocation. Keep the original nodes
-        # and service observable until it finishes, so a retry can snapshot them.
+        # and service available while a timeout worker remains in flight.
         restore_persistence || exit 1
     fi
-    if [ "$RELOAD_DRM" -ne 0 ]; then
+    if [ "$RELOAD_DRM" -ne 0 ] && [ -e /sys/module/nvidia_rs_drm ]; then
         rmmod_rc=0
         rmmod_wait nvidia_rs_drm || rmmod_rc=$?
         if [ "$rmmod_rc" -ne 0 ]; then
@@ -249,7 +310,7 @@ if [ -e /sys/module/nvidia_rs ]; then
             exit 1
         fi
     fi
-    if [ "$RELOAD_MODESET" -ne 0 ]; then
+    if [ "$RELOAD_MODESET" -ne 0 ] && [ -e /sys/module/nvidia_rs_modeset ]; then
         rmmod_rc=0
         rmmod_wait nvidia_rs_modeset || rmmod_rc=$?
         if [ "$rmmod_rc" -ne 0 ]; then
@@ -260,7 +321,7 @@ if [ -e /sys/module/nvidia_rs ]; then
             exit 1
         fi
     fi
-    if [ "$RELOAD_DRM" -ne 0 ] || [ "$RELOAD_MODESET" -ne 0 ]; then
+    if [ "$REMOVE_DISPLAY" -ne 0 ]; then
         stop_status=0
         sudo systemctl stop nvidia-persistenced 2>/dev/null || stop_status=$?
         H=$(holders)
@@ -332,7 +393,9 @@ if [ -e /sys/module/nvidia_rs ]; then
     rmmod_wait nvidia_rs || rmmod_rc=$?
     if [ "$rmmod_rc" -ne 0 ]; then
         if [ "$rmmod_rc" -ne 124 ]; then
+            restore_display_modules || echo "failed to restore display modules" >&2
             restore_saved_devices || echo "failed to restore all original device nodes" >&2
+            restore_persistence
         fi
         exit 1
     fi
@@ -362,4 +425,5 @@ else
     ls -l /dev/nvidiactl /dev/nvidia0 /dev/nvidia-uvm 2>&1
 fi
 sh tools/dev_health.sh post || exit "$?"
+restore_persistence || exit 1
 caps_state clear "$NV_RS_DEV_RELOAD_BDF"

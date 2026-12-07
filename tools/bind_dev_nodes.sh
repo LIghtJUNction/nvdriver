@@ -111,6 +111,89 @@ selected() {
     [ "$SELECTIVE" -eq 0 ] || [ -n "${SELECTED[$1]:-}" ]
 }
 
+# Provisioning must not race either reload transaction or replace its saved
+# restrictions with defaults. Recovery uses explicit aliases/removal receipts.
+# Keep independent flock descriptions open until this process and its children
+# exit; an inherited reload descriptor never grants a provisioning bypass.
+PROVISION_LOCK_FDS=()
+read_provision_directory() {
+    local metadata
+    if [ -L "$1" ] || [ ! -d "$1" ]; then
+        echo "ABORT: recovery state directory must be a real root-owned 0700 directory: $1." >&2
+        return 1
+    fi
+    metadata=$(stat -Lc '%u:%a:%d:%i' -- "$1") || return 1
+    if [[ ! "$metadata" =~ ^0:700:([0-9]+):([1-9][0-9]*)$ ]]; then
+        echo "ABORT: unsafe recovery state directory permissions: $1." >&2
+        return 1
+    fi
+    PROVISION_DIR_ID="${BASH_REMATCH[1]}:${BASH_REMATCH[2]}"
+}
+
+read_provision_lock() {
+    local metadata
+    if [ -L "$1" ] || [ ! -f "$1" ]; then
+        echo "ABORT: recovery lock must be a real regular file: $1." >&2
+        return 1
+    fi
+    metadata=$(stat -Lc '%u:%a:%h:%d:%i' -- "$1") || return 1
+    if [[ ! "$metadata" =~ ^0:600:1:([0-9]+):([1-9][0-9]*)$ ]]; then
+        echo "ABORT: recovery lock must be root-owned, single-link and mode 0600: $1." >&2
+        return 1
+    fi
+    PROVISION_LOCK_METADATA="$metadata"
+}
+
+guard_provisioning() {
+    local directory lock_path dir_id lock_metadata fd fd_metadata old_umask
+    for directory in /run/nvdriver-dev-reload-caps /run/nvidia-rs-dev-reload; do
+        if [ ! -e "$directory" ] && [ ! -L "$directory" ]; then
+            (umask 077; mkdir -m 700 -- "$directory") || return 1
+        fi
+        read_provision_directory "$directory" || return 1
+        dir_id="$PROVISION_DIR_ID"
+        lock_path="$directory/lock"
+        lock_metadata=""
+        if [ -e "$lock_path" ] || [ -L "$lock_path" ]; then
+            read_provision_lock "$lock_path" || return 1
+            lock_metadata="$PROVISION_LOCK_METADATA"
+        fi
+        old_umask=$(umask)
+        umask 077
+        if exec {fd}<>"$lock_path"; then
+            umask "$old_umask"
+        else
+            umask "$old_umask"
+            return 1
+        fi
+        PROVISION_LOCK_FDS+=("$fd")
+        read_provision_directory "$directory" || return 1
+        [ "$PROVISION_DIR_ID" = "$dir_id" ] || return 1
+        read_provision_lock "$lock_path" || return 1
+        if [ -n "$lock_metadata" ] && [ "$PROVISION_LOCK_METADATA" != "$lock_metadata" ]; then
+            echo "ABORT: recovery lock changed while opening $lock_path." >&2
+            return 1
+        fi
+        lock_metadata="$PROVISION_LOCK_METADATA"
+        fd_metadata=$(stat -Lc '%u:%a:%h:%d:%i' -- "/proc/$$/fd/$fd") || return 1
+        [ "$fd_metadata" = "$lock_metadata" ] || return 1
+        if ! flock -n "$fd"; then
+            echo "ABORT: cannot acquire reload transaction lock; refusing default device provisioning." >&2
+            return 1
+        fi
+        read_provision_directory "$directory" || return 1
+        [ "$PROVISION_DIR_ID" = "$dir_id" ] || return 1
+        read_provision_lock "$lock_path" || return 1
+        [ "$PROVISION_LOCK_METADATA" = "$lock_metadata" ] || return 1
+        fd_metadata=$(stat -Lc '%u:%a:%h:%d:%i' -- "/proc/$$/fd/$fd") || return 1
+        [ "$fd_metadata" = "$lock_metadata" ] || return 1
+        if [ -e "$directory/journal.json" ] || [ -L "$directory/journal.json" ]; then
+            echo "ABORT: recovery journal exists at $directory/journal.json; complete recovery before default device provisioning." >&2
+            return 1
+        fi
+    done
+}
+
 is_mounted() {
     [ -e "$1" ] || [ -L "$1" ] || return 1
     local rc
@@ -329,6 +412,35 @@ caps_directory_unchanged() {
     fi
 }
 
+# Unprivileged writers must not be able to replace staging directories or live
+# nodes between inspection and a privileged mutation. Correct read-only layouts
+# do not need this stronger requirement.
+caps_directory_mutable() {
+    local metadata mode observed
+    caps_directory_unchanged 0 || return 1
+    metadata=$(stat -Lc '%u:%a:%d:%i' -- .) || return 1
+    if [[ ! "$metadata" =~ ^0:([0-7]{1,4}):([0-9]+):([1-9][0-9]*)$ ]]; then
+        echo "ABORT: capability directory must be owned by root before mutation." >&2
+        return 1
+    fi
+    mode="${BASH_REMATCH[1]}"
+    observed="${BASH_REMATCH[2]}:${BASH_REMATCH[3]}"
+    if [ "$observed" != "$CAPS_DIR_ID" ] || [ "$((8#$mode & 0022))" -ne 0 ]; then
+        echo "ABORT: capability directory must not be group- or world-writable before mutation." >&2
+        return 1
+    fi
+    caps_directory_unchanged 0
+}
+
+cleanup_caps_stage() {
+    local stage="$1"
+    # Never follow a substituted staging directory during failure cleanup.
+    caps_directory_mutable || return 1
+    if [ -L "$stage" ] || [ ! -d "$stage" ]; then return 1; fi
+    rm -f -- "$stage/node" || return 1
+    rmdir -- "$stage"
+}
+
 read_caps_node_metadata() {
     local metadata raw_mode
     metadata=$(stat -Lc '%t:%T:%a:%u:%g:%d:%i' -- "$1") || return 1
@@ -359,10 +471,11 @@ caps_node_not_mounted() {
 create_caps_node() (
     local minor="$1" major="$2" mode="$3" owner_uid="$4" owner_gid="$5"
     local stage cap_node="./nvidia-cap$1" expected live_major
-    caps_directory_unchanged 0 || return 1
+    caps_directory_mutable || return 1
     stage=$(mktemp -d -- .nvdriver-caps.XXXXXXXX) || return 1
-    trap 'rm -f -- "$stage/node"; rmdir -- "$stage"' EXIT
-    chmod 700 -- "$stage" || return 1
+    trap 'cleanup_caps_stage "$stage"' EXIT
+    caps_directory_mutable || return 1
+    if [ -L "$stage" ] || [ ! -d "$stage" ]; then return 1; fi
     mknod -m 0000 -- "$stage/node" c "$major" "$minor" || return 1
     chown --no-dereference -- "$owner_uid:$owner_gid" "$stage/node" || return 1
     chmod "$mode" -- "$stage/node" || return 1
@@ -373,7 +486,7 @@ create_caps_node() (
         echo "ABORT: staged capability node does not match its required metadata." >&2
         return 1
     fi
-    caps_directory_unchanged 0 || return 1
+    caps_directory_mutable || return 1
     live_major=$(read_caps_major) || return 1
     if [ "$live_major" != "$major" ]; then
         echo "ABORT: capability registration changed before publishing $cap_node." >&2
@@ -388,18 +501,20 @@ preflight_unbind_caps() {
     local caps_dir=/dev/nvidia-caps caps_major minor cap_node want_dev receipt
     CAPS_UNBIND_PRESENT=0
     CAPS_UNBIND_MINORS=()
-    caps_major=$(read_caps_major) || return 1
-    CAPS_UNBIND_MAJOR="$caps_major"
+    CAPS_UNBIND_MAJOR=""
     if [ ! -e "$caps_dir" ] && [ ! -L "$caps_dir" ]; then
         [ -z "$CAPS_EXPECTED_DIR" ] && return 0
         echo "ABORT: expected capability directory is missing." >&2
         return 1
     fi
+    caps_major=$(read_caps_major) || return 1
+    CAPS_UNBIND_MAJOR="$caps_major"
     pin_caps_directory "$caps_dir" 0 || return 1
     if [ -n "$CAPS_EXPECTED_DIR" ] && [ "$CAPS_DIR_ID" != "$CAPS_EXPECTED_DIR" ]; then
         echo "ABORT: refusing to remove nodes from a replacement capability directory." >&2
         return 1
     fi
+    caps_directory_mutable || return 1
     CAPS_UNBIND_PRESENT=1
     # Validate the whole owned set before deleting any member.
     for minor in 1 2 4323; do
@@ -449,7 +564,7 @@ unbind_caps() (
         caps_node_not_mounted "$cap_node" || return 1
         receipt="$minor:$CAP_NODE_MODE:$CAP_NODE_UID:$CAP_NODE_GID:$CAPS_DIR_ID"
         parse_caps_receipt "$receipt" || return 1
-        caps_directory_unchanged 0 || return 1
+        caps_directory_mutable || return 1
         # Rechecks bound races; they do not make unlink atomic with inspection.
         # A killed rm may have completed unlink without returning success.
         # Preserve its status so the journal keeps that uncertainty fenced.
@@ -567,6 +682,7 @@ inspect_caps_reconcile() {
                 return 1
             fi
             caps_node_not_mounted "$cap_node" || return 1
+            caps_directory_mutable || return 1
             CAP_RECONCILE_ACTION=metadata
             return 0
         fi
@@ -584,6 +700,7 @@ inspect_caps_reconcile() {
         return 1
     fi
     caps_node_not_mounted "$cap_node" || return 1
+    caps_directory_mutable || return 1
 }
 
 # Pin an existing real node with a non-dereferencing hardlink before changing
@@ -592,10 +709,11 @@ inspect_caps_reconcile() {
 restrict_caps_node() (
     local minor="$1" major="$2" expected_id="$3" mode="$4" owner_uid="$5" owner_gid="$6"
     local cap_node="./nvidia-cap$1" stage expected_dev live_major restricted_mode
-    caps_directory_unchanged 0 || return 1
+    caps_directory_mutable || return 1
     stage=$(mktemp -d -- .nvdriver-caps.XXXXXXXX) || return 1
-    trap 'rm -f -- "$stage/node"; rmdir -- "$stage"' EXIT
-    chmod 700 -- "$stage" || return 1
+    trap 'cleanup_caps_stage "$stage"' EXIT
+    caps_directory_mutable || return 1
+    if [ -L "$stage" ] || [ ! -d "$stage" ]; then return 1; fi
     ln -P -T -- "$cap_node" "$stage/node" || return 1
     if [ -L "$stage/node" ] || [ ! -c "$stage/node" ]; then
         echo "ABORT: capability node changed while pinning $cap_node." >&2
@@ -622,6 +740,7 @@ restrict_caps_node() (
     # Narrow access before changing the owner. A failed chown then leaves the
     # intended restriction available for retry, rather than a transient 0000
     # mode that is indistinguishable from an administrator's stricter policy.
+    caps_directory_mutable || return 1
     chmod "$restricted_mode" -- "$stage/node" || return 1
     chown --no-dereference -- "$owner_uid:$owner_gid" "$stage/node" || return 1
     read_caps_node_metadata "$stage/node" || return 1
@@ -641,7 +760,7 @@ restrict_caps_node() (
 
 reconcile_caps() (
     local caps_dir=/dev/nvidia-caps caps_major live_major minor cap_node
-    local check_only=${1:-} linked_directory=0 reconcile_status=0 current_id
+    local check_only=${1:-} linked_directory=0 reconcile_status=0 current_id needs_mutation=0
     local -A preflight_entries=()
     local -a reconcile_minors=(1 2 4323)
     if [ "$CAPS_ONLY_REMOVED" -ne 0 ]; then
@@ -678,9 +797,11 @@ reconcile_caps() (
         cap_node="./nvidia-cap$minor"
         caps_reconcile_expected "$minor" "$caps_major" || return 1
         inspect_caps_reconcile "$cap_node" "$linked_directory" || return 1
+        [ "$CAP_RECONCILE_ACTION" = current ] || needs_mutation=1
         preflight_entries["$minor"]="$CAP_ENTRY_ID"
     done
     caps_directory_unchanged "$linked_directory" || return 1
+    if [ "$needs_mutation" -ne 0 ]; then caps_directory_mutable || return 1; fi
     [ "$check_only" != --check-only ] || return 0
     for minor in "${reconcile_minors[@]}"; do
         cap_node="./nvidia-cap$minor"
@@ -714,6 +835,7 @@ reconcile_caps() (
                 reconcile_status=1
                 continue
             fi
+            caps_directory_mutable || { reconcile_status=1; continue; }
             rm -- "$cap_node" <&- || { reconcile_status=1; continue; }
         fi
         create_caps_node "$minor" "$caps_major" "$CAP_EXPECTED_MODE" \
@@ -747,6 +869,7 @@ check_caps_layout() (
         return 1
     fi
     pin_caps_directory "$caps_dir" 0 || return 1
+    caps_directory_mutable || return 1
     for minor in 1 2 4323; do
         cap_node="./nvidia-cap$minor"
         if { [ ! -L "$cap_node" ] && [ -d "$cap_node" ]; } ||
@@ -780,6 +903,7 @@ case "$MODE" in
         if [ "$SELECTIVE" -eq 1 ]; then
             validate_selected_sources || exit 1
         else
+            guard_provisioning || exit 1
             # Reject an unsafe caps layout before changing standard aliases.
             # The final reconciliation rereads registration and layout.
             reconcile_caps --check-only || exit 1
@@ -833,10 +957,12 @@ case "$MODE" in
         fi
         ;;
     --check-layout)
+        guard_provisioning || exit 1
         check_caps_layout || exit 1
         ;;
     --reconcile-caps)
         check_binding_environment || exit 1
+        if [ "$CAPS_ONLY_REMOVED" -eq 0 ]; then guard_provisioning || exit 1; fi
         reconcile_caps || exit 1
         ;;
     --unbind-caps)

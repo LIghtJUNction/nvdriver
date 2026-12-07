@@ -2,6 +2,7 @@
 """Exercise the real alias helper without mounting or changing host devices."""
 from __future__ import annotations
 
+import fcntl
 import json
 import os
 from pathlib import Path
@@ -15,7 +16,7 @@ import unittest
 ROOT = Path(__file__).resolve().parents[2]
 SOURCE = Path(os.environ.get("NV_BIND_NODE_SCRIPT", str(ROOT / "tools/bind_dev_nodes.sh")))
 COMMAND = r'''
-import json, os, signal, stat, subprocess, sys, tempfile
+import fcntl, json, os, signal, stat, subprocess, sys, tempfile
 from pathlib import Path
 root = Path(os.environ["NODE_FIXTURE_ROOT"])
 name, args = Path(sys.argv[0]).name, sys.argv[1:]
@@ -37,13 +38,14 @@ def path(value, write=False):
         caps_dir = root / "dev/nvidia-caps"
         if caps_dir.is_symlink() and result.is_relative_to(caps_dir):
             raise RuntimeError("write through linked capability directory")
-        allowed = result.parent == root / "dev" or (
+        state_directories = (root / "run/nvdriver-dev-reload-caps", root / "run/nvidia-rs-dev-reload")
+        allowed = result in state_directories or result.parent == root / "dev" or (
             result.parent == caps_dir and
             (result.name in ("nvidia-cap1", "nvidia-cap2", "nvidia-cap4323") or
              result.name.startswith(".nvdriver-caps."))) or (
             result.parent.parent == caps_dir and
             result.parent.name.startswith(".nvdriver-caps.") and result.name == "node")
-        if not allowed or result.name.startswith("nvidia-rs-"):
+        if not allowed or (result.parent == root / "dev" and result.name.startswith("nvidia-rs-")):
             raise RuntimeError("unexpected device mutation")
     return result
 def flag(target):
@@ -56,10 +58,16 @@ def attributes(target):
     resolved = target.resolve()
     info = target.stat()
     stored = metadata.get(str(resolved), {})
+    # Ownership is an emulated OS boundary. The fixture runs unprivileged and
+    # never chowns the host; directories and protocol locks model root-owned
+    # production paths unless an explicit negative case overrides metadata.
+    root_owned = stat.S_ISDIR(info.st_mode) or resolved.is_relative_to(root / "run")
     return {"rdev": chars.get(str(resolved), f"{os.major(info.st_rdev):x}:{os.minor(info.st_rdev):x}"),
             "device": info.st_dev, "inode": info.st_ino,
+            "links": info.st_nlink,
             "mode": stored.get("mode", stat.S_IMODE(info.st_mode)),
-            "uid": stored.get("uid", info.st_uid), "gid": stored.get("gid", info.st_gid)}
+            "uid": stored.get("uid", 0 if root_owned else info.st_uid),
+            "gid": stored.get("gid", 0 if root_owned else info.st_gid)}
 def save():
     state.write_text(json.dumps(mounts))
     chars_file.write_text(json.dumps(chars))
@@ -144,7 +152,40 @@ def replace_caps_directory_before_pin():
         metadata[str(target)] = {"mode": 0o400, "uid": 777, "gid": 888}
         mark_char(target)
     save()
+def require_provision_locks():
+    if not os.environ.get("NODE_REQUIRE_PROVISION_LOCKS"):
+        return
+    for namespace in ("nvdriver-dev-reload-caps", "nvidia-rs-dev-reload"):
+        target = root / "run" / namespace / "lock"
+        with target.open("r+") as lock:
+            try:
+                fcntl.flock(lock.fileno(), fcntl.LOCK_EX | fcntl.LOCK_NB)
+            except BlockingIOError:
+                continue
+            raise RuntimeError("provisioning mutation without both held transaction locks")
+    with (root / "locked-mutations.jsonl").open("a") as stream:
+        stream.write(json.dumps([name, *args]) + "\n")
 def run():
+    if name == "flock":
+        assert len(args) == 2 and args[0] == "-n" and args[1].isdigit()
+        fd = int(args[1])
+        target = Path(os.readlink(f"/proc/self/fd/{fd}"))
+        assert target.is_relative_to(root / "run") and target.name == "lock"
+        change = os.environ.get("NODE_REPLACE_PROTOCOL_AT_FLOCK")
+        once = root / "protocol-replaced-at-flock"
+        if change and not once.exists():
+            once.touch()
+            if change == "lock":
+                target.rename(target.with_name("old-lock"))
+                target.touch(mode=0o600)
+            elif change == "directory":
+                directory = target.parent
+                directory.rename(directory.with_name(directory.name + "-old"))
+                directory.mkdir(mode=0o700)
+                target.touch(mode=0o600)
+            else:
+                raise RuntimeError("unexpected protocol replacement")
+        return subprocess.run([os.environ["NODE_REAL_FLOCK"], *args], pass_fds=(fd,)).returncode
     if name == "mountpoint":
         target = path(args[-1])
         if target.name == os.environ.get("NODE_MOUNTPOINT_ERROR"):
@@ -153,13 +194,22 @@ def run():
             return subprocess.run([os.environ["NODE_REAL_MOUNTPOINT"], *args]).returncode
         return 0 if target.name in mounts else 32
     if name == "stat":
-        target = path(args[-1])
+        requested = Path(args[-1])
+        parts = requested.relative_to(root / "proc").parts if requested.is_relative_to(root / "proc") else ()
+        if len(parts) == 3 and parts[0].isdigit() and parts[1] == "fd" and parts[2].isdigit():
+            # Read the actual inherited descriptor in the helper's process;
+            # never substitute the pathname's identity for the opened file.
+            target = Path("/proc") / Path(*parts)
+            assert target.resolve().is_relative_to(root / "run")
+        else:
+            target = path(args[-1])
         if target.name == os.environ.get("NODE_STAT_ERROR"):
             return 1
         if "-c" in args and target.is_symlink():
             info = target.lstat()
             values = {"rdev": "0:0", "device": info.st_dev, "inode": info.st_ino,
-                      "mode": stat.S_IMODE(info.st_mode), "uid": info.st_uid, "gid": info.st_gid}
+                      "mode": stat.S_IMODE(info.st_mode), "uid": info.st_uid, "gid": info.st_gid,
+                      "links": info.st_nlink}
         else:
             values = mount_ids.get(target.name)
             if values is None:
@@ -167,7 +217,7 @@ def run():
         major, minor = values["rdev"].split(":")
         fields = {"%t": major, "%T": minor, "%d": str(values["device"]),
                   "%i": str(values["inode"]), "%a": format(values["mode"], "o"),
-                  "%u": str(values["uid"]), "%g": str(values["gid"])}
+                  "%u": str(values["uid"]), "%g": str(values["gid"]), "%h": str(values["links"])}
         formats = [arg for arg in args[:-1] if arg.startswith("%")]
         assert len(formats) == 1
         output = formats[0]
@@ -195,6 +245,7 @@ def run():
             caps_dir.symlink_to(alternate)
         return 0
     if name == "mount":
+        require_provision_locks()
         assert len(args) == 3 and args[0] == "--bind"
         source, target = path(args[1]), path(args[2], True)
         once = root / "failed-once"
@@ -251,8 +302,10 @@ def run():
         return 0
     if name == "mkdir":
         target = path(args[-1], True)
-        assert target == root / "dev/nvidia-caps"
-        target.mkdir(parents=True, exist_ok=True)
+        assert target == root / "dev/nvidia-caps" or target in (
+            root / "run/nvdriver-dev-reload-caps", root / "run/nvidia-rs-dev-reload")
+        mode = int(args[args.index("-m") + 1], 8) if "-m" in args else 0o777
+        target.mkdir(mode=mode, parents="-p" in args, exist_ok="-p" in args)
         return 0
     if name == "rmdir":
         target = path(args[-1], True)
@@ -269,9 +322,22 @@ def run():
         if fail_stage("mktemp"):
             return 7
         stage = Path(tempfile.mkdtemp(prefix=".nvdriver-caps.", dir=directory))
+        change = os.environ.get("NODE_CAPS_UNSAFE_AFTER_MKTEMP")
+        if change:
+            if change == "owner":
+                metadata[str(directory)] = {"uid": 1234}
+            elif change in ("writable", "stage-link"):
+                directory.chmod(0o777)
+                if change == "stage-link":
+                    stage.rmdir()
+                    stage.symlink_to(root / "stage-victim")
+            else:
+                raise RuntimeError("unexpected caps-directory injection")
+            save()
         print(stage.name)
         return 0
     if name == "mknod":
+        require_provision_locks()
         assert args[-3] == "c"
         target = path(args[-4], True)
         logical_name = "nvidia-cap" + args[-1] if target.name == "node" else target.name
@@ -369,15 +435,16 @@ class AliasSelectionTests(unittest.TestCase):
     def setUp(self):
         self.bash = shutil.which("bash")
         self.mountpoint = shutil.which("mountpoint")
-        if self.bash is None or self.mountpoint is None or not stat.S_ISCHR(Path("/dev/null").stat().st_mode):
-            self.skipTest("requires Bash, util-linux mountpoint and /dev/null")
+        self.flock = shutil.which("flock")
+        if self.bash is None or self.mountpoint is None or self.flock is None or not stat.S_ISCHR(Path("/dev/null").stat().st_mode):
+            self.skipTest("requires Bash, util-linux mountpoint/flock and /dev/null")
         folder = tempfile.TemporaryDirectory(prefix="nv-alias-select-")
         self.addCleanup(folder.cleanup)
         self.root = Path(folder.name)
-        for name in ("dev", "sys", "proc", "bin", "char-flags"):
+        for name in ("dev", "sys", "proc", "run", "bin", "char-flags"):
             (self.root / name).mkdir()
         source = SOURCE.read_text()
-        for name in ("dev", "sys", "proc"):
+        for name in ("dev", "sys", "proc", "run"):
             source = source.replace(f"/{name}/", f"{self.root}/{name}/")
         self.script = self.root / "bind.sh"
         self.script.write_text(source)
@@ -397,10 +464,11 @@ class AliasSelectionTests(unittest.TestCase):
         command.chmod(0o755)
         for name in ("mountpoint", "stat", "mount", "umount", "touch", "rm",
                      "grep", "awk", "cat", "mkdir", "mknod", "rmdir", "mktemp",
-                     "chmod", "chown", "ln"):
+                     "chmod", "chown", "ln", "flock"):
             (self.root / "bin" / name).symlink_to(command)
         self.env = dict(os.environ, PATH=str(self.root / "bin"), NODE_FIXTURE_ROOT=str(self.root),
                         NODE_REAL_MOUNTPOINT=self.mountpoint,
+                        NODE_REAL_FLOCK=self.flock,
                         NODE_REAL_GREP=shutil.which("grep"), NODE_REAL_AWK=shutil.which("awk"),
                         NODE_REAL_CAT=shutil.which("cat"), NODE_REAL_READLINK=shutil.which("readlink"))
         predicate = self.root / "predicates.sh"
@@ -447,11 +515,11 @@ class AliasSelectionTests(unittest.TestCase):
         lines.extend(("", "Block devices:", ""))
         (self.root / "proc/devices").write_text("\n".join(lines))
 
-    def invoke(self, *arguments):
+    def invoke(self, *arguments, pass_fds=()):
         if self.env.get("NODE_NATIVE_MAJOR") == "1":
             self.write_devices(240, native=True)
         return subprocess.run([self.bash, str(self.script), *arguments],
-                              env=self.env, capture_output=True, text=True, timeout=10)
+                              env=self.env, capture_output=True, text=True, timeout=10, pass_fds=pass_fds)
 
     def run_helper(self, *aliases, mode="--bind"):
         return self.invoke(mode, "--only", *aliases)
@@ -468,6 +536,11 @@ class AliasSelectionTests(unittest.TestCase):
     def fake_metadata(self):
         state = self.root / "metadata.json"
         return json.loads(state.read_text()) if state.exists() else {}
+
+    def set_fake_metadata(self, path, **values):
+        metadata = self.fake_metadata()
+        metadata.setdefault(str(path.resolve()), {}).update(values)
+        (self.root / "metadata.json").write_text(json.dumps(metadata))
 
     def create_fake_char(self, name, major, minor, *, mode=None, uid=0, gid=0, directory=None):
         target = (directory or self.root / "dev/nvidia-caps") / name
@@ -694,7 +767,7 @@ class AliasSelectionTests(unittest.TestCase):
         self.assertTrue(directory.is_symlink())
         self.assertEqual(directory.lstat().st_ino, inode)
         self.assertEqual(marker.read_text(), "preserve this target")
-        self.assertFalse(self.calls("rm") + self.calls("mknod") + self.calls("mkdir"))
+        self.assertFalse(self.calls("rm") + self.calls("mknod") + self.caps_mutations())
 
     def test_missing_selected_uvm_aborts_before_gpu_changes(self):
         (self.root / "dev/nvidia-rs-uvm").unlink()
@@ -761,7 +834,7 @@ class AliasSelectionTests(unittest.TestCase):
         result = self.invoke("--reconcile-caps")
         self.assertEqual(result.returncode, 0, result.stderr)
         self.assertFalse((self.root / "dev/nvidia-caps").exists())
-        self.assertFalse(self.calls("mkdir") + self.calls("mknod"))
+        self.assertFalse(self.caps_mutations() + self.calls("mknod"))
         self.assertTrue(self.ctl.is_symlink())
         self.assertEqual(self.ctl.lstat().st_ino, self.original[0])
 
@@ -805,7 +878,7 @@ class AliasSelectionTests(unittest.TestCase):
                 result = self.invoke(mode)
                 self.assertNotEqual(result.returncode, 0)
                 self.assertEqual(result.stdout, "")
-                self.assertFalse(self.calls("rm") + self.calls("mkdir") + self.calls("mknod"))
+                self.assertFalse(self.calls("rm") + self.caps_mutations() + self.calls("mknod"))
                 self.assertEqual(self.unselected(), self.original)
 
 
@@ -959,7 +1032,7 @@ class AliasSelectionTests(unittest.TestCase):
                 with self.subTest(registration=registration, mode=mode):
                     result = self.invoke(mode)
                     self.assertNotEqual(result.returncode, 0)
-                    self.assertFalse(self.calls("rm") + self.calls("mkdir") +
+                    self.assertFalse(self.calls("rm") + self.caps_mutations() +
                                      self.calls("mknod") + self.calls("umount"))
                     self.assertEqual(self.unselected(), self.original)
 
@@ -1900,6 +1973,335 @@ printf() {
         self.assertTrue(all(not path.exists() for path in paths))
         self.assertEqual(self.ctl.lstat().st_ino, self.original[0])
         self.assertEqual(self.sentinel.read_bytes(), b"unselected content\n")
+
+    def test_absent_caps_cleanup_does_not_require_a_device_table(self):
+        directory = self.root / "dev/nvidia-caps"
+        self.cap.unlink()
+        directory.rmdir()
+        devices = self.root / "proc/devices"
+        for table in (None, "Character devices:\ninvalid nvidia-caps\n"):
+            with self.subTest(table=table):
+                if table is None:
+                    devices.unlink(missing_ok=True)
+                else:
+                    devices.write_text(table)
+                (self.root / "commands.jsonl").unlink(missing_ok=True)
+                result = self.invoke("--unbind-caps")
+                self.assertEqual(result.returncode, 0, result.stderr)
+                self.assertEqual(result.stdout, "")
+                self.assertFalse(self.calls("awk") + self.calls("stat"))
+                self.assertFalse(self.caps_mutations())
+                self.assertFalse(directory.exists())
+
+    def test_full_unbind_absent_caps_still_removes_aliases_without_device_table(self):
+        result = self.run_helper("nvidia0")
+        self.assertEqual(result.returncode, 0, result.stderr)
+        self.cap.unlink()
+        (self.root / "dev/nvidia-caps").rmdir()
+        (self.root / "proc/devices").unlink()
+        (self.root / "commands.jsonl").unlink()
+        result = self.invoke("--unbind")
+        self.assertEqual(result.returncode, 0, result.stderr)
+        self.assertEqual(self.mounted(), {})
+        self.assertFalse((self.root / "dev/nvidia0").exists())
+        self.assertFalse(self.calls("awk"))
+        self.assertTrue(self.calls("umount"))
+
+    def test_absent_expected_or_dangling_caps_directory_is_not_acknowledged(self):
+        identity = self.caps_directory_id()
+        self.cap.unlink()
+        directory = self.root / "dev/nvidia-caps"
+        directory.rmdir()
+        (self.root / "proc/devices").unlink()
+        result = self.invoke("--unbind-caps", "--expect-directory", identity)
+        self.assertNotEqual(result.returncode, 0)
+        self.assertFalse(self.calls("awk") + self.calls("stat"))
+        directory.symlink_to(self.root / "missing-caps-directory")
+        result = self.invoke("--unbind-caps")
+        self.assertNotEqual(result.returncode, 0)
+        self.assertTrue(directory.is_symlink())
+        self.assertFalse(self.caps_mutations())
+
+    def test_reconcile_refuses_untrusted_caps_directory_before_node_mutations(self):
+        directory = self.root / "dev/nvidia-caps"
+        for owner, mode in ((1234, 0o755), (0, 0o775), (0, 0o757), (0, 0o1777)):
+            with self.subTest(owner=owner, mode=oct(mode)):
+                self.set_fake_metadata(directory, uid=owner, mode=mode)
+                result = self.invoke("--reconcile-caps")
+                self.assertNotEqual(result.returncode, 0)
+                self.assertEqual(self.unselected(), self.original)
+                self.assertFalse(self.caps_mutations())
+                self.assertFalse(self.calls("mktemp"))
+
+    def test_full_bind_untrusted_caps_refusal_precedes_alias_mutations(self):
+        directory = self.root / "dev/nvidia-caps"
+        for owner, mode in ((1234, 0o755), (0, 0o777)):
+            with self.subTest(owner=owner, mode=oct(mode)):
+                self.set_fake_metadata(directory, uid=owner, mode=mode)
+                result = self.invoke("--bind")
+                self.assertNotEqual(result.returncode, 0)
+                self.assertEqual(self.mounted(), {})
+                self.assertEqual(self.unselected(), self.original)
+                self.assertFalse(self.calls("mount") + self.calls("rm") + self.calls("mknod"))
+
+    def test_restore_refuses_untrusted_caps_directory_before_staging(self):
+        directory = self.root / "dev/nvidia-caps"
+        receipt = self.receipt(2, mode=0o400, uid=123, gid=456)
+        for owner, mode in ((1234, 0o755), (0, 0o777)):
+            with self.subTest(owner=owner, mode=oct(mode)):
+                self.set_fake_metadata(directory, uid=owner, mode=mode)
+                result = self.invoke("--restore-caps", receipt)
+                self.assertNotEqual(result.returncode, 0)
+                self.assertFalse((directory / "nvidia-cap2").exists())
+                self.assertFalse(self.caps_mutations())
+                self.assertEqual(self.unselected(), self.original)
+
+    def test_unbind_untrusted_caps_refusal_keeps_nodes_and_aliases(self):
+        paths = self.create_current_caps()
+        result = self.run_helper("nvidia0")
+        self.assertEqual(result.returncode, 0, result.stderr)
+        mounted = self.mounted()
+        identities = [path.stat().st_ino for path in paths]
+        directory = self.root / "dev/nvidia-caps"
+        (self.root / "commands.jsonl").unlink()
+        for owner, mode in ((1234, 0o755), (0, 0o777)):
+            with self.subTest(owner=owner, mode=oct(mode)):
+                self.set_fake_metadata(directory, uid=owner, mode=mode)
+                for command in ("--unbind-caps", "--unbind"):
+                    result = self.invoke(command)
+                    self.assertNotEqual(result.returncode, 0)
+                    self.assertEqual(result.stdout, "")
+                    self.assertEqual(self.mounted(), mounted)
+                    self.assertEqual([path.stat().st_ino for path in paths], identities)
+                    self.assertFalse(self.calls("umount") + self.calls("rm"))
+
+    def test_correct_untrusted_real_caps_layout_remains_read_only_compatible(self):
+        paths = self.create_current_caps()
+        identities = [path.stat().st_ino for path in paths]
+        self.set_fake_metadata(self.root / "dev/nvidia-caps", uid=1234, mode=0o777)
+        result = self.invoke("--reconcile-caps")
+        self.assertEqual(result.returncode, 0, result.stderr)
+        self.assertEqual([path.stat().st_ino for path in paths], identities)
+        self.assertFalse(self.caps_mutations())
+
+    def test_correct_untrusted_linked_caps_layout_remains_read_only_compatible(self):
+        self.create_current_caps()
+        directory = self.linked_caps_directory()
+        self.set_fake_metadata(directory, uid=1234, mode=0o777)
+        identities = {path.name: path.stat().st_ino for path in directory.iterdir()}
+        result = self.invoke("--bind")
+        self.assertEqual(result.returncode, 0, result.stderr)
+        self.assertEqual({path.name: path.stat().st_ino for path in directory.iterdir()}, identities)
+        self.assertTrue((self.root / "dev/nvidia-caps").is_symlink())
+        self.assertFalse(self.caps_mutations())
+
+    def test_create_rechecks_caps_trust_after_mktemp_before_privileged_operations(self):
+        directory = self.root / "dev/nvidia-caps"
+        receipt = self.receipt(2, mode=0o400)
+        victim = self.root / "stage-victim"
+        victim.mkdir()
+        protected = victim / "node"
+        protected.write_text("unrelated staging target")
+        before = (protected.stat().st_ino, protected.stat().st_mode, protected.read_bytes())
+        self.env["NODE_CAPS_UNSAFE_AFTER_MKTEMP"] = "stage-link"
+        result = self.invoke("--restore-caps", receipt)
+        self.assertNotEqual(result.returncode, 0)
+        self.assertTrue(self.calls("mktemp"))
+        self.assertFalse(self.calls("mknod") + self.calls("chmod") + self.calls("chown") +
+                         self.calls("ln") + self.calls("rm"))
+        self.assertEqual((protected.stat().st_ino, protected.stat().st_mode, protected.read_bytes()), before)
+        self.assertFalse((directory / "nvidia-cap2").exists())
+
+    def test_metadata_repair_rechecks_caps_trust_after_mktemp(self):
+        target = self.create_fake_char("nvidia-cap2", 240, 2, mode=0o444, uid=999, gid=888)
+        before = (target.stat().st_ino, self.fake_metadata()[str(target)])
+        self.env["NODE_CAPS_UNSAFE_AFTER_MKTEMP"] = "owner"
+        result = self.invoke("--reconcile-caps", "--only-removed", self.receipt(2, mode=0o400, uid=123, gid=456))
+        self.assertNotEqual(result.returncode, 0)
+        self.assertTrue(self.calls("mktemp"))
+        self.assertFalse(self.calls("mknod") + self.calls("chmod") + self.calls("chown") +
+                         self.calls("ln") + self.calls("rm"))
+        self.assertEqual((target.stat().st_ino, self.fake_metadata()[str(target)]), before)
+
+    def recovery_state(self, namespace):
+        directory = self.root / "run" / namespace
+        directory.mkdir(mode=0o700, exist_ok=True)
+        lock = directory / "lock"
+        if not lock.exists():
+            lock.touch(mode=0o600)
+        return directory, lock
+
+    def test_provisioning_refuses_saved_or_pending_journals_in_both_namespaces(self):
+        for namespace in ("nvdriver-dev-reload-caps", "nvidia-rs-dev-reload"):
+            directory, _ = self.recovery_state(namespace)
+            journal = directory / "journal.json"
+            for pending in (False, True):
+                with self.subTest(namespace=namespace, pending=pending):
+                    journal.write_text(json.dumps({"schema": 2, "cleanup_pending": pending,
+                                                   "receipts": [self.receipt(2, mode=0o400)]}))
+                    result = self.invoke("--bind")
+                    self.assertNotEqual(result.returncode, 0)
+                    self.assertIn("recovery journal", result.stderr)
+                    self.assertEqual(self.unselected(), self.original)
+                    self.assertFalse(self.calls("mount") + self.calls("umount") + self.calls("rm") + self.calls("mknod"))
+                    journal.unlink()
+
+    def test_default_reconcile_and_layout_refuse_malformed_linked_or_directory_journal(self):
+        for namespace, command in (("nvdriver-dev-reload-caps", "--reconcile-caps"),
+                                   ("nvidia-rs-dev-reload", "--check-layout")):
+            directory, _ = self.recovery_state(namespace)
+            journal = directory / "journal.json"
+            for shape in ("malformed", "dangling-link", "directory"):
+                with self.subTest(command=command, shape=shape):
+                    if shape == "malformed":
+                        journal.write_text("not valid JSON")
+                    elif shape == "dangling-link":
+                        journal.symlink_to(self.root / "absent-journal")
+                    else:
+                        journal.mkdir()
+                    result = self.invoke(command)
+                    self.assertNotEqual(result.returncode, 0)
+                    self.assertIn("recovery journal", result.stderr)
+                    self.assertEqual(self.unselected(), self.original)
+                    self.assertFalse(self.caps_mutations())
+                    journal.rmdir() if shape == "directory" else journal.unlink()
+
+    def test_real_held_lock_without_journal_refuses_even_with_inherited_descriptor(self):
+        for namespace in ("nvdriver-dev-reload-caps", "nvidia-rs-dev-reload"):
+            _, path = self.recovery_state(namespace)
+            with self.subTest(namespace=namespace), path.open("r+") as lock:
+                fcntl.flock(lock.fileno(), fcntl.LOCK_EX | fcntl.LOCK_NB)
+                self.env["NV_RS_DEV_RELOAD_CAPS_LOCK_FD"] = str(lock.fileno())
+                self.env["NV_RS_DEV_RELOAD_LOCK_FD"] = str(lock.fileno())
+                result = self.invoke("--bind", pass_fds=(lock.fileno(),))
+                self.assertNotEqual(result.returncode, 0)
+                self.assertIn("cannot acquire reload transaction lock", result.stderr)
+                self.assertEqual(self.unselected(), self.original)
+                self.assertFalse(self.calls("mount") + self.calls("rm") + self.calls("mknod"))
+        self.env.pop("NV_RS_DEV_RELOAD_CAPS_LOCK_FD")
+        self.env.pop("NV_RS_DEV_RELOAD_LOCK_FD")
+
+    def test_selected_and_receipt_only_recovery_work_with_held_locks_and_journals(self):
+        locks = []
+        for namespace in ("nvdriver-dev-reload-caps", "nvidia-rs-dev-reload"):
+            directory, path = self.recovery_state(namespace)
+            (directory / "journal.json").write_text("pending recovery metadata")
+            lock = path.open("r+")
+            self.addCleanup(lock.close)
+            fcntl.flock(lock.fileno(), fcntl.LOCK_EX | fcntl.LOCK_NB)
+            locks.append(lock)
+        result = self.run_helper("nvidia0")
+        self.assertEqual(result.returncode, 0, result.stderr)
+        receipt = self.receipt(2, mode=0o400, uid=123, gid=456)
+        result = self.invoke("--restore-caps", receipt)
+        self.assertEqual(result.returncode, 0, result.stderr)
+        target = self.root / "dev/nvidia-caps/nvidia-cap2"
+        self.assertEqual(self.fake_metadata()[str(target)], {"mode": 0o400, "uid": 123, "gid": 456})
+        self.forget_fake_char(target)
+        result = self.invoke("--reconcile-caps", "--only-removed")
+        self.assertEqual(result.returncode, 0, result.stderr)
+        self.assertFalse(target.exists())
+        result = self.invoke("--reconcile-caps", "--only-removed", receipt)
+        self.assertEqual(result.returncode, 0, result.stderr)
+        self.assertEqual(self.fake_metadata()[str(target)], {"mode": 0o400, "uid": 123, "gid": 456})
+        self.assertFalse((self.root / "dev/nvidia-caps/nvidia-cap4323").exists())
+        self.assertEqual(self.unselected(), self.original)
+        self.assertFalse(self.calls("flock"))
+
+    def test_default_provisioning_resumes_only_after_journal_clear_and_lock_release(self):
+        self.cap.unlink()
+        directory, path = self.recovery_state("nvdriver-dev-reload-caps")
+        journal = directory / "journal.json"
+        journal.write_text("recovery pending")
+        result = self.invoke("--reconcile-caps")
+        self.assertNotEqual(result.returncode, 0)
+        with path.open("r+") as lock:
+            fcntl.flock(lock.fileno(), fcntl.LOCK_EX | fcntl.LOCK_NB)
+            journal.unlink()
+            result = self.invoke("--reconcile-caps")
+            self.assertNotEqual(result.returncode, 0)
+            self.assertFalse(self.calls("mknod"))
+        result = self.invoke("--reconcile-caps")
+        self.assertEqual(result.returncode, 0, result.stderr)
+        self.assertEqual(self.fake_metadata()[str(self.root / "dev/nvidia-caps/nvidia-cap2")]["mode"], 0o444)
+
+    def test_provisioning_refuses_unsafe_state_directories_and_locks(self):
+        for fault in ("directory-owner", "directory-mode", "directory-link", "directory-file",
+                      "lock-owner", "lock-mode", "lock-link", "lock-hardlink", "lock-directory"):
+            with self.subTest(fault=fault):
+                run = self.root / "run"
+                shutil.rmtree(run)
+                run.mkdir()
+                metadata = {path: value for path, value in self.fake_metadata().items()
+                            if not Path(path).is_relative_to(run)}
+                (self.root / "metadata.json").write_text(json.dumps(metadata))
+                directory, lock = self.recovery_state("nvdriver-dev-reload-caps")
+                if fault == "directory-owner":
+                    self.set_fake_metadata(directory, uid=1234)
+                elif fault == "directory-mode":
+                    directory.chmod(0o755)
+                elif fault == "directory-link":
+                    retained = run / "retained-directory"
+                    directory.rename(retained)
+                    directory.symlink_to(retained)
+                elif fault == "directory-file":
+                    shutil.rmtree(directory)
+                    directory.write_text("foreign path")
+                elif fault == "lock-owner":
+                    self.set_fake_metadata(lock, uid=1234)
+                elif fault == "lock-mode":
+                    lock.chmod(0o644)
+                elif fault == "lock-link":
+                    lock.unlink()
+                    lock.symlink_to(self.sentinel)
+                elif fault == "lock-hardlink":
+                    os.link(lock, run / "other-lock-name")
+                else:
+                    lock.unlink()
+                    lock.mkdir()
+                result = self.invoke("--bind")
+                self.assertNotEqual(result.returncode, 0)
+                self.assertEqual(self.unselected(), self.original)
+                self.assertFalse(self.calls("mount") + self.calls("rm") + self.calls("mknod"))
+
+    def test_provisioning_rechecks_directory_and_lock_identity_after_flock(self):
+        for replacement in ("lock", "directory"):
+            with self.subTest(replacement=replacement):
+                shutil.rmtree(self.root / "run")
+                (self.root / "run").mkdir()
+                (self.root / "protocol-replaced-at-flock").unlink(missing_ok=True)
+                self.env["NODE_REPLACE_PROTOCOL_AT_FLOCK"] = replacement
+                result = self.invoke("--bind")
+                self.assertNotEqual(result.returncode, 0)
+                self.assertTrue((self.root / "protocol-replaced-at-flock").exists())
+                self.assertEqual(self.unselected(), self.original)
+                self.assertFalse(self.calls("mount") + self.calls("rm") + self.calls("mknod"))
+
+    def test_provisioning_holds_both_real_locks_through_alias_and_caps_mutations(self):
+        self.env["NODE_REQUIRE_PROVISION_LOCKS"] = "1"
+        result = self.invoke("--bind")
+        self.assertEqual(result.returncode, 0, result.stderr)
+        checked = [json.loads(line) for line in (self.root / "locked-mutations.jsonl").read_text().splitlines()]
+        self.assertTrue(any(call[0] == "mount" for call in checked))
+        self.assertTrue(any(call[0] == "mknod" for call in checked))
+        for namespace in ("nvdriver-dev-reload-caps", "nvidia-rs-dev-reload"):
+            with (self.root / "run" / namespace / "lock").open("r+") as lock:
+                fcntl.flock(lock.fileno(), fcntl.LOCK_EX | fcntl.LOCK_NB)
+
+    def test_layout_preflight_creates_only_private_coordination_paths_under_permissive_umask(self):
+        previous = os.umask(0)
+        try:
+            result = self.invoke("--check-layout")
+        finally:
+            os.umask(previous)
+        self.assertEqual(result.returncode, 0, result.stderr)
+        self.assertEqual(self.unselected(), self.original)
+        self.assertFalse(self.caps_mutations())
+        for namespace in ("nvdriver-dev-reload-caps", "nvidia-rs-dev-reload"):
+            directory = self.root / "run" / namespace
+            self.assertEqual(stat.S_IMODE(directory.stat().st_mode), 0o700)
+            self.assertEqual(stat.S_IMODE((directory / "lock").stat().st_mode), 0o600)
+            self.assertEqual([entry.name for entry in directory.iterdir()], ["lock"])
 
 
 if __name__ == "__main__":
