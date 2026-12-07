@@ -100,6 +100,10 @@ markers from earlier interrupted installs remain. A failed or interrupted
 publication leaves the affected releases marked; the Arch integration refuses to build an image from
 such a store. Reinstall each marked release successfully before rebuilding.
 Installing a different release does not clear an earlier release's marker.
+Forced termination, such as SIGKILL, cannot run the cleanup handler and may
+leave a marker even before the first replacement. Treat it conservatively as
+an interrupted install: successfully reinstall each marked release, then
+rebuild the initramfs. The marker does not assert that a replacement occurred.
 The marker and lock coordinate running processes and interrupted installs;
 they do not make the set of files crash-atomic or guarantee durability across
 power loss. After an interrupted update or a repair, rebuild the initramfs:
@@ -113,8 +117,21 @@ family's image, and it does not participate in the installer's lock or marker
 protocol. Those controls protect the initramfs builder's multi-file snapshot;
 they are not a runtime release-commit barrier. A new installation interrupted
 before publishing the selected image can still leave that image absent.
-Keep the live firmware search paths root-controlled, as required for the stock
-firmware paths too; the Linux firmware API does not authenticate publishers.
+
+### Runtime trust requirements
+
+Supported live deployment requires trusted administrators to control the entire
+firmware search path and its contents, including the retained store. This also
+applies to kernel-version-specific locations and any administrator-configured
+`firmware_class.path` override in the [Linux firmware search order](https://docs.kernel.org/driver-api/firmware/fw_search_path.html).
+Do not use a path that an untrusted local user can write. The privileged installer
+rejects unsafe store paths; it does not repair unrelated firmware search paths
+or prevent an administrator from changing permissions afterward.
+
+The adapter uses the existing Linux firmware API and security policy. Install-time
+and initramfs checks do not authenticate a publisher on each live request or
+replace the host's control of its firmware sources. In particular, keeping a
+trusted default store does not protect a writable higher-priority override.
 
 ## Install on the host
 
@@ -173,8 +190,12 @@ effective user's ownership and root-owned ancestors. Symbolic links and
 group/other-writable store paths are rejected, including sticky directories.
 Root-owned sticky ancestors outside the store, such as `/tmp`, remain supported.
 The lock must be owned by the effective user with no group or other permissions.
-Unsafe paths, an absent or unsafe lock, and incomplete releases make the
-configuration fail, stopping mkinitcpio before it replaces an output image.
+Unsafe paths, an absent or unsafe lock in a populated store, and incomplete
+releases make the configuration fail, stopping mkinitcpio before it replaces
+an output image. A trusted, entirely empty store without a lock is treated as
+not yet initialized and leaves the existing stock-only configuration unchanged.
+This covers interruption between the first store-directory creation and lock
+creation; no private paths are enumerated or added in that case.
 Keep the store under trusted administration: these checks establish filesystem
 control, not independent authentication of a firmware publisher.
 
