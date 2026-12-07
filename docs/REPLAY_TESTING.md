@@ -63,6 +63,63 @@ stop before device checks. A capture timeout stops the remaining workload sequen
 `--update` updates the accepted candidate divergence baseline; it does not turn a candidate
 capture into an original-driver golden.
 
+## Compare saved recordings offline
+
+Run the comparator from the repository root with an existing candidate recording:
+
+```sh
+python3 tools/ioctl_capture/replay_diff.py diff \
+  captures/golden/stock-620.73.04.json cuda-basic \
+  captures/ours/cuda-basic.jsonl
+```
+
+The arguments after `diff` are the golden file, its workload name, and the
+candidate JSONL file. The committed golden contains `nvidia-smi-L`,
+`nvidia-smi`, and `cuda-basic`. This command reads the recordings without
+opening GPU devices or loading modules.
+
+Without a baseline, exit status 0 means the normalized comparison found no
+differences; differences return 1. Add
+`--baseline captures/baseline/cuda-basic.json` to compare against an existing
+set of accepted differences. In that mode, 0 means no new differences under
+the comparator's matching rules, and resolved differences are counted without
+changing the baseline file. Extra or missing steps match the normalized kind, command/class or
+node/request fields, parameter size when present, and status. Supported InfoROM
+object selectors also distinguish otherwise equal controls.
+
+Baseline matching counts occurrences. If a baseline accepts one occurrence
+and the candidate contains two, the additional occurrence is new.
+Input errors can also return nonzero; read the diagnostic before treating a
+failure as a driver regression.
+
+The golden records the stock driver's transcript. A baseline records accepted
+candidate divergences from that transcript. Before updating a baseline, compare
+the number of printed `NEW` lines with the header's `new` count. The default
+`--limit` is 40; if the output is truncated, repeat the comparison with
+`--limit <count>` large enough to show every new difference. An update writes
+all current divergences, including those omitted from the printed list.
+
+After reviewing every new difference, replace the baseline explicitly:
+
+```sh
+mkdir -p captures/baseline
+python3 tools/ioctl_capture/replay_diff.py diff \
+  captures/golden/stock-620.73.04.json cuda-basic \
+  captures/ours/cuda-basic.jsonl \
+  --baseline captures/baseline/cuda-basic.json --update-baseline
+```
+
+Updating a baseline accepts the current differences and leaves the golden
+unchanged. The comparator checks the normalized ioctl sequence and statuses.
+Parameter sizes are compared for aligned `RM_CONTROL` and `RM_ALLOC` steps;
+extra or missing steps retain their parameter sizes in the signatures. Generic
+ioctl steps compare their normalized node kind, request number, and status only.
+An `RM_CONTROL` or `RM_ALLOC` call with a negative `rc` becomes a generic
+ioctl step: its command or class and parameter size are omitted. Such calls
+can compare equal when their node kind, request number, and errno match,
+even if their commands, classes, or parameter sizes differ.
+The comparison does not validate GPU execution or memory contents.
+
 ## Files
 
 - `tools/ioctl_capture/nv_ioctl_capture.c`: `LD_PRELOAD` shim; records each `/dev/nvidia*` ioctl
@@ -96,12 +153,12 @@ capture into an original-driver golden.
 - `captures/golden/known-gaps.tsv`: controls the stock driver served that our 580-derived table does
   not match. The offline test fails on a new entry and on a stale one.
 - `captures/baseline/*.json`: divergences of the candidate driver you accept, written locally by
-  `replay_live.sh --update`. The ordinary live gate fails on new divergences and reports fixed
-  ones, counting repeated occurrences. If a baseline accepts one occurrence of a
-  divergence and the candidate contains two, the extra occurrence is new.
-  Review an existing baseline with the new comparator
-  before updating it, since divergence descriptions now include parameter sizes and InfoROM
-  object types. The offline `diff` command can update it from an existing recording.
+  `replay_live.sh --update` or `replay_diff.py diff --update-baseline`.
+  The ordinary gate reports new and fixed divergences without rewriting the baseline
+  and counts repeated occurrences. If a baseline accepts one occurrence and the
+  candidate contains two, the extra occurrence is new. Review an existing baseline
+  before updating it because signatures include parameter sizes and InfoROM object
+  types. Baseline files are local and are not committed.
 - Workloads: `nvidia-smi -L`, `nvidia-smi`, `tools/ioctl_capture/cuda_basic.py` (cuInit, context,
   alloc, H2D, D2H, free, destroy). Add a workload by recording it with `run` and listing it in
   `replay_live.sh` and `replay_diff.py golden`.

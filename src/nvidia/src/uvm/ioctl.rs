@@ -354,6 +354,10 @@ pub fn route_of(command: u32) -> Option<&'static Route> {
 }
 
 pub fn route_for_abi(command: u32, abi: ClientAbi) -> Option<&'static Route> {
+    // A selected GMC profile defines the complete userspace interface.
+    if crate::rmapi::abi::current() == crate::rmapi::abi::Abi::Gmc {
+        return route_active(command);
+    }
     // 620.73.04 uvm_ioctl.h removed the leading channel GPU UUID and the free length.
     static UNREGISTER_CHANNEL_R620: Route = route(
         UVM_UNREGISTER_CHANNEL,
@@ -369,6 +373,30 @@ pub fn route_for_abi(command: u32, abi: ClientAbi) -> Option<&'static Route> {
         (ClientAbi::R620, UVM_FREE) => Some(&FREE_R620),
         _ => route_of(command),
     }
+}
+
+/// The route of `command` under the active RM API (see `rmapi::abi`).
+pub fn route_in(abi: crate::rmapi::abi::Abi, command: u32) -> Option<&'static Route> {
+    match abi {
+        crate::rmapi::abi::Abi::R580 => route_of(command),
+        // a GMCAPI release: the profile's routes (blocks that changed, new commands), its removed commands
+        // unknown, everything else as 580.178.04 (`tools/driver_profile.py`, from the release's `uvm_ioctl.h`)
+        crate::rmapi::abi::Abi::Gmc => {
+            let uvm = &crate::profile::current().uvm;
+            if uvm.removed.contains(&command) {
+                return None;
+            }
+            uvm.routes
+                .iter()
+                .find(|route| route.command == command)
+                .or_else(|| route_of(command))
+        }
+    }
+}
+
+/// [`route_in`] for the interface the driver presents.
+pub fn route_active(command: u32) -> Option<&'static Route> {
+    route_in(crate::rmapi::abi::current(), command)
 }
 
 /// Linux error numbers the module returns from the system call itself.

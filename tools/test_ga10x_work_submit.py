@@ -55,6 +55,7 @@ FIXTURE = r'''
 use std::cell::RefCell;
 use std::collections::VecDeque;
 
+const GPU_ID: u32 = 0x44;
 const CLIENT: u32 = 0x11;
 const CHANNEL: u32 = 0x22;
 const GROUP: u32 = 0x33;
@@ -71,7 +72,7 @@ const TOKEN: u32 = 0x0035_0abc;
 #[derive(Clone, Debug, PartialEq, Eq)]
 enum Event {
     Read(u32, u32),
-    Write(u64, Vec<u8>, i32),
+    Write(u64, Vec<u8>, u32),
 }
 
 struct Io {
@@ -208,9 +209,15 @@ impl Fixture {
     }
 }
 
+unsafe fn nv_rs_pci_gpu_id(pci: *const RefCell<Io>) -> u32 {
+    assert!(!pci.is_null());
+    GPU_ID
+}
+
 unsafe fn nv_rs_rmapi_os_kernel_write(
-    handle: u64, offset: u64, source: *const u8, bytes: usize,
-) -> i32 {
+    gpu_id: u32, handle: u64, offset: u64, source: *const u8, bytes: usize,
+) -> u32 {
+    assert_eq!(gpu_id, GPU_ID, "notifier writes must retain the GPU identity");
     assert_ne!(handle, 0, "absent notifier must not reach the bridge");
     assert!(matches!(bytes, 2 | 4), "unexpected notifier write width");
     let mut io = unsafe { &*(handle as usize as *const RefCell<Io>) }.borrow_mut();

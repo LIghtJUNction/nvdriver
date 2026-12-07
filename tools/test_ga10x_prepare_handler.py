@@ -22,6 +22,7 @@ FUNCTIONS = (
     ("ssize_t", "prepare_reload_store"),
     ("int", "nv_rs_rmapi_owner_open_begin"),
     ("void", "nv_rs_rmapi_owner_open_end"),
+    ("int", "nv_rs_rmapi_gpu_open_index"),
     ("int", "nv_rs_rmapi_gpu_open_file"),
     ("int", "nv_rs_rmapi_kernel_open_gpu"),
     ("int", "nv_rs_rmapi_dmabuf_admit"),

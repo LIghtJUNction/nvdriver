@@ -1532,6 +1532,15 @@ impl<const R: usize, const C: usize> VaSpace<R, C> {
     }
 
     /// `uvm_api_free` -> `uvm_free`.
+    /// The 615 profile, like R620, frees the complete range starting at base.
+    fn free_615(
+        &mut self,
+        backend: &mut impl Backend,
+        block: &[u8],
+    ) -> Result<NvStatus, Unavailable> {
+        self.free(backend, get64(block, 0), None)
+    }
+
     fn free(
         &mut self,
         backend: &mut impl Backend,
@@ -2142,9 +2151,13 @@ impl<const R: usize, const C: usize> VaSpace<R, C> {
         block: &[u8],
         client_abi: ClientAbi,
     ) -> Result<NvStatus, Unavailable> {
-        let offset = match client_abi {
-            ClientAbi::R580 => 0x10,
-            ClientAbi::R620 => 0,
+        // Both GMC and R620 omit the leading GPU UUID from this block.
+        let offset = if crate::rmapi::abi::current() == crate::rmapi::abi::Abi::Gmc
+            || client_abi == ClientAbi::R620
+        {
+            0
+        } else {
+            0x10
         };
         let (client, object) = (get32(block, offset), get32(block, offset + 4));
         let Some(index) = self.channels.iter().position(|channel| {
@@ -2813,7 +2826,8 @@ impl<const R: usize, const C: usize> File<R, C> {
     }
 
     /// `uvm_ioctl`: `block` is the parameter block the adapter copied in, exactly
-    /// The configured client ABI determines its size. It is copied back whatever the status.
+    /// sized by the active profile and configured client ABI. It is copied back
+    /// whatever the status.
     /// `mm_target` is consulted by `UVM_MM_INITIALIZE` only (the file named by the `uvmFd`
     /// word at offset 0). Returns what the system call returns: 0 or a negative errno.
     pub fn ioctl(
@@ -3173,7 +3187,12 @@ impl<const R: usize, const C: usize> VaSpace<R, C> {
         command: u32,
         block: &mut [u8],
     ) -> Result<NvStatus, Unavailable> {
+        let r615 = crate::rmapi::abi::current() == crate::rmapi::abi::Abi::Gmc;
         Ok(match command {
+            // 615.71.09: the session/counter/event-queue commands (new layouts) and the residency and dma-buf
+            // commands are not ported; their blocks are routed at the 615 sizes and answered NOT_SUPPORTED
+            0x0a | 0x0c..=0x11 | 0x51..=0x55 if r615 => status::NOT_SUPPORTED,
+            ioctl::UVM_FREE if r615 => self.free_615(backend, block)?,
             ioctl::UVM_PAGEABLE_MEM_ACCESS => {
                 // uvm_va_space_pageable_mem_access_supported.
                 block[0] = u8::from(self.mm_enabled(environment) && environment.pageable_memory);
