@@ -807,6 +807,48 @@ class FirmwareStoreTests(unittest.TestCase):
     def test_initramfs_preserves_entries_without_private_store(self):
         self.assertEqual(self.initramfs_files(), ["/unrelated"])
 
+    def test_initramfs_accepts_trusted_empty_store_after_first_install_stops(self):
+        source = self.archive("580.178.04")
+        lock = self.dest / STORE_LOCK
+        open_file = installer.os.open
+
+        def interrupted_open(path, flags, *args, **kwargs):
+            if Path(path) == lock:
+                raise OSError("interrupted before lock creation")
+            return open_file(path, flags, *args, **kwargs)
+
+        with mock.patch.object(installer.os, "open", side_effect=interrupted_open):
+            with self.assertRaisesRegex(OSError, "interrupted before lock creation"):
+                installer.install_archives([source], self.dest)
+        self.assertTrue(lock.parent.is_dir())
+        self.assertEqual(list(lock.parent.iterdir()), [])
+        self.assertEqual(self.initramfs_files(), ["/unrelated"])
+        self.assertEqual(list(lock.parent.iterdir()), [])
+
+        if REAL_EUID != 0:
+            lock.parent.chmod(0o111)
+            result = self.initramfs_result()
+            self.assertNotEqual(result.returncode, 0, result.stderr)
+            self.assertEqual(result.stdout.splitlines(), ["/unrelated"])
+        lock.parent.chmod(0o1777)
+        result = self.initramfs_result()
+        self.assertNotEqual(result.returncode, 0, result.stderr)
+        self.assertEqual(result.stdout.splitlines(), ["/unrelated"])
+
+    def test_initramfs_missing_lock_rejects_hidden_contents_and_dangling_lock(self):
+        for index, entry in enumerate((".hidden", "unexpected", "dangling-lock")):
+            with self.subTest(entry=entry):
+                self.dest = self.root / f"missing-lock-{index}"
+                lock = self.dest / STORE_LOCK
+                lock.parent.mkdir(parents=True)
+                if entry == "dangling-lock":
+                    lock.symlink_to(lock.parent / "absent-lock")
+                else:
+                    (lock.parent / entry).write_bytes(b"not an empty store")
+                result = self.initramfs_result()
+                self.assertNotEqual(result.returncode, 0, result.stderr)
+                self.assertEqual(result.stdout.splitlines(), ["/unrelated"])
+
     def test_initramfs_includes_installed_and_compressed_images(self):
         expected = {"/unrelated"}
         for relative in ("580.178.04/gsp_ga10x.bin", "580.196.07/gsp_tu10x.bin.xz",
