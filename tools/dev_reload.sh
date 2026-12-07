@@ -159,14 +159,55 @@ restore_saved_devices() (
     restore_status=0
     apply_saved_aliases --bind || restore_status=1
     # Capability nodes and standard aliases can recover independently.
-    if ! sudo bash tools/bind_dev_nodes.sh --reconcile-caps; then
-        echo "failed to reconcile capability device nodes" >&2
-        restore_status=1
+    if [ "${1:-}" = reload ]; then
+        if ! sudo bash tools/bind_dev_nodes.sh --reconcile-caps; then
+            echo "failed to reconcile capability device nodes" >&2
+            restore_status=1
+        fi
+    elif [ -n "$CAPS_REMOVED" ]; then
+        set -f
+        # The cleanup helper reports only successfully removed fixed minors.
+        # Validate its output and keep argument splitting inside this subshell.
+        # shellcheck disable=SC2086
+        set -- $CAPS_REMOVED
+        for minor do
+            case "$minor" in
+                1|2|4323) ;;
+                *) echo "invalid removed capability minor: $minor" >&2; exit 1 ;;
+            esac
+        done
+        if ! sudo bash tools/bind_dev_nodes.sh --restore-caps "$@"; then
+            echo "failed to restore removed capability device nodes" >&2
+            restore_status=1
+        fi
     fi
     exit "$restore_status"
 )
 
+restore_display_modules() (
+    restore_status=0
+    if [ "$RELOAD_MODESET" -ne 0 ] && [ ! -e /sys/module/nvidia_rs_modeset ]; then
+        # shellcheck disable=SC2086
+        sudo insmod "$MODESET_KO" $MODESET_ARGS || restore_status=1
+    fi
+    if [ "$restore_status" -eq 0 ] && [ "$RELOAD_DRM" -ne 0 ] && [ ! -e /sys/module/nvidia_rs_drm ]; then
+        # shellcheck disable=SC2086
+        sudo insmod "$DRM_KO" $DRM_ARGS || restore_status=1
+    fi
+    exit "$restore_status"
+)
+
+restore_persistence() {
+    [ "$PERSISTED" -ne 0 ] || return 0
+    if ! sudo systemctl start nvidia-persistenced 2>/dev/null ||
+       ! systemctl is-active --quiet nvidia-persistenced 2>/dev/null; then
+        echo "failed to restore the active persistence service" >&2
+        return 1
+    fi
+}
+
 SAVED_ALIASES=""
+CAPS_REMOVED=""
 if [ -e /sys/module/nvidia_rs ]; then
     # A failed snapshot must precede service shutdown or alias changes.
     SAVED_ALIASES=$(snapshot_aliases) || exit 1
@@ -178,31 +219,21 @@ if [ -e /sys/module/nvidia_rs ]; then
         echo "these processes hold nvidia_rs nodes; close them first:"
         echo "$H"
         # Nothing was torn down yet: put the service back.
-        [ "$PERSISTED" -eq 0 ] || sudo systemctl start nvidia-persistenced 2>/dev/null
+        restore_persistence
         exit 1
     fi
-    # Mounted aliases keep old inodes across reload. Preserve the exact set.
-    if ! apply_saved_aliases --unbind; then
-        echo "failed to unbind /dev/nvidia* node aliases; aborting reload" >&2
-        restore_saved_devices || echo "failed to restore all original device nodes" >&2
-        [ "$PERSISTED" -eq 0 ] || sudo systemctl start nvidia-persistenced 2>/dev/null
-        exit 1
-    fi
-    # Prove ownership while the old dynamic caps major is still registered.
-    # After unregistering it, an identical major may belong to another driver.
-    if ! sudo bash tools/bind_dev_nodes.sh --unbind-caps; then
-        echo "failed to remove old capability device nodes; aborting reload" >&2
-        restore_saved_devices || echo "failed to restore all original device nodes" >&2
-        [ "$PERSISTED" -eq 0 ] || sudo systemctl start nvidia-persistenced 2>/dev/null
-        exit 1
+    if [ "$RELOAD_DRM" -ne 0 ] || [ "$RELOAD_MODESET" -ne 0 ]; then
+        # A display rmmod can outlive this invocation. Keep the original nodes
+        # and service observable until it finishes, so a retry can snapshot them.
+        restore_persistence || exit 1
     fi
     if [ "$RELOAD_DRM" -ne 0 ]; then
         rmmod_rc=0
         rmmod_wait nvidia_rs_drm || rmmod_rc=$?
         if [ "$rmmod_rc" -ne 0 ]; then
             if [ "$rmmod_rc" -ne 124 ]; then
+                restore_display_modules || echo "failed to restore display modules" >&2
                 restore_saved_devices || echo "failed to restore all original device nodes" >&2
-                [ "$PERSISTED" -eq 0 ] || sudo systemctl start nvidia-persistenced 2>/dev/null
             fi
             exit 1
         fi
@@ -211,16 +242,44 @@ if [ -e /sys/module/nvidia_rs ]; then
         rmmod_rc=0
         rmmod_wait nvidia_rs_modeset || rmmod_rc=$?
         if [ "$rmmod_rc" -ne 0 ]; then
-            if [ "$rmmod_rc" -ne 124 ] && [ "$RELOAD_DRM" -ne 0 ] && [ -e /sys/module/nvidia_rs_modeset ]; then
-                # shellcheck disable=SC2086
-                sudo insmod "$DRM_KO" $DRM_ARGS || echo "failed to restore $DRM_KO after nvidia_rs_modeset rmmod failure" >&2
-            fi
             if [ "$rmmod_rc" -ne 124 ]; then
+                restore_display_modules || echo "failed to restore display modules" >&2
                 restore_saved_devices || echo "failed to restore all original device nodes" >&2
-                [ "$PERSISTED" -eq 0 ] || sudo systemctl start nvidia-persistenced 2>/dev/null
             fi
             exit 1
         fi
+    fi
+    if [ "$RELOAD_DRM" -ne 0 ] || [ "$RELOAD_MODESET" -ne 0 ]; then
+        stop_status=0
+        sudo systemctl stop nvidia-persistenced 2>/dev/null || stop_status=$?
+        H=$(holders)
+        if [ -n "$H" ] || { [ "$stop_status" -ne 0 ] && [ "$PERSISTED" -ne 0 ]; }; then
+            echo "cannot enter core teardown after display removal; restoring display modules" >&2
+            [ -z "$H" ] || printf '%s\n' "$H" >&2
+            restore_display_modules || echo "failed to restore display modules" >&2
+            restore_saved_devices || echo "failed to restore all original device nodes" >&2
+            restore_persistence
+            exit 1
+        fi
+    fi
+    # Mounted aliases keep old inodes across reload. Preserve the exact set.
+    if ! apply_saved_aliases --unbind; then
+        echo "failed to unbind /dev/nvidia* node aliases; aborting reload" >&2
+        restore_display_modules || echo "failed to restore display modules" >&2
+        restore_saved_devices || echo "failed to restore all original device nodes" >&2
+        restore_persistence
+        exit 1
+    fi
+    # Prove ownership while the old dynamic caps major is still registered.
+    # After unregistering it, an identical major may belong to another driver.
+    caps_status=0
+    CAPS_REMOVED=$(sudo bash tools/bind_dev_nodes.sh --unbind-caps) || caps_status=$?
+    if [ "$caps_status" -ne 0 ]; then
+        echo "failed to remove old capability device nodes; aborting reload" >&2
+        restore_display_modules || echo "failed to restore display modules" >&2
+        restore_saved_devices || echo "failed to restore all original device nodes" >&2
+        restore_persistence
+        exit "$caps_status"
     fi
     # Every PCI domain, not only 0000.
     for d in /sys/bus/pci/drivers/nvidia_rs/*:*:*.*; do
@@ -265,7 +324,7 @@ if [ -e /sys/module/nvidia_rs ]; then
     # A failed display-module load or udev settle can still leave healthy core
     # nodes. Restore everything available without hiding the original failure.
     sudo udevadm settle || load_status=1
-    restore_saved_devices || load_status=1
+    restore_saved_devices reload || load_status=1
 fi
 [ "$load_status" -eq 0 ] || exit 1
 sudo journalctl -k --no-pager --since "$STAMP" -g 'nvidia_rs' | grep -v 'TRACE' | tail -40

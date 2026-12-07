@@ -10,9 +10,11 @@ import json
 import os
 from pathlib import Path
 import shutil
+import signal
 import subprocess
 import sys
 import tempfile
+import time
 import unittest
 
 
@@ -53,12 +55,21 @@ def mounted():
 def save_mounted(names):
     (root / "mounted.json").write_text(json.dumps(sorted(names)))
 
+def save_generation(alias, generation=None):
+    state = root / "mounted-generations.json"
+    values = json.loads(state.read_text()) if state.exists() else {}
+    if generation is None:
+        values.pop(alias, None)
+    else:
+        values[alias] = generation
+    state.write_text(json.dumps(values))
+
 if name == "sudo":
     while args and args[0] in ("-n", "--"):
         args.pop(0)
     sys.exit(subprocess.run(args, check=False).returncode)
 elif name == "sleep":
-    time.sleep(0.02)
+    time.sleep(0 if config.get("fast_poll") else 0.02)
     sys.exit(0)
 
 record(name, args)
@@ -72,13 +83,28 @@ elif name == "systemctl":
     if args[0] == "is-active":
         sys.exit(0 if service.exists() else 3)
     if args[0] == "stop":
+        counter = root / "service-stop-count"
+        count = int(counter.read_text()) + 1 if counter.exists() else 1
+        counter.write_text(str(count))
+        if count == config.get("service_stop_failure_at"):
+            sys.exit(5)
         service.unlink(missing_ok=True)
     elif args[0] == "start":
-        service.touch()
+        if not config.get("service_start_inactive"):
+            service.touch()
+elif name == "ls":
+    if args[:1] == ["-l"] and Path(args[-1]).name == "fd":
+        if config.get("holder_before_display") or (
+                config.get("holder_after_display") and (root / "display-removed").exists()):
+            print(f"fixture descriptor -> {root}/dev/nvidia0")
 elif name == "alias-helper":
     mode = args[0]
-    if mode in ("--unbind-caps", "--reconcile-caps"):
-        if args != [mode]:
+    if mode in ("--unbind-caps", "--reconcile-caps", "--restore-caps"):
+        if mode == "--restore-caps":
+            if (len(args) < 2 or len(set(args[1:])) != len(args[1:])
+                    or not set(args[1:]) <= {"1", "2", "4323"}):
+                sys.exit(2)
+        elif args != [mode]:
             sys.exit(2)
         registration = root / "caps-major"
         major = registration.read_text().strip() if registration.exists() else None
@@ -88,8 +114,23 @@ elif name == "alias-helper":
                 if (major is not None and not target.is_symlink() and target.is_file()
                         and target.read_text() == f"{major}:{minor}\n"):
                     target.unlink()
-                if config.get("caps_unbind_failure"):
-                    sys.exit(7)
+                    print(minor, flush=True)
+                    if (config.get("caps_unbind_failure")
+                            or minor == config.get("caps_unbind_failure_after")):
+                        sys.exit(7)
+        elif mode == "--restore-caps":
+            if major is None:
+                sys.exit(7)
+            failed = False
+            for minor in args[1:]:
+                target = root / "dev/nvidia-caps" / f"nvidia-cap{minor}"
+                expected = f"{major}:{minor}\n"
+                if target.exists() or target.is_symlink():
+                    if not target.is_file() or target.read_text() != expected:
+                        failed = True
+                else:
+                    target.write_text(expected)
+            sys.exit(7 if failed else 0)
         else:
             if config.get("caps_reconcile_failure"):
                 sys.exit(7)
@@ -114,6 +155,7 @@ elif name == "alias-helper":
         if mode == "--unbind":
             if alias in current:
                 current.remove(alias)
+                save_generation(alias)
                 if not target.is_symlink() and target.is_file():
                     target.unlink()
             if config.get("partial_unbind_failure") and index == 0:
@@ -124,16 +166,29 @@ elif name == "alias-helper":
                 target.unlink()
             target.touch()
             current.add(alias)
+            if alias == "nvidia-modeset":
+                save_generation(alias, int((root / "modeset-generation").read_text()))
         else:
             sys.exit(2)
     save_mounted(current)
 elif name == "rmmod":
     module = args[0]
+    delayed = config.get("delayed_rmmod") == module
+    if delayed:
+        (root / "delayed-rmmod-ready").write_text(str(os.getpid()))
+        (root / "delayed-rmmod-service").write_text(
+            "active" if (root / "service-active").exists() else "inactive")
+        while not (root / "release-rmmod").exists():
+            time.sleep(0.01)
     if config.get("rmmod_failure") == module:
         sys.exit(1)
     shutil.rmtree(root / "sys" / "module" / module, ignore_errors=True)
     if module == "nvidia_rs":
         (root / "caps-major").unlink(missing_ok=True)
+    else:
+        (root / "display-removed").touch()
+    if delayed:
+        (root / "delayed-rmmod-done").touch()
 elif name == "insmod":
     module = Path(args[0]).name.removesuffix(".ko")
     if config.get("insmod_failure") == module:
@@ -141,6 +196,9 @@ elif name == "insmod":
     (root / "sys" / "module" / module).mkdir(parents=True, exist_ok=True)
     if module == "nvidia_rs":
         (root / "caps-major").write_text("241\n")
+    elif module == "nvidia_rs_modeset":
+        generation = root / "modeset-generation"
+        generation.write_text(str(int(generation.read_text()) + 1))
 elif name == "tee":
     target = Path(args[-1])
     data = sys.stdin.read()
@@ -172,6 +230,8 @@ class ReloadAliasSelectionTests(unittest.TestCase):
         self.root = Path(self.temp.name)
         for directory in ("bin", "tools", "kernel-open", "dev", "proc", "sys/module"):
             (self.root / directory).mkdir(parents=True, exist_ok=True)
+        (self.root / "proc/123/fd").mkdir(parents=True)
+        (self.root / "proc/123/comm").write_text("fixture-client\n")
         (self.root / "sys/bus/pci/devices" / BDF).mkdir(parents=True)
         driver = self.root / "sys/bus/pci/drivers/nvidia_rs"
         driver.mkdir(parents=True)
@@ -186,12 +246,13 @@ class ReloadAliasSelectionTests(unittest.TestCase):
         caps = self.root / "dev/nvidia-caps"
         caps.mkdir()
         (self.root / "caps-major").write_text("240\n")
+        (self.root / "modeset-generation").write_text("0")
         for minor in (1, 2, 4323):
             (caps / f"nvidia-cap{minor}").write_text(f"240:{minor}\n")
         stub = self.root / "command_stub.py"
         stub.write_text("#!" + sys.executable + "\n" + COMMAND_STUB)
         stub.chmod(0o700)
-        for name in ("sudo", "systemctl", "mountpoint", "rmmod", "insmod", "tee", "sleep", "udevadm", "journalctl"):
+        for name in ("sudo", "systemctl", "mountpoint", "rmmod", "insmod", "tee", "sleep", "udevadm", "journalctl", "ls"):
             (self.root / "bin" / name).symlink_to(stub)
         for name, command in (("bind_dev_nodes.sh", "alias-helper"), ("dev_health.sh", "health")):
             script = self.root / "tools" / name
@@ -214,11 +275,15 @@ class ReloadAliasSelectionTests(unittest.TestCase):
             path.touch()
         for module in modules:
             (self.root / "sys/module" / module).mkdir(parents=True, exist_ok=True)
+        if "nvidia_rs_modeset" in modules:
+            (self.root / "modeset-generation").write_text("1")
+        generations = {"nvidia-modeset": 1} if "nvidia-modeset" in self.wanted else {}
+        (self.root / "mounted-generations.json").write_text(json.dumps(generations))
         self.config.update(config)
         (self.root / "config.json").write_text(json.dumps(self.config))
         (self.root / "mounted.json").write_text(json.dumps(sorted(self.wanted)))
 
-    def run_reload(self, *arguments):
+    def environment(self):
         env = dict(os.environ)
         env.pop("BASH_ENV", None)
         env.pop("ENV", None)
@@ -228,12 +293,18 @@ class ReloadAliasSelectionTests(unittest.TestCase):
             "NV_ALIAS_TEST_PYTHON": sys.executable,
             "NV_RS_DEV_RELOAD_BDF": BDF,
         })
-        self.result = subprocess.run(
-            [self.shell, str(self.script), *arguments], cwd=self.root, env=env,
-            text=True, stdout=subprocess.PIPE, stderr=subprocess.PIPE, timeout=20,
-        )
+        return env
+
+    def read_events(self):
         log = self.root / "commands.jsonl"
         self.events = [json.loads(line) for line in log.read_text().splitlines()] if log.exists() else []
+
+    def run_reload(self, *arguments):
+        self.result = subprocess.run(
+            [self.shell, str(self.script), *arguments], cwd=self.root, env=self.environment(),
+            text=True, stdout=subprocess.PIPE, stderr=subprocess.PIPE, timeout=20,
+        )
+        self.read_events()
         return self.result
 
     def calls(self, command):
@@ -276,13 +347,24 @@ class ReloadAliasSelectionTests(unittest.TestCase):
             else:
                 self.assertEqual(target.read_text(), f"{major}:{minor}\n")
 
-    def assert_caps_removed_before_teardown(self):
+    def assert_caps_removed_before_core_teardown(self):
         cleanup_event = {"command": "alias-helper", "args": ["--unbind-caps"]}
         self.assertIn(cleanup_event, self.events)
         cleanup = self.events.index(cleanup_event)
-        teardown = [index for index, event in enumerate(self.events) if event["command"] == "rmmod"]
+        teardown = [index for index, event in enumerate(self.events)
+                    if event == {"command": "rmmod", "args": ["nvidia_rs"]}]
         self.assertTrue(teardown, self.events)
         self.assertLess(cleanup, min(teardown), self.events)
+
+    def node_identity(self):
+        paths = [self.root / "dev" / name for name in ALIASES]
+        paths.extend(self.root / "dev/nvidia-caps" / f"nvidia-cap{minor}" for minor in (1, 2, 4323))
+        return {
+            str(path): None if not path.exists() and not path.is_symlink() else (
+                path.lstat().st_ino, path.lstat().st_mode,
+                str(path.readlink()) if path.is_symlink() else path.read_bytes(),
+            ) for path in paths
+        }
 
     def test_gpu_only_snapshot_and_module_arguments(self):
         self.fixture({"nvidia1"})
@@ -296,6 +378,7 @@ class ReloadAliasSelectionTests(unittest.TestCase):
             "kernel-open/nvidia_rs.ko", "pci_target=" + BDF,
             "runtime_engines=1", "debug_name=two words", "dyndbg=+p",
         ]])
+        self.assertEqual(sum(call[0] == "stop" for call in self.calls("systemctl")), 1)
 
     def test_uvm_only_snapshot(self):
         self.fixture({"nvidia-uvm"})
@@ -313,7 +396,7 @@ class ReloadAliasSelectionTests(unittest.TestCase):
         self.assertEqual(self.calls("alias-helper"), [["--unbind-caps"], ["--reconcile-caps"]])
         self.assertTrue((self.root / "caps-reconciled").exists())
         self.assert_caps(241)
-        self.assert_caps_removed_before_teardown()
+        self.assert_caps_removed_before_core_teardown()
         self.assert_snapshot_restored()
 
     def test_capability_failure_still_restores_all_standard_aliases(self):
@@ -364,6 +447,22 @@ class ReloadAliasSelectionTests(unittest.TestCase):
         self.assertTrue((self.root / "service-active").exists())
         self.assertTrue(any(call[0] == "start" for call in self.calls("systemctl")))
         self.assert_caps(240)
+        self.assertNotIn(["--reconcile-caps"], self.calls("alias-helper"))
+
+    def test_alias_failure_preserves_untouched_capability_layout(self):
+        self.fixture({"nvidia1", "nvidia-uvm"}, partial_unbind_failure=True)
+        caps = self.root / "dev/nvidia-caps"
+        (caps / "nvidia-cap1").unlink()
+        (caps / "nvidia-cap1").symlink_to(self.root / "sentinel")
+        (caps / "nvidia-cap2").unlink()
+        (caps / "nvidia-cap4323").write_text("unrelated capability owner\n")
+        original = {path: value for path, value in self.node_identity().items() if "/nvidia-caps/" in path}
+        result = self.run_reload()
+        self.assertNotEqual(result.returncode, 0, result)
+        self.assert_snapshot_restored()
+        self.assertEqual(original, {path: value for path, value in self.node_identity().items() if "/nvidia-caps/" in path})
+        self.assertEqual((self.root / "sentinel").read_text(), "unrelated device alias target\n")
+        self.assertFalse(any(call[0].endswith("caps") for call in self.calls("alias-helper")))
 
     def test_partial_caps_cleanup_failure_restores_nodes_without_teardown(self):
         self.fixture({"nvidiactl", "nvidia1"}, caps_unbind_failure=True)
@@ -374,28 +473,48 @@ class ReloadAliasSelectionTests(unittest.TestCase):
         self.assert_caps(240)
         self.assertFalse(self.calls("rmmod") + self.calls("insmod"), self.events)
         self.assertTrue((self.root / "service-active").exists())
+        self.assertIn(["--restore-caps", "1"], self.calls("alias-helper"))
+        self.assertNotIn(["--reconcile-caps"], self.calls("alias-helper"))
+
+    def test_partial_caps_cleanup_restores_only_deleted_owned_nodes(self):
+        self.fixture({"nvidiactl", "nvidia1"}, caps_unbind_failure_after=2)
+        caps = self.root / "dev/nvidia-caps"
+        foreign = caps / "nvidia-cap1"
+        foreign.write_text("239:1\n")
+        original = foreign.lstat().st_ino, foreign.read_bytes()
+        (caps / "nvidia-cap4323").unlink()
+        result = self.run_reload()
+        self.assertEqual(result.returncode, 7, result)
+        self.assert_snapshot_restored()
+        self.assertEqual((foreign.lstat().st_ino, foreign.read_bytes()), original)
+        self.assertEqual((caps / "nvidia-cap2").read_text(), "240:2\n")
+        self.assertFalse((caps / "nvidia-cap4323").exists())
+        self.assertIn(["--restore-caps", "2"], self.calls("alias-helper"))
+        self.assertNotIn(["--reconcile-caps"], self.calls("alias-helper"))
+        self.assertFalse(self.calls("rmmod") + self.calls("insmod"), self.events)
+        self.assertTrue((self.root / "service-active").exists())
 
     def test_drm_unload_failure_restores_exact_snapshot(self):
         self.fixture({"nvidia1"}, modules=("nvidia_rs_drm",), rmmod_failure="nvidia_rs_drm")
         result = self.run_reload()
         self.assertNotEqual(result.returncode, 0, result)
-        self.assert_helper_selection(["--unbind", "--bind"])
+        self.assert_helper_selection(["--bind"])
         self.assert_snapshot_restored()
         self.assertEqual(self.calls("rmmod"), [["nvidia_rs_drm"]])
         self.assertTrue((self.root / "service-active").exists())
-        self.assert_caps_removed_before_teardown()
+        self.assertFalse(any(call[0].endswith("caps") for call in self.calls("alias-helper")))
         self.assert_caps(240)
 
     def test_modeset_unload_failure_restores_exact_snapshot(self):
         self.fixture({"nvidia-uvm"}, modules=("nvidia_rs_drm", "nvidia_rs_modeset"), rmmod_failure="nvidia_rs_modeset")
         result = self.run_reload()
         self.assertNotEqual(result.returncode, 0, result)
-        self.assert_helper_selection(["--unbind", "--bind"])
+        self.assert_helper_selection(["--bind"])
         self.assert_snapshot_restored()
         self.assertEqual(self.calls("rmmod"), [["nvidia_rs_drm"], ["nvidia_rs_modeset"]])
         self.assertEqual(self.calls("insmod"), [["kernel-open/nvidia_rs_drm.ko"]])
         self.assertTrue((self.root / "service-active").exists())
-        self.assert_caps_removed_before_teardown()
+        self.assertFalse(any(call[0].endswith("caps") for call in self.calls("alias-helper")))
         self.assert_caps(240)
 
     def test_failed_replacement_has_no_stale_capability_nodes(self):
@@ -403,7 +522,7 @@ class ReloadAliasSelectionTests(unittest.TestCase):
         result = self.run_reload()
         self.assertNotEqual(result.returncode, 0, result)
         self.assert_helper_selection(["--unbind"])
-        self.assert_caps_removed_before_teardown()
+        self.assert_caps_removed_before_core_teardown()
         self.assert_caps(None)
         self.assertFalse((self.root / "caps-major").exists())
         self.assertNotIn(["--reconcile-caps"], self.calls("alias-helper"))
@@ -415,7 +534,7 @@ class ReloadAliasSelectionTests(unittest.TestCase):
         self.assertNotEqual(result.returncode, 0, result)
         self.assert_helper_selection(["--unbind", "--bind"])
         self.assert_snapshot_restored()
-        self.assert_caps_removed_before_teardown()
+        self.assert_caps_removed_before_core_teardown()
         self.assert_caps(240)
         self.assertFalse(self.calls("insmod"))
 
@@ -451,6 +570,120 @@ class ReloadAliasSelectionTests(unittest.TestCase):
         self.assert_snapshot_restored()
         self.assert_caps(241)
         self.assertNotIn(["post"], self.calls("health"))
+
+    def test_initial_holder_prevents_display_removal(self):
+        self.fixture({"nvidiactl", "nvidia1"}, modules=("nvidia_rs_drm", "nvidia_rs_modeset"),
+                     holder_before_display=True)
+        original = self.node_identity()
+        result = self.run_reload()
+        self.assertNotEqual(result.returncode, 0, result)
+        self.assertEqual(self.node_identity(), original)
+        self.assertFalse(self.calls("rmmod") + self.calls("insmod") + self.calls("alias-helper"))
+        self.assertTrue((self.root / "service-active").exists())
+
+    def test_display_removal_requires_restored_active_persistence(self):
+        self.fixture({"nvidiactl", "nvidia1"}, modules=("nvidia_rs_drm",),
+                     service_start_inactive=True)
+        original = self.node_identity()
+        result = self.run_reload()
+        self.assertNotEqual(result.returncode, 0, result)
+        self.assertIn("failed to restore the active persistence service", result.stderr)
+        self.assertEqual(self.node_identity(), original)
+        self.assertFalse(self.calls("rmmod") + self.calls("insmod") + self.calls("alias-helper"))
+
+    def assert_post_display_refusal_restores_state(self, **config):
+        self.fixture({"nvidiactl", "nvidia-modeset", "nvidia1"},
+                     modules=("nvidia_rs_drm", "nvidia_rs_modeset"), **config)
+        original = self.node_identity()
+        result = self.run_reload()
+        self.assertNotEqual(result.returncode, 0, result)
+        self.assertEqual(self.node_identity(), original)
+        self.assertEqual(self.calls("rmmod"), [["nvidia_rs_drm"], ["nvidia_rs_modeset"]])
+        self.assertEqual(self.calls("insmod"), [["kernel-open/nvidia_rs_modeset.ko"],
+                                               ["kernel-open/nvidia_rs_drm.ko"]])
+        generation = int((self.root / "modeset-generation").read_text())
+        self.assertEqual(generation, 2)
+        self.assertEqual(json.loads((self.root / "mounted-generations.json").read_text())["nvidia-modeset"], generation)
+        self.assert_helper_selection(["--bind"])
+        self.assertFalse(any(call[0].endswith("caps") for call in self.calls("alias-helper")))
+        self.assertTrue((self.root / "service-active").exists())
+
+    def test_post_display_holder_rebinds_reloaded_modeset_without_touching_caps(self):
+        self.assert_post_display_refusal_restores_state(holder_after_display=True)
+
+    def test_second_service_stop_failure_rebinds_reloaded_modeset_without_touching_caps(self):
+        self.assert_post_display_refusal_restores_state(service_stop_failure_at=2)
+
+    def exercise_display_timeout(self, module):
+        self.fixture({"nvidiactl", "nvidia1", "nvidia-uvm", "nvidia-modeset"},
+                     modules=("nvidia_rs_drm", "nvidia_rs_modeset"),
+                     delayed_rmmod=module, fast_poll=True)
+        original = self.node_identity()
+        stdout = self.root / "reload.stdout"
+        stderr = self.root / "reload.stderr"
+        arguments = [self.shell, str(self.script)]
+        # File-backed output lets the parent exit while its deliberately blocked
+        # child still holds stdout. A private process group bounds all cleanup.
+        with stdout.open("w") as output, stderr.open("w") as errors:
+            process = subprocess.Popen(arguments, cwd=self.root, env=self.environment(),
+                                       stdout=output, stderr=errors, start_new_session=True)
+            try:
+                status = process.wait(timeout=10)
+                self.result = subprocess.CompletedProcess(arguments, status, stdout.read_text(), stderr.read_text())
+                self.read_events()
+                self.assertNotEqual(status, 0, self.result)
+                self.assertIn("has not returned after 60 s", self.result.stdout)
+                worker = int((self.root / "delayed-rmmod-ready").read_text())
+                os.kill(worker, 0)  # The timeout really precedes the child's return.
+                self.assertFalse((self.root / "delayed-rmmod-done").exists())
+                self.assertEqual((self.root / "delayed-rmmod-service").read_text(), "active")
+                self.assertTrue((self.root / "service-active").exists())
+                self.assertEqual(self.node_identity(), original)
+                self.assertFalse(self.calls("alias-helper") + self.calls("insmod"))
+                self.assertEqual(sum(call[0] == "stop" for call in self.calls("systemctl")), 1)
+                # Let the real child finish before retrying. The production
+                # script is unchanged; only its sleep command polls faster.
+                (self.root / "release-rmmod").touch()
+                deadline = time.monotonic() + 5
+                while time.monotonic() < deadline:
+                    try:
+                        os.kill(worker, 0)
+                    except ProcessLookupError:
+                        break
+                    time.sleep(0.01)
+                else:
+                    self.fail("delayed rmmod did not exit after release")
+                self.assertTrue((self.root / "delayed-rmmod-done").exists())
+                self.assertEqual(self.node_identity(), original)
+                self.assertTrue((self.root / "service-active").exists())
+            finally:
+                (self.root / "release-rmmod").touch()
+                try:
+                    os.killpg(process.pid, signal.SIGKILL)
+                except ProcessLookupError:
+                    pass
+                process.wait(timeout=5)
+        self.config.pop("delayed_rmmod")
+        (self.root / "config.json").write_text(json.dumps(self.config))
+        (self.root / "commands.jsonl").unlink()
+        result = self.run_reload()
+        self.assert_helper_selection(["--unbind", "--bind"])
+        if module == "nvidia_rs_modeset":
+            # The standalone script does not persist display-module load intent.
+            # A late modeset removal still leaves its alias in the retry snapshot;
+            # missing that source must be an honest partial-recovery failure.
+            self.assertNotEqual(result.returncode, 0, result)
+            self.assertEqual(set(json.loads((self.root / "mounted.json").read_text())),
+                             self.wanted - {"nvidia-modeset"})
+        else:
+            self.assertEqual(result.returncode, 0, result)
+            self.assert_snapshot_restored()
+
+    def test_drm_timeout_preserves_nodes_service_and_retry_selection(self):
+        self.exercise_display_timeout("nvidia_rs_drm")
+
+    def test_modeset_timeout_preserves_nodes_service_and_retry_selection(self):
+        self.exercise_display_timeout("nvidia_rs_modeset")
 
 
 if __name__ == "__main__":
