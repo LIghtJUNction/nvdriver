@@ -2,8 +2,9 @@
 """Exercise uninstall ordering with relocated paths and fail-closed command stubs.
 
 No host service, module, device, mount, or configuration command is executed.
-NV_UNINSTALL_SCRIPT selects the uninstall.sh revision under test. The device-node
-helper is a boundary stub; its ownership rules have separate actual-helper tests.
+NV_UNINSTALL_SCRIPT selects the uninstall.sh revision under test. Device cleanup
+uses a boundary stub; recovery preflight also runs the actual helper in its
+isolated node fixture.
 """
 
 import json
@@ -60,8 +61,22 @@ def run():
                         "depmod", "tee", "udevadm", "fuser"}:
             raise RuntimeError("unexpected privileged command: " + name)
     if name == "bash":
-        if not privileged or len(args) != 2 or inside(args[0]) != root / "tools/bind_dev_nodes.sh" or args[1] != "--unbind":
+        if not privileged or len(args) != 2 or inside(args[0]) != root / "tools/bind_dev_nodes.sh" or args[1] not in ("--check-recovery", "--unbind"):
             raise RuntimeError("unexpected helper invocation")
+        if args[1] == "--check-recovery":
+            record("recovery-check", [args[1]])
+            runner = config.get("recovery_runner")
+            if runner:
+                import subprocess
+                result = subprocess.run([sys.executable, str(inside(runner))], text=True,
+                                        capture_output=True, timeout=12)
+                sys.stdout.write(result.stdout)
+                sys.stderr.write(result.stderr)
+                return result.returncode
+            if config.get("recovery_error"):
+                print("fixture: reload recovery is still pending or locked", file=sys.stderr)
+                return 9
+            return 0
         record("helper", [args[1]])
         caps = root / "dev/nvidia-caps"
         if config.get("helper_error") or (root / "sys/module/nvidia").exists() or any(
@@ -345,6 +360,110 @@ class UninstallDeviceNodeCleanupTests(unittest.TestCase):
         self.assertTrue(self.unrelated.is_symlink())
         self.assertEqual(self.unrelated.lstat().st_ino, self.unrelated_inode)
         self.assertEqual(self.sentinel.read_text(), "preserve this owner\n")
+
+    def test_recovery_refusal_precedes_service_and_device_changes(self):
+        self.config["recovery_error"] = True
+        before = {path: path.lstat().st_ino for path in self.caps}
+        for unload in ("0", "1"):
+            with self.subTest(unload=unload):
+                result = self.invoke(UNLOAD=unload)
+                self.assert_recovery_preserved(result)
+                self.assertTrue((self.root / "persistence-active").exists())
+                self.assertEqual(json.loads((self.root / "mounts.json").read_text()), ["nvidia0"])
+                self.assertEqual(before, {path: path.lstat().st_ino for path in self.caps})
+                self.assertFalse(self.calls("systemctl") + self.calls("helper") + self.calls("umount"))
+                self.assertIn("reload recovery checks failed", result.stderr)
+
+    def test_recovery_refusal_cannot_be_bypassed_by_stock_rollback(self):
+        self.prepare_stock_rollback()
+        self.config["recovery_error"] = True
+        result = self.invoke()
+        self.assert_recovery_preserved(result)
+        self.assertTrue((self.root / "persistence-active").exists())
+        self.assertFalse(self.calls("systemctl") + self.calls("mountpoint") + self.calls("helper"))
+        self.assertTrue(all(cap.exists() for cap in self.caps))
+
+    def test_recovery_refusal_cannot_be_bypassed_by_absent_core(self):
+        self.remove_install_markers()
+        shutil.rmtree(self.root / "sys/module/nvidia_rs")
+        self.config["recovery_error"] = True
+        result = self.invoke()
+        self.assert_recovery_preserved(result, markers=False, core=False)
+        self.assertTrue((self.root / "persistence-active").exists())
+        self.assertFalse(self.calls("systemctl") + self.calls("mountpoint") + self.calls("helper"))
+        self.assertEqual(json.loads((self.root / "mounts.json").read_text()), ["nvidia0"])
+
+    def test_real_helper_recovery_gate_blocks_both_journals_and_busy_locks(self):
+        # Execute the actual coordination helper through its isolated command
+        # harness. The rest of uninstall retains its fail-closed boundary stubs.
+        import fcntl
+        import importlib.util
+
+        fixture_source = Path(os.environ.get(
+            "NV_BIND_NODE_FIXTURE",
+            SOURCE.parent / "tests/offline/test_bind_dev_nodes_selection.py",
+        ))
+        spec = importlib.util.spec_from_file_location("uninstall_recovery_nodes", fixture_source)
+        node_tests = importlib.util.module_from_spec(spec)
+        spec.loader.exec_module(node_tests)
+        node_tests.SOURCE = Path(os.environ.get(
+            "NV_BIND_NODE_SCRIPT", SOURCE.parent / "tools/bind_dev_nodes.sh",
+        ))
+        nodes = node_tests.AliasSelectionTests()
+        self.addCleanup(nodes.doCleanups)
+        nodes.setUp()
+        node_environment = {
+            key: value for key, value in nodes.env.items()
+            if key.startswith("NODE_") or key in {"PATH", "BASH_ENV", "LC_ALL", "LANG"}
+        }
+        runner = self.root / "real-recovery-runner.py"
+        runner.write_text(
+            "import json, subprocess, sys\n"
+            "result = subprocess.run(" +
+            repr([nodes.bash, str(nodes.script), "--check-recovery"]) +
+            ", env=json.loads(" + repr(json.dumps(node_environment)) +
+            "), text=True, capture_output=True, timeout=10)\n"
+            "sys.stdout.write(result.stdout)\n"
+            "sys.stderr.write(result.stderr)\n"
+            "sys.exit(result.returncode)\n"
+        )
+        self.config["recovery_runner"] = str(runner)
+        initial_nodes = nodes.unselected()
+        for namespace in ("nvdriver-dev-reload-caps", "nvidia-rs-dev-reload"):
+            state = nodes.root / "run" / namespace
+            state.mkdir(mode=0o700, exist_ok=True)
+            for fault in ("pending-journal", "busy-lock"):
+                with self.subTest(namespace=namespace, fault=fault):
+                    journal = state / "journal.json"
+                    descriptor = None
+                    if fault == "pending-journal":
+                        journal.write_bytes(b'{"cleanup_pending":true}\n')
+                        saved = journal.read_bytes()
+                    else:
+                        descriptor = os.open(state / "lock", os.O_RDWR | os.O_CREAT, 0o600)
+                        fcntl.flock(descriptor, fcntl.LOCK_EX | fcntl.LOCK_NB)
+                    try:
+                        result = self.invoke()
+                        self.assert_recovery_preserved(result)
+                        self.assertTrue((self.root / "persistence-active").exists())
+                        self.assertFalse(self.calls("systemctl") + self.calls("helper") + self.calls("umount"))
+                        self.assertEqual(nodes.unselected(), initial_nodes)
+                        self.assertNotIn("fixture refusal:", result.stderr)
+                        if fault == "pending-journal":
+                            self.assertEqual(journal.read_bytes(), saved)
+                            self.assertIn("recovery journal exists", result.stderr)
+                        else:
+                            self.assertIn("cannot acquire reload transaction lock", result.stderr)
+                    finally:
+                        if descriptor is not None:
+                            os.close(descriptor)
+                        journal.unlink(missing_ok=True)
+        # Clearing the known fences permits the same executable path to pass;
+        # this rules out an unknown-option or broken-harness false positive.
+        result = self.invoke(UNLOAD="0")
+        self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
+        self.assertIn("nvdriver uninstalled.", result.stdout)
+        self.assertEqual(nodes.unselected(), initial_nodes)
 
     def test_inactive_loaded_unit_still_requires_explicit_cleanup_before_unload(self):
         result = self.invoke()

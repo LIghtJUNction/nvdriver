@@ -35,6 +35,7 @@ else
         "$NV_RS_DEV_RELOAD_BDF" "${NV_RS_CUDA_LIBDIR:-}" -- "$@"
 fi
 RECOVERY=0
+NEW_PLAN=0
 CLEANUP_PENDING=0
 CAPS_REMOVED=""
 SAVED_ALIASES=""
@@ -235,9 +236,33 @@ restore_display_modules() (
 
 restore_persistence() {
     [ "$PERSISTED" -ne 0 ] || return 0
-    if ! sudo systemctl start nvidia-persistenced 2>/dev/null ||
-       ! systemctl is-active --quiet nvidia-persistenced 2>/dev/null; then
+    if ! sudo systemctl start nvidia-persistenced 2>/dev/null; then
         echo "failed to restore the active persistence service" >&2
+        return 1
+    fi
+    restored_persistence=$(caps_state persistence) || return 1
+    if [ "$restored_persistence" -ne 1 ]; then
+        echo "failed to restore the active persistence service" >&2
+        return 1
+    fi
+}
+
+check_display_dependencies() {
+    # Replay flags describe the original snapshot, not everything an operator
+    # may have loaded since a failed attempt. Do not detach beneath new users.
+    if { [ "$RELOAD_MODESET" -eq 0 ] && [ -e /sys/module/nvidia_rs_modeset ]; } ||
+       { [ "$RELOAD_DRM" -eq 0 ] && [ -e /sys/module/nvidia_rs_drm ]; }; then
+        echo "refusing: live display module was not in the original reload plan" >&2
+        return 1
+    fi
+}
+
+original_persistence_restored() {
+    restore_persistence || return 1
+    # Missing units are a confirmed inactive state; failed queries are not.
+    restored_persistence=$(caps_state persistence) || return 1
+    if [ "$restored_persistence" -ne "$PERSISTED" ]; then
+        echo "persistence service does not match the original reload plan" >&2
         return 1
     fi
 }
@@ -267,15 +292,22 @@ if [ "$RELOAD_DRM" -ne 0 ] && [ ! -f "$DRM_KO" ]; then
     echo "missing $DRM_KO (needed to restore original nvidia_rs_drm)" >&2
     exit 2
 fi
+check_display_dependencies || exit 2
+if [ "$RECOVERY" -ne 0 ]; then
+    # A different installed helper can invalidate the deployment prerequisite
+    # between attempts. Pending, independent recovery above stays available.
+    caps_state check-service || exit "$?"
+fi
 if [ "$RECOVERY" -eq 0 ]; then
     # Persist the original snapshot before service stop, display removal or
     # alias changes. Retries must not replace it with the degraded live state.
     if [ -e /sys/module/nvidia_rs ]; then
         SAVED_ALIASES=$(snapshot_aliases) || exit 1
     fi
-    systemctl is-active --quiet nvidia-persistenced 2>/dev/null && PERSISTED=1
+    PERSISTED=$(caps_state persistence) || exit "$?"
     caps_state record "$NV_RS_DEV_RELOAD_BDF" "$PERSISTED" "$SAVED_ALIASES" \
         "$RELOAD_MODESET" "$MODESET_ARGS" "$RELOAD_DRM" "$DRM_ARGS" || exit "$?"
+    NEW_PLAN=1
     load_original_plan || exit "$?"
     [ "$RECOVERY" -ne 0 ] || { echo "original recovery plan is missing" >&2; exit 2; }
 fi
@@ -291,7 +323,9 @@ if [ -e /sys/module/nvidia_rs ]; then
         echo "these processes hold nvidia_rs nodes; close them first:"
         echo "$H"
         # Nothing was torn down yet: put the service back.
-        restore_persistence
+        if original_persistence_restored && [ "$NEW_PLAN" -ne 0 ]; then
+            caps_state clear "$NV_RS_DEV_RELOAD_BDF" || echo "original recovery plan retained" >&2
+        fi
         exit 1
     fi
     if [ "$REMOVE_DISPLAY" -ne 0 ]; then
@@ -333,6 +367,16 @@ if [ -e /sys/module/nvidia_rs ]; then
             restore_persistence
             exit 1
         fi
+    fi
+    # Recheck the live dependency set after display removal and holder scans.
+    # Saved modules can already be absent on a retry; a late new dependency is
+    # never permission to unbind the GPU while it still imports the core.
+    if [ -e /sys/module/nvidia_rs_modeset ] || [ -e /sys/module/nvidia_rs_drm ]; then
+        echo "refusing: a live display module remains before device teardown" >&2
+        restore_display_modules || echo "failed to restore display modules" >&2
+        apply_saved_aliases --bind || echo "failed to restore all original device aliases" >&2
+        restore_persistence
+        exit 1
     fi
     # Mounted aliases keep old inodes across reload. Preserve the exact set.
     if ! apply_saved_aliases --unbind; then
