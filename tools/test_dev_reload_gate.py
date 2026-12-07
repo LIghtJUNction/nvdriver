@@ -134,7 +134,7 @@ def run(name, args):
         inside(args[-1])
         return children([str(root / "bin/cat"), *args])
     if name == "bash":
-        if len(args) < 2 or args[0] != "tools/bind_dev_nodes.sh" or args[1] not in {"--bind", "--unbind"}:
+        if len(args) < 2 or args[0] != "tools/bind_dev_nodes.sh" or args[1] not in {"--bind", "--unbind", "--reconcile-caps"}:
             return refuse("bash arguments " + repr(args))
         if len(args) > 2 and (args[2] != "--only" or len(args) < 4 or
                               not all(aliases.fullmatch(value) for value in args[3:])):
@@ -183,6 +183,8 @@ def run(name, args):
             return refuse("mountpoint outside alias set")
         if case == "mountpoint_error":
             return 1
+        if (root / "native-major-active").exists() and path.name == "nvidiactl":
+            return 32
         return 0 if path.exists() and not path.is_symlink() else 32
     if name == "umount":
         if len(args) != 2 or args[0] != "--":
@@ -222,6 +224,10 @@ def run(name, args):
         if args == ["health", "post"]:
             record("health_post")
             return 1 if case == "post_health_failure" else 0
+        if args == ["alias", "--reconcile-caps"]:
+            before_mutation()
+            record("caps_reconcile")
+            return 8 if case == "caps_reconcile_failure" else 0
         if args[:2] == ["alias", "--unbind"]:
             before_mutation()
             record("alias_unbind")
@@ -314,6 +320,8 @@ def run(name, args):
             return refuse("unexpected module image")
         module = image.name.split(".")[0]
         record("insmod_" + module)
+        if module == "nvidia_rs" and case == "native_major_restore":
+            (root / "native-major-active").touch()
         if case == "rollback_failure" or (case == "core_insmod_failure" and module == "nvidia_rs"):
             return 9
         path = root / "sys/module" / module
@@ -816,6 +824,26 @@ class ReloadGateTests(unittest.TestCase):
     def test_post_health_failure_keeps_origin_for_the_next_invocation(self) -> None:
         self.recovery_after_restore_failure("post_health_failure")
 
+    def test_restore_accepts_verified_native_major_control_node(self) -> None:
+        result, events = self.run_case("native_major_restore", unload_only=False)
+        self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
+        self.assertIn("alias_bind", events)
+        self.assertTrue((self.root / "dev/nvidiactl").exists())
+        self.assertTrue((self.root / "native-major-active").exists())
+        self.assertFalse(self.journal.exists())
+
+    def test_reload_reconciles_caps_without_standard_aliases(self) -> None:
+        (self.root / "dev/nvidiactl").unlink()
+        result, events = self.run_case("success", unload_only=False)
+        self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
+        self.assertEqual(events.count("caps_reconcile"), 1)
+        self.assertNotIn("alias_unbind", events)
+        self.assertNotIn("alias_bind", events)
+        self.assertFalse(self.journal.exists())
+
+    def test_capability_reconcile_failure_keeps_origin_for_retry(self) -> None:
+        self.recovery_after_restore_failure("caps_reconcile_failure")
+
     def test_selected_alias_unbind_preserves_capability_nodes(self) -> None:
         caps = self.root / "dev/nvidia-caps"
         caps.mkdir()
@@ -826,6 +854,7 @@ class ReloadGateTests(unittest.TestCase):
         self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
         self.assertIn("alias_unbind", events)
         self.assertIn("alias_bind", events)
+        self.assertIn("caps_reconcile", events)
         self.assertEqual((node.lstat().st_ino, node.read_bytes()), original)
 
     def test_gpu_only_alias_is_restored_without_adding_ctl_or_uvm(self) -> None:

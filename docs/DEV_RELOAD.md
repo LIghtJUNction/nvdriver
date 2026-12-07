@@ -63,6 +63,17 @@ canonical nonnegative decimal index of at most ten digits. Empty selections,
 duplicates and paths are rejected before device operations.
 
 A selected operation preserves unselected aliases and the capability-node
-directory. Mount checks do not follow the final symbolic link. Recovery uses
-this selection to restore the saved aliases without replacing unrelated links.
-The default invocation retains the helper's existing full-device behavior.
+directory. Mount checks do not follow the final symbolic link. A successful
+selected bind verifies every requested destination, including native major-195
+character nodes. Missing backing nodes or incomplete restoration produce a
+failure. Recovery uses this selection to restore the saved aliases without
+replacing unrelated links.
+
+After loading the modules and settling device creation, reload separately runs
+`bind_dev_nodes.sh --reconcile-caps`. It reconciles the managed character nodes
+`nvidia-cap1`, `nvidia-cap2` and `nvidia-cap4323` with the currently registered
+`nvidia-caps` major. If that registration is absent, it removes stale managed
+character nodes. Unrelated entries and links remain intact. This step also runs
+when there are no saved standard aliases; a failure keeps the recovery plan.
+
+The default binding invocation retains the helper's existing full-device behavior.

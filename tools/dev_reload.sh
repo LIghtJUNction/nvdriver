@@ -484,6 +484,7 @@ if [ "$RELOAD_DRM" -ne 0 ]; then
     module_step "insmod $DRM_KO" insmod "$DRM_KO" $DRM_ARGS || exit "$?"
 fi
 sudo udevadm settle || exit 1
+sudo -n bash tools/bind_dev_nodes.sh --reconcile-caps || exit "$?"
 if [ -n "$ALIASES" ]; then
     state restore-aliases "$NV_RS_DEV_RELOAD_BDF" || exit "$?"
 fi
