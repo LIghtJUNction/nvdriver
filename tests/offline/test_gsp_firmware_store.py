@@ -151,38 +151,53 @@ class FirmwareStoreTests(unittest.TestCase):
                 with self.subTest(version=version, image=image):
                     self.write(f"nvdriver/{version}/{image}", b"private")
                     self.write(f"nvidia/{version}/{image}", b"stock")
-                    self.assertEqual(self.request(f"nvidia/{version}/{image}"), (0, 1, 0, 5, 115))
+                    self.assertEqual(self.request(f"nvidia/{version}/{image}"), (0, 0, 1, 5, 115))
+
+    def test_stock_helper_precedes_private_store_when_stock_file_is_missing(self):
+        for version in ("580.178.04", "580.196.07", "620.70.06", "620.73.04", "620.85.02"):
+            for image in sorted(installer.GSP_IMAGES):
+                with self.subTest(version=version, image=image):
+                    private = self.write(f"nvdriver/{version}/{image}", b"untrusted")
+                    private.chmod(0o666)
+                    self.write(f"helper/nvidia/{version}/{image}", b"helper")
+                    self.assertFalse((self.firmware / f"nvidia/{version}/{image}").exists())
+                    self.assertEqual(self.request(f"nvidia/{version}/{image}"), (0, 0, 1, 6, 104))
 
     def test_missing_private_image_uses_same_release_stock(self):
         self.write("nvidia/580.196.07/gsp_ga10x.bin", b"stock")
-        self.assertEqual(self.request("nvidia/580.196.07/gsp_ga10x.bin"), (0, 1, 0, 5, 115))
+        self.assertEqual(self.request("nvidia/580.196.07/gsp_ga10x.bin"), (0, 0, 1, 5, 115))
 
     def test_explicit_580_196_does_not_select_private_580_178(self):
         self.write("nvdriver/580.178.04/gsp_ga10x.bin", b"baseline")
         self.write("nvidia/580.196.07/gsp_ga10x.bin", b"selected")
-        self.assertEqual(self.request("nvidia/580.196.07/gsp_ga10x.bin"), (0, 1, 0, 8, 115))
+        self.assertEqual(self.request("nvidia/580.196.07/gsp_ga10x.bin"), (0, 0, 1, 8, 115))
 
     def test_stock_errors_are_not_hidden_by_private_fallback(self):
         self.write("nvdriver/580.178.04/gsp_ga10x.bin", b"private")
         for error in (errno.EIO, errno.EACCES, errno.ENOMEM):
             with self.subTest(error=error):
                 self.assertEqual(self.request("nvidia/580.178.04/gsp_ga10x.bin", -error),
-                                 (-error, 1, 0, 0, -1))
+                                 (-error, 0, 1, 0, -1))
 
-    def test_private_errors_do_not_trigger_legacy_fallback(self):
+    def test_private_errors_propagate_after_the_stock_request(self):
         for error in (errno.EIO, errno.EACCES, errno.ENOMEM):
             with self.subTest(error=error):
                 self.assertEqual(self.request("nvidia/580.178.04/gsp_ga10x.bin",
                                               private_error=-error),
-                                 (-error, 2, 0, 0, -1))
+                                 (-error, 1, 1, 0, -1))
 
     def test_missing_both_images_preserves_error_and_empty_output(self):
         self.assertEqual(self.request("nvidia/620.70.06/gsp_tu10x.bin"),
-                          (-errno.ENOENT, 2, 1, 0, -1))
+                          (-errno.ENOENT, 1, 1, 0, -1))
 
     def test_overlong_private_path_is_rejected_without_truncation(self):
-        name = "nvidia/" + "5" * 260 + "/gsp_ga10x.bin"
-        self.assertEqual(self.request(name), (-errno.ENAMETOOLONG, 0, 0, 0, -1))
+        name = "nvidia/" + "5" * 240 + "/gsp_ga10x.bin"
+        self.assertEqual(self.request(name), (-errno.ENAMETOOLONG, 0, 1, 0, -1))
+
+    def test_overlong_private_path_does_not_block_a_stock_image(self):
+        name = "nvidia/" + "5" * 240 + "/gsp_ga10x.bin"
+        self.write(name, b"stock")
+        self.assertEqual(self.request(name), (0, 0, 1, 5, 115))
 
     def test_companion_and_other_names_keep_existing_lookup(self):
         for name in ("nvidia/ad102/gsp/booter_load-580.bin", "nvidia-rs/gv100.bin",
@@ -211,8 +226,8 @@ class FirmwareStoreTests(unittest.TestCase):
         self.write("nvidia/580.178.04/gsp_ga10x.bin", b"old stock")
         shutil.rmtree(self.firmware / "nvidia")
         self.write("nvidia/620.73.04/gsp_ga10x.bin", b"new stock")
-        self.assertEqual(self.request("nvidia/580.178.04/gsp_ga10x.bin")[:3], (0, 2, 0))
-        self.assertEqual(self.request("nvidia/620.70.06/gsp_tu10x.bin")[:3], (0, 2, 0))
+        self.assertEqual(self.request("nvidia/580.178.04/gsp_ga10x.bin")[:3], (0, 1, 1))
+        self.assertEqual(self.request("nvidia/620.70.06/gsp_tu10x.bin")[:3], (0, 1, 1))
 
     def test_corrupt_later_archive_does_not_replace_any_installed_file(self):
         old = self.write("nvdriver/580.178.04/gsp_ga10x.bin", b"installed")
@@ -765,7 +780,7 @@ class FirmwareStoreTests(unittest.TestCase):
             result = subprocess.run([sys.executable, INSTALLER, "--destdir", self.dest, *sources],
                                     capture_output=True, text=True)
             self.assertEqual(result.returncode, 0, result.stderr)
-        self.assertEqual(self.request("nvidia/620.73.04/gsp_ga10x.bin")[:3], (0, 2, 0))
+        self.assertEqual(self.request("nvidia/620.73.04/gsp_ga10x.bin")[:3], (0, 1, 1))
 
     def initramfs_dropin(self):
         source = (ROOT / "packaging/arch/51-nvdriver-firmware.conf").read_text()
@@ -900,10 +915,11 @@ read -r signal
     def test_interrupted_publication_blocks_initramfs_until_affected_release_reinstalled(self):
         first = self.archive("580.178.04")
         other = self.archive("620.70.06")
-        for fail_at in (2, 4):
+        for fail_at in (1, 2, 4):
             with self.subTest(fail_at=fail_at):
                 installer.install_archives([first], self.dest)
                 marker = self.firmware / "nvdriver/580.178.04" / INCOMPLETE_MARKER
+                other_marker = self.firmware / "nvdriver/620.70.06" / INCOMPLETE_MARKER
                 self.assertFalse(marker.exists())
                 replace = installer.os.replace
                 replacements = 0
@@ -912,15 +928,17 @@ read -r signal
                     nonlocal replacements
                     replacements += 1
                     self.assertTrue(marker.is_file())
+                    self.assertTrue(other_marker.is_file())
                     if replacements == fail_at:
                         raise OSError("publication interrupted")
                     replace(source, destination)
 
                 with mock.patch.object(installer.os, "replace", side_effect=interrupt):
                     with self.assertRaisesRegex(OSError, "publication interrupted"):
-                        installer.install_archives([first], self.dest)
+                        installer.install_archives([first, other], self.dest)
                 self.assertEqual(replacements, fail_at)
                 self.assertTrue(marker.is_file())
+                self.assertTrue(other_marker.is_file())
                 self.assertEqual(marker.stat().st_mode & 0o777, 0o600)
                 result = self.initramfs_result()
                 self.assertNotEqual(result.returncode, 0, result.stderr)
@@ -928,10 +946,108 @@ read -r signal
                 self.assertIn("reinstall incomplete release 580.178.04", result.stderr)
                 installer.install_archives([other], self.dest)
                 self.assertTrue(marker.is_file(), "an unrelated release cleared the marker")
+                self.assertFalse(other_marker.exists())
                 self.assertNotEqual(self.initramfs_result().returncode, 0)
                 installer.install_archives([first], self.dest)
                 self.assertFalse(marker.exists())
                 self.assertEqual(len(self.initramfs_files()), 5)
+
+    def test_runtime_reads_complete_image_after_interrupted_set_publication(self):
+        version = "580.178.04"
+        source = self.archive(version)
+        installer.install_archives([source], self.dest)
+        release = self.firmware / "nvdriver" / version
+        previous = {name: (release / name).read_bytes() for name in installer.GSP_IMAGES}
+        manifest_path = source / "manifest.json"
+        manifest = json.loads(manifest_path.read_text())
+        updated = {}
+        for record in manifest["files"]:
+            path = source / record["path"]
+            data = b"new complete contents:" + path.read_bytes()
+            path.write_bytes(data)
+            record.update(size=len(data), sha256=hashlib.sha256(data).hexdigest())
+            if path.name in installer.GSP_IMAGES:
+                updated[path.name] = data
+        manifest_path.write_text(json.dumps(manifest))
+        installed_manifest = (self.dest / "usr/share/nvdriver/firmware" /
+                              version / "manifest.json")
+        previous_manifest = installed_manifest.read_bytes()
+        replace = installer.os.replace
+        published = []
+
+        def interrupt_after_image(temporary, destination):
+            replace(temporary, destination)
+            published.append(destination.name)
+            self.assertIn(destination.name, installer.GSP_IMAGES)
+            data = updated[destination.name]
+            self.assertEqual(destination.read_bytes(), data)
+            self.assertTrue((release / INCOMPLETE_MARKER).is_file())
+            self.assertEqual(self.request(f"nvidia/{version}/{destination.name}"),
+                             (0, 1, 1, len(data), data[0]))
+            raise OSError("interrupted after a complete image was published")
+
+        with mock.patch.object(installer.os, "replace", side_effect=interrupt_after_image):
+            with self.assertRaisesRegex(OSError, "after a complete image"):
+                installer.install_archives([source], self.dest)
+        self.assertEqual(len(published), 1)
+        for name in installer.GSP_IMAGES:
+            data = updated[name] if name in published else previous[name]
+            self.assertEqual((release / name).read_bytes(), data)
+            self.assertEqual(self.request(f"nvidia/{version}/{name}"),
+                             (0, 1, 1, len(data), data[0]))
+        self.assertEqual(installed_manifest.read_bytes(), previous_manifest)
+        self.assertNotEqual(self.initramfs_result().returncode, 0)
+
+    def test_marker_preparation_failure_removes_only_new_markers(self):
+        versions = ("580.178.04", "620.70.06")
+        sources = [self.archive(version) for version in versions]
+        for failure in ("open", "unsafe", "fstat"):
+            for earlier_marker in (False, True):
+                with self.subTest(failure=failure, earlier_marker=earlier_marker):
+                    self.dest = self.root / f"prepare-marker-{failure}-{earlier_marker}"
+                    self.firmware = self.dest / "usr/lib/firmware"
+                    installer.install_archives(sources, self.dest)
+                    first = self.firmware / "nvdriver" / versions[0] / INCOMPLETE_MARKER
+                    later = self.firmware / "nvdriver" / versions[1] / INCOMPLETE_MARKER
+                    if earlier_marker:
+                        first.write_bytes(b"previous interrupted installation")
+                        first.chmod(0o600)
+                        first_inode = first.stat().st_ino
+                    if failure == "unsafe":
+                        later.write_bytes(b"existing unsafe marker")
+                        later.chmod(0o644)
+                    before = self.installed_files()
+                    before_paths = set(self.dest.rglob("*"))
+                    open_file, fstat = installer.os.open, installer.os.fstat
+
+                    def failing_open(path, flags, *args, **kwargs):
+                        if Path(path) == later:
+                            raise PermissionError("marker creation denied")
+                        return open_file(path, flags, *args, **kwargs)
+
+                    def failing_fstat(fd):
+                        if os.readlink(f"/proc/self/fd/{fd}") == str(later):
+                            raise OSError("marker validation failed")
+                        return fstat(fd)
+
+                    with contextlib.ExitStack() as contexts:
+                        if failure == "open":
+                            contexts.enter_context(mock.patch.object(
+                                installer.os, "open", side_effect=failing_open))
+                        elif failure == "fstat":
+                            contexts.enter_context(mock.patch.object(
+                                installer.os, "fstat", side_effect=failing_fstat))
+                        publish = contexts.enter_context(mock.patch.object(installer.os, "replace"))
+                        with self.assertRaises((OSError, ValueError)):
+                            installer.install_archives(sources, self.dest)
+                        publish.assert_not_called()
+                    self.assertEqual(first.exists(), earlier_marker)
+                    self.assertEqual(self.installed_files(), before)
+                    self.assertEqual(set(self.dest.rglob("*")), before_paths)
+                    if earlier_marker:
+                        self.assertEqual(first.stat().st_ino, first_inode)
+                    elif failure != "unsafe":
+                        self.assertEqual(len(self.initramfs_files()), 5)
 
     def test_unsafe_publication_marker_rejected_before_replacement(self):
         source = self.archive("580.178.04")

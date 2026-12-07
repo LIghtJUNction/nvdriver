@@ -19,14 +19,14 @@ Each release keeps its full version number:
 ```
 
 For an existing request such as `nvidia/580.178.04/gsp_ga10x.bin`, the Linux
-adapter first tries that stock name with `request_firmware_direct`. Only
-`-ENOENT` tries the retained `nvdriver/580.178.04/gsp_ga10x.bin` name, also
-with `request_firmware_direct`. An available stock image therefore takes
-precedence over a matching private file. The retained image remains available
-when a userspace upgrade removes the requested stock release.
-If both direct lookups return `-ENOENT`, the adapter uses the original stock
-`request_firmware` call, preserving its firmware-helper behavior. Other errors
-are returned to the caller. Neither direct lookup waits for a userspace helper.
+adapter first tries that stock name with the original `request_firmware` API,
+including its configured userspace helper. Only `-ENOENT` tries the retained
+`nvdriver/580.178.04/gsp_ga10x.bin` name with `request_firmware_direct`.
+Stock firmware therefore takes precedence whether it comes from the firmware
+search path or the helper. Other errors are returned to the caller. A configured
+helper can delay the retained lookup; its complete request must finish first.
+The retained image remains available when the stock request reports that the
+selected release is absent, including after a userspace package upgrade.
 
 The existing GPU family and runtime select the image and supported release:
 
@@ -93,15 +93,28 @@ into an image.
 
 Immediately before publishing, the installer creates a private
 `.install-incomplete` marker in each release directory being installed. It
-removes those markers only after all images, licenses and manifests in that
-invocation have been published. A failed or interrupted publication leaves the
-affected releases marked; the Arch integration refuses to build an image from
+removes markers after all images, licenses and manifests in that invocation
+have been published. If marker preparation fails before publication starts,
+the installer removes only markers newly created by that invocation; existing
+markers from earlier interrupted installs remain. A failed or interrupted
+publication leaves the affected releases marked; the Arch integration refuses to build an image from
 such a store. Reinstall each marked release successfully before rebuilding.
 Installing a different release does not clear an earlier release's marker.
 The marker and lock coordinate running processes and interrupted installs;
 they do not make the set of files crash-atomic or guarantee durability across
 power loss. After an interrupted update or a repair, rebuild the initramfs:
 repairing the host store does not change an image that was built earlier.
+
+The live kernel consumes one selected GSP image per request. Each staged image
+is fully verified and closed before a same-directory `os.replace` publishes it,
+so a concurrent request can read the previous complete image or the newly
+verified complete image. It does not read the manifest, license or other GPU
+family's image, and it does not participate in the installer's lock or marker
+protocol. Those controls protect the initramfs builder's multi-file snapshot;
+they are not a runtime release-commit barrier. A new installation interrupted
+before publishing the selected image can still leave that image absent.
+Keep the live firmware search paths root-controlled, as required for the stock
+firmware paths too; the Linux firmware API does not authenticate publishers.
 
 ## Install on the host
 
@@ -196,6 +209,9 @@ The suite repeats with simulated root-owned installer paths and covers destinati
 permissions, missing-input errors and synchronized concurrent installations.
 It also exercises the actual Bash drop-in, including source repetition, a shared
 lock held through file copying, unsafe paths and interrupted-publication recovery.
+The runtime fixture covers stock images supplied only by a helper and complete
+individual images retained after an interrupted multi-file publication; the
+initramfs reader rejects that incomplete set.
 The Bash checks use the process's real effective UID; the real foreign-file-owner
 case requires root and is skipped for non-root test runs.
 The focused CI workflow also stages published 580.178.04 and 620.70.06

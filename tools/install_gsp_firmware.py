@@ -176,22 +176,37 @@ def install_archives(sources, destdir):
                     continue
                 if stat.S_ISDIR(info.st_mode):
                     raise ValueError(f"firmware destination is a directory: {destination}")
-            # Readers must refuse an interrupted publication, even after the
+            # Initramfs builds must refuse an interrupted publication, even after the
             # process exits and releases the lock. Mark only this batch's
             # releases; reinstalling another release cannot certify them.
             incomplete = [store / version / INCOMPLETE_MARKER for version in versions]
-            for marker in incomplete:
-                marker_fd = os.open(marker, os.O_CREAT | os.O_RDONLY |
-                                    os.O_NOFOLLOW | os.O_NONBLOCK, 0o600)
-                try:
-                    info = os.fstat(marker_fd)
-                    if (not stat.S_ISREG(info.st_mode) or info.st_uid != os.geteuid() or
-                            info.st_mode & 0o077):
-                        raise ValueError(f"unsafe firmware publication marker: {marker}")
-                finally:
-                    os.close(marker_fd)
-            for temporary, destination in staged_files:
-                os.replace(temporary, destination)
+            created_markers = []
+            publication_started = False
+            marker_flags = os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK
+            try:
+                for marker in incomplete:
+                    try:
+                        marker_fd = os.open(marker, marker_flags | os.O_CREAT | os.O_EXCL, 0o600)
+                    except FileExistsError:
+                        marker_fd = os.open(marker, marker_flags)
+                    else:
+                        created_markers.append(marker)
+                    try:
+                        info = os.fstat(marker_fd)
+                        if (not stat.S_ISREG(info.st_mode) or info.st_uid != os.geteuid() or
+                                info.st_mode & 0o077):
+                            raise ValueError(f"unsafe firmware publication marker: {marker}")
+                    finally:
+                        os.close(marker_fd)
+                for temporary, destination in staged_files:
+                    publication_started = True
+                    os.replace(temporary, destination)
+            finally:
+                if not publication_started:
+                    # Preparation did not change installed files. Withdraw only
+                    # markers created by this attempt; preserve earlier failures.
+                    for marker in created_markers:
+                        marker.unlink(missing_ok=True)
             # Images, licenses and manifests have all been published. Deliberately
             # leave markers in place when any replacement above fails.
             for marker in incomplete:
