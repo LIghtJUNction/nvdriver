@@ -132,6 +132,17 @@ def run(name, args):
         helper.MODULE_DIR = root / "sys/module"
         helper.PCI_DEVICES = root / "sys/bus/pci/devices"
         helper.SYSTEM_PATH = str(root / "bin")
+        if case == "caps_state_interrupted" and args[1:2] == ["unbind-caps"]:
+            original_command = helper.command
+            def interrupt_receipt_handoff(argv, **kwargs):
+                result = original_command(argv, **kwargs)
+                if argv[:3] == ["bash", "tools/bind_dev_nodes.sh", "--unbind-caps"]:
+                    # Model the state process dying after cleanup, before it
+                    # confirms receipt persistence. Its caller sees status137,
+                    # unlike a settled helper failure normalized to status2.
+                    raise SystemExit(137)
+                return result
+            helper.command = interrupt_receipt_handoff
         sys.argv = [args[0], *args[1:]]
         return helper.main()
     if name == "true":
@@ -166,9 +177,16 @@ def run(name, args):
             return refuse("bash arguments " + repr(args))
         if args[1] in {"--restore-caps", "--reconcile-caps"}:
             receipt = r"(?:1|2|4323):[0-7]{4}(?::(?:0|[1-9][0-9]*)){4}"
+            values = args[2:]
+            if args[1] == "--reconcile-caps" and values[:1] == ["--only-removed"]:
+                values = values[1:]
             if ((args[1] == "--restore-caps" and len(args) < 3) or
-                any(not re.fullmatch(receipt, value) for value in args[2:])):
+                any(not re.fullmatch(receipt, value) for value in values)):
                 return refuse("capability receipt " + repr(args))
+        elif args[1] == "--unbind-caps":
+            if len(args) != 2 and (len(args) != 4 or args[2] != "--expect-directory" or
+                not re.fullmatch(r"(?:0|[1-9][0-9]*):[1-9][0-9]*", args[3])):
+                return refuse("capability directory selector " + repr(args))
         elif len(args) > 2 and (args[2] != "--only" or len(args) < 4 or
                                 not all(aliases.fullmatch(value) for value in args[3:])):
             return refuse("alias selector " + repr(args))
@@ -182,6 +200,8 @@ def run(name, args):
         if args == ["show", "-p", "ActiveState", "--value", "nvidia-persistenced"]:
             if case == "service_activity_failure":
                 return 6
+            if case == "pending_admission_changed":
+                (device / "prepare_reload_state").write_text("frozen\n")
             print("activating" if case == "service_transient" else (root / "service-state").read_text().strip())
             return 0
         if args == ["is-active", "--quiet", "nvidia-persistenced"]:
@@ -257,9 +277,10 @@ def run(name, args):
         if args == ["health", "post"]:
             record("health_post")
             return 1 if case == "post_health_failure" else 0
-        if args == ["alias", "--unbind-caps"]:
+        if args[:2] == ["alias", "--unbind-caps"]:
             before_mutation()
             record("caps_unbind")
+            caps_arguments(args[1:])
             plan = json.loads((root / "run/nvidia-rs-dev-reload/journal.json").read_text())
             if plan["schema"] == 2 and not plan["capabilities"]["cleanup_pending"]:
                 return refuse("capability cleanup started before its durable pending fence")
@@ -267,6 +288,21 @@ def run(name, args):
                 return 8
             registration = root / "caps-registration"
             major = registration.read_text().strip() if registration.exists() else None
+            caps = root / "dev/nvidia-caps"
+            if case == "caps_replace_before_pin":
+                # The state helper has already passed its original lstat.
+                # The privileged helper must reject this new directory before
+                # deleting even a correctly numbered, registered device.
+                caps.rename(root / "caps-before-pin")
+                caps.mkdir()
+                (caps / "nvidia-cap2").write_text(f"{major}:2\n")
+                (root / "replacement-cap-inode").write_text(str((caps / "nvidia-cap2").stat().st_ino))
+            if args[2:3] == ["--expect-directory"]:
+                if not caps.is_dir() or caps.is_symlink():
+                    return 8
+                info = caps.stat()
+                if f"{info.st_dev}:{info.st_ino}" != args[3]:
+                    return 8
             # Fake regular files stand in for character devices. Match the
             # helper's whole-set preflight: unproven canonical devices stop all
             # removal, including when no driver major is currently registered.
@@ -285,11 +321,21 @@ def run(name, args):
                         receipt = f"{minor}:{stat.S_IMODE(node_info.st_mode):04o}:{uid}:{gid}:{dir_info.st_dev}:{dir_info.st_ino}"
                         path.unlink()
                         save_caps_owner(minor, None)
+                        if case == "block_caps_cleanup_ignore_term":
+                            signal.signal(signal.SIGTERM, signal.SIG_IGN)
+                            (root / "blocked-pid").write_text(str(os.getpid()))
+                            (root / "blocked-ready").touch()
+                            while not (root / "release-block").exists():
+                                time.sleep(0.02)
+                            (root / "blocked-exited").touch()
+                            # Its supervising state process may already be
+                            # gone. Leave the unlink deliberately unreceipted.
+                            return 0
                         if case == "caps_unbind_interrupted":
                             # Model an unconfirmed unlink before its receipt
                             # reached the state helper, without killing tests.
                             return 137
-                        if case == "caps_unbind_invalid_receipt":
+                        if case in {"caps_unbind_invalid_receipt", "caps_invalid_receipt_modeset_failure"}:
                             print("2:0400:$(touch pwned):0:1:1", flush=True)
                             return 0
                         print(receipt, flush=True)
@@ -338,7 +384,8 @@ def run(name, args):
             registration = root / "caps-registration"
             caps = root / "dev/nvidia-caps"
             saved = {}
-            for receipt in args[2:]:
+            only_removed = args[2:3] == ["--only-removed"]
+            for receipt in args[3:] if only_removed else args[2:]:
                 minor, mode, uid, gid, directory_device, directory_inode = receipt.split(":")
                 if not caps.is_dir() or caps.is_symlink():
                     return 8
@@ -348,10 +395,12 @@ def run(name, args):
                 saved[minor] = (int(mode, 8), [int(uid), int(gid)])
             if saved and not registration.exists():
                 return 8
+            if only_removed and not saved:
+                return 0
             if registration.exists():
                 major = registration.read_text().strip()
                 caps.mkdir(exist_ok=True)
-                for minor in (1, 2, 4323):
+                for minor in map(int, saved) if only_removed else (1, 2, 4323):
                     policy = 0o444 if minor == 2 else 0o400
                     mode, owner = saved.get(str(minor), (policy, [os.geteuid(), os.getegid()]))
                     path = caps / f"nvidia-cap{minor}"
@@ -465,7 +514,7 @@ def run(name, args):
             (root / "native-major-active").touch()
         if case == "rollback_failure" or (case == "core_insmod_failure" and module == "nvidia_rs"):
             return 9
-        if case == "modeset_insmod_failure" and module == "nvidia_rs_modeset":
+        if case in {"modeset_insmod_failure", "caps_invalid_receipt_modeset_failure"} and module == "nvidia_rs_modeset":
             return 9
         path = root / "sys/module" / module
         path.mkdir()
@@ -1016,7 +1065,27 @@ class ReloadGateTests(unittest.TestCase):
         self.assertNotIn("alias_unbind", events)
         self.assertNotIn("alias_bind", events)
         self.assert_restricted_cap()
-        self.assertTrue(self.caps_arguments()[-1][1].startswith("2:0400:9123:9124:"))
+        self.assertEqual(self.caps_arguments()[-1][:2], ["--reconcile-caps", "--only-removed"])
+        self.assertTrue(self.caps_arguments()[-1][2].startswith("2:0400:9123:9124:"))
+        for minor in (1, 4323):
+            self.assertFalse((self.root / "dev/nvidia-caps" / f"nvidia-cap{minor}").exists())
+        self.assertFalse(self.journal.exists())
+
+    def test_empty_capability_snapshot_does_not_provision_defaults(self) -> None:
+        caps = self.root / "dev/nvidia-caps"
+        caps.mkdir()
+        unrelated = self.root / "unrelated-capability"
+        unrelated.write_text("external owner\n")
+        link = caps / "nvidia-cap-extra"
+        link.symlink_to(unrelated)
+        inode = link.lstat().st_ino
+        result, events = self.run_case("success", unload_only=False)
+        self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
+        self.assertIn("caps_reconcile", events)
+        self.assertEqual(self.caps_arguments()[-1], ["--reconcile-caps", "--only-removed"])
+        self.assertEqual({path.name for path in caps.iterdir()}, {"nvidia-cap-extra"})
+        self.assertEqual(link.lstat().st_ino, inode)
+        self.assertEqual(unrelated.read_text(), "external owner\n")
         self.assertFalse(self.journal.exists())
 
     def test_capability_reconcile_failure_restores_aliases_and_keeps_origin(self) -> None:
@@ -1048,7 +1117,7 @@ class ReloadGateTests(unittest.TestCase):
         for minor in (1, 2, 4323):
             self.assertEqual((caps / f"nvidia-cap{minor}").read_text(), f"241:{minor}\n")
         self.assert_restricted_cap()
-        self.assertEqual(self.caps_arguments()[-1], ["--reconcile-caps", *original_receipts])
+        self.assertEqual(self.caps_arguments()[-1], ["--reconcile-caps", "--only-removed", *original_receipts])
         self.assertFalse(self.journal.exists())
 
     def test_capability_cleanup_failure_precedes_module_teardown(self) -> None:
@@ -1138,18 +1207,44 @@ class ReloadGateTests(unittest.TestCase):
         self.assertIn(receipts[0], final_receipts)
         self.assertEqual(sum(token.startswith("2:") for token in final_receipts), 1)
 
+    def test_retry_passes_original_directory_identity_before_helper_pin(self) -> None:
+        self.create_restricted_cap()
+        result, _ = self.run_case("post_health_failure", unload_only=False)
+        self.assertNotEqual(result.returncode, 0)
+        receipts = json.loads(self.journal.read_text())["capabilities"]["receipts"]
+        expected = ":".join(receipts[0].split(":")[-2:])
+        result, events = self.run_case("caps_replace_before_pin", unload_only=False)
+        self.assertEqual(result.returncode, 8, result.stdout + result.stderr)
+        self.assertIn(["--unbind-caps", "--expect-directory", expected], self.caps_arguments())
+        replacement = self.root / "dev/nvidia-caps/nvidia-cap2"
+        self.assertTrue(replacement.exists(), "replacement directory's node was deleted before identity verification")
+        self.assertEqual(replacement.stat().st_ino, int((self.root / "replacement-cap-inode").read_text()))
+        self.assertEqual(replacement.read_text(), "241:2\n")
+        self.assertTrue({"prepare", "alias_unbind", "unbind", "rmmod", "caps_reconcile"}.isdisjoint(events))
+        self.assertIn("service_start", events)
+        saved = self.journal.read_bytes()
+        self.assertEqual(json.loads(saved)["capabilities"]["receipts"], receipts)
+        result, events = self.run_case("success", unload_only=False)
+        self.assertNotEqual(result.returncode, 0)
+        self.assertEqual(events, [])
+        self.assertEqual(self.journal.read_bytes(), saved)
+        self.assertEqual(replacement.read_text(), "241:2\n")
+
     def test_unconfirmed_capability_cleanup_fences_the_next_invocation(self) -> None:
         self.create_restricted_cap()
         result, events = self.run_case("caps_unbind_interrupted", unload_only=False)
         self.assertNotEqual(result.returncode, 0)
-        self.assertTrue({"prepare", "alias_unbind", "rmmod", "caps_restore", "caps_reconcile", "service_start"}.isdisjoint(events))
+        self.assertTrue({"prepare", "alias_unbind", "rmmod", "caps_restore", "caps_reconcile"}.isdisjoint(events))
+        self.assertIn("alias_bind", events)
+        self.assertIn("service_start", events)
+        self.assertEqual((self.root / "service-state").read_text(), "active\n")
         saved = self.journal.read_bytes()
         self.assertTrue(json.loads(saved)["capabilities"]["cleanup_pending"])
         self.assertFalse((self.root / "dev/nvidia-caps/nvidia-cap2").exists())
         result, events = self.run_case("success", unload_only=False)
         self.assertNotEqual(result.returncode, 0)
         self.assertIn("cleanup was interrupted", result.stderr)
-        self.assertEqual(events, [])
+        self.assertEqual(events, ["health_pre", "alias_bind", "service_start"])
         self.assertEqual(self.journal.read_bytes(), saved)
         self.assertFalse((self.root / "dev/nvidia-caps/nvidia-cap2").exists())
 
@@ -1227,13 +1322,181 @@ class ReloadGateTests(unittest.TestCase):
         result, events = self.run_case("caps_unbind_invalid_receipt", unload_only=False)
         self.assertNotEqual(result.returncode, 0)
         self.assertTrue({"prepare", "alias_unbind", "rmmod", "caps_restore", "caps_reconcile"}.isdisjoint(events))
+        self.assertIn("service_start", events)
+        self.assertEqual((self.root / "service-state").read_text(), "active\n")
         saved = self.journal.read_bytes()
         self.assertTrue(json.loads(saved)["capabilities"]["cleanup_pending"])
         self.assertFalse((self.root / "pwned").exists())
         result, events = self.run_case("success", unload_only=False)
         self.assertNotEqual(result.returncode, 0)
-        self.assertEqual(events, [])
+        self.assertEqual(events, ["health_pre", "alias_bind", "service_start"])
         self.assertEqual(self.journal.read_bytes(), saved)
+
+    def uncertain_caps_rollback(self, case: str) -> tuple[list[str], dict[str, dict[str, str]]]:
+        self.create_restricted_cap()
+        saved, expected = self.pending_reload("post_health_failure")
+        original_receipts = json.loads(saved)["capabilities"]["receipts"]
+        # The persisted plan may outlive a previous incomplete recovery. Its
+        # saved display modules and alias remain independent of cap ownership.
+        for module in ("nvidia_rs_modeset", "nvidia_rs_drm"):
+            shutil.rmtree(self.root / "sys/module" / module)
+        (self.root / "dev/nvidiactl").unlink()
+        result, events = self.run_case(case, unload_only=False)
+        self.assertEqual(result.returncode, 2, result.stdout + result.stderr)
+        self.assertIn("insmod_nvidia_rs_modeset", events)
+        self.assertIn("alias_bind", events)
+        self.assertIn("service_start", events)
+        self.assertEqual((self.root / "dev/nvidiactl").read_text(), "fixture alias\n")
+        self.assertEqual((self.root / "service-state").read_text(), "active\n")
+        self.assertTrue({"prepare", "alias_unbind", "unbind", "rmmod", "caps_restore", "caps_reconcile"}.isdisjoint(events))
+        self.assertFalse((self.root / "dev/nvidia-caps/nvidia-cap2").exists())
+        pending = self.journal.read_bytes()
+        self.assert_original_plan(pending)
+        self.assertEqual(json.loads(pending)["capabilities"], {
+            "receipts": original_receipts, "cleanup_pending": True,
+        })
+        result, retry_events = self.run_case(case, unload_only=False)
+        self.assertNotEqual(result.returncode, 0)
+        self.assertIn("alias_bind", retry_events)
+        self.assertIn("service_start", retry_events)
+        self.assertTrue({"health_pre_unbind", "service_stop", "prepare", "alias_unbind", "unbind", "rmmod", "caps_unbind", "caps_restore", "caps_reconcile"}.isdisjoint(retry_events))
+        self.assertEqual(self.journal.read_bytes(), pending)
+        return events, expected
+
+    def test_uncertain_receipts_restore_display_aliases_and_persistence_independently(self) -> None:
+        events, expected = self.uncertain_caps_rollback("caps_unbind_invalid_receipt")
+        self.assertLess(events.index("insmod_nvidia_rs_modeset"), events.index("insmod_nvidia_rs_drm"))
+        self.assertLess(events.index("insmod_nvidia_rs_drm"), events.index("alias_bind"))
+        self.assertLess(events.index("alias_bind"), events.index("service_start"))
+        for module, parameters in expected.items():
+            for name, value in parameters.items():
+                self.assertEqual((self.root / "sys/module" / module / "parameters" / name).read_text(), value + "\n")
+
+    def test_uncertain_receipts_still_restore_aliases_and_service_after_display_failure(self) -> None:
+        events, _ = self.uncertain_caps_rollback("caps_invalid_receipt_modeset_failure")
+        self.assertLess(events.index("insmod_nvidia_rs_modeset"), events.index("alias_bind"))
+        self.assertLess(events.index("alias_bind"), events.index("service_start"))
+        self.assertFalse((self.root / "sys/module/nvidia_rs_modeset").exists())
+        self.assertFalse((self.root / "sys/module/nvidia_rs_drm").exists())
+
+    def test_killed_receipt_state_process_skips_potentially_overlapping_restore(self) -> None:
+        self.create_restricted_cap()
+        result, events = self.run_case("caps_state_interrupted", unload_only=False)
+        self.assertEqual(result.returncode, 2, result.stdout + result.stderr)
+        self.assertTrue(json.loads(self.journal.read_text())["capabilities"]["cleanup_pending"])
+        self.assertFalse((self.root / "dev/nvidia-caps/nvidia-cap2").exists())
+        self.assertTrue({"alias_bind", "service_start", "prepare", "caps_restore", "caps_reconcile", "rmmod"}.isdisjoint(events))
+        self.assertEqual((self.root / "service-state").read_text(), "inactive\n")
+
+    def test_uncertain_receipts_do_not_reopen_frozen_admission(self) -> None:
+        self.create_restricted_cap()
+        self.pending_reload("prepare_timeout")
+        self.assertNotEqual((self.device / "prepare_reload_state").read_text(), "open\n")
+        self.create_restricted_cap()
+        result, events = self.run_case("caps_unbind_invalid_receipt", unload_only=False)
+        self.assertEqual(result.returncode, 2, result.stdout + result.stderr)
+        self.assertTrue(json.loads(self.journal.read_text())["capabilities"]["cleanup_pending"])
+        self.assertTrue({"insmod_nvidia_rs_modeset", "insmod_nvidia_rs_drm", "alias_bind", "service_start", "prepare", "caps_restore", "caps_reconcile"}.isdisjoint(events))
+        self.assertEqual((self.root / "service-state").read_text(), "inactive\n")
+        saved = self.journal.read_bytes()
+        result, events = self.run_case("success", unload_only=False)
+        self.assertEqual(result.returncode, 2, result.stdout + result.stderr)
+        self.assertEqual(events, ["health_pre"])
+        self.assertEqual(self.journal.read_bytes(), saved)
+
+    def pending_capability_recovery(self) -> tuple[bytes, dict[str, dict[str, str]]]:
+        self.create_restricted_cap()
+        original, expected = self.pending_reload("post_health_failure")
+        for module in ("nvidia_rs_modeset", "nvidia_rs_drm"):
+            shutil.rmtree(self.root / "sys/module" / module)
+        (self.root / "dev/nvidiactl").unlink()
+        result, events = self.run_case("caps_state_interrupted", unload_only=False)
+        self.assertEqual(result.returncode, 2, result.stdout + result.stderr)
+        self.assertTrue({"alias_bind", "service_start", "insmod_nvidia_rs_modeset", "insmod_nvidia_rs_drm"}.isdisjoint(events))
+        saved = self.journal.read_bytes()
+        self.assert_original_plan(saved)
+        self.assertEqual(json.loads(saved)["capabilities"], {
+            "receipts": json.loads(original)["capabilities"]["receipts"],
+            "cleanup_pending": True,
+        })
+        return saved, expected
+
+    def assert_pending_recovery_scope(self, saved: bytes, events: list[str]) -> None:
+        self.assertTrue({"health_pre_unbind", "health_post", "service_stop", "prepare", "alias_unbind", "unbind", "rmmod", "caps_unbind", "caps_restore", "caps_reconcile", "insmod_nvidia_rs"}.isdisjoint(events))
+        self.assertEqual(self.journal.read_bytes(), saved)
+        self.assertFalse((self.root / "dev/nvidia-caps/nvidia-cap2").exists())
+
+    def test_pending_capability_retry_restores_original_plan_without_core_image_or_gpu_probe(self) -> None:
+        saved, expected = self.pending_capability_recovery()
+        (self.root / "kernel-open/nvidia_rs.ko").unlink()
+        result, events = self.run_case("health_pre_unbind_failure", unload_only=False)
+        self.assertEqual(result.returncode, 2, result.stdout + result.stderr)
+        self.assert_pending_recovery_scope(saved, events)
+        self.assertEqual(events, ["health_pre", "insmod_nvidia_rs_modeset", "insmod_nvidia_rs_drm", "alias_bind", "service_start"])
+        for module, parameters in expected.items():
+            for name, value in parameters.items():
+                self.assertEqual((self.root / "sys/module" / module / "parameters" / name).read_text(), value + "\n")
+        self.assertEqual((self.root / "dev/nvidiactl").read_text(), "fixture alias\n")
+        self.assertEqual((self.root / "service-state").read_text(), "active\n")
+
+    def test_pending_capability_retry_restores_aliases_and_service_without_display_image(self) -> None:
+        saved, _ = self.pending_capability_recovery()
+        for path in ("installed/nvidia_rs_modeset.ko.zst", "kernel-open/nvidia_rs_modeset.ko"):
+            (self.root / path).unlink()
+        result, events = self.run_case("success", unload_only=False)
+        self.assertEqual(result.returncode, 2, result.stdout + result.stderr)
+        self.assertIn("no usable rollback image", result.stderr)
+        self.assertEqual(events, ["health_pre", "alias_bind", "service_start"])
+        self.assert_pending_recovery_scope(saved, events)
+        self.assertFalse((self.root / "sys/module/nvidia_rs_modeset").exists())
+        self.assertFalse((self.root / "sys/module/nvidia_rs_drm").exists())
+        self.assertEqual((self.root / "service-state").read_text(), "active\n")
+
+    def test_pending_capability_check_is_read_only_and_preserves_the_fence(self) -> None:
+        saved, _ = self.pending_capability_recovery()
+        result, events = self.run_case("success", "--check", unload_only=False)
+        self.assertEqual(result.returncode, 2, result.stdout + result.stderr)
+        self.assertEqual(events, ["health_pre"])
+        self.assert_pending_recovery_scope(saved, events)
+        self.assertFalse((self.root / "dev/nvidiactl").exists())
+        self.assertEqual((self.root / "service-state").read_text(), "inactive\n")
+
+    def test_pending_capability_retry_requires_live_core_original_binding_and_open_admission(self) -> None:
+        saved, _ = self.pending_capability_recovery()
+        for change in ("unbound", "not_live", "frozen", "changed_after_inspection"):
+            with self.subTest(change=change):
+                if change == "unbound":
+                    (self.driver / BDF).unlink()
+                elif change == "not_live":
+                    (self.root / "sys/module/nvidia_rs/initstate").write_text("going\n")
+                elif change == "frozen":
+                    (self.device / "prepare_reload_state").write_text("frozen\n")
+                case = "pending_admission_changed" if change == "changed_after_inspection" else "success"
+                try:
+                    result, events = self.run_case(case, unload_only=False)
+                    self.assertEqual(result.returncode, 2, result.stdout + result.stderr)
+                    self.assertEqual(events, ["health_pre"])
+                    self.assert_pending_recovery_scope(saved, events)
+                    self.assertFalse((self.root / "dev/nvidiactl").exists())
+                    self.assertEqual((self.root / "service-state").read_text(), "inactive\n")
+                finally:
+                    if change == "unbound":
+                        (self.driver / BDF).symlink_to(self.device, target_is_directory=True)
+                    (self.root / "sys/module/nvidia_rs/initstate").write_text("live\n")
+                    (self.device / "prepare_reload_state").write_text("open\n")
+
+    def test_pending_capability_retry_preserves_original_inactive_service(self) -> None:
+        self.create_restricted_cap()
+        (self.root / "service-state").write_text("inactive\n")
+        result, _ = self.run_case("caps_state_interrupted", unload_only=False)
+        self.assertEqual(result.returncode, 2, result.stdout + result.stderr)
+        saved = self.journal.read_bytes()
+        self.assertFalse(json.loads(saved)["persistence_active"])
+        result, events = self.run_case("success", unload_only=False)
+        self.assertEqual(result.returncode, 2, result.stdout + result.stderr)
+        self.assertEqual(events, ["health_pre", "alias_bind"])
+        self.assert_pending_recovery_scope(saved, events)
+        self.assertEqual((self.root / "service-state").read_text(), "inactive\n")
 
     def test_legacy_journal_refuses_to_infer_missing_capability_permissions(self) -> None:
         saved, _ = self.pending_reload("core_insmod_failure")
@@ -1479,10 +1742,12 @@ class ReloadGateTests(unittest.TestCase):
             time.sleep(0.02)
         group = os.getpgid(int((self.root / "blocked-pid").read_text()))
         def stop_group():
+            (self.root / "release-block").touch()
             try:
                 os.killpg(group, signal.SIGTERM)
             except ProcessLookupError:
                 pass
+            self.wait_for_lock_release()
         self.addCleanup(stop_group)
         (self.root / "events.jsonl").unlink()
         return process, group
@@ -1491,6 +1756,25 @@ class ReloadGateTests(unittest.TestCase):
         with (self.journal.parent / "lock").open("r+") as lock:
             with self.assertRaises(BlockingIOError):
                 fcntl.flock(lock.fileno(), fcntl.LOCK_EX | fcntl.LOCK_NB)
+
+    def wait_for_lock_release(self, *, done: Path | None = None) -> None:
+        # A killed worker may remain as a zombie. Readiness is its completion
+        # marker (when expected) plus an independently acquired lock, not PID
+        # liveness or the supervisor's already-completed exit status.
+        deadline = time.monotonic() + 5
+        while True:
+            available = False
+            with (self.journal.parent / "lock").open("r+") as lock:
+                try:
+                    fcntl.flock(lock.fileno(), fcntl.LOCK_EX | fcntl.LOCK_NB)
+                    available = True
+                except BlockingIOError:
+                    pass
+            if available and (done is None or done.exists()):
+                return
+            if time.monotonic() > deadline:
+                self.fail("worker did not complete and release the reload lock")
+            time.sleep(0.02)
 
     def test_global_lock_blocks_another_bdf_until_the_first_transaction_exits(self) -> None:
         process, _ = self.start_blocked()
@@ -1518,12 +1802,13 @@ class ReloadGateTests(unittest.TestCase):
         self.assertEqual(self.journal.read_bytes(), saved)
         self.assertEqual((self.root / "service-state").read_text(), "inactive\n")
         self.assertTrue((self.root / "sys/module/nvidia_rs").is_dir())
+        self.wait_for_lock_release()
         result, events = self.run_case("success", unload_only=False)
         self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
         self.assertIn("service_start", events)
         self.assertFalse(self.journal.exists())
 
-    def test_sigterm_waits_for_real_timeout_command(self) -> None:
+    def test_sigterm_returns_promptly_while_real_timeout_worker_retains_lock(self) -> None:
         actual_timeout = shutil.which("timeout")
         self.assertIsNotNone(actual_timeout)
         timeout = self.root / "bin/timeout"
@@ -1533,16 +1818,54 @@ class ReloadGateTests(unittest.TestCase):
         saved = self.journal.read_bytes()
         try:
             process.terminate()
-            time.sleep(0.2)
-            self.assertIsNone(process.poll(), "supervisor returned before its command exited")
+            self.assertEqual(process.wait(timeout=3), 128 + signal.SIGTERM)
+            self.assertFalse((self.root / "blocked-exited").exists())
+            self.assertEqual(self.events(), [])
+            self.assertEqual(self.journal.read_bytes(), saved)
+            self.assert_lock_held()
+            result, events = self.run_case("success", unload_only=False)
+            self.assertEqual(result.returncode, 2, result.stdout + result.stderr)
+            self.assertIn("another reload transaction", result.stderr)
+            self.assertEqual(events, [])
             self.assert_lock_held()
         finally:
             (self.root / "release-block").touch()
-        self.assertEqual(process.wait(timeout=5), 128 + signal.SIGTERM)
-        self.assertTrue((self.root / "blocked-exited").exists())
+        self.wait_for_lock_release(done=self.root / "blocked-exited")
         self.assertEqual(self.journal.read_bytes(), saved)
-        with (self.journal.parent / "lock").open("r+") as lock:
-            fcntl.flock(lock.fileno(), fcntl.LOCK_EX | fcntl.LOCK_NB)
+        # The live timeout was needed to exercise cancellation. Return to the
+        # gate fixture for the next reload's emulated prepare sysfs side effect.
+        timeout.unlink()
+        timeout.symlink_to(self.root / "fixture.py")
+        result, events = self.run_case("success", unload_only=False)
+        self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
+        self.assertIn("service_start", events)
+        self.assertFalse(self.journal.exists())
+
+    def test_pending_capability_retry_waits_for_the_last_inherited_worker(self) -> None:
+        self.create_restricted_cap()
+        process, _ = self.start_blocked("block_caps_cleanup_ignore_term")
+        saved = self.journal.read_bytes()
+        self.assertTrue(json.loads(saved)["capabilities"]["cleanup_pending"])
+        try:
+            process.terminate()
+            self.assertEqual(process.wait(timeout=3), 128 + signal.SIGTERM)
+            self.assertFalse((self.root / "blocked-exited").exists())
+            self.assert_lock_held()
+            result, events = self.run_case("success", unload_only=False)
+            self.assertEqual(result.returncode, 2, result.stdout + result.stderr)
+            self.assertIn("another reload transaction", result.stderr)
+            self.assertEqual(events, [])
+            self.assertEqual(self.journal.read_bytes(), saved)
+            self.assertEqual((self.root / "service-state").read_text(), "inactive\n")
+            self.assert_lock_held()
+        finally:
+            (self.root / "release-block").touch()
+        self.wait_for_lock_release(done=self.root / "blocked-exited")
+        result, events = self.run_case("success", unload_only=False)
+        self.assertEqual(result.returncode, 2, result.stdout + result.stderr)
+        self.assertEqual(events, ["health_pre", "alias_bind", "service_start"])
+        self.assert_pending_recovery_scope(saved, events)
+        self.assertEqual((self.root / "service-state").read_text(), "active\n")
 
     def state_command(self, action):
         return subprocess.run(
@@ -1586,6 +1909,7 @@ class ReloadGateTests(unittest.TestCase):
         self.assertIn("another reload transaction", result.stderr)
         process.terminate()
         self.assertEqual(process.wait(timeout=5), 128 + signal.SIGTERM)
+        self.wait_for_lock_release()
         saved = self.journal.read_bytes()
         self.journal.write_text('{"schema":1,"bdf":"../escape"}')
         result = self.state_command("abandon-missing")
@@ -1623,16 +1947,7 @@ class ReloadGateTests(unittest.TestCase):
         self.assertEqual(events, [])
         self.assert_lock_held()
         os.killpg(group, signal.SIGTERM)
-        deadline = time.monotonic() + 5
-        while True:
-            try:
-                with (self.journal.parent / "lock").open("r+") as lock:
-                    fcntl.flock(lock.fileno(), fcntl.LOCK_EX | fcntl.LOCK_NB)
-                break
-            except BlockingIOError:
-                if time.monotonic() > deadline:
-                    self.fail("terminated descendants retained the reload lock")
-                time.sleep(0.02)
+        self.wait_for_lock_release()
         self.assertEqual(self.journal.read_bytes(), saved)
         self.assertEqual(self.events(), [])
 

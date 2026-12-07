@@ -68,15 +68,6 @@ done
 set -- "pci_target=$NV_RS_DEV_RELOAD_BDF" runtime_engines=1 "$@"
 STAMP=$(date '+%Y-%m-%d %H:%M:%S')
 
-if [ "$UNLOAD_ONLY" -eq 0 ]; then
-    [ -f "$KO" ] || { echo "missing $KO (make CONFIG_DEBUG_INFO_BTF_MODULES= modules)"; exit 2; }
-    if [ "$(modinfo -F name "$KO")" != nvidia_rs ] ||
-       ! vermagic=$(modinfo -F vermagic "$KO") ||
-       [ "${vermagic%% *}" != "$(uname -r)" ]; then
-        echo "refusing: $KO is not an nvidia_rs module for the running kernel"
-        exit 2
-    fi
-fi
 KO_DIR=$(dirname "$KO")
 MODESET_KO="$KO_DIR/nvidia_rs_modeset.ko"
 DRM_KO="$KO_DIR/nvidia_rs_drm.ko"
@@ -88,6 +79,7 @@ ALIASES=""
 PERSISTED=0
 RECOVERY=0
 CAPS_REMOVED=""
+CAPS_PENDING=0
 RECOVERY_DATA=$(state load "$NV_RS_DEV_RELOAD_BDF") || exit "$?"
 if [ -n "$RECOVERY_DATA" ]; then
     # A fixed line protocol of validated flags, numbers and alias basenames.
@@ -103,13 +95,28 @@ if [ -n "$RECOVERY_DATA" ]; then
 $RECOVERY_DATA
 RECOVERY_PLAN
     RECOVERY=1
-    CAPS_REMOVED=$(state caps "$NV_RS_DEV_RELOAD_BDF" --check-directory) || exit "$?"
+    CAPS_PENDING=$(state caps-pending "$NV_RS_DEV_RELOAD_BDF") || exit "$?"
+    case "$CAPS_PENDING" in
+        0) CAPS_REMOVED=$(state caps "$NV_RS_DEV_RELOAD_BDF" --check-directory) || exit "$?" ;;
+        1) ;; # Only independent restoration may run; no receipts are exposed.
+        *) echo "refusing: invalid capability recovery state" >&2; exit 2 ;;
+    esac
     echo "Resuming the saved reload recovery plan for $NV_RS_DEV_RELOAD_BDF."
+fi
+
+if [ "$UNLOAD_ONLY" -eq 0 ] && [ "$CAPS_PENDING" -eq 0 ]; then
+    [ -f "$KO" ] || { echo "missing $KO (make CONFIG_DEBUG_INFO_BTF_MODULES= modules)"; exit 2; }
+    if [ "$(modinfo -F name "$KO")" != nvidia_rs ] ||
+       ! vermagic=$(modinfo -F vermagic "$KO") ||
+       [ "${vermagic%% *}" != "$(uname -r)" ]; then
+        echo "refusing: $KO is not an nvidia_rs module for the running kernel"
+        exit 2
+    fi
 fi
 
 rollback_image() {
     image=$2
-    if [ "$UNLOAD_ONLY" -ne 0 ]; then
+    if [ "$UNLOAD_ONLY" -ne 0 ] || [ "$CAPS_PENDING" -ne 0 ]; then
         # The installed CLI may have no build tree. kmod resolves compressed modules too.
         image=$(modinfo -n "$1" 2>/dev/null) || image=$2
     fi
@@ -165,11 +172,21 @@ if [ "$UNLOAD_ONLY" -ne 0 ] && [ ! -e /sys/module/nvidia_rs ] &&
     # unload-only request then needs no module image and cannot invoke rollback.
     NEED_ROLLBACK=0
 fi
-if [ "$NEED_ROLLBACK" -ne 0 ] && [ "$RELOAD_MODESET" -ne 0 ]; then
-    MODESET_KO=$(rollback_image nvidia_rs_modeset "$MODESET_KO") || exit "$?"
+if [ "$NEED_ROLLBACK" -ne 0 ] && [ "$RELOAD_MODESET" -ne 0 ] &&
+   { [ "$CAPS_PENDING" -eq 0 ] || [ ! -e /sys/module/nvidia_rs_modeset ]; }; then
+    MODESET_KO=$(rollback_image nvidia_rs_modeset "$MODESET_KO") || {
+        result=$?
+        [ "$CAPS_PENDING" -ne 0 ] || exit "$result"
+        # An empty image records this independent restoration failure; aliases
+        # and persistence can still recover without exposing capability nodes.
+    }
 fi
-if [ "$NEED_ROLLBACK" -ne 0 ] && [ "$RELOAD_DRM" -ne 0 ]; then
-    DRM_KO=$(rollback_image nvidia_rs_drm "$DRM_KO") || exit "$?"
+if [ "$NEED_ROLLBACK" -ne 0 ] && [ "$RELOAD_DRM" -ne 0 ] &&
+   { [ "$CAPS_PENDING" -eq 0 ] || [ ! -e /sys/module/nvidia_rs_drm ]; }; then
+    DRM_KO=$(rollback_image nvidia_rs_drm "$DRM_KO") || {
+        result=$?
+        [ "$CAPS_PENDING" -ne 0 ] || exit "$result"
+    }
 fi
 
 sh tools/dev_health.sh pre || { echo "health check failed: no reload attempted"; exit 1; }
@@ -240,20 +257,28 @@ restore_saved_devices() (
     # after a prior invocation removed the core or a new major was registered.
     # shellcheck disable=SC2086
     set -- $CAPS_REMOVED
-    sudo -n bash tools/bind_dev_nodes.sh --reconcile-caps "$@" || restore_status=$?
+    sudo -n bash tools/bind_dev_nodes.sh --reconcile-caps --only-removed "$@" || restore_status=$?
     return "$restore_status"
 )
 
 restore_before_prepare() (
     rollback_status=0
     if [ "$RELOAD_MODESET" -ne 0 ] && [ ! -e /sys/module/nvidia_rs_modeset ]; then
-        # shellcheck disable=SC2086
-        module_step "restore $MODESET_KO" insmod "$MODESET_KO" $MODESET_ARGS || rollback_status=$?
+        if [ -n "$MODESET_KO" ]; then
+            # shellcheck disable=SC2086
+            module_step "restore $MODESET_KO" insmod "$MODESET_KO" $MODESET_ARGS || rollback_status=$?
+        else
+            rollback_status=2
+        fi
         case "$rollback_status" in 124|137) return "$rollback_status" ;; esac
     fi
     if [ "$rollback_status" -eq 0 ] && [ "$RELOAD_DRM" -ne 0 ] && [ ! -e /sys/module/nvidia_rs_drm ]; then
-        # shellcheck disable=SC2086
-        module_step "restore $DRM_KO" insmod "$DRM_KO" $DRM_ARGS || rollback_status=$?
+        if [ -n "$DRM_KO" ]; then
+            # shellcheck disable=SC2086
+            module_step "restore $DRM_KO" insmod "$DRM_KO" $DRM_ARGS || rollback_status=$?
+        else
+            rollback_status=2
+        fi
         case "$rollback_status" in 124|137) return "$rollback_status" ;; esac
     fi
     if [ "${1:-}" = aliases ] && [ -n "$ALIASES" ]; then
@@ -262,7 +287,7 @@ restore_before_prepare() (
             rollback_status=1
         fi
     fi
-    if ! restore_removed_caps; then
+    if [ "${2:-}" != no-caps ] && ! restore_removed_caps; then
         echo "failed to restore removed capability device nodes" >&2
         rollback_status=1
     fi
@@ -274,7 +299,7 @@ restore_before_prepare() (
     fi
     # A retry's initial binding may already differ from the original transaction.
     # Its plan remains necessary until the complete reload or explicit unload ends.
-    if [ "$rollback_status" -eq 0 ] && [ "$RECOVERY" -eq 0 ]; then
+    if [ "$rollback_status" -eq 0 ] && [ "$RECOVERY" -eq 0 ] && [ "${2:-}" != no-caps ]; then
         if [ "$bound_at_start" -ne 0 ]; then
             [ -e "$TARGET" ] || rollback_status=1
         else
@@ -333,7 +358,7 @@ if [ -e /sys/module/nvidia_rs ]; then
     fi
 fi
 
-if [ "$LOADED" -eq 1 ] && [ "$bound_at_start" -ne 0 ]; then
+if [ "$CAPS_PENDING" -eq 0 ] && [ "$LOADED" -eq 1 ] && [ "$bound_at_start" -ne 0 ]; then
     if [ "$admission" = frozen ]; then
         # A journal never substitutes for the live firmware shutdown gate.
         echo "Ada admission is frozen for $NV_RS_DEV_RELOAD_BDF; retrying the shutdown gate without opening a GPU node."
@@ -377,6 +402,25 @@ else
     done
 fi
 
+if [ "$CAPS_PENDING" -ne 0 ]; then
+    echo "Capability cleanup was interrupted; keeping its receipts fenced and the recovery journal unchanged." >&2
+    [ "$CHECK_ONLY" -eq 0 ] || exit 2
+    # A fresh supervisor acquired the lock before this shell started. Every
+    # inherited worker from the preceding attempt must have exited first.
+    # Restore only against the still-bound, live, admitted original GPU.
+    if [ "$LOADED" -eq 1 ] && [ "$bound_at_start" -ne 0 ] && [ -e "$TARGET" ] &&
+       [ "$(cat /sys/module/nvidia_rs/initstate 2>/dev/null)" = live ] &&
+       [ "$admission" = open ] &&
+       { [ -z "$prepare" ] || [ "$(cat "${prepare}_state" 2>/dev/null)" = open ]; }; then
+        restore_before_prepare aliases no-caps
+    else
+        echo "Independent recovery requires the original GPU still bound with a live core and open admission." >&2
+    fi
+    # Restoration cannot resolve missing capability metadata or authorize a
+    # fresh teardown. A later explicit inspection must resolve that fence.
+    exit 2
+fi
+
 if [ "$CHECK_ONLY" -eq 1 ]; then
     if [ "$UNLOAD_ONLY" -eq 0 ]; then
         printf 'Candidate %s matches kernel release %s.\n' "$KO" "${vermagic%% *}"
@@ -414,7 +458,17 @@ if [ "$LOADED" -eq 1 ]; then
     # The state helper durably records completed receipts before returning.
     # An interrupted/invalid receipt stream remains fenced in the journal and
     # must not be treated as an empty set eligible for default reconstruction.
-    CAPS_REMOVED=$(state caps "$NV_RS_DEV_RELOAD_BDF") || exit "$?"
+    CAPS_REMOVED=$(state caps "$NV_RS_DEV_RELOAD_BDF") || {
+        result=$?
+        # A settled helper may leave an uncertain receipt handoff. Restore
+        # independent resources, but neither recreate caps nor clear its fence.
+        # A killed state process may still have a live descendant holding the
+        # lock, so do not start overlapping restoration in that case.
+        if [ "$admission" = open ] && [ "$caps_status" -lt 128 ]; then
+            restore_before_prepare aliases no-caps
+        fi
+        exit "$result"
+    }
     if [ "$caps_status" -ne 0 ]; then
         [ "$admission" != open ] || restore_before_prepare
         exit "$caps_status"

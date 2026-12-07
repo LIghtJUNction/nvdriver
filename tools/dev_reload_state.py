@@ -285,10 +285,14 @@ def write_plan(data, bdf):
         os.close(dfd)
 
 
-def capability_receipts(data):
+def capability_pending(data):
     if data["schema"] != 2:
         raise Refusal("legacy recovery journal has no capability permissions; automatic recovery cannot infer them")
-    if data["capabilities"]["cleanup_pending"]:
+    return data["capabilities"]["cleanup_pending"]
+
+
+def capability_receipts(data):
+    if capability_pending(data):
         raise Refusal("capability cleanup was interrupted before its receipts were confirmed; keeping the recovery journal")
     return data["capabilities"]["receipts"]
 
@@ -312,7 +316,12 @@ def unbind_capabilities(bdf):
     # durable so that a later invocation cannot infer missing permissions.
     data["capabilities"]["cleanup_pending"] = True
     write_plan(data, bdf)
-    result = command(["bash", "tools/bind_dev_nodes.sh", "--unbind-caps"], capture=True, check=False)
+    arguments = ["bash", "tools/bind_dev_nodes.sh", "--unbind-caps"]
+    if saved:
+        # The helper must check this after pinning its directory. A successful
+        # lstat above cannot authorize a replacement created before that pin.
+        arguments += ["--expect-directory", ":".join(saved[0].split(":")[-2:])]
+    result = command(arguments, capture=True, check=False)
     if result.stderr:
         sys.stderr.write(result.stderr)
     if len(result.stdout) > 4096:
@@ -509,23 +518,9 @@ def supervise(args):
                 forward(interrupted, None)
             result = child.wait()
             if interrupted:
-                # Descendants share the original open-file description. Wait
-                # for its last holder before releasing this transaction, even
-                # if the shell exited before an in-flight timeout command.
-                join_fd = os.open("lock", os.O_RDWR | os.O_NOFOLLOW | os.O_CLOEXEC,
-                                  dir_fd=dfd)
-                try:
-                    original = os.fstat(fd)
-                    joining = os.fstat(join_fd)
-                    check_stat(joining, stat.S_ISREG, 0o600)
-                    if (original.st_dev, original.st_ino) != (joining.st_dev, joining.st_ino):
-                        raise Refusal("reload lock changed while waiting for commands")
-                except BaseException:
-                    os.close(join_fd)
-                    raise
-                os.close(fd)  # Never LOCK_UN the description held by children.
-                fd = join_fd
-                fcntl.flock(fd, fcntl.LOCK_EX)
+                # Return once the shell has stopped. A surviving command keeps
+                # the inherited open-file description locked until it exits;
+                # closing our descriptor below must never issue LOCK_UN.
                 return 128 + interrupted
             return result if result >= 0 else 128 - result
         finally:
@@ -550,7 +545,7 @@ def main():
     sub.add_parser("check-lock")
     sub.add_parser("aliases")
     sub.add_parser("abandon-missing", help="discard a validated plan only when its saved PCI device is absent")
-    for action in ("load", "clear", "restore-aliases", "verify-restored"):
+    for action in ("load", "clear", "restore-aliases", "verify-restored", "caps-pending"):
         sub.add_parser(action).add_argument("bdf")
     caps = sub.add_parser("caps")
     caps.add_argument("bdf")
@@ -582,6 +577,8 @@ def main():
             if args.check_directory:
                 check_capability_directory(receipts)
             print(" ".join(receipts))
+        elif args.action == "caps-pending":
+            print(int(capability_pending(read_plan(args.bdf, required=True))))
         elif args.action == "unbind-caps":
             return unbind_capabilities(args.bdf)
         elif args.action == "clear":

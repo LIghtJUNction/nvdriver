@@ -1,8 +1,9 @@
 #!/usr/bin/env python3
-"""Serialize development reloads and retain original capability-node receipts.
+"""Serialize development reloads and retain their original recovery state.
 
-Only capability metadata is persistent. Alias and display-module snapshots
-remain local to each dev_reload.sh invocation.
+The immutable alias, display-parameter and persistence snapshot precedes host
+changes. Capability cleanup receipts and its uncertainty fence are updated
+without replacing that original snapshot.
 """
 from __future__ import annotations
 
@@ -27,6 +28,11 @@ SYSTEM_PATH = "/usr/sbin:/usr/bin:/sbin:/bin"
 LOCK_ENV = "NV_RS_DEV_RELOAD_CAPS_LOCK_FD"
 MAX_BYTES = 8192
 BDF = re.compile(r"[0-9a-f]{4,8}:[0-9a-f]{2}:[01][0-9a-f]\.[0-7]")
+ALIAS = re.compile(r"nvidia(?:ctl|-uvm|-modeset|0|[1-9][0-9]{0,9})")
+DISPLAY_PARAMETERS = {
+    "modeset": ("virtual_display", "max_alloc_mb"),
+    "drm": ("modeset", "fbdev", "compat_drm_name"),
+}
 CAP_RECEIPT = re.compile(
     r"(1|2|4323):([0-7]{4}):(0|[1-9][0-9]{0,9}):(0|[1-9][0-9]{0,9}):"
     r"(0|[1-9][0-9]{0,19}):([1-9][0-9]{0,19})"
@@ -118,6 +124,45 @@ def boolean(value):
         raise Refusal("recovery flag must be a JSON boolean")
 
 
+def validate_original(original):
+    keys(original, ("aliases", "persistence_active", "modeset", "drm"))
+    aliases = original["aliases"]
+    if type(aliases) is not list or len(aliases) > 1024 or any(
+            type(alias) is not str or not ALIAS.fullmatch(alias) for alias in aliases):
+        raise Refusal("invalid original device-alias snapshot")
+    if aliases != sorted(set(aliases)):
+        raise Refusal("original device aliases are not a canonical set")
+    boolean(original["persistence_active"])
+    for name, allowed in DISPLAY_PARAMETERS.items():
+        module = original[name]
+        keys(module, ("loaded", "parameters"))
+        boolean(module["loaded"])
+        parameters = module["parameters"]
+        if type(parameters) is not dict or not set(parameters).issubset(allowed):
+            raise Refusal("invalid original display parameters")
+        if not module["loaded"] and parameters:
+            raise Refusal("unloaded display module has saved parameters")
+        for parameter, value in parameters.items():
+            if type(value) is not str:
+                raise Refusal("display parameter is not a string")
+            if parameter == "max_alloc_mb":
+                if not re.fullmatch(r"[0-9]{1,20}", value) or int(value) > (1 << 64) - 1:
+                    raise Refusal("invalid numeric display parameter")
+            elif value not in ("0", "1"):
+                raise Refusal("invalid boolean display parameter")
+    return original
+
+
+def parse_parameters(value):
+    parameters = {}
+    for item in value.split():
+        name, separator, setting = item.partition("=")
+        if not separator or name in parameters:
+            raise Refusal("invalid or duplicate display parameter")
+        parameters[name] = setting
+    return parameters
+
+
 def validate_receipts(receipts):
     if type(receipts) is not list or len(receipts) > 3:
         raise Refusal("invalid capability receipt list")
@@ -138,8 +183,10 @@ def validate_receipts(receipts):
 
 
 def validate(data, bdf):
-    keys(data, ("schema", "bdf", "boot_id", "kernel_release", "receipts", "cleanup_pending"))
-    if type(data["schema"]) is not int or data["schema"] != 1:
+    if type(data) is dict and type(data.get("schema")) is int and data["schema"] == 1:
+        raise Refusal("legacy recovery journal has no original device snapshot; retain it for manual recovery")
+    keys(data, ("schema", "bdf", "boot_id", "kernel_release", "receipts", "cleanup_pending", "original"))
+    if type(data["schema"]) is not int or data["schema"] != 2:
         raise Refusal("unsupported capability recovery schema")
     if type(data["bdf"]) is not str or not BDF.fullmatch(data["bdf"]):
         raise Refusal("invalid saved recovery BDF")
@@ -147,6 +194,7 @@ def validate(data, bdf):
         raise Refusal("capability recovery belongs to a different BDF, boot or kernel")
     boolean(data["cleanup_pending"])
     validate_receipts(data["receipts"])
+    validate_original(data["original"])
     return data
 
 
@@ -213,6 +261,39 @@ def capability_receipts(data):
     return data["receipts"]
 
 
+def record_original(bdf, persisted, aliases, modeset_loaded, modeset_args, drm_loaded, drm_args):
+    if any(flag not in ("0", "1") for flag in (persisted, modeset_loaded, drm_loaded)):
+        raise Refusal("invalid original-state flag")
+    names = aliases.split()
+    if len(names) != len(set(names)):
+        raise Refusal("duplicate original device alias")
+    original = {
+        "aliases": sorted(names), "persistence_active": persisted == "1",
+        "modeset": {"loaded": modeset_loaded == "1", "parameters": parse_parameters(modeset_args)},
+        "drm": {"loaded": drm_loaded == "1", "parameters": parse_parameters(drm_args)},
+    }
+    validate_original(original)
+    # An existing plan remains authoritative even when a retry sees a degraded
+    # host. Never replace the first snapshot or its original receipt metadata.
+    if read_plan(bdf) is not None:
+        return
+    saved_bdf, boot, kernel = identity(bdf)
+    write_plan({"schema": 2, "bdf": saved_bdf, "boot_id": boot, "kernel_release": kernel,
+                "receipts": [], "cleanup_pending": False, "original": original}, bdf)
+
+
+def print_original_plan(data):
+    original = data["original"]
+    print(int(data["cleanup_pending"]))
+    print(int(original["persistence_active"]))
+    print(" ".join(original["aliases"]))
+    for name, allowed in DISPLAY_PARAMETERS.items():
+        module = original[name]
+        print(int(module["loaded"]))
+        print(" ".join(f"{key}={module['parameters'][key]}"
+                       for key in allowed if key in module["parameters"]))
+
+
 def check_capability_directory(receipts):
     if not receipts:
         return
@@ -223,11 +304,7 @@ def check_capability_directory(receipts):
 
 
 def unbind_capabilities(bdf):
-    data = read_plan(bdf)
-    if data is None:
-        saved_bdf, boot, kernel = identity(bdf)
-        data = {"schema": 1, "bdf": saved_bdf, "boot_id": boot, "kernel_release": kernel,
-                "receipts": [], "cleanup_pending": False}
+    data = read_plan(bdf, required=True)
     saved = capability_receipts(data)
     check_capability_directory(saved)
     # Fence an interrupted state-helper transaction before invoking cleanup.
@@ -236,7 +313,12 @@ def unbind_capabilities(bdf):
     # durable so that a later invocation cannot infer missing permissions.
     data["cleanup_pending"] = True
     write_plan(data, bdf)
-    result = command(["bash", "tools/bind_dev_nodes.sh", "--unbind-caps"], capture=True, check=False)
+    arguments = ["bash", "tools/bind_dev_nodes.sh", "--unbind-caps"]
+    if saved:
+        # The helper must compare after pinning its working directory, before
+        # deleting anything. The earlier check alone cannot close that race.
+        arguments += ["--expect-directory", ":".join(saved[0].split(":")[-2:])]
+    result = command(arguments, capture=True, check=False)
     if result.stderr:
         sys.stderr.write(result.stderr)
     if len(result.stdout) > 4096:
@@ -335,23 +417,9 @@ def supervise(args):
                 forward(interrupted, None)
             result = child.wait()
             if interrupted:
-                # Descendants share the original open-file description. Wait
-                # for its last holder before releasing this transaction, even
-                # if the shell exited before an in-flight timeout command.
-                join_fd = os.open("lock", os.O_RDWR | os.O_NOFOLLOW | os.O_CLOEXEC,
-                                  dir_fd=dfd)
-                try:
-                    original = os.fstat(fd)
-                    joining = os.fstat(join_fd)
-                    check_stat(joining, stat.S_ISREG, 0o600)
-                    if (original.st_dev, original.st_ino) != (joining.st_dev, joining.st_ino):
-                        raise Refusal("reload lock changed while waiting for commands")
-                except BaseException:
-                    os.close(join_fd)
-                    raise
-                os.close(fd)  # Never LOCK_UN the description held by children.
-                fd = join_fd
-                fcntl.flock(fd, fcntl.LOCK_EX)
+                # The shell has exited, so return cancellation promptly. The
+                # finally block closes only our descriptor, without LOCK_UN:
+                # any wedged descendant keeps the shared lock until it exits.
                 return 128 + interrupted
             return result if result >= 0 else 128 - result
         finally:
@@ -377,8 +445,11 @@ def main():
     load = sub.add_parser("load")
     load.add_argument("bdf")
     load.add_argument("--check-directory", action="store_true")
-    for action in ("unbind-caps", "clear"):
+    for action in ("plan", "unbind-caps", "clear"):
         sub.add_parser(action).add_argument("bdf")
+    record = sub.add_parser("record")
+    for name in ("bdf", "persisted", "aliases", "modeset_loaded", "modeset_args", "drm_loaded", "drm_args"):
+        record.add_argument(name)
     args = parser.parse_args()
     try:
         if args.action == "run":
@@ -393,6 +464,13 @@ def main():
                 print(" ".join(receipts))
         elif args.action == "unbind-caps":
             return unbind_capabilities(args.bdf)
+        elif args.action == "record":
+            record_original(args.bdf, args.persisted, args.aliases, args.modeset_loaded,
+                            args.modeset_args, args.drm_loaded, args.drm_args)
+        elif args.action == "plan":
+            data = read_plan(args.bdf)
+            if data is not None:
+                print_original_plan(data)
         elif args.action == "clear":
             clear_plan(args.bdf)
         return 0
