@@ -236,7 +236,12 @@ def unbind_capabilities(bdf):
     # durable so that a later invocation cannot infer missing permissions.
     data["cleanup_pending"] = True
     write_plan(data, bdf)
-    result = command(["bash", "tools/bind_dev_nodes.sh", "--unbind-caps"], capture=True, check=False)
+    arguments = ["bash", "tools/bind_dev_nodes.sh", "--unbind-caps"]
+    if saved:
+        # The helper must compare after pinning its working directory, before
+        # deleting anything. The earlier check alone cannot close that race.
+        arguments += ["--expect-directory", ":".join(saved[0].split(":")[-2:])]
+    result = command(arguments, capture=True, check=False)
     if result.stderr:
         sys.stderr.write(result.stderr)
     if len(result.stdout) > 4096:
@@ -335,23 +340,9 @@ def supervise(args):
                 forward(interrupted, None)
             result = child.wait()
             if interrupted:
-                # Descendants share the original open-file description. Wait
-                # for its last holder before releasing this transaction, even
-                # if the shell exited before an in-flight timeout command.
-                join_fd = os.open("lock", os.O_RDWR | os.O_NOFOLLOW | os.O_CLOEXEC,
-                                  dir_fd=dfd)
-                try:
-                    original = os.fstat(fd)
-                    joining = os.fstat(join_fd)
-                    check_stat(joining, stat.S_ISREG, 0o600)
-                    if (original.st_dev, original.st_ino) != (joining.st_dev, joining.st_ino):
-                        raise Refusal("reload lock changed while waiting for commands")
-                except BaseException:
-                    os.close(join_fd)
-                    raise
-                os.close(fd)  # Never LOCK_UN the description held by children.
-                fd = join_fd
-                fcntl.flock(fd, fcntl.LOCK_EX)
+                # The shell has exited, so return cancellation promptly. The
+                # finally block closes only our descriptor, without LOCK_UN:
+                # any wedged descendant keeps the shared lock until it exits.
                 return 128 + interrupted
             return result if result >= 0 else 128 - result
         finally:

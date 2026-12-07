@@ -10,7 +10,8 @@ usage() {
     echo "Usage: $0 [--bind|--unbind]"
     echo "       $0 --bind|--unbind --only ALIAS..."
     echo "       $0 --reconcile-caps [RECEIPT...]"
-    echo "       $0 --unbind-caps"
+    echo "       $0 --reconcile-caps --only-removed [RECEIPT...]"
+    echo "       $0 --unbind-caps [--expect-directory DEVICE:INODE]"
     echo "       $0 --restore-caps RECEIPT..."
     echo "       $0 --check-layout"
     echo "       $0 -h|--help"
@@ -35,19 +36,43 @@ parse_caps_receipt() {
     done
 }
 
+valid_caps_directory_id() {
+    local value normalized
+    [[ "$1" =~ ^(0|[1-9][0-9]{0,19}):([1-9][0-9]{0,19})$ ]] || return 1
+    for value in "${BASH_REMATCH[1]}" "${BASH_REMATCH[2]}"; do
+        normalized=$(printf '%u' "$value" 2>/dev/null) || return 1
+        [ "$normalized" = "$value" ] || return 1
+    done
+}
+
 MODE="${1---bind}"
 CAPS_TO_RESTORE=()
 declare -A CAPS_SELECTED=()
 CAPS_RECEIPT_DIR=""
+CAPS_EXPECTED_DIR=""
+CAPS_ONLY_REMOVED=0
 case "$MODE" in
     --bind|--unbind) [ "$#" -eq 0 ] || shift ;;
-    --unbind-caps|--check-layout)
+    --unbind-caps)
+        shift
+        if [ "$#" -ne 0 ]; then
+            [ "$#" -eq 2 ] && [ "$1" = --expect-directory ] &&
+                valid_caps_directory_id "$2" || { usage >&2; exit 2; }
+            CAPS_EXPECTED_DIR="$2"
+            shift 2
+        fi
+        ;;
+    --check-layout)
         [ "$#" -eq 1 ] || { usage >&2; exit 2; }
         shift
         ;;
     --restore-caps|--reconcile-caps)
         [ "$MODE" = --reconcile-caps ] || [ "$#" -ge 2 ] || { usage >&2; exit 2; }
         shift
+        if [ "$MODE" = --reconcile-caps ] && [ "${1:-}" = --only-removed ]; then
+            CAPS_ONLY_REMOVED=1
+            shift
+        fi
         for receipt in "$@"; do
             parse_caps_receipt "$receipt" || { usage >&2; exit 2; }
             [ -z "${CAPS_SELECTED[$RECEIPT_MINOR]:-}" ] || { usage >&2; exit 2; }
@@ -357,12 +382,25 @@ create_caps_node() (
     ln -T -- "$stage/node" "$cap_node" || return 1
 )
 
-unbind_caps() (
-    local caps_dir=/dev/nvidia-caps caps_major live_major minor cap_node want_dev receipt
-    local -a owned_minors=()
+# Shared read-only inspection for full unbind and the actual caps cleanup.
+# Call in a subshell: pinning deliberately changes its working directory.
+preflight_unbind_caps() {
+    local caps_dir=/dev/nvidia-caps caps_major minor cap_node want_dev receipt
+    CAPS_UNBIND_PRESENT=0
+    CAPS_UNBIND_MINORS=()
     caps_major=$(read_caps_major) || return 1
-    if [ ! -e "$caps_dir" ] && [ ! -L "$caps_dir" ]; then return 0; fi
+    CAPS_UNBIND_MAJOR="$caps_major"
+    if [ ! -e "$caps_dir" ] && [ ! -L "$caps_dir" ]; then
+        [ -z "$CAPS_EXPECTED_DIR" ] && return 0
+        echo "ABORT: expected capability directory is missing." >&2
+        return 1
+    fi
     pin_caps_directory "$caps_dir" 0 || return 1
+    if [ -n "$CAPS_EXPECTED_DIR" ] && [ "$CAPS_DIR_ID" != "$CAPS_EXPECTED_DIR" ]; then
+        echo "ABORT: refusing to remove nodes from a replacement capability directory." >&2
+        return 1
+    fi
+    CAPS_UNBIND_PRESENT=1
     # Validate the whole owned set before deleting any member.
     for minor in 1 2 4323; do
         cap_node="./nvidia-cap$minor"
@@ -384,9 +422,17 @@ unbind_caps() (
         caps_node_not_mounted "$cap_node" || return 1
         receipt="$minor:$CAP_NODE_MODE:$CAP_NODE_UID:$CAP_NODE_GID:$CAPS_DIR_ID"
         parse_caps_receipt "$receipt" || return 1
-        owned_minors+=("$minor")
+        CAPS_UNBIND_MINORS+=("$minor")
     done
-    for minor in "${owned_minors[@]}"; do
+    caps_directory_unchanged 0
+}
+
+unbind_caps() (
+    local caps_dir=/dev/nvidia-caps caps_major live_major minor cap_node want_dev receipt
+    preflight_unbind_caps || return 1
+    [ "$CAPS_UNBIND_PRESENT" -ne 0 ] || return 0
+    caps_major="$CAPS_UNBIND_MAJOR"
+    for minor in "${CAPS_UNBIND_MINORS[@]}"; do
         cap_node="./nvidia-cap$minor"
         caps_directory_unchanged 0 || return 1
         live_major=$(read_caps_major) || return 1
@@ -597,6 +643,15 @@ reconcile_caps() (
     local caps_dir=/dev/nvidia-caps caps_major live_major minor cap_node
     local check_only=${1:-} linked_directory=0 reconcile_status=0 current_id
     local -A preflight_entries=()
+    local -a reconcile_minors=(1 2 4323)
+    if [ "$CAPS_ONLY_REMOVED" -ne 0 ]; then
+        reconcile_minors=()
+        for minor in 1 2 4323; do
+            [ -z "${CAPS_SELECTED[$minor]:-}" ] || reconcile_minors+=("$minor")
+        done
+        # Recovery of an empty removal set is a no-op, including an absent directory.
+        [ "${#reconcile_minors[@]}" -ne 0 ] || return 0
+    fi
     caps_major=$(read_caps_major) || return 1
     if [ -z "$caps_major" ]; then
         [ "${#CAPS_TO_RESTORE[@]}" -eq 0 ] && return 0
@@ -619,7 +674,7 @@ reconcile_caps() (
         fi
         pin_caps_directory "$caps_dir" 1 || return 1
     fi
-    for minor in 1 2 4323; do
+    for minor in "${reconcile_minors[@]}"; do
         cap_node="./nvidia-cap$minor"
         caps_reconcile_expected "$minor" "$caps_major" || return 1
         inspect_caps_reconcile "$cap_node" "$linked_directory" || return 1
@@ -627,7 +682,7 @@ reconcile_caps() (
     done
     caps_directory_unchanged "$linked_directory" || return 1
     [ "$check_only" != --check-only ] || return 0
-    for minor in 1 2 4323; do
+    for minor in "${reconcile_minors[@]}"; do
         cap_node="./nvidia-cap$minor"
         caps_directory_unchanged "$linked_directory" || return 1
         live_major=$(read_caps_major) || return 1
@@ -667,7 +722,7 @@ reconcile_caps() (
     caps_directory_unchanged "$linked_directory" || return 1
     live_major=$(read_caps_major) || return 1
     [ "$live_major" = "$caps_major" ] || return 1
-    for minor in 1 2 4323; do
+    for minor in "${reconcile_minors[@]}"; do
         caps_reconcile_expected "$minor" "$caps_major" || return 1
         if ! inspect_caps_reconcile "./nvidia-cap$minor" "$linked_directory" ||
            [ "$CAP_RECONCILE_ACTION" != current ]; then
@@ -793,6 +848,14 @@ case "$MODE" in
         restore_caps "${CAPS_TO_RESTORE[@]}" || exit 1
         ;;
     --unbind)
+        if [ "$SELECTIVE" -eq 0 ]; then
+            # A caps refusal must leave working aliases mounted. The deletion
+            # pass repeats this same preflight against fresh observations.
+            if [ -e /dev/nvidia-caps ] || [ -L /dev/nvidia-caps ]; then
+                check_binding_environment || exit 1
+            fi
+            (preflight_unbind_caps) || exit 1
+        fi
         for dst in /dev/nvidiactl /dev/nvidia-uvm /dev/nvidia-modeset /dev/nvidia[0-9]*; do
             [ -e "$dst" ] || continue
             selected "${dst##*/}" || continue

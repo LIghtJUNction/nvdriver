@@ -35,6 +35,7 @@ import os
 from pathlib import Path
 import re
 import shutil
+import signal
 import subprocess
 import sys
 import time
@@ -104,6 +105,8 @@ elif name == "python3":
     helper.BOOT_ID = root / "proc/sys/kernel/random/boot_id"
     helper.DEV_DIR = root / "dev"
     helper.SYSTEM_PATH = os.environ["PATH"]
+    if args[1:2] == ["run"]:
+        (root / "supervisor-process").write_text(str(os.getpid()))
     if args[1:] == ["check-lock"]:
         (root / "body-process-group").write_text(str(os.getpgrp()))
     sys.argv = [args[0], *args[1:]]
@@ -144,10 +147,12 @@ elif name == "alias-helper":
     mode = args[0]
     if mode in ("--unbind-caps", "--reconcile-caps", "--restore-caps"):
         receipts = []
+        only_removed = mode == "--reconcile-caps" and args[1:2] == ["--only-removed"]
+        expected_directory = None
         if mode in ("--restore-caps", "--reconcile-caps"):
             if mode == "--restore-caps" and len(args) < 2:
                 sys.exit(2)
-            for token in args[1:]:
+            for token in args[2:] if only_removed else args[1:]:
                 parts = token.split(":")
                 if (len(parts) != 6 or parts[0] not in {"1", "2", "4323"}
                         or re.fullmatch(r"[0-7]{4}", parts[1]) is None
@@ -159,10 +164,25 @@ elif name == "alias-helper":
             if len({tuple(parts[4:]) for parts in receipts}) > 1:
                 sys.exit(2)
         elif args != [mode]:
-            sys.exit(2)
+            if (len(args) != 3 or args[1] != "--expect-directory"
+                    or re.fullmatch(r"(0|[1-9][0-9]*):[1-9][0-9]*", args[2]) is None):
+                sys.exit(2)
+            expected_directory = tuple(map(int, args[2].split(":")))
         registration = root / "caps-major"
         major = registration.read_text().strip() if registration.exists() else None
         caps = root / "dev/nvidia-caps"
+        if mode == "--unbind-caps" and config.get("replace_caps_directory_before_unbind"):
+            previous = root / "precheck-caps"
+            caps.rename(previous)
+            shutil.copytree(previous, caps)
+            (root / "replacement-cap-identities.json").write_text(json.dumps({
+                target.name: [target.stat().st_ino, target.stat().st_mode, target.read_text()]
+                for target in caps.iterdir()
+            }))
+        if expected_directory is not None:
+            directory = caps.stat()
+            if caps.is_symlink() or (directory.st_dev, directory.st_ino) != expected_directory:
+                sys.exit(7)
         if receipts:
             directory = caps.stat()
             if caps.is_symlink() or any(
@@ -225,13 +245,15 @@ elif name == "alias-helper":
                     save_capability_owner(minor, [int(uid), int(gid)])
             sys.exit(7 if failed else 0)
         else:
+            if only_removed and not receipts:
+                sys.exit(0)
             if config.get("caps_reconcile_failure"):
                 sys.exit(7)
             if receipts and major is None:
                 sys.exit(7)
             if major is not None:
                 receipt_map = {int(parts[0]): parts for parts in receipts}
-                for minor in (1, 2, 4323):
+                for minor in sorted(receipt_map) if only_removed else (1, 2, 4323):
                     target = root / "dev/nvidia-caps" / f"nvidia-cap{minor}"
                     expected = f"{major}:{minor}\n"
                     policy = 0o444 if minor == 2 else 0o400
@@ -280,6 +302,8 @@ elif name == "rmmod":
     module = args[0]
     delayed = config.get("delayed_rmmod") == module
     if delayed:
+        if config.get("ignore_worker_term"):
+            signal.signal(signal.SIGTERM, signal.SIG_IGN)
         (root / "delayed-rmmod-ready").write_text(str(os.getpid()))
         (root / "delayed-rmmod-service").write_text(
             "active" if (root / "service-active").exists() else "inactive")
@@ -315,6 +339,8 @@ elif name == "tee":
     target.write_text(data)
     if target.name == "unbind":
         if config.get("delayed_pci_unbind"):
+            if config.get("ignore_worker_term"):
+                signal.signal(signal.SIGTERM, signal.SIG_IGN)
             (root / "delayed-unbind-ready").write_text(str(os.getpid()))
             while not (root / "release-unbind").exists():
                 time.sleep(0.01)
@@ -427,6 +453,24 @@ class ReloadAliasSelectionTests(unittest.TestCase):
         log = self.root / "commands.jsonl"
         self.events = [json.loads(line) for line in log.read_text().splitlines()] if log.exists() else []
 
+    def wait_for_worker_release(self, marker):
+        # An orphan can remain a zombie after closing its descriptors. Wait for
+        # completed fixture work AND an independently acquired lock, not PID
+        # disappearance; a done marker alone can precede the final close.
+        done = self.root / ("delayed-" + marker + "-done")
+        deadline = time.monotonic() + 5
+        while time.monotonic() < deadline:
+            if done.exists():
+                with (self.journal.parent / "lock").open("r+") as lock:
+                    try:
+                        fcntl.flock(lock.fileno(), fcntl.LOCK_EX | fcntl.LOCK_NB)
+                    except BlockingIOError:
+                        pass
+                    else:
+                        return
+            time.sleep(0.01)
+        self.fail(f"fixture worker did not complete and release its lock ({marker})")
+
     def run_reload(self, *arguments):
         self.result = subprocess.run(
             [self.shell, str(self.script), *arguments], cwd=self.root, env=self.environment(),
@@ -486,7 +530,11 @@ class ReloadAliasSelectionTests(unittest.TestCase):
     def assert_restore_receipts(self, minors, mode="--restore-caps"):
         calls = self.caps_calls(mode)
         self.assertEqual(len(calls), 1, calls)
-        receipts = [token.split(":") for token in calls[0][1:]]
+        offset = 1
+        if mode == "--reconcile-caps":
+            self.assertEqual(calls[0][1], "--only-removed", calls)
+            offset = 2
+        receipts = [token.split(":") for token in calls[0][offset:]]
         self.assertTrue(all(len(parts) == 6 for parts in receipts), receipts)
         self.assertEqual([parts[0] for parts in receipts], minors)
         return receipts
@@ -510,9 +558,10 @@ class ReloadAliasSelectionTests(unittest.TestCase):
         self.assertEqual(receipts[1], self.restricted_receipt)
 
     def assert_caps_removed_before_core_teardown(self):
-        cleanup_event = {"command": "alias-helper", "args": ["--unbind-caps"]}
-        self.assertIn(cleanup_event, self.events)
-        cleanup = self.events.index(cleanup_event)
+        cleanups = [index for index, event in enumerate(self.events)
+                    if event["command"] == "alias-helper" and event["args"][0] == "--unbind-caps"]
+        self.assertEqual(len(cleanups), 1, self.events)
+        cleanup = cleanups[0]
         teardown = [index for index, event in enumerate(self.events)
                     if event == {"command": "rmmod", "args": ["nvidia_rs"]}]
         self.assertTrue(teardown, self.events)
@@ -569,16 +618,58 @@ class ReloadAliasSelectionTests(unittest.TestCase):
         self.assert_caps_removed_before_core_teardown()
         self.assert_snapshot_restored()
 
-    def test_no_capability_receipts_use_new_driver_defaults(self):
+    def test_no_capability_receipts_preserve_deliberately_absent_nodes(self):
         self.fixture(set())
         for minor in (1, 2, 4323):
             (self.root / "dev/nvidia-caps" / f"nvidia-cap{minor}").unlink()
         result = self.run_reload()
         self.assertEqual(result.returncode, 0, result)
-        self.assertEqual(self.calls("alias-helper"), [["--unbind-caps"], ["--reconcile-caps"]])
-        self.assert_caps(241)
-        for minor, mode in ((1, 0o400), (2, 0o444), (4323, 0o400)):
-            self.assertEqual((self.root / "dev/nvidia-caps" / f"nvidia-cap{minor}").stat().st_mode & 0o7777, mode)
+        self.assert_caps(None)
+        self.assertEqual(self.calls("alias-helper"), [["--unbind-caps"], ["--reconcile-caps", "--only-removed"]])
+        self.assert_snapshot_restored()
+
+    def test_subset_capability_retry_does_not_provision_absent_minors(self):
+        self.fixture(set(), insmod_failure="nvidia_rs")
+        self.restrict_capability()
+        caps = self.root / "dev/nvidia-caps"
+        for minor in (1, 4323):
+            (caps / f"nvidia-cap{minor}").unlink()
+        result = self.run_reload()
+        self.assertNotEqual(result.returncode, 0, result)
+        saved = json.loads(self.journal.read_text())
+        self.assertEqual(saved["receipts"], [":".join(self.restricted_receipt)])
+        self.assertFalse(saved["cleanup_pending"])
+        self.retry_config(insmod_failure=None)
+        result = self.run_reload()
+        self.assertEqual(result.returncode, 0, result)
+        node = caps / "nvidia-cap2"
+        self.assertEqual(node.read_text(), "241:2\n")
+        self.assertEqual(node.stat().st_mode & 0o7777, 0o400)
+        self.assertEqual(json.loads((self.root / "caps-owners.json").read_text())["2"], [9123, 9124])
+        self.assertEqual({path.name for path in caps.iterdir()}, {"nvidia-cap2"})
+        self.assertEqual(self.assert_restore_receipts(["2"], "--reconcile-caps"), [self.restricted_receipt])
+        self.assertFalse(self.journal.exists())
+
+    def test_saved_directory_identity_reaches_cleanup_before_any_deletion(self):
+        self.fixture({"nvidiactl"}, post_health_failure=True)
+        self.restrict_capability()
+        result = self.run_reload()
+        self.assertNotEqual(result.returncode, 0, result)
+        saved = json.loads(self.journal.read_text())
+        expected = ":".join(saved["receipts"][0].split(":")[-2:])
+        self.retry_config(post_health_failure=False, replace_caps_directory_before_unbind=True)
+        result = self.run_reload()
+        self.assertNotEqual(result.returncode, 0, result)
+        caps = self.root / "dev/nvidia-caps"
+        replacement = json.loads((self.root / "replacement-cap-identities.json").read_text())
+        self.assertEqual({target.name: [target.stat().st_ino, target.stat().st_mode, target.read_text()]
+                          for target in caps.iterdir()}, replacement)
+        self.assertEqual(self.caps_calls("--unbind-caps"), [["--unbind-caps", "--expect-directory", expected]])
+        plan = json.loads(self.journal.read_text())
+        self.assertEqual(plan["receipts"], saved["receipts"])
+        self.assertFalse(plan["cleanup_pending"])
+        self.assertFalse(self.calls("rmmod") + self.calls("insmod"))
+        self.assertFalse(self.caps_calls("--reconcile-caps"))
         self.assert_snapshot_restored()
 
     def test_new_major_refuses_receipts_for_a_replaced_capability_directory(self):
@@ -842,7 +933,7 @@ class ReloadAliasSelectionTests(unittest.TestCase):
         result = self.run_reload()
         self.assertEqual(result.returncode, 0, result)
         self.assert_restricted_capability(241)
-        self.assertEqual(self.caps_calls("--reconcile-caps")[0][1:], saved["receipts"])
+        self.assertEqual(self.caps_calls("--reconcile-caps")[0][2:], saved["receipts"])
         self.assertFalse(self.journal.exists())
 
     def test_post_health_retry_retains_the_first_receipt_metadata(self):
@@ -860,7 +951,7 @@ class ReloadAliasSelectionTests(unittest.TestCase):
         result = self.run_reload()
         self.assertEqual(result.returncode, 0, result)
         self.assert_restricted_capability(241)
-        self.assertEqual(self.caps_calls("--reconcile-caps")[0][1:], original)
+        self.assertEqual(self.caps_calls("--reconcile-caps")[0][2:], original)
         self.assertFalse(self.journal.exists())
 
     def test_empty_receipt_record_allows_a_corrected_preflight_retry(self):
@@ -907,6 +998,45 @@ class ReloadAliasSelectionTests(unittest.TestCase):
 
     def test_oversized_cleanup_output_never_authorizes_defaults(self):
         self.exercise_uncertain_capability_cleanup(caps_invalid_receipt_after=2, caps_invalid_receipt="x" * 4097)
+
+    def exercise_uncertain_capability_restoration(self, **config):
+        self.fixture({"nvidiactl", "nvidia1", "nvidia-uvm", "nvidia-modeset"},
+                     modules=("nvidia_rs_drm", "nvidia_rs_modeset"),
+                     caps_invalid_receipt_after=2, **config)
+        self.restrict_capability()
+        result = self.run_reload()
+        self.assertEqual(result.returncode, 2, result)
+        self.assertTrue(json.loads(self.journal.read_text())["cleanup_pending"])
+        self.assertEqual(self.calls("rmmod"), [["nvidia_rs_drm"], ["nvidia_rs_modeset"]])
+        self.assertEqual([call[0] for call in self.calls("alias-helper") if call[0].endswith("caps")],
+                         ["--unbind-caps"])
+        self.assert_helper_selection(["--unbind", "--bind"])
+        self.assertFalse(self.calls("tee"))
+        self.assertTrue((self.root / "service-active").exists())
+        self.assertNotIn(["post"], self.calls("health"))
+        self.assertFalse((self.root / "dev/nvidia-caps/nvidia-cap1").exists())
+        self.assertFalse((self.root / "dev/nvidia-caps/nvidia-cap2").exists())
+        self.assertEqual((self.root / "dev/nvidia-caps/nvidia-cap4323").read_text(), "240:4323\n")
+        return result
+
+    def test_uncertain_receipts_restore_display_aliases_and_original_persistence(self):
+        self.exercise_uncertain_capability_restoration()
+        self.assertEqual(self.calls("insmod"), [["kernel-open/nvidia_rs_modeset.ko"],
+                                               ["kernel-open/nvidia_rs_drm.ko"]])
+        self.assert_snapshot_restored()
+        self.assertTrue((self.root / "sys/module/nvidia_rs_modeset").exists())
+        self.assertTrue((self.root / "sys/module/nvidia_rs_drm").exists())
+        generation = int((self.root / "modeset-generation").read_text())
+        self.assertEqual(generation, 2)
+        self.assertEqual(json.loads((self.root / "mounted-generations.json").read_text())["nvidia-modeset"], generation)
+
+    def test_uncertain_receipt_recovery_continues_after_display_and_alias_failures(self):
+        result = self.exercise_uncertain_capability_restoration(
+            insmod_failure="nvidia_rs_modeset", missing_aliases=["nvidia-uvm"])
+        self.assertEqual(self.calls("insmod"), [["kernel-open/nvidia_rs_modeset.ko"]])
+        self.assertEqual(set(json.loads((self.root / "mounted.json").read_text())), {"nvidiactl", "nvidia1"})
+        self.assertIn("failed to restore display modules", result.stderr)
+        self.assertIn("failed to restore all original device aliases", result.stderr)
 
     def test_invalid_capability_journal_refuses_before_mutation(self):
         self.fixture(set(), insmod_failure="nvidia_rs")
@@ -996,9 +1126,9 @@ class ReloadAliasSelectionTests(unittest.TestCase):
                 self.assertFalse(self.journal.exists())
         self.journal.parent.chmod(0o700)
 
-    def exercise_core_timeout_recovery(self, command):
+    def exercise_core_timeout_recovery(self, command, *, cancel=False):
         delay = {"delayed_rmmod": "nvidia_rs"} if command == "rmmod" else {"delayed_pci_unbind": True}
-        self.fixture(set(), fast_poll=True, **delay)
+        self.fixture(set(), fast_poll=not cancel, ignore_worker_term=cancel, **delay)
         self.restrict_capability()
         stdout = self.root / "timeout.stdout"
         stderr = self.root / "timeout.stderr"
@@ -1009,9 +1139,23 @@ class ReloadAliasSelectionTests(unittest.TestCase):
             process = subprocess.Popen(arguments, cwd=self.root, env=self.environment(),
                                        stdout=output, stderr=errors, start_new_session=True)
             try:
-                status = process.wait(timeout=10)
+                if cancel:
+                    ready = self.root / ("delayed-" + marker + "-ready")
+                    deadline = time.monotonic() + 5
+                    while not ready.exists() and time.monotonic() < deadline:
+                        time.sleep(0.01)
+                    self.assertTrue(ready.exists(), stdout.read_text() + stderr.read_text())
+                    supervisor = int((self.root / "supervisor-process").read_text())
+                    os.kill(supervisor, signal.SIGTERM)
+                    try:
+                        status = process.wait(timeout=3)
+                    except subprocess.TimeoutExpired:
+                        self.fail("cancelled supervisor waited for the wedged worker instead of returning")
+                    self.assertEqual(status, 128 + signal.SIGTERM, stdout.read_text() + stderr.read_text())
+                else:
+                    status = process.wait(timeout=10)
+                    self.assertIn("has not returned after 60 s", stdout.read_text())
                 self.assertNotEqual(status, 0, stdout.read_text() + stderr.read_text())
-                self.assertIn("has not returned after 60 s", stdout.read_text())
                 worker = int((self.root / ("delayed-" + marker + "-ready")).read_text())
                 os.kill(worker, 0)
                 self.assertFalse((self.root / ("delayed-" + marker + "-done")).exists())
@@ -1030,16 +1174,7 @@ class ReloadAliasSelectionTests(unittest.TestCase):
                 self.assertEqual(self.journal.read_bytes(), saved)
                 self.assert_caps(None)
                 release.touch()
-                deadline = time.monotonic() + 5
-                while time.monotonic() < deadline:
-                    try:
-                        os.kill(worker, 0)
-                    except ProcessLookupError:
-                        break
-                    time.sleep(0.01)
-                else:
-                    self.fail("timed-out fixture worker did not exit after release")
-                self.assertTrue((self.root / ("delayed-" + marker + "-done")).exists())
+                self.wait_for_worker_release(marker)
             finally:
                 release.touch()
                 for group in (self.root / "body-process-group",):
@@ -1064,6 +1199,9 @@ class ReloadAliasSelectionTests(unittest.TestCase):
 
     def test_core_timeout_blocks_concurrent_reload_and_preserves_receipts(self):
         self.exercise_core_timeout_recovery("rmmod")
+
+    def test_cancelled_supervisor_returns_while_worker_retains_lock(self):
+        self.exercise_core_timeout_recovery("rmmod", cancel=True)
 
     def test_real_caps_helper_signal_keeps_the_upstream_recovery_fence(self) -> None:
         # Reuse the existing actual-helper harness: its device files, command
@@ -1254,16 +1392,7 @@ class ReloadAliasSelectionTests(unittest.TestCase):
                 # Let the real child finish before retrying. The production
                 # script is unchanged; only its sleep command polls faster.
                 (self.root / "release-rmmod").touch()
-                deadline = time.monotonic() + 5
-                while time.monotonic() < deadline:
-                    try:
-                        os.kill(worker, 0)
-                    except ProcessLookupError:
-                        break
-                    time.sleep(0.01)
-                else:
-                    self.fail("delayed rmmod did not exit after release")
-                self.assertTrue((self.root / "delayed-rmmod-done").exists())
+                self.wait_for_worker_release("rmmod")
                 self.assertEqual(self.node_identity(), original)
                 self.assertTrue((self.root / "service-active").exists())
             finally:

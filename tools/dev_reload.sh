@@ -184,6 +184,11 @@ restore_saved_devices() (
     # Keep receipt splitting and positional arguments in this subshell.
     # shellcheck disable=SC2086
     set -- $CAPS_REMOVED
+    if [ "$caps_mode" = --reconcile-caps ]; then
+        # Reload restores the saved set; absent capabilities are not a request
+        # to provision the new driver's default nodes.
+        set -- --only-removed "$@"
+    fi
     if ! sudo bash tools/bind_dev_nodes.sh "$caps_mode" "$@"; then
         echo "failed to restore capability device nodes ($caps_mode)" >&2
         restore_status=1
@@ -282,7 +287,19 @@ if [ -e /sys/module/nvidia_rs ]; then
     caps_state unbind-caps "$NV_RS_DEV_RELOAD_BDF" || caps_status=$?
     # Completed receipts are durable before recovery begins. An interrupted or
     # malformed stream stays fenced and must never authorize default metadata.
-    CAPS_REMOVED=$(caps_state load "$NV_RS_DEV_RELOAD_BDF") || exit "$?"
+    receipt_status=0
+    CAPS_REMOVED=$(caps_state load "$NV_RS_DEV_RELOAD_BDF") || receipt_status=$?
+    if [ "$receipt_status" -ne 0 ]; then
+        echo "capability receipts are uncertain; preserving their recovery fence" >&2
+        # An interrupted state process may still have a live cleanup child.
+        # Ordinary refusals happen after its helper has returned; the display,
+        # alias and service state can recover independently of fenced caps.
+        [ "$caps_status" -lt 128 ] || exit "$caps_status"
+        restore_display_modules || echo "failed to restore display modules" >&2
+        apply_saved_aliases --bind || echo "failed to restore all original device aliases" >&2
+        restore_persistence
+        exit "$receipt_status"
+    fi
     if [ "$caps_status" -ne 0 ]; then
         echo "failed to remove old capability device nodes; aborting reload" >&2
         restore_display_modules || echo "failed to restore display modules" >&2
