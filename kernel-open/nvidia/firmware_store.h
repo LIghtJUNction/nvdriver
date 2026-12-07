@@ -18,17 +18,14 @@ static int nv_rs_request_gsp_firmware(const struct firmware **firmware,
          strcmp(basename + 1, "gsp_ga10x.bin")))
         return request_firmware(firmware, name, device);
 
+    /* Preserve the complete stock lookup, including its userspace helper. */
+    error = request_firmware(firmware, name, device);
+    if (error != -ENOENT)
+        return error;
     length = snprintf(private_name, sizeof(private_name), "nvdriver/%s", relative);
     if (length < 0 || (size_t)length >= sizeof(private_name))
         return -ENAMETOOLONG;
-    /* A retained copy must not shadow an available stock image. */
-    error = request_firmware_direct(firmware, name, device);
-    if (error != -ENOENT)
-        return error;
-    error = request_firmware_direct(firmware, private_name, device);
-    if (error != -ENOENT)
-        return error;
-    return request_firmware(firmware, name, device);
+    return request_firmware_direct(firmware, private_name, device);
 }
 
 #endif
