@@ -134,7 +134,7 @@ def run(name, args):
         inside(args[-1])
         return children([str(root / "bin/cat"), *args])
     if name == "bash":
-        if len(args) < 2 or args[0] != "tools/bind_dev_nodes.sh" or args[1] not in {"--bind", "--unbind", "--reconcile-caps"}:
+        if len(args) < 2 or args[0] != "tools/bind_dev_nodes.sh" or args[1] not in {"--bind", "--unbind", "--reconcile-caps", "--unbind-caps"}:
             return refuse("bash arguments " + repr(args))
         if len(args) > 2 and (args[2] != "--only" or len(args) < 4 or
                               not all(aliases.fullmatch(value) for value in args[3:])):
@@ -224,10 +224,32 @@ def run(name, args):
         if args == ["health", "post"]:
             record("health_post")
             return 1 if case == "post_health_failure" else 0
+        if args == ["alias", "--unbind-caps"]:
+            before_mutation()
+            record("caps_unbind")
+            if case == "caps_unbind_failure":
+                return 8
+            registration = root / "caps-registration"
+            if registration.exists():
+                major = registration.read_text().strip()
+                for minor in (1, 2, 4323):
+                    path = root / "dev/nvidia-caps" / f"nvidia-cap{minor}"
+                    if path.is_file() and not path.is_symlink() and path.read_text() == f"{major}:{minor}\n":
+                        path.unlink()
+            return 0
         if args == ["alias", "--reconcile-caps"]:
             before_mutation()
             record("caps_reconcile")
-            return 8 if case == "caps_reconcile_failure" else 0
+            if case == "caps_reconcile_failure":
+                return 8
+            registration = root / "caps-registration"
+            if registration.exists():
+                major = registration.read_text().strip()
+                caps = root / "dev/nvidia-caps"
+                caps.mkdir(exist_ok=True)
+                for minor in (1, 2, 4323):
+                    (caps / f"nvidia-cap{minor}").write_text(f"{major}:{minor}\n")
+            return 0
         if args[:2] == ["alias", "--unbind"]:
             before_mutation()
             record("alias_unbind")
@@ -256,6 +278,8 @@ def run(name, args):
                 names = ["nvidiactl", "nvidia-uvm", "nvidia0"]
                 if (root / "sys/module/nvidia_rs_modeset").is_dir():
                     names.append("nvidia-modeset")
+            if case == "missing_uvm_source" and "nvidia-uvm" in names:
+                return 7
             for name in names:
                 path = root / "dev" / name
                 if path.is_symlink():
@@ -311,6 +335,14 @@ def run(name, args):
         record("rmmod")
         if case == "core_rmmod_failure":
             return 9
+        registration = root / "caps-registration"
+        if registration.exists():
+            major = registration.read_text().strip()
+            for minor in (1, 2, 4323):
+                path = root / "dev/nvidia-caps" / f"nvidia-cap{minor}"
+                if path.is_file() and path.read_text() == f"{major}:{minor}\n":
+                    return refuse("owned capability node remained across unregister")
+            registration.unlink()
         shutil.rmtree(root / "sys/module/nvidia_rs")
         return 0
     if name == "insmod":
@@ -324,6 +356,8 @@ def run(name, args):
             (root / "native-major-active").touch()
         if case == "rollback_failure" or (case == "core_insmod_failure" and module == "nvidia_rs"):
             return 9
+        if case == "modeset_insmod_failure" and module == "nvidia_rs_modeset":
+            return 9
         path = root / "sys/module" / module
         path.mkdir()
         params = path / "parameters"
@@ -334,6 +368,7 @@ def run(name, args):
                 return refuse("unexpected module parameter")
             (params / name).write_text(value + "\n")
         if module == "nvidia_rs":
+            (root / "caps-registration").write_text("241\n")
             device.symlink_to(root / "sys/bus/pci/devices" / bdf)
             (device / "prepare_reload_state").write_text("open\n")
             (path / "initstate").write_text("live\n")
@@ -370,6 +405,7 @@ class ReloadGateTests(unittest.TestCase):
         (self.root / "proc/123/comm").write_text("cuda-holder\n")
         (self.root / "dev/nvidiactl").write_text("fixture alias\n")
         (self.root / "service-state").write_text("active\n")
+        (self.root / "caps-registration").write_text("240\n")
         (self.root / "proc/sys/kernel/random/boot_id").write_text("00000000-1111-2222-3333-444444444444\n")
         self.journal = self.root / "run/nvidia-rs-dev-reload/journal.json"
         for name in ("nvidia_rs", "nvidia_rs_modeset", "nvidia_rs_drm"):
@@ -470,7 +506,7 @@ class ReloadGateTests(unittest.TestCase):
         self.assertFalse((self.root / "sys/module/nvidia_rs/parameters/experimental_r620_ada").exists())
         result, events = self.run_case("success")
         self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
-        self.assertEqual(events, ["health_pre", "health_pre_unbind", "service_stop", "prepare", "prepare_complete", "alias_unbind", "unbind", "rmmod"])
+        self.assertEqual(events, ["health_pre", "health_pre_unbind", "service_stop", "caps_unbind", "prepare", "prepare_complete", "alias_unbind", "unbind", "rmmod"])
         self.assertEqual((self.device / "prepare_reload").read_text(), "1\n")
         self.assertEqual((self.driver / "unbind").read_text(), BDF + "\n")
         self.assertFalse((self.driver / BDF).exists())
@@ -479,7 +515,7 @@ class ReloadGateTests(unittest.TestCase):
     def test_missing_persistence_unit_allows_reload(self) -> None:
         result, events = self.run_case("missing_service")
         self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
-        self.assertEqual(events, ["health_pre", "health_pre_unbind", "prepare", "prepare_complete", "alias_unbind", "unbind", "rmmod"])
+        self.assertEqual(events, ["health_pre", "health_pre_unbind", "caps_unbind", "prepare", "prepare_complete", "alias_unbind", "unbind", "rmmod"])
 
     def test_installed_service_stop_failure_preserves_driver(self) -> None:
         result, events = self.run_case("service_stop_failure")
@@ -498,20 +534,20 @@ class ReloadGateTests(unittest.TestCase):
     def test_prepare_failure_keeps_binding_and_aliases(self) -> None:
         result, events = self.run_case("prepare_failure")
         self.assertEqual(result.returncode, 5, result.stdout + result.stderr)
-        self.assertEqual(events, ["health_pre", "health_pre_unbind", "service_stop", "prepare"])
+        self.assertEqual(events, ["health_pre", "health_pre_unbind", "service_stop", "caps_unbind", "prepare"])
         self.assert_bound(events)
 
     def test_prepare_timeout_keeps_binding_and_aliases(self) -> None:
         result, events = self.run_case("prepare_timeout")
         self.assertEqual(result.returncode, 124, result.stdout + result.stderr)
-        self.assertEqual(events, ["health_pre", "health_pre_unbind", "service_stop", "prepare"])
+        self.assertEqual(events, ["health_pre", "health_pre_unbind", "service_stop", "caps_unbind", "prepare"])
         self.assert_bound(events)
 
     def test_prepare_refusal_with_open_admission_restores_the_service(self) -> None:
         self.load_display_modules()
         result, events = self.run_case("prepare_refused")
         self.assertEqual(result.returncode, 5, result.stdout + result.stderr)
-        self.assertEqual(events[-4:], ["prepare", "insmod_nvidia_rs_modeset", "insmod_nvidia_rs_drm", "service_start"])
+        self.assertEqual(events[-5:], ["prepare", "insmod_nvidia_rs_modeset", "insmod_nvidia_rs_drm", "caps_reconcile", "service_start"])
         self.assert_bound(events)
 
     def test_missing_rollback_image_refuses_before_teardown(self) -> None:
@@ -527,8 +563,8 @@ class ReloadGateTests(unittest.TestCase):
         self.load_display_modules()
         result, events = self.run_case("modeset_failure")
         self.assertEqual(result.returncode, 6, result.stdout + result.stderr)
-        self.assertEqual(events[-4:], ["rmmod_nvidia_rs_drm", "rmmod_nvidia_rs_modeset",
-                                      "insmod_nvidia_rs_drm", "service_start"])
+        self.assertEqual(events[-5:], ["rmmod_nvidia_rs_drm", "rmmod_nvidia_rs_modeset",
+                                      "insmod_nvidia_rs_drm", "caps_reconcile", "service_start"])
         self.assert_bound(events)
 
     def test_persistence_restore_is_attempted_when_drm_restore_fails(self) -> None:
@@ -536,7 +572,7 @@ class ReloadGateTests(unittest.TestCase):
         result, events = self.run_case("rollback_failure")
         self.assertEqual(result.returncode, 6, result.stdout + result.stderr)
         self.assertIn("failed (exit 9)", result.stderr)
-        self.assertEqual(events[-2:], ["insmod_nvidia_rs_drm", "service_start"])
+        self.assertEqual(events[-3:], ["insmod_nvidia_rs_drm", "caps_reconcile", "service_start"])
         self.assert_bound(events)
 
     def test_non_ada_alias_failure_rolls_back_partial_unmount(self) -> None:
@@ -544,8 +580,8 @@ class ReloadGateTests(unittest.TestCase):
         self.load_display_modules()
         result, events = self.run_case("alias_failure")
         self.assertEqual(result.returncode, 7, result.stdout + result.stderr)
-        self.assertEqual(events[-5:], ["alias_unbind", "insmod_nvidia_rs_modeset",
-                                      "insmod_nvidia_rs_drm", "alias_bind", "service_start"])
+        self.assertEqual(events[-6:], ["alias_unbind", "insmod_nvidia_rs_modeset",
+                                      "insmod_nvidia_rs_drm", "alias_bind", "caps_reconcile", "service_start"])
         self.assertTrue((self.root / "dev/nvidiactl").exists())
         self.assertTrue({"unbind", "rmmod"}.isdisjoint(events))
 
@@ -572,7 +608,7 @@ class ReloadGateTests(unittest.TestCase):
         (self.device / "prepare_reload_state").write_text("frozen\n")
         result, events = self.run_case("prepare_frozen_failure")
         self.assertEqual(result.returncode, 5)
-        self.assertEqual(events, ["health_pre", "service_stop", "prepare"])
+        self.assertEqual(events, ["health_pre", "service_stop", "caps_unbind", "prepare"])
         self.assert_bound(events)
 
     def test_refuses_selected_gpu_that_bound_after_discovery(self) -> None:
@@ -616,7 +652,7 @@ class ReloadGateTests(unittest.TestCase):
         self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
         self.assertEqual(
             events,
-            ["health_pre", "health_pre_unbind", "service_stop", "rmmod_nvidia_rs_drm", "rmmod_nvidia_rs_modeset",
+            ["health_pre", "health_pre_unbind", "service_stop", "caps_unbind", "rmmod_nvidia_rs_drm", "rmmod_nvidia_rs_modeset",
              "prepare", "prepare_complete", "alias_unbind", "unbind", "rmmod"],
         )
 
@@ -624,7 +660,7 @@ class ReloadGateTests(unittest.TestCase):
         self.load_display_modules()
         result, events = self.run_case("drm_timeout")
         self.assertEqual(result.returncode, 124, result.stdout + result.stderr)
-        self.assertEqual(events, ["health_pre", "health_pre_unbind", "service_stop", "rmmod_nvidia_rs_drm"])
+        self.assertEqual(events, ["health_pre", "health_pre_unbind", "service_stop", "caps_unbind", "rmmod_nvidia_rs_drm"])
         self.assert_bound(events)
         self.assertEqual((self.device / "prepare_reload").read_text(), "")
 
@@ -792,11 +828,14 @@ class ReloadGateTests(unittest.TestCase):
 
     def test_normal_success_restores_the_original_active_service(self) -> None:
         expected = self.load_original_display()
-        result, events = self.run_case("success", unload_only=False)
+        result, events = self.run_case("success", "dyndbg=func nv_rs_* +p", unload_only=False)
         self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
         self.assertLess(events.index("service_stop"), events.index("service_start"))
         self.assertLess(events.index("service_start"), events.index("health_post"))
         self.assert_original_restored(expected)
+
+        self.assertEqual((self.root / "sys/module/nvidia_rs/parameters/dyndbg").read_text(),
+                         "func nv_rs_* +p\n")
 
     def test_original_inactive_service_is_not_started(self) -> None:
         (self.root / "service-state").write_text("inactive\n")
@@ -841,33 +880,82 @@ class ReloadGateTests(unittest.TestCase):
         self.assertNotIn("alias_bind", events)
         self.assertFalse(self.journal.exists())
 
-    def test_capability_reconcile_failure_keeps_origin_for_retry(self) -> None:
-        self.recovery_after_restore_failure("caps_reconcile_failure")
+    def test_capability_reconcile_failure_restores_aliases_and_keeps_origin(self) -> None:
+        saved, expected = self.pending_reload("caps_reconcile_failure")
+        self.assertTrue((self.root / "dev/nvidiactl").exists())
+        result, events = self.run_case("success", unload_only=False)
+        self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
+        self.assertEqual(saved, (self.root / "first-origin.json").read_bytes())
+        self.assert_original_restored(expected)
 
-    def test_selected_alias_unbind_preserves_capability_nodes(self) -> None:
+    def test_capability_nodes_are_removed_before_unregister_and_rebuilt_on_retry(self) -> None:
         caps = self.root / "dev/nvidia-caps"
         caps.mkdir()
-        node = caps / "nvidia-cap1"
-        node.write_bytes(b"existing capability node fixture\n")
-        original = node.lstat().st_ino, node.read_bytes()
-        result, events = self.run_case("success", unload_only=False)
-        self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
-        self.assertIn("alias_unbind", events)
-        self.assertIn("alias_bind", events)
-        self.assertIn("caps_reconcile", events)
-        self.assertEqual((node.lstat().st_ino, node.read_bytes()), original)
-
-    def test_gpu_only_alias_is_restored_without_adding_ctl_or_uvm(self) -> None:
-        (self.root / "dev/nvidiactl").unlink()
-        (self.root / "dev/nvidia0").write_text("fixture alias\n")
-        result, _ = self.run_case("core_insmod_failure", unload_only=False)
+        for minor in (1, 2, 4323):
+            (caps / f"nvidia-cap{minor}").write_text(f"240:{minor}\n")
+        result, events = self.run_case("core_insmod_failure", unload_only=False)
         self.assertEqual(result.returncode, 9, result.stdout + result.stderr)
-        self.assertEqual(json.loads(self.journal.read_text())["aliases"], ["nvidia0"])
-        result, events = self.run_case("success", unload_only=False)
+        self.assertLess(events.index("caps_unbind"), events.index("prepare"))
+        self.assertLess(events.index("caps_unbind"), events.index("rmmod"))
+        self.assertFalse(any(caps.iterdir()))
+        self.assertFalse((self.root / "caps-registration").exists())
+        self.assertTrue(self.journal.exists())
+        result, _ = self.run_case("success", unload_only=False)
         self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
-        self.assertIn("alias_bind", events)
-        self.assertEqual({p.name for p in (self.root / "dev").iterdir() if re.fullmatch(r"nvidia(?:ctl|-uvm|-modeset|[0-9]+)", p.name)}, {"nvidia0"})
+        for minor in (1, 2, 4323):
+            self.assertEqual((caps / f"nvidia-cap{minor}").read_text(), f"241:{minor}\n")
         self.assertFalse(self.journal.exists())
+
+    def test_capability_cleanup_failure_precedes_module_teardown(self) -> None:
+        self.load_display_modules()
+        result, events = self.run_case("caps_unbind_failure", unload_only=False)
+        self.assertEqual(result.returncode, 8, result.stdout + result.stderr)
+        self.assertTrue({"prepare", "alias_unbind", "rmmod_nvidia_rs_drm", "rmmod"}.isdisjoint(events))
+        self.assertTrue((self.root / "dev/nvidiactl").exists())
+        self.assertEqual((self.root / "service-state").read_text(), "active\n")
+        self.assertFalse(self.journal.exists())
+
+    def test_missing_uvm_source_restores_healthy_aliases_and_keeps_origin(self) -> None:
+        for alias in ("nvidia0", "nvidia-uvm"):
+            (self.root / "dev" / alias).write_text("fixture alias\n")
+        result, events = self.run_case("missing_uvm_source", unload_only=False)
+        self.assertNotEqual(result.returncode, 0)
+        self.assertEqual(events.count("alias_bind"), 3)
+        self.assertTrue((self.root / "dev/nvidiactl").exists())
+        self.assertTrue((self.root / "dev/nvidia0").exists())
+        self.assertFalse((self.root / "dev/nvidia-uvm").exists())
+        self.assertIn("caps_reconcile", events)
+        saved = self.journal.read_bytes()
+        result, _ = self.run_case("success", unload_only=False)
+        self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
+        self.assertTrue((self.root / "dev/nvidia-uvm").exists())
+        self.assertEqual(saved, (self.root / "first-origin.json").read_bytes())
+        self.assertFalse(self.journal.exists())
+
+    def test_partial_module_load_still_restores_healthy_device_nodes(self) -> None:
+        self.load_display_modules()
+        result, events = self.run_case("modeset_insmod_failure", unload_only=False)
+        self.assertEqual(result.returncode, 9, result.stdout + result.stderr)
+        self.assertTrue((self.root / "sys/module/nvidia_rs").exists())
+        self.assertTrue((self.root / "dev/nvidiactl").exists())
+        self.assertIn("caps_reconcile", events)
+        self.assertTrue(self.journal.exists())
+
+    def test_single_gpu_or_uvm_alias_is_restored_without_adding_other_aliases(self) -> None:
+        for alias in ("nvidia0", "nvidia-uvm"):
+            with self.subTest(alias=alias):
+                for name in ("nvidiactl", "nvidia0", "nvidia-uvm"):
+                    (self.root / "dev" / name).unlink(missing_ok=True)
+                (self.root / "dev" / alias).write_text("fixture alias\n")
+                result, _ = self.run_case("core_insmod_failure", unload_only=False)
+                self.assertEqual(result.returncode, 9, result.stdout + result.stderr)
+                self.assertEqual(json.loads(self.journal.read_text())["aliases"], [alias])
+                result, events = self.run_case("success", unload_only=False)
+                self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
+                self.assertIn("alias_bind", events)
+                actual = {p.name for p in (self.root / "dev").iterdir()
+                          if re.fullmatch(r"nvidia(?:ctl|-uvm|-modeset|[0-9]+)", p.name)}
+                self.assertEqual(actual, {alias})
 
     def test_partial_alias_bind_prunes_new_extras_and_allows_retry(self) -> None:
         (self.root / "dev/nvidiactl").unlink()

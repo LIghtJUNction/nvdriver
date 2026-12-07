@@ -269,11 +269,18 @@ def restore_aliases(bdf):
     present = set(mounted_aliases())
     if not present <= wanted:
         raise Refusal("unexpected mounted aliases appeared during recovery")
-    command(["bash", "tools/bind_dev_nodes.sh", "--bind", "--only", *sorted(wanted)])
-    # The strict helper verifies every requested destination, including native
-    # major-195 character nodes, which are valid aliases without bind mounts.
+    failed = []
+    # Restore independently: one unavailable source must not strand healthy
+    # aliases after teardown. Every helper success still verifies its target.
+    for alias in sorted(wanted):
+        result = command(["bash", "tools/bind_dev_nodes.sh", "--bind", "--only", alias], check=False)
+        if result.returncode:
+            failed.append(alias)
+    # Native major-195 character nodes are valid without a bind mount.
     if not set(mounted_aliases()) <= wanted:
         raise Refusal("unexpected mounted aliases appeared during recovery")
+    if failed:
+        raise Refusal("device aliases could not be restored: " + ", ".join(failed))
 
 
 def verify_restored(bdf):

@@ -87,6 +87,7 @@ DRM_ARGS=""
 ALIASES=""
 PERSISTED=0
 RECOVERY=0
+CAPS_TOUCHED=0
 RECOVERY_DATA=$(state load "$NV_RS_DEV_RELOAD_BDF") || exit "$?"
 if [ -n "$RECOVERY_DATA" ]; then
     # A fixed line protocol of validated flags, numbers and alias basenames.
@@ -217,6 +218,16 @@ unbind_saved_aliases() (
     sudo -n bash tools/bind_dev_nodes.sh --unbind --only "$@"
 )
 
+restore_saved_devices() (
+    restore_status=0
+    if [ -n "$ALIASES" ]; then
+        state restore-aliases "$NV_RS_DEV_RELOAD_BDF" || restore_status=$?
+    fi
+    # A capability error must not prevent recovery of unrelated aliases.
+    sudo -n bash tools/bind_dev_nodes.sh --reconcile-caps || restore_status=$?
+    return "$restore_status"
+)
+
 restore_before_prepare() (
     rollback_status=0
     if [ "$RELOAD_MODESET" -ne 0 ] && [ ! -e /sys/module/nvidia_rs_modeset ]; then
@@ -232,6 +243,12 @@ restore_before_prepare() (
     if [ "${1:-}" = aliases ] && [ -n "$ALIASES" ]; then
         if ! state restore-aliases "$NV_RS_DEV_RELOAD_BDF"; then
             echo "failed to restore /dev/nvidia* node aliases" >&2
+            rollback_status=1
+        fi
+    fi
+    if [ "$CAPS_TOUCHED" -ne 0 ]; then
+        if ! sudo -n bash tools/bind_dev_nodes.sh --reconcile-caps; then
+            echo "failed to restore capability device nodes" >&2
             rollback_status=1
         fi
     fi
@@ -376,6 +393,14 @@ if [ "$LOADED" -eq 1 ]; then
         [ "$admission" != open ] || restore_before_prepare
         exit 1
     fi
+    # Use the still-live registration to remove only its matching capability
+    # nodes. Once the major is unregistered, filenames cannot prove ownership.
+    CAPS_TOUCHED=1
+    sudo -n bash tools/bind_dev_nodes.sh --unbind-caps || {
+        result=$?
+        [ "$admission" != open ] || restore_before_prepare
+        exit "$result"
+    }
     # Display modules must release their GPU state before the firmware shutdown gate.
     if [ "$RELOAD_DRM" -ne 0 ] && [ -e /sys/module/nvidia_rs_drm ]; then
         module_step 'rmmod nvidia_rs_drm' rmmod nvidia_rs_drm || {
@@ -477,17 +502,22 @@ fi
 module_step "insmod $KO" insmod "$KO" "$@" || exit "$?"
 if [ "$RELOAD_MODESET" -ne 0 ]; then
     # shellcheck disable=SC2086
-    module_step "insmod $MODESET_KO" insmod "$MODESET_KO" $MODESET_ARGS || exit "$?"
+    module_step "insmod $MODESET_KO" insmod "$MODESET_KO" $MODESET_ARGS || {
+        result=$?
+        case "$result" in 124|137) ;; *) restore_saved_devices ;; esac
+        exit "$result"
+    }
 fi
 if [ "$RELOAD_DRM" -ne 0 ]; then
     # shellcheck disable=SC2086
-    module_step "insmod $DRM_KO" insmod "$DRM_KO" $DRM_ARGS || exit "$?"
+    module_step "insmod $DRM_KO" insmod "$DRM_KO" $DRM_ARGS || {
+        result=$?
+        case "$result" in 124|137) ;; *) restore_saved_devices ;; esac
+        exit "$result"
+    }
 fi
-sudo udevadm settle || exit 1
-sudo -n bash tools/bind_dev_nodes.sh --reconcile-caps || exit "$?"
-if [ -n "$ALIASES" ]; then
-    state restore-aliases "$NV_RS_DEV_RELOAD_BDF" || exit "$?"
-fi
+sudo udevadm settle || { restore_saved_devices; exit 1; }
+restore_saved_devices || exit "$?"
 if [ "$PERSISTED" -ne 0 ]; then
     sudo -n timeout --foreground -k 5 30 systemctl start nvidia-persistenced || exit "$?"
 fi

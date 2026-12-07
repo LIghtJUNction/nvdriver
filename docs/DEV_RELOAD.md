@@ -66,14 +66,22 @@ A selected operation preserves unselected aliases and the capability-node
 directory. Mount checks do not follow the final symbolic link. A successful
 selected bind verifies every requested destination, including native major-195
 character nodes. Missing backing nodes or incomplete restoration produce a
-failure. Recovery uses this selection to restore the saved aliases without
-replacing unrelated links.
+failure. Recovery restores each saved alias independently, so one missing source
+does not prevent restoring other available aliases. Any failure keeps the
+recovery plan and produces a nonzero result.
+
+Before module teardown, reload runs `bind_dev_nodes.sh --unbind-caps` while the
+old `nvidia-caps` major is still registered. It removes only non-symlink character
+nodes at `nvidia-cap1`, `nvidia-cap2` and `nvidia-cap4323` whose major and minor
+match that registration. Mounted matching nodes are refused; other device
+numbers, links and unrelated entries are preserved.
 
 After loading the modules and settling device creation, reload separately runs
-`bind_dev_nodes.sh --reconcile-caps`. It reconciles the managed character nodes
-`nvidia-cap1`, `nvidia-cap2` and `nvidia-cap4323` with the currently registered
-`nvidia-caps` major. If that registration is absent, it removes stale managed
-character nodes. Unrelated entries and links remain intact. This step also runs
-when there are no saved standard aliases; a failure keeps the recovery plan.
+`bind_dev_nodes.sh --reconcile-caps` to create or refresh those three capability
+nodes for the current major. Without a registration, it leaves existing paths
+alone because their names do not establish ownership. Alias restoration and
+capability reconciliation are both attempted independently; either failure
+keeps the recovery plan. Capability handling also runs when there are no saved
+standard aliases.
 
 The default binding invocation retains the helper's existing full-device behavior.
