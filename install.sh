@@ -433,4 +433,3 @@ fi
 echo "nvdriver installed and verified."
 
 install_volta_forever
-
