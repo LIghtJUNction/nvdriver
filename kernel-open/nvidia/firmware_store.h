@@ -21,6 +21,10 @@ static int nv_rs_request_gsp_firmware(const struct firmware **firmware,
     length = snprintf(private_name, sizeof(private_name), "nvdriver/%s", relative);
     if (length < 0 || (size_t)length >= sizeof(private_name))
         return -ENAMETOOLONG;
+    /* A retained copy must not shadow an available stock image. */
+    error = request_firmware_direct(firmware, name, device);
+    if (error != -ENOENT)
+        return error;
     error = request_firmware_direct(firmware, private_name, device);
     if (error != -ENOENT)
         return error;

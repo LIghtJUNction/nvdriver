@@ -8,6 +8,7 @@ import json
 import multiprocessing
 import os
 from pathlib import Path
+import select
 import shutil
 import subprocess
 import sys
@@ -24,6 +25,7 @@ SPEC = importlib.util.spec_from_file_location("install_gsp_firmware", INSTALLER)
 installer = importlib.util.module_from_spec(SPEC)
 SPEC.loader.exec_module(installer)
 STORE_LOCK = Path("usr/lib/firmware/nvdriver/.install.lock")
+INCOMPLETE_MARKER = ".install-incomplete"
 REAL_FSTAT = os.fstat
 REAL_EUID = os.geteuid()
 
@@ -138,37 +140,45 @@ class FirmwareStoreTests(unittest.TestCase):
                 for path in destination.rglob("*")
                 if path.is_file() and path.relative_to(destination) != STORE_LOCK}
 
-    def request(self, name, error=0):
-        output = subprocess.check_output([self.loader, self.firmware, name, str(error)], text=True)
+    def request(self, name, error=0, private_error=0):
+        output = subprocess.check_output(
+            [self.loader, self.firmware, name, str(error), str(private_error)], text=True)
         return tuple(map(int, output.split()))
 
-    def test_private_store_precedes_stock_for_both_families_and_abis(self):
+    def test_stock_precedes_private_store_for_both_families_and_abis(self):
         for version in ("580.178.04", "580.196.07", "620.70.06", "620.73.04", "620.85.02"):
             for image in sorted(installer.GSP_IMAGES):
                 with self.subTest(version=version, image=image):
                     self.write(f"nvdriver/{version}/{image}", b"private")
                     self.write(f"nvidia/{version}/{image}", b"stock")
-                    self.assertEqual(self.request(f"nvidia/{version}/{image}"), (0, 1, 0, 7, 112))
+                    self.assertEqual(self.request(f"nvidia/{version}/{image}"), (0, 1, 0, 5, 115))
 
     def test_missing_private_image_uses_same_release_stock(self):
         self.write("nvidia/580.196.07/gsp_ga10x.bin", b"stock")
-        self.assertEqual(self.request("nvidia/580.196.07/gsp_ga10x.bin"), (0, 1, 1, 5, 115))
+        self.assertEqual(self.request("nvidia/580.196.07/gsp_ga10x.bin"), (0, 1, 0, 5, 115))
 
     def test_explicit_580_196_does_not_select_private_580_178(self):
         self.write("nvdriver/580.178.04/gsp_ga10x.bin", b"baseline")
         self.write("nvidia/580.196.07/gsp_ga10x.bin", b"selected")
-        self.assertEqual(self.request("nvidia/580.196.07/gsp_ga10x.bin"), (0, 1, 1, 8, 115))
+        self.assertEqual(self.request("nvidia/580.196.07/gsp_ga10x.bin"), (0, 1, 0, 8, 115))
 
-    def test_private_errors_are_not_hidden_by_stock_fallback(self):
-        self.write("nvidia/580.178.04/gsp_ga10x.bin", b"stock")
+    def test_stock_errors_are_not_hidden_by_private_fallback(self):
+        self.write("nvdriver/580.178.04/gsp_ga10x.bin", b"private")
         for error in (errno.EIO, errno.EACCES, errno.ENOMEM):
             with self.subTest(error=error):
                 self.assertEqual(self.request("nvidia/580.178.04/gsp_ga10x.bin", -error),
                                  (-error, 1, 0, 0, -1))
 
+    def test_private_errors_do_not_trigger_legacy_fallback(self):
+        for error in (errno.EIO, errno.EACCES, errno.ENOMEM):
+            with self.subTest(error=error):
+                self.assertEqual(self.request("nvidia/580.178.04/gsp_ga10x.bin",
+                                              private_error=-error),
+                                 (-error, 2, 0, 0, -1))
+
     def test_missing_both_images_preserves_error_and_empty_output(self):
         self.assertEqual(self.request("nvidia/620.70.06/gsp_tu10x.bin"),
-                         (-errno.ENOENT, 1, 1, 0, -1))
+                          (-errno.ENOENT, 2, 1, 0, -1))
 
     def test_overlong_private_path_is_rejected_without_truncation(self):
         name = "nvidia/" + "5" * 260 + "/gsp_ga10x.bin"
@@ -201,8 +211,8 @@ class FirmwareStoreTests(unittest.TestCase):
         self.write("nvidia/580.178.04/gsp_ga10x.bin", b"old stock")
         shutil.rmtree(self.firmware / "nvidia")
         self.write("nvidia/620.73.04/gsp_ga10x.bin", b"new stock")
-        self.assertEqual(self.request("nvidia/580.178.04/gsp_ga10x.bin")[:3], (0, 1, 0))
-        self.assertEqual(self.request("nvidia/620.70.06/gsp_tu10x.bin")[:3], (0, 1, 0))
+        self.assertEqual(self.request("nvidia/580.178.04/gsp_ga10x.bin")[:3], (0, 2, 0))
+        self.assertEqual(self.request("nvidia/620.70.06/gsp_tu10x.bin")[:3], (0, 2, 0))
 
     def test_corrupt_later_archive_does_not_replace_any_installed_file(self):
         old = self.write("nvdriver/580.178.04/gsp_ga10x.bin", b"installed")
@@ -692,20 +702,27 @@ class FirmwareStoreTests(unittest.TestCase):
             result = subprocess.run([sys.executable, INSTALLER, "--destdir", self.dest, *sources],
                                     capture_output=True, text=True)
             self.assertEqual(result.returncode, 0, result.stderr)
-        self.assertEqual(self.request("nvidia/620.73.04/gsp_ga10x.bin")[:3], (0, 1, 0))
+        self.assertEqual(self.request("nvidia/620.73.04/gsp_ga10x.bin")[:3], (0, 2, 0))
 
-    def initramfs_files(self):
+    def initramfs_dropin(self):
         source = (ROOT / "packaging/arch/51-nvdriver-firmware.conf").read_text()
         for path in ("/usr/lib/firmware/nvdriver", "/usr/lib/udev/rules.d",
                      "/usr/local/lib/udev/rules.d", "/etc/udev/rules.d", "/etc/nvdriver"):
             source = source.replace(path, str(self.dest / path.lstrip("/")))
         dropin = self.root / "50-nvdriver.conf"
         dropin.write_text(source)
-        result = subprocess.run(
-            ["bash", "-c", 'FILES=(/unrelated); source "$1" || exit; printf "%s\\n" "${FILES[@]}"',
-             "bash", str(dropin)],
-            env=dict(os.environ, KERNELVERSION="none"), capture_output=True, text=True,
+        return dropin
+
+    def initramfs_result(self):
+        return subprocess.run(
+            ["bash", "-c", 'FILES=(/unrelated); source "$1"; status=$?; '
+             'printf "%s\\n" "${FILES[@]}"; exit "$status"',
+             "bash", str(self.initramfs_dropin())],
+            env=dict(os.environ, KERNELVERSION="none"), capture_output=True, text=True, timeout=10,
         )
+
+    def initramfs_files(self):
+        result = self.initramfs_result()
         self.assertEqual(result.returncode, 0, result.stderr)
         return result.stdout.splitlines()
 
@@ -718,7 +735,164 @@ class FirmwareStoreTests(unittest.TestCase):
                          "620.73.04/gsp_ga10x.bin.zst"):
             expected.add(str(self.write("nvdriver/" + relative, b"image")))
         self.write("nvdriver/manifest.json", b"metadata")
+        self.write("nvdriver/580.178.04/unrelated.bin", b"not GSP")
+        self.write("nvdriver/not-a-release/gsp_ga10x.bin", b"not a release")
+        self.write("nvdriver/580.178.04/nested/gsp_ga10x.bin", b"not a direct image")
+        lock = self.dest / STORE_LOCK
+        lock.touch(mode=0o600)
         self.assertEqual(set(self.initramfs_files()), expected)
+
+    def test_initramfs_rejects_unsafe_paths_without_adding_files(self):
+        source = self.archive("580.178.04")
+        cases = (
+            ("usr/lib/firmware/nvdriver", 0o1777),
+            ("usr/lib/firmware/nvdriver", 0o1775),
+            ("usr/lib/firmware/nvdriver/580.178.04", 0o1777),
+            ("usr/lib/firmware", 0o777),
+            ("usr/lib/firmware/nvdriver/580.178.04/gsp_ga10x.bin", 0o666),
+            ("usr/lib/firmware/nvdriver/580.178.04", "symlink"),
+            ("usr/lib/firmware/nvdriver/580.178.04/gsp_ga10x.bin", "symlink"),
+            (str(STORE_LOCK), 0o644),
+            (str(STORE_LOCK), "symlink"),
+            (str(STORE_LOCK), "missing"),
+        )
+        for index, (relative, kind) in enumerate(cases):
+            with self.subTest(path=relative, kind=kind):
+                self.dest = self.root / f"unsafe-initramfs-{index}"
+                installer.install_archives([source], self.dest)
+                path = self.dest / relative
+                if kind == "symlink":
+                    target = path.with_name(path.name + ".original")
+                    path.rename(target)
+                    path.symlink_to(target)
+                elif kind == "missing":
+                    path.unlink()
+                else:
+                    path.chmod(kind)
+                result = self.initramfs_result()
+                self.assertNotEqual(result.returncode, 0, result.stderr)
+                self.assertEqual(result.stdout.splitlines(), ["/unrelated"])
+                if isinstance(kind, int):
+                    self.assertEqual(path.stat().st_mode & 0o7777, kind)
+
+    @unittest.skipUnless(REAL_EUID == 0, "real foreign-owner fixture requires chown")
+    def test_initramfs_rejects_real_foreign_file_owner(self):
+        source = self.archive("580.178.04")
+        installer.install_archives([source], self.dest)
+        path = self.firmware / "nvdriver/580.178.04/gsp_ga10x.bin"
+        os.chown(path, 1, -1)
+        try:
+            result = self.initramfs_result()
+            self.assertNotEqual(result.returncode, 0, result.stderr)
+            self.assertEqual(result.stdout.splitlines(), ["/unrelated"])
+        finally:
+            os.chown(path, REAL_EUID, -1)
+
+    def test_initramfs_holds_shared_lock_through_copy_and_repeated_source(self):
+        source = self.archive("580.178.04")
+        installer.install_archives([source], self.dest)
+        copied = self.root / "copied"
+        copied.mkdir()
+        script = '''FILES=(/unrelated)
+source "$1" || exit
+printf 'ready %s\\n' "${#FILES[@]}"
+read -r signal || exit
+first_fd=$_nvdriver_firmware_lock_fd
+source "$1" || exit
+[[ $_nvdriver_firmware_lock_fd == "$first_fd" ]] || exit 2
+(source "$1" && [[ ${#FILES[@]} == 3 ]]) || exit
+for file in "${FILES[@]:1}"; do
+    cp -- "$file" "$2/${file##*/}" || exit
+done
+printf 'copied\\n'
+read -r signal
+'''
+        process = subprocess.Popen(["bash", "-c", script, "bash",
+                                    str(self.initramfs_dropin()), str(copied)],
+                                   stdin=subprocess.PIPE, stdout=subprocess.PIPE,
+                                   stderr=subprocess.PIPE, text=True)
+        lock_fd = os.open(self.dest / STORE_LOCK, os.O_RDONLY | os.O_NOFOLLOW)
+        try:
+            for expected in ("ready 3\n", "copied\n"):
+                ready, _, _ = select.select([process.stdout], [], [], 10)
+                self.assertTrue(ready, "initramfs reader did not reach " + expected.strip())
+                self.assertEqual(process.stdout.readline(), expected)
+                with self.assertRaises(BlockingIOError):
+                    installer.fcntl.flock(lock_fd,
+                                          installer.fcntl.LOCK_EX | installer.fcntl.LOCK_NB)
+                process.stdin.write("continue\n")
+                process.stdin.flush()
+            _, errors = process.communicate(timeout=10)
+            self.assertEqual(process.returncode, 0, errors)
+            installer.fcntl.flock(lock_fd, installer.fcntl.LOCK_EX | installer.fcntl.LOCK_NB)
+            for image in installer.GSP_IMAGES:
+                self.assertEqual((copied / image).read_bytes(),
+                                 (source / "files/firmware" / image).read_bytes())
+        finally:
+            if process.poll() is None:
+                process.kill()
+            process.communicate(timeout=10)
+            os.close(lock_fd)
+
+    def test_interrupted_publication_blocks_initramfs_until_affected_release_reinstalled(self):
+        first = self.archive("580.178.04")
+        other = self.archive("620.70.06")
+        for fail_at in (2, 4):
+            with self.subTest(fail_at=fail_at):
+                installer.install_archives([first], self.dest)
+                marker = self.firmware / "nvdriver/580.178.04" / INCOMPLETE_MARKER
+                self.assertFalse(marker.exists())
+                replace = installer.os.replace
+                replacements = 0
+
+                def interrupt(source, destination):
+                    nonlocal replacements
+                    replacements += 1
+                    self.assertTrue(marker.is_file())
+                    if replacements == fail_at:
+                        raise OSError("publication interrupted")
+                    replace(source, destination)
+
+                with mock.patch.object(installer.os, "replace", side_effect=interrupt):
+                    with self.assertRaisesRegex(OSError, "publication interrupted"):
+                        installer.install_archives([first], self.dest)
+                self.assertEqual(replacements, fail_at)
+                self.assertTrue(marker.is_file())
+                self.assertEqual(marker.stat().st_mode & 0o777, 0o600)
+                result = self.initramfs_result()
+                self.assertNotEqual(result.returncode, 0, result.stderr)
+                self.assertEqual(result.stdout.splitlines(), ["/unrelated"])
+                self.assertIn("reinstall incomplete release 580.178.04", result.stderr)
+                installer.install_archives([other], self.dest)
+                self.assertTrue(marker.is_file(), "an unrelated release cleared the marker")
+                self.assertNotEqual(self.initramfs_result().returncode, 0)
+                installer.install_archives([first], self.dest)
+                self.assertFalse(marker.exists())
+                self.assertEqual(len(self.initramfs_files()), 5)
+
+    def test_unsafe_publication_marker_rejected_before_replacement(self):
+        source = self.archive("580.178.04")
+        for index, kind in enumerate(("symlink", "fifo", 0o644)):
+            with self.subTest(kind=kind):
+                destination = self.root / f"unsafe-marker-{index}"
+                marker = (destination / "usr/lib/firmware/nvdriver/580.178.04" /
+                          INCOMPLETE_MARKER)
+                marker.parent.mkdir(parents=True)
+                if kind == "symlink":
+                    target = self.root / "marker-target"
+                    target.write_bytes(b"unchanged")
+                    marker.symlink_to(target)
+                elif kind == "fifo":
+                    os.mkfifo(marker, 0o600)
+                else:
+                    marker.touch(mode=kind)
+                    marker.chmod(kind)
+                with mock.patch.object(installer.os, "replace") as publish:
+                    with self.assertRaises((OSError, ValueError)):
+                        installer.install_archives([source], destination)
+                    publish.assert_not_called()
+                if kind == "symlink":
+                    self.assertEqual(target.read_bytes(), b"unchanged")
 
 
 class RootFirmwareStoreTests(FirmwareStoreTests):

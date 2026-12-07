@@ -19,10 +19,14 @@ Each release keeps its full version number:
 ```
 
 For an existing request such as `nvidia/580.178.04/gsp_ga10x.bin`, the Linux
-adapter first requests `nvdriver/580.178.04/gsp_ga10x.bin`. Only `-ENOENT`
-falls back to the original name. Other errors are returned to the caller.
-The private lookup uses `request_firmware_direct`, avoiding a userspace
-firmware-helper request for a missing optional private copy.
+adapter first tries that stock name with `request_firmware_direct`. Only
+`-ENOENT` tries the retained `nvdriver/580.178.04/gsp_ga10x.bin` name, also
+with `request_firmware_direct`. An available stock image therefore takes
+precedence over a matching private file. The retained image remains available
+when a userspace upgrade removes the requested stock release.
+If both direct lookups return `-ENOENT`, the adapter uses the original stock
+`request_firmware` call, preserving its firmware-helper behavior. Other errors
+are returned to the caller. Neither direct lookup waits for a userspace helper.
 
 The existing GPU family and runtime select the image and supported release:
 
@@ -83,7 +87,21 @@ be a regular file owned by the installing
 user with no group or other permissions. The installer rejects unsafe locks
 without changing their permissions and keeps the lock file across installs.
 The lock covers staging and publication of images, licenses and manifests.
-Rebuild the initramfs after all installers finish.
+The Arch initramfs integration holds a shared lock on the same file until the
+build process exits, so an installer cannot replace files while they are copied
+into an image.
+
+Immediately before publishing, the installer creates a private
+`.install-incomplete` marker in each release directory being installed. It
+removes those markers only after all images, licenses and manifests in that
+invocation have been published. A failed or interrupted publication leaves the
+affected releases marked; the Arch integration refuses to build an image from
+such a store. Reinstall each marked release successfully before rebuilding.
+Installing a different release does not clear an earlier release's marker.
+The marker and lock coordinate running processes and interrupted installs;
+they do not make the set of files crash-atomic or guarantee durability across
+power loss. After an interrupted update or a repair, rebuild the initramfs:
+repairing the host store does not change an image that was built earlier.
 
 ## Install on the host
 
@@ -133,9 +151,21 @@ instead of the checkout path when invoking the root shell.
 
 ## Early boot
 
-The Arch `51-nvdriver-firmware.conf` mkinitcpio drop-in adds installed private `.bin`,
-`.bin.xz` and `.bin.zst` files to `FILES`. Rebuild the initramfs after
-installing or changing the private firmware set:
+The Arch `51-nvdriver-firmware.conf` mkinitcpio drop-in adds the two GSP image
+families from full-version release directories to `FILES`, supporting `.bin`,
+`.bin.xz` and `.bin.zst`. It validates the store, its complete ancestor path,
+release directories, files and persistent lock before adding any private files.
+Privileged builds require root ownership; non-root staging builds accept the
+effective user's ownership and root-owned ancestors. Symbolic links and
+group/other-writable store paths are rejected, including sticky directories.
+Root-owned sticky ancestors outside the store, such as `/tmp`, remain supported.
+The lock must be owned by the effective user with no group or other permissions.
+Unsafe paths, an absent or unsafe lock, and incomplete releases make the
+configuration fail, stopping mkinitcpio before it replaces an output image.
+Keep the store under trusted administration: these checks establish filesystem
+control, not independent authentication of a firmware publisher.
+
+Rebuild the initramfs after installing or changing the private firmware set:
 
 ```sh
 sudo install -Dm644 packaging/arch/51-nvdriver-firmware.conf \
@@ -162,7 +192,11 @@ It runs the production C lookup against a file-backed firmware API fixture
 and exercises the real installer and mkinitcpio drop-in. Cases cover both
 image families, R580/R620 releases, missing-file fallback, error propagation,
 580.196.07 selection, stock package replacement, integrity and coexistence.
-The suite repeats with simulated root-owned paths and covers destination
+The suite repeats with simulated root-owned installer paths and covers destination
 permissions, missing-input errors and synchronized concurrent installations.
+It also exercises the actual Bash drop-in, including source repetition, a shared
+lock held through file copying, unsafe paths and interrupted-publication recovery.
+The Bash checks use the process's real effective UID; the real foreign-file-owner
+case requires root and is skipped for non-root test runs.
 The focused CI workflow also stages published 580.178.04 and 620.70.06
 archives and compares installed bytes with the extracted originals.

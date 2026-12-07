@@ -6,7 +6,7 @@
 struct device { int unused; };
 struct firmware { size_t size; const unsigned char *data; };
 static const char *root;
-static int direct_calls, legacy_calls, direct_error;
+static int direct_calls, legacy_calls, stock_error, private_error;
 static struct firmware storage;
 
 static int load(const struct firmware **firmware, const char *name)
@@ -46,9 +46,10 @@ static int load(const struct firmware **firmware, const char *name)
 static int request_firmware_direct(const struct firmware **firmware,
                                    const char *name, struct device *device)
 {
+    int error = strncmp(name, "nvdriver/", 9) ? stock_error : private_error;
     (void)device;
     direct_calls++;
-    return direct_error ? direct_error : load(firmware, name);
+    return error ? error : load(firmware, name);
 }
 
 static int request_firmware(const struct firmware **firmware,
@@ -66,10 +67,11 @@ int main(int argc, char **argv)
     const struct firmware *firmware = NULL;
     struct device device = {0};
     int error;
-    if (argc != 4)
+    if (argc != 5)
         return 2;
     root = argv[1];
-    direct_error = atoi(argv[3]);
+    stock_error = atoi(argv[3]);
+    private_error = atoi(argv[4]);
     error = nv_rs_request_gsp_firmware(&firmware, argv[2], &device);
     printf("%d %d %d %zu %d\n", error, direct_calls, legacy_calls,
            firmware ? firmware->size : 0,
