@@ -199,7 +199,7 @@ HOLDERS
 
 module_step() (
     action=$1; shift
-    sudo -n timeout -k 5 60 "$@"
+    sudo -n timeout --foreground -k 5 60 "$@"
     result=$?
     [ "$result" -eq 0 ] && return 0
     echo "$action failed (exit $result); stopping the reload." >&2
@@ -226,9 +226,28 @@ restore_before_prepare() (
         fi
     fi
     if [ "$PERSISTED" -ne 0 ]; then
-        if ! sudo -n timeout -k 5 30 systemctl start nvidia-persistenced; then
+        if ! sudo -n timeout --foreground -k 5 30 systemctl start nvidia-persistenced; then
             echo "failed to restart nvidia-persistenced" >&2
             rollback_status=1
+        fi
+    fi
+    # A retry's initial binding may already differ from the original transaction.
+    # Its plan remains necessary until the complete reload or explicit unload ends.
+    if [ "$rollback_status" -eq 0 ] && [ "$RECOVERY" -eq 0 ]; then
+        if [ "$bound_at_start" -ne 0 ]; then
+            [ -e "$TARGET" ] || rollback_status=1
+        else
+            [ ! -e "$TARGET" ] || rollback_status=1
+        fi
+        if [ -n "$prepare" ] && [ "$(cat "${prepare}_state" 2>/dev/null)" != open ]; then
+            rollback_status=1
+        fi
+        if [ "$LOADED" -ne 0 ] && [ ! -e /sys/module/nvidia_rs ]; then
+            rollback_status=1
+        fi
+        if [ "$rollback_status" -eq 0 ]; then
+            state verify-restored "$NV_RS_DEV_RELOAD_BDF" &&
+                state clear "$NV_RS_DEV_RELOAD_BDF" || rollback_status=$?
         fi
     fi
     return "$rollback_status"
@@ -273,14 +292,6 @@ if [ -e /sys/module/nvidia_rs ]; then
     fi
 fi
 
-if [ "$CHECK_ONLY" -eq 1 ]; then
-    if [ "$UNLOAD_ONLY" -eq 0 ]; then
-        printf 'Candidate %s matches kernel release %s.\n' "$KO" "${vermagic%% *}"
-    fi
-    printf 'Reload preflight passed for %s.\n' "$NV_RS_DEV_RELOAD_BDF"
-    exit 0
-fi
-
 if [ "$LOADED" -eq 1 ] && [ "$bound_at_start" -ne 0 ]; then
     if [ "$admission" = frozen ]; then
         # A journal never substitutes for the live firmware shutdown gate.
@@ -289,27 +300,51 @@ if [ "$LOADED" -eq 1 ] && [ "$bound_at_start" -ne 0 ]; then
         sh tools/dev_health.sh pre-unbind "$NV_RS_DEV_RELOAD_BDF" || exit "$?"
     fi
 fi
+service_state=$(systemctl show -p LoadState --value nvidia-persistenced) || exit "$?"
+case "$service_state" in
+    not-found) CURRENT_PERSISTED=0 ;;
+    loaded|masked)
+        service_activity=$(systemctl show -p ActiveState --value nvidia-persistenced) || exit "$?"
+        case "$service_activity" in
+            active)
+                [ "$service_state" != masked ] || {
+                    echo "refusing: the active persistence service is masked and cannot be restarted" >&2
+                    exit 2
+                }
+                CURRENT_PERSISTED=1
+                ;;
+            inactive|failed) CURRENT_PERSISTED=0 ;;
+            *) echo "refusing: persistence service state is not stable: $service_activity" >&2; exit 2 ;;
+        esac
+        ;;
+    *) echo "refusing: cannot resolve persistence service load state: $service_state" >&2; exit 2 ;;
+esac
+CURRENT_ALIASES=$(state aliases) || exit "$?"
 if [ "$RECOVERY" -eq 0 ]; then
-    service_state=$(systemctl show -p LoadState --value nvidia-persistenced) || exit "$?"
-    case "$service_state" in
-        not-found) PERSISTED=0 ;;
-        loaded|masked)
-            service_activity=$(systemctl show -p ActiveState --value nvidia-persistenced) || exit "$?"
-            case "$service_activity" in
-                active)
-                    [ "$service_state" != masked ] || {
-                        echo "refusing: the active persistence service is masked and cannot be restarted" >&2
-                        exit 2
-                    }
-                    PERSISTED=1
-                    ;;
-                inactive|failed) PERSISTED=0 ;;
-                *) echo "refusing: persistence service state is not stable: $service_activity" >&2; exit 2 ;;
-            esac
-            ;;
-        *) echo "refusing: cannot resolve persistence service load state: $service_state" >&2; exit 2 ;;
-    esac
-    ALIASES=$(state aliases) || exit "$?"
+    PERSISTED=$CURRENT_PERSISTED
+    ALIASES=$CURRENT_ALIASES
+else
+    if [ "$PERSISTED" -ne 0 ] && [ "$service_state" != loaded ]; then
+        echo "refusing: the saved persistence service cannot be restored" >&2
+        exit 2
+    fi
+    for alias in $CURRENT_ALIASES; do
+        case " $ALIASES " in
+            *" $alias "*) ;;
+            *) echo "refusing: a device alias appeared outside the saved recovery plan" >&2; exit 2 ;;
+        esac
+    done
+fi
+
+if [ "$CHECK_ONLY" -eq 1 ]; then
+    if [ "$UNLOAD_ONLY" -eq 0 ]; then
+        printf 'Candidate %s matches kernel release %s.\n' "$KO" "${vermagic%% *}"
+    fi
+    printf 'Reload preflight passed for %s.\n' "$NV_RS_DEV_RELOAD_BDF"
+    exit 0
+fi
+
+if [ "$RECOVERY" -eq 0 ]; then
     state create "$NV_RS_DEV_RELOAD_BDF" "$RELOAD_MODESET" "$MODESET_ARGS" \
         "$RELOAD_DRM" "$DRM_ARGS" "$ALIASES" "$PERSISTED" || exit "$?"
 fi
@@ -317,7 +352,7 @@ fi
 if [ "$LOADED" -eq 1 ]; then
     service_state=$(systemctl show -p LoadState --value nvidia-persistenced) || exit "$?"
     if [ "$service_state" != not-found ]; then
-        sudo -n timeout -k 5 30 systemctl stop nvidia-persistenced || exit "$?"
+        sudo -n timeout --foreground -k 5 30 systemctl stop nvidia-persistenced || exit "$?"
     fi
     H=$(holders) || {
         result=$?
@@ -443,7 +478,7 @@ if [ -n "$ALIASES" ]; then
     state restore-aliases "$NV_RS_DEV_RELOAD_BDF" || exit "$?"
 fi
 if [ "$PERSISTED" -ne 0 ]; then
-    sudo -n timeout -k 5 30 systemctl start nvidia-persistenced || exit "$?"
+    sudo -n timeout --foreground -k 5 30 systemctl start nvidia-persistenced || exit "$?"
 fi
 sudo journalctl -k --no-pager --since "$STAMP" -g 'nvidia_rs' | grep -v 'TRACE' | tail -40
 if [ -e /dev/nvidia-modeset ]; then

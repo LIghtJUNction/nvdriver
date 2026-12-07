@@ -1,0 +1,68 @@
+# Reload recovery
+
+The development reload command replaces the module for one explicitly selected
+PCI device. It saves the original display-module parameters, standard device
+aliases and persistence-service state before teardown. A later invocation uses
+that original plan when an earlier attempt stopped partway through.
+
+## Check before reloading
+
+Add `--check` to `nvdriverctl dev reload` with the same BDF, module and userspace
+options planned for the reload. The check validates the candidate, current
+holders, applicable pre-unbind health, service state and device-alias inspection.
+When a recovery plan exists, it also checks current state against that plan.
+It does not stop services or unload modules.
+
+An inspection error is a failed check. In particular, failure to read mount
+state cannot be treated as evidence that an alias is unmounted.
+
+## Resume an interrupted attempt
+
+Run the same reload command with the original BDF and compatible module images.
+The recovery plan is tied to the PCI address, current boot and running kernel.
+Its contents are validated JSON data; shell commands are never read from it.
+
+The supervisor holds a transaction lock across child commands. Cancellation
+waits for commands that inherited the lock to exit. A command blocked inside
+the kernel can therefore delay cancellation. A second reload cannot proceed
+while the first command still owns that lock.
+
+A fully verified rollback during the initial attempt clears the plan. A retry
+keeps the original plan until the complete reload succeeds or an explicit
+unload completes. This prevents a partially recovered state from becoming the
+new baseline.
+
+## Recover when the saved PCI device is gone
+
+If the device recorded in the plan has disappeared from sysfs, the normal BDF
+check cannot resume it. From the repository root, use:
+
+```sh
+sudo python3 tools/dev_reload_state.py abandon-missing
+```
+
+The helper takes the transaction lock, validates the existing plan against the
+current boot and kernel, and checks that its saved PCI device is absent. It
+refuses an active transaction, a present device or an invalid plan.
+
+This command removes the recovery record. Existing module, service and device
+state remains as it is. Use the normal reload path when the saved device is
+still present.
+
+## Select individual standard device aliases
+
+The binding helper supports an explicit list:
+
+```sh
+sudo bash tools/bind_dev_nodes.sh --bind --only nvidia0 nvidia-uvm
+sudo bash tools/bind_dev_nodes.sh --unbind --only nvidia0 nvidia-uvm
+```
+
+An alias is `nvidiactl`, `nvidia-uvm`, `nvidia-modeset`, or `nvidiaN` with a
+canonical nonnegative decimal index of at most ten digits. Empty selections,
+duplicates and paths are rejected before device operations.
+
+A selected operation preserves unselected aliases and the capability-node
+directory. Mount checks do not follow the final symbolic link. Recovery uses
+this selection to restore the saved aliases without replacing unrelated links.
+The default invocation retains the helper's existing full-device behavior.

@@ -101,12 +101,16 @@ def run(name, args):
         helper.STATE_DIR = root / "run/nvidia-rs-dev-reload"
         helper.BOOT_ID = root / "proc/sys/kernel/random/boot_id"
         helper.DEV_DIR = root / "dev"
+        helper.MODULE_DIR = root / "sys/module"
+        helper.PCI_DEVICES = root / "sys/bus/pci/devices"
         helper.SYSTEM_PATH = str(root / "bin")
         sys.argv = [args[0], *args[1:]]
         return helper.main()
     if name == "true":
         return 0
     if name == "timeout":
+        if args[:1] == ["--foreground"]:
+            args = args[1:]
         if len(args) < 4 or args[:2] != ["-k", "5"] or args[2] not in {"30", "60"}:
             return refuse("timeout arguments " + repr(args))
         if args[3] not in {"systemctl", "sh", "rmmod", "insmod"}:
@@ -130,8 +134,11 @@ def run(name, args):
         inside(args[-1])
         return children([str(root / "bin/cat"), *args])
     if name == "bash":
-        if args not in (["tools/bind_dev_nodes.sh", "--unbind"], ["tools/bind_dev_nodes.sh", "--bind"]):
+        if len(args) < 2 or args[0] != "tools/bind_dev_nodes.sh" or args[1] not in {"--bind", "--unbind"}:
             return refuse("bash arguments " + repr(args))
+        if len(args) > 2 and (args[2] != "--only" or len(args) < 4 or
+                              not all(aliases.fullmatch(value) for value in args[3:])):
+            return refuse("alias selector " + repr(args))
         return children([str(root / "bin/sh"), *args], cwd=root)
     if name == "systemctl":
         if args == ["show", "-p", "LoadState", "--value", "nvidia-persistenced"]:
@@ -153,11 +160,14 @@ def run(name, args):
                 if case == "service_stop_failure":
                     return 5
                 (root / "service-state").write_text("inactive\n")
-                if case == "block_service_stop":
+                if case in {"block_service_stop", "block_service_stop_ignore_term"}:
+                    if case == "block_service_stop_ignore_term":
+                        signal.signal(signal.SIGTERM, signal.SIG_IGN)
                     (root / "blocked-pid").write_text(str(os.getpid()))
                     (root / "blocked-ready").touch()
                     while not (root / "release-block").exists():
                         time.sleep(0.02)
+                    (root / "blocked-exited").touch()
             else:
                 if case == "service_start_failure":
                     return 5
@@ -166,12 +176,14 @@ def run(name, args):
             return 0
         return refuse("systemctl arguments " + repr(args))
     if name == "mountpoint":
-        if len(args) != 2 or args[0] != "-q":
+        if len(args) != 4 or args[:3] != ["--nofollow", "-q", "--"]:
             return refuse("mountpoint arguments " + repr(args))
-        path = inside(args[1])
+        path = Path(args[3])
         if path.parent != root / "dev" or not aliases.fullmatch(path.name):
             return refuse("mountpoint outside alias set")
-        return int(not path.exists())
+        if case == "mountpoint_error":
+            return 1
+        return 0 if path.exists() and not path.is_symlink() else 32
     if name == "umount":
         if len(args) != 2 or args[0] != "--":
             return refuse("umount arguments " + repr(args))
@@ -214,7 +226,7 @@ def run(name, args):
             before_mutation()
             record("alias_unbind")
             for path in (root / "dev").iterdir():
-                if aliases.fullmatch(path.name):
+                if aliases.fullmatch(path.name) and not path.is_symlink():
                     path.unlink()
             if case in {"alias_failure", "ada_alias_failure"}:
                 return 7
@@ -223,13 +235,20 @@ def run(name, args):
             if case == "reopened_binding":
                 (device / "prepare_reload_state").write_text("open\n")
             return 0
-        if args == ["alias", "--bind"]:
+        if args[:2] == ["alias", "--bind"]:
             before_mutation()
             record("alias_bind")
-            for name in ("nvidiactl", "nvidia-uvm", "nvidia0"):
-                (root / "dev" / name).write_text("fixture alias\n")
-            if (root / "sys/module/nvidia_rs_modeset").is_dir():
-                (root / "dev/nvidia-modeset").write_text("fixture alias\n")
+            if args[2:3] == ["--only"]:
+                names = args[3:]
+            else:
+                names = ["nvidiactl", "nvidia-uvm", "nvidia0"]
+                if (root / "sys/module/nvidia_rs_modeset").is_dir():
+                    names.append("nvidia-modeset")
+            for name in names:
+                path = root / "dev" / name
+                if path.is_symlink():
+                    path.unlink()
+                path.write_text("fixture alias\n")
             return 7 if case == "alias_bind_failure" else 0
         return refuse("fixture step " + repr(args))
     if name == "sh":
@@ -278,6 +297,8 @@ def run(name, args):
         if args != ["nvidia_rs"] or device.exists():
             return refuse("rmmod before unbind or wrong module")
         record("rmmod")
+        if case == "core_rmmod_failure":
+            return 9
         shutil.rmtree(root / "sys/module/nvidia_rs")
         return 0
     if name == "insmod":
@@ -379,6 +400,8 @@ class ReloadGateTests(unittest.TestCase):
     def run_case(self, case: str, *options: str, unload_only: bool = True) -> tuple[subprocess.CompletedProcess[str], list[str]]:
         # The entire production supervisor, flock and journal execute for each
         # invocation. Only privileged commands and OS namespace roots are fake.
+        if not self.journal.exists():
+            (self.root / "first-origin.json").unlink(missing_ok=True)
         result = subprocess.run(
             [str(self.root / "bin/sh"), "tools/dev_reload.sh", *options,
              *(["--unload-only"] if unload_only else [])],
@@ -595,9 +618,63 @@ class ReloadGateTests(unittest.TestCase):
         result, events = self.run_case("check", "--check")
         self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
         self.assertIn("Reload preflight passed", result.stdout)
-        self.assertEqual(events, ["health_pre"])
+        self.assertEqual(events, ["health_pre", "health_pre_unbind"])
+        self.assertFalse(self.journal.exists())
         self.assert_bound(events)
         self.assertEqual((self.device / "prepare_reload").read_text(), "")
+
+    def test_check_rejects_health_service_and_alias_inspection_failures(self) -> None:
+        for case in ("health_pre_unbind_failure", "service_query_failure",
+                     "service_activity_failure", "service_transient", "masked_active",
+                     "mountpoint_error"):
+            with self.subTest(case=case):
+                result, events = self.run_case(case, "--check")
+                self.assertNotEqual(result.returncode, 0, result.stdout + result.stderr)
+                self.assertNotIn("Reload preflight passed", result.stdout)
+                self.assertFalse(self.journal.exists())
+                self.assertTrue(set(events) <= {"health_pre", "health_pre_unbind"})
+                self.assert_bound(events)
+
+    def test_recovery_check_validates_current_state_without_replacing_plan(self) -> None:
+        saved, _ = self.pending_reload()
+        for case in ("service_query_failure", "service_activity_failure", "service_transient",
+                     "masked_active", "missing_service", "mountpoint_error"):
+            with self.subTest(case=case):
+                result, events = self.run_case(case, "--check", unload_only=False)
+                self.assertNotEqual(result.returncode, 0, result.stdout + result.stderr)
+                self.assertNotIn("Reload preflight passed", result.stdout)
+                self.assertEqual(self.journal.read_bytes(), saved)
+                self.assertTrue(set(events) <= {"health_pre"})
+        (self.root / "dev/nvidia1").touch()
+        result, events = self.run_case("check", "--check", unload_only=False)
+        self.assertNotEqual(result.returncode, 0, result.stdout + result.stderr)
+        self.assertIn("outside the saved recovery plan", result.stderr)
+        self.assertEqual(self.journal.read_bytes(), saved)
+        self.assertTrue(set(events) <= {"health_pre"})
+
+    def test_retry_rollback_preserves_a_plan_after_prior_unbind(self) -> None:
+        (self.root / "dev/nvidiactl").unlink()
+        (self.root / "service-state").write_text("inactive\n")
+        result, events = self.run_case("core_rmmod_failure", unload_only=False)
+        self.assertEqual(result.returncode, 9, result.stdout + result.stderr)
+        self.assertIn("unbind", events)
+        self.assertFalse((self.driver / BDF).exists())
+        saved = self.journal.read_bytes()
+        result, events = self.run_case("holder_inspection_failure", unload_only=False)
+        self.assertEqual(result.returncode, 1, result.stdout + result.stderr)
+        self.assertFalse((self.driver / BDF).exists())
+        self.assertEqual(self.journal.read_bytes(), saved)
+
+    def test_successful_rollback_discards_the_original_snapshot(self) -> None:
+        result, events = self.run_case("holder_inspection_failure")
+        self.assertEqual(result.returncode, 1, result.stdout + result.stderr)
+        self.assertIn("service_start", events)
+        self.assertFalse(self.journal.exists())
+        (self.root / "service-state").write_text("inactive\n")
+        result, events = self.run_case("success", unload_only=False)
+        self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
+        self.assertNotIn("service_start", events)
+        self.assertEqual((self.root / "service-state").read_text(), "inactive\n")
 
     def test_check_reports_current_device_holder_without_stopping_the_service(self) -> None:
         node = self.root / "dev/nvidiactl"
@@ -881,11 +958,11 @@ class ReloadGateTests(unittest.TestCase):
                 self.assertFalse(self.journal.exists())
         self.journal.parent.chmod(0o700)
 
-    def start_blocked(self) -> tuple[subprocess.Popen, int]:
+    def start_blocked(self, case="block_service_stop") -> tuple[subprocess.Popen, int]:
         output = (self.root / "blocked-output").open("w")
         self.addCleanup(output.close)
         process = subprocess.Popen([str(self.root / "bin/sh"), "tools/dev_reload.sh"],
-                                   cwd=self.root, env=self.environment("block_service_stop"),
+                                   cwd=self.root, env=self.environment(case),
                                    stdout=output, stderr=subprocess.STDOUT, start_new_session=True)
         def cleanup():
             if process.poll() is None:
@@ -946,6 +1023,82 @@ class ReloadGateTests(unittest.TestCase):
         self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
         self.assertIn("service_start", events)
         self.assertFalse(self.journal.exists())
+
+    def test_sigterm_waits_for_real_timeout_command(self) -> None:
+        actual_timeout = shutil.which("timeout")
+        self.assertIsNotNone(actual_timeout)
+        timeout = self.root / "bin/timeout"
+        timeout.unlink()
+        timeout.symlink_to(actual_timeout)
+        process, _ = self.start_blocked("block_service_stop_ignore_term")
+        saved = self.journal.read_bytes()
+        try:
+            process.terminate()
+            time.sleep(0.2)
+            self.assertIsNone(process.poll(), "supervisor returned before its command exited")
+            self.assert_lock_held()
+        finally:
+            (self.root / "release-block").touch()
+        self.assertEqual(process.wait(timeout=5), 128 + signal.SIGTERM)
+        self.assertTrue((self.root / "blocked-exited").exists())
+        self.assertEqual(self.journal.read_bytes(), saved)
+        with (self.journal.parent / "lock").open("r+") as lock:
+            fcntl.flock(lock.fileno(), fcntl.LOCK_EX | fcntl.LOCK_NB)
+
+    def state_command(self, action):
+        return subprocess.run(
+            [str(self.root / "bin/python3"), "tools/dev_reload_state.py", action],
+            cwd=self.root, env=self.environment("success"), text=True,
+            capture_output=True, timeout=5,
+        )
+
+    def test_abandon_missing_refuses_a_present_saved_gpu(self) -> None:
+        saved, _ = self.pending_reload()
+        result = self.state_command("abandon-missing")
+        self.assertEqual(result.returncode, 2, result.stdout + result.stderr)
+        self.assertIn("still exists", result.stderr)
+        self.assertEqual(self.journal.read_bytes(), saved)
+
+    def test_abandon_missing_clears_only_a_valid_plan_for_an_absent_gpu(self) -> None:
+        self.pending_reload()
+        (self.driver / BDF).unlink()
+        shutil.rmtree(self.device)
+        result = self.state_command("abandon-missing")
+        self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
+        self.assertIn(BDF, result.stdout)
+        self.assertFalse(self.journal.exists())
+
+    def test_abandon_missing_refuses_invalid_journal_and_active_transaction(self) -> None:
+        process, _ = self.start_blocked()
+        result = self.state_command("abandon-missing")
+        self.assertEqual(result.returncode, 2, result.stdout + result.stderr)
+        self.assertIn("another reload transaction", result.stderr)
+        process.terminate()
+        self.assertEqual(process.wait(timeout=5), 128 + signal.SIGTERM)
+        saved = self.journal.read_bytes()
+        self.journal.write_text('{"schema":1,"bdf":"../escape"}')
+        result = self.state_command("abandon-missing")
+        self.assertEqual(result.returncode, 2, result.stdout + result.stderr)
+        self.assertTrue(self.journal.exists())
+        self.journal.write_bytes(saved)
+
+    def test_gpu_only_recovery_preserves_an_unmounted_control_symlink(self) -> None:
+        (self.root / "dev/nvidiactl").unlink()
+        target = self.root / "unrelated-control"
+        target.write_text("untouched\n")
+        ctl = self.root / "dev/nvidiactl"
+        ctl.symlink_to(target)
+        link = ctl.lstat().st_ino
+        (self.root / "dev/nvidia0").write_text("fixture alias\n")
+        result, _ = self.run_case("prepare_failure", unload_only=False)
+        self.assertEqual(result.returncode, 5, result.stdout + result.stderr)
+        self.assertEqual(json.loads(self.journal.read_text())["aliases"], ["nvidia0"])
+        result, _ = self.run_case("success", unload_only=False)
+        self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
+        self.assertEqual(ctl.lstat().st_ino, link)
+        self.assertEqual(os.readlink(ctl), str(target))
+        self.assertEqual(target.read_text(), "untouched\n")
+        self.assertFalse((self.root / "dev/nvidia-uvm").exists())
 
     def test_killed_supervisor_does_not_unlock_a_surviving_command(self) -> None:
         process, group = self.start_blocked()

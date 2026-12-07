@@ -85,6 +85,10 @@ class TestBindDevNodesArguments(unittest.TestCase):
         for args in (
             ["--bind", "extra"], ["--unbind", "--help"], ["--unbind", "extra"],
             ["--help", "extra"], ["-h", "extra"], ["--bogus"], [""],
+            ["--only", "nvidia0"], ["--bind", "--only"], ["--bind", "--only", ""],
+            ["--bind", "--only", "../nvidia0"], ["--bind", "--only", "nvidia00"],
+            ["--bind", "--only", "nvidia0", "nvidia0"],
+            ["--unbind", "--only", "nvidiactl", "--help"],
         ):
             with self.subTest(args=args):
                 proc, calls = self.run_script(args)

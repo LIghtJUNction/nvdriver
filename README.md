@@ -248,7 +248,8 @@ with `--libdir` is used for both pre-unbind and post-load NVML checks. Keep it
 compatible with the loaded module and the candidate when doing a live reload.
 Add `--check` to `dev reload` to check the candidate module, the firmware
 shutdown interface and current NVIDIA device holders before attempting a reload.
-The check leaves services and the loaded module running.
+The check leaves services and the loaded module running. See [Reload recovery](docs/DEV_RELOAD.md)
+for interrupted attempts, saved plans and individual device-alias selection.
 
 ### Live `/sys/class/hwmon` Telemetry & Runtime Clock Tuning
 Every GPU exposes a Linux `hwmon` sensor node (`name = nvdriver`) readable by `lm-sensors`, `btop`, `nvtop`, and Prometheus `node_exporter`. GV100 clocks can be adjusted live without reloading `nvidia_rs.ko`:

@@ -19,6 +19,8 @@ OWNER_UID = 0
 STATE_DIR = Path("/run/nvidia-rs-dev-reload")
 BOOT_ID = Path("/proc/sys/kernel/random/boot_id")
 DEV_DIR = Path("/dev/")
+MODULE_DIR = Path("/sys/module")
+PCI_DEVICES = Path("/sys/bus/pci/devices")
 SYSTEM_PATH = "/usr/sbin:/usr/bin:/sbin:/bin"
 LOCK_ENV = "NV_RS_DEV_RELOAD_LOCK_FD"
 MAX_BYTES = 16384
@@ -119,7 +121,9 @@ def validate(data, bdf):
     keys(data, ("schema", "bdf", "boot_id", "kernel_release", "modules", "aliases", "persistence_active"))
     if type(data["schema"]) is not int or data["schema"] != 1:
         raise Refusal("unsupported recovery journal schema")
-    if (data["bdf"], data["boot_id"], data["kernel_release"]) != identity(bdf):
+    if type(data["bdf"]) is not str or not BDF.fullmatch(data["bdf"]):
+        raise Refusal("invalid saved recovery BDF")
+    if (data["bdf"], data["boot_id"], data["kernel_release"]) != identity(data["bdf"] if bdf is None else bdf):
         raise Refusal("recovery journal belongs to a different BDF, boot or kernel")
     boolean(data["persistence_active"])
     keys(data["modules"], PARAMETERS)
@@ -197,10 +201,15 @@ def mounted_aliases():
     names.update(path.name for path in DEV_DIR.glob("nvidia[0-9]*") if ALIAS.fullmatch(path.name))
     result = []
     for name in sorted(names):
-        rc = command(["mountpoint", "-q", str(DEV_DIR / name)], capture=True, check=False).returncode
+        path = DEV_DIR / name
+        try:
+            path.lstat()
+        except FileNotFoundError:
+            continue
+        rc = command(["mountpoint", "--nofollow", "-q", "--", str(path)], capture=True, check=False).returncode
         if rc == 0:
             result.append(name)
-        elif rc not in (1, 32):
+        elif rc != 32:
             raise Refusal("cannot inspect standard device aliases")
     return result
 
@@ -260,23 +269,78 @@ def restore_aliases(bdf):
     present = set(mounted_aliases())
     if not present <= wanted:
         raise Refusal("unexpected mounted aliases appeared during recovery")
-    try:
-        command(["bash", "tools/bind_dev_nodes.sh", "--bind"])
-    finally:
-        # A partially failed --bind can also create extra mounts. Remove only
-        # this attempt's additions so the next retry can use the same origin.
-        after = set(mounted_aliases())
-        for name in sorted(after - wanted):
-            target = DEV_DIR / name
-            command(["umount", "--", str(target)])
-            try:
-                info = target.lstat()
-            except FileNotFoundError:
-                continue
-            if stat.S_ISREG(info.st_mode) and info.st_size == 0 and info.st_nlink == 1:
-                target.unlink()
+    command(["bash", "tools/bind_dev_nodes.sh", "--bind", "--only", *sorted(wanted)])
     if set(mounted_aliases()) != wanted:
         raise Refusal("device alias restoration is incomplete")
+
+
+def verify_restored(bdf):
+    data = read_plan(bdf, required=True)
+    for name, saved in data["modules"].items():
+        path = MODULE_DIR / ("nvidia_rs_" + name)
+        if path.is_dir() != saved["loaded"]:
+            raise Refusal("display module restoration is incomplete")
+        for parameter, expected in saved["parameters"].items():
+            value = (path / "parameters" / parameter).read_text().strip()
+            if parameter == "max_alloc_mb":
+                if not re.fullmatch(r"0|[1-9][0-9]{0,19}", value):
+                    raise Refusal("invalid restored module parameter")
+                value = int(value)
+            elif value in ("Y", "y", "1"):
+                value = 1
+            elif value in ("N", "n", "0"):
+                value = 0
+            else:
+                raise Refusal("invalid restored module parameter")
+            if value != expected:
+                raise Refusal("display module parameters were not restored")
+    if mounted_aliases() != data["aliases"]:
+        raise Refusal("device alias restoration is incomplete")
+    load = command(["systemctl", "show", "-p", "LoadState", "--value",
+                    "nvidia-persistenced"], capture=True).stdout.strip()
+    if load == "not-found":
+        active = False
+    elif load in ("loaded", "masked"):
+        activity = command(["systemctl", "show", "-p", "ActiveState", "--value",
+                            "nvidia-persistenced"], capture=True).stdout.strip()
+        if activity not in ("active", "inactive", "failed"):
+            raise Refusal("persistence service restoration is not stable")
+        active = activity == "active"
+    else:
+        raise Refusal("cannot verify restored persistence service")
+    if active != data["persistence_active"]:
+        raise Refusal("persistence service state was not restored")
+
+
+def abandon_missing():
+    require_root()
+    dfd = directory()
+    fd = None
+    previous = os.environ.get(LOCK_ENV)
+    try:
+        fd = os.open("lock", os.O_RDWR | os.O_NOFOLLOW | os.O_CLOEXEC, dir_fd=dfd)
+        check_stat(os.fstat(fd), stat.S_ISREG, 0o600)
+        try:
+            fcntl.flock(fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
+        except BlockingIOError:
+            raise Refusal("another reload transaction is still running")
+        os.environ[LOCK_ENV] = str(fd)
+        data = read_plan(None, required=True)
+        try:
+            (PCI_DEVICES / data["bdf"]).lstat()
+        except FileNotFoundError:
+            clear_plan(data["bdf"])
+            print("Discarded recovery plan for missing PCI device " + data["bdf"] + ".")
+        else:
+            raise Refusal("saved PCI device still exists; resume its recovery plan")
+    finally:
+        if previous is None:
+            os.environ.pop(LOCK_ENV, None)
+        else:
+            os.environ[LOCK_ENV] = previous
+        if fd is not None:
+            os.close(fd)
+        os.close(dfd)
 
 
 def clear_plan(bdf):
@@ -349,6 +413,23 @@ def supervise(args):
                 forward(interrupted, None)
             result = child.wait()
             if interrupted:
+                # Descendants share the original open-file description. Wait
+                # for its last holder before releasing this transaction, even
+                # if the shell exited before an in-flight timeout command.
+                join_fd = os.open("lock", os.O_RDWR | os.O_NOFOLLOW | os.O_CLOEXEC,
+                                  dir_fd=dfd)
+                try:
+                    original = os.fstat(fd)
+                    joining = os.fstat(join_fd)
+                    check_stat(joining, stat.S_ISREG, 0o600)
+                    if (original.st_dev, original.st_ino) != (joining.st_dev, joining.st_ino):
+                        raise Refusal("reload lock changed while waiting for commands")
+                except BaseException:
+                    os.close(join_fd)
+                    raise
+                os.close(fd)  # Never LOCK_UN the description held by children.
+                fd = join_fd
+                fcntl.flock(fd, fcntl.LOCK_EX)
                 return 128 + interrupted
             return result if result >= 0 else 128 - result
         finally:
@@ -372,7 +453,8 @@ def main():
     run.add_argument("arguments", nargs=argparse.REMAINDER)
     sub.add_parser("check-lock")
     sub.add_parser("aliases")
-    for action in ("load", "clear", "restore-aliases"):
+    sub.add_parser("abandon-missing", help="discard a validated plan only when its saved PCI device is absent")
+    for action in ("load", "clear", "restore-aliases", "verify-restored"):
         sub.add_parser(action).add_argument("bdf")
     create = sub.add_parser("create")
     for name in ("bdf", "modeset", "modeset_args", "drm", "drm_args", "aliases", "persisted"):
@@ -381,6 +463,9 @@ def main():
     try:
         if args.action == "run":
             return supervise(args)
+        if args.action == "abandon-missing":
+            abandon_missing()
+            return 0
         inherited_lock()
         if args.action == "check-lock":
             return 0
@@ -396,6 +481,8 @@ def main():
             clear_plan(args.bdf)
         elif args.action == "restore-aliases":
             restore_aliases(args.bdf)
+        elif args.action == "verify-restored":
+            verify_restored(args.bdf)
         return 0
     except (Refusal, OSError, ValueError, UnicodeError, RecursionError) as error:
         print(f"reload recovery refused: {error}", file=sys.stderr)
