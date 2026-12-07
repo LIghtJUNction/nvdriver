@@ -482,6 +482,7 @@ struct Ga10xGsp {
     fwsec_sb: Hs,
     frts: Hs,
     vbios: *mut u8,
+    gmc: bool,
     boot: DmaBuf,
     sig: DmaBuf,
     wpr_meta: DmaBuf,
@@ -494,6 +495,10 @@ struct Ga10xGsp {
     sysmem_flush: DmaBuf,
     fmc: DmaBuf,
     fmc_args: DmaBuf,
+    // Inert GMC backing lets the production retirement path run in this R580 fixture.
+    ucodes_radix3: DmaBuf,
+    rm_state_monitor: DmaBuf,
+    ucodes: [DmaBuf; 48],
     radix3_dma: u64,
     elem: *mut u8,
 }
@@ -506,15 +511,20 @@ impl Ga10xGsp {
             booter_load: old_hs(release, 0), booter_unload: old_hs(release, 1),
             pending_booters: ptr::null_mut(),
             fwsec_sb: unsafe { core::mem::zeroed() }, frts: unsafe { core::mem::zeroed() },
-            vbios: ptr::null_mut(),
+            vbios: ptr::null_mut(), gmc: false,
             boot: empty, sig: empty, wpr_meta: empty, libos: empty, logs: [empty; 3],
             rmargs: empty, shm: empty, shm_cpu: ptr::null_mut(), shm_bytes: 0,
             sysmem_flush: empty, fmc: empty, fmc_args: empty, radix3_dma: 0,
+            ucodes_radix3: empty, rm_state_monitor: empty, ucodes: [empty; 48],
             elem: ptr::null_mut(),
         }
     }
 
     fn error(&self, _what: &[u8], _a: u64, _b: u64, _c: u64, _d: u64) {}
+    // The GMCAPI (615.71.09) loader is outside this fixture; `gmc` stays false here.
+    fn gsprm_load_gmc(&mut self) -> Result<(), i32> {
+        panic!("GMC GSP-RM load is outside this firmware-request fixture")
+    }
 
     fn note(&self, _what: &[u8], _a: u64, _b: u64, _c: u64, _d: u64) {}
     fn rd(&self, _register: u32) -> u32 { 0 }
