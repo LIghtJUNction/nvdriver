@@ -216,7 +216,8 @@ if [ "$RELOAD_DRM" -ne 0 ]; then
     # shellcheck disable=SC2086
     sudo insmod "$DRM_KO" $DRM_ARGS || { echo "insmod $DRM_KO failed"; sudo journalctl -k --no-pager --since "$STAMP" | tail -30; exit 1; }
 fi
-sudo udevadm settle
+sudo udevadm settle || exit 1
+sudo bash tools/bind_dev_nodes.sh --reconcile-caps || { echo "failed to reconcile capability device nodes" >&2; exit 1; }
 apply_saved_aliases --bind || { echo "failed to rebind /dev/nvidia* node aliases" >&2; exit 1; }
 sudo journalctl -k --no-pager --since "$STAMP" -g 'nvidia_rs' | grep -v 'TRACE' | tail -40
 if [ -e /dev/nvidia-modeset ]; then

@@ -77,6 +77,15 @@ elif name == "systemctl":
         service.touch()
 elif name == "alias-helper":
     mode = args[0]
+    if mode == "--reconcile-caps":
+        if args != ["--reconcile-caps"]:
+            sys.exit(2)
+        if config.get("caps_reconcile_failure"):
+            sys.exit(7)
+        (root / "caps-reconciled").touch()
+        sys.exit(0)
+    if mode == "--bind" and config.get("selected_bind_failure"):
+        sys.exit(8)
     selected = args[2:] if len(args) > 1 and args[1] == "--only" else config["all_aliases"]
     current = mounted()
     for index, alias in enumerate(selected):
@@ -176,6 +185,8 @@ class ReloadAliasSelectionTests(unittest.TestCase):
 
     def run_reload(self, *arguments):
         env = dict(os.environ)
+        env.pop("BASH_ENV", None)
+        env.pop("ENV", None)
         env.update({
             "PATH": str(self.root / "bin") + os.pathsep + env.get("PATH", "/usr/bin:/bin"),
             "NV_ALIAS_TEST_ROOT": str(self.root),
@@ -202,7 +213,7 @@ class ReloadAliasSelectionTests(unittest.TestCase):
             self.assertEqual(path.readlink(), self.root / "sentinel")
 
     def assert_helper_selection(self, modes):
-        calls = self.calls("alias-helper")
+        calls = [call for call in self.calls("alias-helper") if call[0] in ("--bind", "--unbind")]
         self.assertEqual([call[0] for call in calls], modes, self.result)
         for call in calls:
             self.assertEqual(call[1], "--only", call)
@@ -235,7 +246,25 @@ class ReloadAliasSelectionTests(unittest.TestCase):
         result = self.run_reload()
         self.assertEqual(result.returncode, 0, result)
         self.assert_helper_selection([])
+        self.assertEqual(self.calls("alias-helper"), [["--reconcile-caps"]])
+        self.assertTrue((self.root / "caps-reconciled").exists())
         self.assert_snapshot_restored()
+
+    def test_capability_failure_prevents_success_and_alias_restore(self):
+        self.fixture({"nvidia1"}, caps_reconcile_failure=True)
+        result = self.run_reload()
+        self.assertNotEqual(result.returncode, 0, result)
+        self.assert_helper_selection(["--unbind"])
+        self.assertIn(["--reconcile-caps"], self.calls("alias-helper"))
+        self.assertNotIn(["post"], self.calls("health"))
+
+    def test_selected_bind_failure_prevents_success(self):
+        self.fixture({"nvidia-uvm"}, selected_bind_failure=True)
+        result = self.run_reload()
+        self.assertNotEqual(result.returncode, 0, result)
+        self.assert_helper_selection(["--unbind", "--bind"])
+        self.assertTrue((self.root / "caps-reconciled").exists())
+        self.assertNotIn(["post"], self.calls("health"))
 
     def test_mountpoint_error_precedes_service_stop(self):
         self.fixture({"nvidia1"}, mountpoint_failure="nvidiactl")
