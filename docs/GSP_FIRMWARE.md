@@ -81,12 +81,12 @@ preserves other releases. Package maintainers can include the staged tree
 in a standalone firmware package or nvdriver-git.
 
 All host publishers, in either workflow below, must publish each complete,
-verified image by same-directory atomic replacement or exclude live requests
-for those images throughout the deployment transaction. Atomic publication
-means writing, verifying and closing a temporary file in the target directory,
-then replacing the destination; do not truncate or rewrite a published image
-while live requests are possible. The host lock and markers do not block kernel
-firmware requests, so this requirement also applies to coordinated publishers.
+verified image by same-directory atomic replacement. Write, verify and close a
+temporary file in the target directory, then atomically replace the destination;
+do not truncate or rewrite a published image in place. A deployment tool that
+cannot guarantee this must invoke the host installer instead of copying into
+active image files. The host lock and markers do not block kernel firmware
+requests, so this requirement also applies to coordinated publishers.
 
 Staging and host deployment are separate operations: the staging root's lock
 does not protect a later copy into the host store. A package manager that deploys
