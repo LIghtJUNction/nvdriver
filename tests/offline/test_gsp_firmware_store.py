@@ -668,6 +668,69 @@ class FirmwareStoreTests(unittest.TestCase):
             installer.install_archives([source], self.dest)
         self.assertFalse(self.dest.exists())
 
+    def test_directory_target_rejected_before_any_release_is_published(self):
+        versions = ("580.178.04", "620.70.06")
+        originals = [self.archive(version) for version in versions]
+        updates = []
+        for version, original in zip(versions, originals):
+            updated = self.root / ("updated-" + version)
+            shutil.copytree(original, updated)
+            manifest_path = updated / "manifest.json"
+            manifest = json.loads(manifest_path.read_text())
+            for record in manifest["files"]:
+                path = updated / record["path"]
+                data = path.read_bytes() + b":updated"
+                path.write_bytes(data)
+                record.update(size=len(data), sha256=hashlib.sha256(data).hexdigest())
+            manifest_path.write_text(json.dumps(manifest))
+            updates.append(updated)
+
+        targets = (
+            "usr/lib/firmware/nvdriver/620.70.06/gsp_ga10x.bin",
+            "usr/share/licenses/nvdriver-firmware/620.70.06/LICENSE",
+            "usr/share/nvdriver/firmware/620.70.06/manifest.json",
+        )
+        for index, relative in enumerate(targets):
+            with self.subTest(target=relative):
+                destination = self.root / f"directory-target-{index}"
+                installer.install_archives(originals, destination)
+                target = destination / relative
+                target.unlink()
+                target.mkdir()
+                (target / "keep").write_bytes(b"existing directory contents")
+                before = self.installed_files(destination)
+                before_paths = set(destination.rglob("*"))
+                with mock.patch.object(installer.os, "replace", wraps=installer.os.replace) as publish:
+                    with self.assertRaises((OSError, ValueError)) as raised:
+                        installer.install_archives(updates, destination)
+                    self.assertEqual(self.installed_files(destination), before)
+                    publish.assert_not_called()
+                self.assertIsInstance(raised.exception, ValueError)
+                self.assertIn("firmware destination is a directory", str(raised.exception))
+                self.assertEqual(set(destination.rglob("*")), before_paths)
+                self.assertTrue(target.is_dir())
+
+    def test_non_directory_targets_keep_atomic_replacement_semantics(self):
+        source = self.archive("580.178.04")
+        for kind in ("symlink", "fifo"):
+            with self.subTest(kind=kind):
+                destination = self.root / ("replace-target-" + kind)
+                installer.install_archives([source], destination)
+                manifest = destination / "usr/share/nvdriver/firmware/580.178.04/manifest.json"
+                manifest.unlink()
+                if kind == "symlink":
+                    external = self.root / "untouched-directory"
+                    external.mkdir()
+                    (external / "keep").write_bytes(b"unchanged")
+                    manifest.symlink_to(external, target_is_directory=True)
+                else:
+                    os.mkfifo(manifest, 0o600)
+                self.assertEqual(installer.install_archives([source], destination), ["580.178.04"])
+                self.assertFalse(manifest.is_symlink())
+                self.assertEqual(manifest.read_bytes(), (source / "manifest.json").read_bytes())
+                if kind == "symlink":
+                    self.assertEqual((external / "keep").read_bytes(), b"unchanged")
+
     def test_invalid_manifest_and_license_rejected(self):
         for field, value in (("status", "redistribution-unconfirmed"), ("version", "../580"),
                              ("redistribution_notices", []),
