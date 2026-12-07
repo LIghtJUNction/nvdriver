@@ -1884,8 +1884,8 @@ pub(crate) unsafe fn activate_runtime(
                 }
                 Some(v)
             };
-            let uuid = nv_rs_core::rmapi::gpu::try_compute_gpu_uuid_from_fuses(try_rd)
-                .unwrap_or(f.uuid);
+            let uuid =
+                nv_rs_core::rmapi::gpu::try_compute_gpu_uuid_from_fuses(try_rd).unwrap_or(f.uuid);
             f.uuid = uuid;
             refresh_live_fb_geometry(f, &rd);
             if let Some((bver, oem)) = nv_rs_core::rmapi::nvml_ctrl::read_prom_bios_version(&rd) {
@@ -2006,13 +2006,11 @@ pub(crate) unsafe fn update_live_telemetry(
             f.live_mclk_khz = mclk_khz;
             f.live_mclk_observed = true;
         } else if mclk_khz == 0 {
-            use nv_rs_core::gpu::legacy_hal::chip::{ChipId, profile_for_arch_impl};
+            use nv_rs_core::gpu::legacy_hal::chip::{profile_for_arch_impl, ChipId};
 
             let boot_id = nv_rs_core::gpu::chip_arch::BootId::decode(f.boot0, 0);
-            let profile = profile_for_arch_impl(
-                (boot_id.boot0_arch >> 4) as u8,
-                boot_id.boot0_impl as u8,
-            );
+            let profile =
+                profile_for_arch_impl((boot_id.boot0_arch >> 4) as u8, boot_id.boot0_impl as u8);
             let live_mclk_khz = match profile.map(|p| p.id) {
                 Some(ChipId::Gm107) => nv_rs_core::gpu::gm107_clock::live_mclk_khz(|off| {
                     let mut v = 0;
@@ -2172,13 +2170,8 @@ pub(crate) unsafe fn activate_legacy_runtime(
                         nv_rs_core::rmapi::nvml_ctrl::CachedPromPage::new(page.as_mut_slice());
                     let acpi_fetch = |pg: u32, dst: &mut [u8]| {
                         let mut st = 0xffffu32;
-                        let rc = nv_rs_rom_acpi_read(
-                            pci,
-                            pg,
-                            4096,
-                            dst.as_mut_ptr().cast(),
-                            &mut st,
-                        );
+                        let rc =
+                            nv_rs_rom_acpi_read(pci, pg, 4096, dst.as_mut_ptr().cast(), &mut st);
                         rc == 0 && st == 0
                     };
                     let acpi_bver = nv_rs_core::rmapi::nvml_ctrl::read_prom_bios_version(|addr| {
@@ -3781,7 +3774,10 @@ pub(crate) unsafe fn execute_kernel_rmapi_op(ops_cmd: *mut core::ffi::c_void) {
                 let h_mem = u32::from_le_bytes([top[12], top[13], top[14], top[15]]);
                 if let Some(m) = (&*node).classes.memory.find(h_client, h_mem) {
                     if (&*node).server.client_owner(h_client) == Some(MODESET_OWNER)
-                        && matches!(m.backing, nv_rs_core::rmapi::memory::Backing::UserPages { .. })
+                        && matches!(
+                            m.backing,
+                            nv_rs_core::rmapi::memory::Backing::UserPages { .. }
+                        )
                         && crate::gsp_bringup::has_session_for(m.gpu)
                     {
                         top[0x38..0x3c].copy_from_slice(&0x56u32.to_le_bytes());
@@ -3799,7 +3795,10 @@ pub(crate) unsafe fn execute_kernel_rmapi_op(ops_cmd: *mut core::ffi::c_void) {
                         u32::from_le_bytes([top[8], top[9], top[10], top[11]]),
                     )
                     .is_some_and(|m| {
-                        matches!(m.backing, nv_rs_core::rmapi::memory::Backing::UserPages { .. })
+                        matches!(
+                            m.backing,
+                            nv_rs_core::rmapi::memory::Backing::UserPages { .. }
+                        )
                     });
             if !local_mem_free
                 && crate::gsp_bringup::any_active_session()
@@ -3987,7 +3986,10 @@ pub unsafe extern "C" fn nv_rs_rmapi_execute(
                 let h_mem = u32::from_le_bytes([top[12], top[13], top[14], top[15]]);
                 if let Some(m) = (&*node).classes.memory.find(h_client, h_mem) {
                     if (&*node).server.client_owner(h_client) == Some(owner)
-                        && matches!(m.backing, nv_rs_core::rmapi::memory::Backing::UserPages { .. })
+                        && matches!(
+                            m.backing,
+                            nv_rs_core::rmapi::memory::Backing::UserPages { .. }
+                        )
                         && crate::gsp_bringup::has_session_for(m.gpu)
                     {
                         top[0x38..0x3c].copy_from_slice(&0x56u32.to_le_bytes());
@@ -4005,7 +4007,10 @@ pub unsafe extern "C" fn nv_rs_rmapi_execute(
                         u32::from_le_bytes([top[8], top[9], top[10], top[11]]),
                     )
                     .is_some_and(|m| {
-                        matches!(m.backing, nv_rs_core::rmapi::memory::Backing::UserPages { .. })
+                        matches!(
+                            m.backing,
+                            nv_rs_core::rmapi::memory::Backing::UserPages { .. }
+                        )
                     });
             if !local_mem_free
                 && crate::gsp_bringup::any_active_session()
@@ -4155,7 +4160,10 @@ pub unsafe extern "C" fn nv_rs_rmapi_execute(
         };
         #[cfg(not(nv_rs_edu_guest))]
         if value == 0
-            && matches!(escape, nv_rs_core::rmapi::escape::RM_ALLOC | nv_rs_core::rmapi::escape::RM_ALLOC_OBJECT)
+            && matches!(
+                escape,
+                nv_rs_core::rmapi::escape::RM_ALLOC | nv_rs_core::rmapi::escape::RM_ALLOC_OBJECT
+            )
         {
             let word = |offset| nv_rs_core::gpu::ga10x_gsp::rd32(top, offset).unwrap_or(0);
             let status_offset = nv_rs_core::rmapi::node::status_offset(escape, top.len());
@@ -4785,7 +4793,76 @@ pub unsafe extern "C" fn nv_rs_rmapi_get_driver_version(out: *mut u8, out_len: u
     }
 }
 
+#[cfg(not(nv_rs_edu_guest))]
+unsafe extern "C" {
+    fn nv_rs_firmware_installed(name: *const u8) -> bool;
+}
+
+/// Selects the driver profile from `ga10x_gsp_rm` (`nv_rs_core::profile::request`): `580` keeps the 580.178.04 path,
+/// `<release>` / `<major>` a compiled-in profile, `auto` the newest profile whose GSP firmware is installed. Writes
+/// the selected release (NUL-terminated) to `version` and its open report items to `open_items`. Returns 1 with a
+/// profile, 2 with an explicitly requested profile whose firmware is not installed (selected all the same: the
+/// firmware is loaded at the first open, so the operator may still install it; the caller warns), 0 for the 580 path,
+/// -1 for a release no profile covers, -2 for `auto` without installed firmware (both keep the 580 path). Called once during module init, before `nv_rs_rmapi_set_driver_version` (whose `auto` default
+/// follows the interface) and before the device nodes are registered.
+///
+/// # Safety
+/// `value` is `len` readable bytes (or null with `len` 0); `version` is `version_len` writable bytes or null;
+/// `open_items` is null or writable.
+/// Not in the EDU guest build (no GA10x adapter there; the guest keeps the 580 interface).
+#[cfg(not(nv_rs_edu_guest))]
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn nv_rs_profile_select(
+    value: *const u8,
+    len: usize,
+    version: *mut u8,
+    version_len: usize,
+    open_items: *mut u32,
+) -> i32 {
+    use nv_rs_core::profile::{self, Request, PROFILES};
+    let value = if value.is_null() || len == 0 {
+        &[][..]
+    } else {
+        unsafe { core::slice::from_raw_parts(value, len) }
+    };
+    // the whole firmware set the AD10x/GA10x boot loads (GSP-RM image and the boot ucodes): a partial install
+    // would commit the release's userspace interface and then fail at the first open
+    let installed = |i: usize| {
+        let fw = &PROFILES[i].firmware;
+        unsafe {
+            nv_rs_firmware_installed(fw.gsp_ga10x.as_ptr())
+                && nv_rs_firmware_installed(fw.ucodes_ga10x.as_ptr())
+        }
+    };
+    let (index, result) = match profile::request(value) {
+        Request::R580 => (None, 0),
+        Request::Unknown => (None, -1),
+        Request::Profile(i) => (Some(i), if installed(i) { 1 } else { 2 }),
+        Request::Auto => match profile::newest_first().find(|&i| installed(i)) {
+            Some(i) => (Some(i), 1),
+            None => (None, -2),
+        },
+    };
+    profile::select(index);
+    if let Some(i) = index {
+        let p = PROFILES[i];
+        if !version.is_null() && version_len > 0 {
+            let n = p.version.len().min(version_len - 1);
+            for (k, &b) in p.version.as_bytes()[..n].iter().enumerate() {
+                unsafe { version.add(k).write_volatile(b) };
+            }
+            unsafe { version.add(n).write_volatile(0) };
+        }
+        if !open_items.is_null() {
+            unsafe { open_items.write(p.open_items) };
+        }
+    }
+    result
+}
+
 /// Sets the reported driver version and the Linux client ABI used for negotiation.
+/// An active GMC profile supplies the complete interface and requires its exact release;
+/// the supplied legacy client ABI applies only when no profile is active.
 ///
 /// # Safety
 /// `ptr` must be valid for `len` bytes when `len != 0`. Called once during module init.
@@ -4806,10 +4883,14 @@ pub unsafe extern "C" fn nv_rs_rmapi_set_driver_version(
         };
         let _ver_guard = VersionLockGuard::acquire();
         use nv_rs_core::rmapi::client;
-        client::global_version_store().set_client_abi(client_abi);
+        let profile = nv_rs_core::profile::active();
+        let version = profile.map_or(raw, |profile| profile.identity.driver_version);
+        let store = client::global_version_store();
+        store.set_client_abi(client_abi);
         client::set_auto_driver_version(auto_version);
-        client::set_configured_driver_version(raw);
-        client::set_driver_version_override(raw);
+        client::set_configured_driver_version(version);
+        client::set_driver_version_override(version);
+        store.set_profile_mode(profile.is_some());
     }
 }
 
@@ -5446,8 +5527,7 @@ pub unsafe extern "C" fn nv_rs_rmapi_resolve_dmabuf_object(
         use nv_rs_core::rmapi::status;
         const BUFFER_TOO_SMALL: u32 = 0x02;
 
-        if !valid(node) || out.is_null() || pin.is_null() || (ranges.is_null() && max_ranges != 0)
-        {
+        if !valid(node) || out.is_null() || pin.is_null() || (ranges.is_null() && max_ranges != 0) {
             return status::INVALID_ARGUMENT.0;
         }
         if size == 0 || ((offset | size) & 0xfff) != 0 {
@@ -5501,8 +5581,8 @@ pub unsafe extern "C" fn nv_rs_rmapi_resolve_dmabuf_object(
                     }
                 } else {
                     if (count as usize) < max_ranges as usize {
-                        let bar1 = dmabuf_bar1_offset(obj.gpu, phys, len)
-                            .map_err(nv_rs_abi::NvStatus)?;
+                        let bar1 =
+                            dmabuf_bar1_offset(obj.gpu, phys, len).map_err(nv_rs_abi::NvStatus)?;
                         ptr::write(
                             ranges.add(count as usize),
                             DmabufRange {

@@ -133,6 +133,12 @@ extern void nv_rs_rmapi_set_strict_version_check(bool strict);
 extern size_t nv_rs_rmapi_get_driver_version(char *version, size_t len);
 extern void nv_rs_rmapi_set_driver_version(const char *version, size_t len,
                                          u16 client_abi, bool auto_version);
+#ifndef NV_RS_PCI_TEST_EDU
+extern int nv_rs_profile_select(const u8 *value, size_t len, u8 *version, size_t version_len, u32 *open_items);
+extern const char *nv_rs_ga10x_gsp_rm(void);
+#endif
+/* the release of the selected driver profile (ga10x_gsp_rm), empty on the 580.178.04 path */
+static char nv_rs_profile_version[32];
 extern int nv_rs_rmapi_gpu_release(void *node, u32 minor);
 extern u32 nv_rs_rmapi_register_fd(bool caller_registered, bool target_control,
                                    bool target_registered, bool same_file);
@@ -875,7 +881,7 @@ MODULE_PARM_DESC(gsp_abi,
 
 static unsigned int rm_api = 580;
 module_param(rm_api, uint, 0444);
-MODULE_PARM_DESC(rm_api, "Linux client ABI for UVM ioctl layouts (580 or 620; default 580)");
+MODULE_PARM_DESC(rm_api, "Legacy Linux client ABI for UVM ioctl layouts (580 or 620; default 580; an active GMC profile supplies its own interface)");
 
 bool nv_rs_uvm_uses_r620(void)
 {
@@ -896,7 +902,7 @@ static char *driver_version;
 static bool strict_version_check;
 module_param(driver_version, charp, 0444);
 MODULE_PARM_DESC(driver_version,
-                 "Reported NVIDIA userspace driver version string (default derives from rm_api; set \"auto\" for permissive client negotiation)");
+                 "Reported NVIDIA userspace driver version string (default derives from the selected GMC profile or rm_api; explicit GMC versions must match the profile; set \"auto\" for client negotiation)");
 module_param(strict_version_check, bool, 0444);
 MODULE_PARM_DESC(strict_version_check,
                  "Enforce strict stock NV_ESC_CHECK_VERSION_STR matching against driver_version (0=permissive auto-negotiation default, 1=strict stock)");
@@ -904,6 +910,8 @@ MODULE_PARM_DESC(strict_version_check,
 
 static const char *nv_rs_client_version(void)
 {
+    if (nv_rs_profile_version[0])
+        return nv_rs_profile_version;
     if (driver_version && *driver_version && strcmp(driver_version, "auto"))
         return driver_version;
     return nv_rs_uvm_uses_r620() ? "620.73.04" : "580.178.04";
@@ -7169,23 +7177,64 @@ static void nv_rs_rmapi_probe_cpu_info(void *state)
 
 int nv_rs_rmapi_node_init(void)
 {
-    const char *version = nv_rs_client_version();
+    const char *version;
     bool auto_version = driver_version && !strcmp(driver_version, "auto");
     void *state;
     int result;
     if (nv_rs_rmapi_state_align() > ARCH_KMALLOC_MINALIGN ||
         nv_rs_rmapi_state_size() > 8 * 1024 * 1024)
         return -EINVAL;
+    /* Select the interface before validating driver_version or publishing any nodes.
+     * The EDU guest has no GA10x adapter and keeps the legacy interface. */
+#ifndef NV_RS_PCI_TEST_EDU
+    {
+        const char *want = nv_rs_ga10x_gsp_rm();
+        u32 open_items = 0;
+        int sel = nv_rs_profile_select((const u8 *)want, strlen(want), (u8 *)nv_rs_profile_version,
+                                       sizeof(nv_rs_profile_version), &open_items);
+
+        if (sel == 1 || sel == 2)
+            pr_info("nvidia_rs: ga10x_gsp_rm=%s: driver profile %s\n", want, nv_rs_profile_version);
+        if (sel == 2)
+            pr_warn("nvidia_rs: driver profile %s: its firmware (nvidia/%s/gsp_ga10x.bin, ucodes_ga10x.bin) is not "
+                    "installed; the first open of an AD10x GPU fails until it is\n",
+                    nv_rs_profile_version, nv_rs_profile_version);
+        if ((sel == 1 || sel == 2) && open_items)
+            pr_warn("nvidia_rs: driver profile %s: %u item(s) of reports/driver-profiles/%s.md not ported yet\n",
+                    nv_rs_profile_version, open_items, nv_rs_profile_version);
+        else if (sel == -1)
+            pr_warn("nvidia_rs: ga10x_gsp_rm=%s: no compiled-in driver profile for this release; GA10x keeps "
+                    "GSP-RM firmware 580.178.04 (580.196.07 with driver_version=580.196.07), and the reported "
+                    "driver version follows driver_version (auto: the booted GSP-RM release). To add a profile, follow \"Adding a "
+                    "release\" in docs/DRIVER_PROFILES.md\n", want);
+        else if (sel == -2)
+            pr_warn("nvidia_rs: ga10x_gsp_rm=auto: no compiled-in driver profile has its firmware installed "
+                    "(nvidia/<release>/gsp_ga10x.bin and ucodes_ga10x.bin); GA10x keeps GSP-RM firmware "
+                    "580.178.04 (580.196.07 with driver_version=580.196.07), and the reported driver version "
+                    "follows driver_version (auto: the booted GSP-RM release)\n");
+    }
+#endif
+    version = nv_rs_client_version();
+    if (rm_api != 580 && rm_api != 620) {
+        pr_err("nvidia_rs: rm_api=%u is not a supported legacy client ABI (580 or 620)\n",
+               rm_api);
+        return -EINVAL;
+    }
+    if (nv_rs_profile_version[0]) {
+        if (driver_version && *driver_version && !auto_version &&
+            strcmp(driver_version, nv_rs_profile_version)) {
+            pr_err("nvidia_rs: driver_version %s does not match selected driver profile %s\n",
+                   driver_version, nv_rs_profile_version);
+            return -EINVAL;
+        }
+    } else if (strncmp(version, rm_api == 580 ? "580." : "620.", 4)) {
+        pr_err("nvidia_rs: driver_version %s does not match rm_api=%u\n",
+               version, rm_api);
+        return -EINVAL;
+    }
     state = kvzalloc(nv_rs_rmapi_state_size(), GFP_KERNEL);
     if (!state)
         return -ENOMEM;
-    if ((rm_api != 580 && rm_api != 620) ||
-        strncmp(version, rm_api == 580 ? "580." : "620.", 4)) {
-        pr_err("nvidia_rs: driver_version %s does not match rm_api=%u\n",
-               version, rm_api);
-        kvfree(state);
-        return -EINVAL;
-    }
     nv_rs_ext_release_wq = alloc_workqueue("nv_rs_ext_rel", WQ_UNBOUND, 0);
     if (!nv_rs_ext_release_wq) {
         kvfree(state);

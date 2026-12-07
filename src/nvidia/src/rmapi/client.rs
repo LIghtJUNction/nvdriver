@@ -158,6 +158,8 @@ pub struct VersionStore {
     auto_negotiated: AtomicBool,
     strict_check: AtomicBool,
     client_abi: AtomicU16,
+    /// A compiled GMC profile fixes the complete client interface to its configured release.
+    profile_mode: AtomicBool,
 }
 
 impl Default for VersionStore {
@@ -179,6 +181,7 @@ impl VersionStore {
             auto_negotiated: AtomicBool::new(false),
             strict_check: AtomicBool::new(false),
             client_abi: AtomicU16::new(0),
+            profile_mode: AtomicBool::new(false),
         }
     }
 
@@ -251,8 +254,8 @@ impl VersionStore {
         }
     }
 
-    /// Sets the configured driver version (module-init `driver_version=` or `auto`
-    /// default derived from `gsp_abi`) used for GSP firmware selection.
+    /// Sets the selected profile release or the legacy module-configured driver version
+    /// used for GSP firmware selection.
     pub fn set_configured(&self, version: &[u8]) {
         self.write_slot(&self.configured_buf, &self.configured_len, version);
     }
@@ -268,6 +271,9 @@ impl VersionStore {
     }
 
     pub fn copy_version(&self, out: &mut [u8; 64]) -> usize {
+        if self.profile_mode.load(Ordering::Acquire) {
+            return self.copy_configured(out);
+        }
         self.copy_slot(&self.override_buf, &self.override_len, out)
     }
 
@@ -280,7 +286,8 @@ impl VersionStore {
     pub fn prefer_pre_gsp_auto_default(&self) -> bool {
         // A negotiation that happened to pick the configured version is indistinguishable
         // from the default by value, so it is tracked separately.
-        if !self.is_auto_mode()
+        if self.profile_mode.load(Ordering::Acquire)
+            || !self.is_auto_mode()
             || self.auto_negotiated.load(Ordering::Acquire)
             || !matches!(self.client_abi.load(Ordering::Acquire), 0 | 580)
         {
@@ -314,7 +321,7 @@ impl VersionStore {
     }
 
     pub fn sync_auto_booted(&self, version: &[u8]) {
-        if !self.is_auto_mode() || version.is_empty() {
+        if self.profile_mode.load(Ordering::Acquire) || !self.is_auto_mode() || version.is_empty() {
             return;
         }
         // Keep the configured firmware preference untouched so later adapter starts do not
@@ -337,6 +344,13 @@ impl VersionStore {
         self.client_abi.store(abi, Ordering::Release);
     }
 
+    /// Require the exact configured GMC profile release, including relaxed version checks.
+    /// Called during module initialization after the configured profile version is stored.
+    /// Legacy client ABI selection remains independent and is used when this is false.
+    pub fn set_profile_mode(&self, active: bool) {
+        self.profile_mode.store(active, Ordering::Release);
+    }
+
     pub fn set_strict_check(&self, strict: bool) {
         self.strict_check.store(strict, Ordering::Release);
     }
@@ -351,6 +365,9 @@ impl VersionStore {
         negotiated: Option<&[u8]>,
         strict: bool,
     ) -> usize {
+        if self.profile_mode.load(Ordering::Acquire) {
+            return self.copy_configured(out);
+        }
         if !strict {
             if let Some(neg) = negotiated {
                 let len = neg
@@ -372,8 +389,9 @@ impl VersionStore {
         self.copy_version(out)
     }
 
-    /// Copies `negotiated` (if present and non-empty when not in strict mode) or falls
-    /// back to [`Self::copy_version`]. Returns the byte length excluding NUL.
+    /// Copies the configured release in profile mode. Otherwise copies `negotiated`
+    /// (if present and non-empty when not in strict mode), or falls back to
+    /// [`Self::copy_version`]. Returns the byte length excluding NUL.
     pub fn copy_effective(&self, out: &mut [u8; 64], negotiated: Option<&[u8]>) -> usize {
         self.copy_effective_with_strict(out, negotiated, self.is_strict_check())
     }
@@ -433,13 +451,39 @@ impl VersionStore {
             return 0;
         }
 
+        let matches_cstr = |expected: &[u8]| -> bool {
+            let mut idx = 0usize;
+            while idx < expected.len() {
+                if request.version_string[idx] != core::hint::black_box(expected[idx]) {
+                    return false;
+                }
+                idx += 1;
+            }
+            request.version_string[expected.len()] == 0
+        };
+        let profile_mode = self.profile_mode.load(Ordering::Acquire);
+        // A profile's generated RM tables and UVM layouts describe one release. Neither
+        // permissive negotiation, a relaxed request, nor a legacy rm_api value may select
+        // a different interface while those tables remain active.
+        if profile_mode && !matches_cstr(active_ver) {
+            Self::rewrite_mismatch_reply(&mut request.version_string, active_ver);
+            if nv_rs_abi::Wire::encode(&request, bytes).is_err() {
+                return -22;
+            }
+            return -22;
+        }
+
         if !strict && (exact || relaxed) {
             let client_abi = self.client_abi.load(Ordering::Acquire);
             let version = &request.version_string;
-            let compatible = match client_abi {
-                580 => version.starts_with(b"580."),
-                620 => version.starts_with(b"620."),
-                _ => true,
+            let compatible = if profile_mode {
+                true // The exact configured profile release was checked above.
+            } else {
+                match client_abi {
+                    580 => version.starts_with(b"580."),
+                    620 => version.starts_with(b"620."),
+                    _ => true,
+                }
             };
             if let Some(in_len) = parse_cstr_version(version).filter(|_| compatible) {
                 let mut neg = [0u8; 64];
@@ -461,16 +505,6 @@ impl VersionStore {
                 }
                 return 0;
             }
-            let matches_cstr = |expected: &[u8]| -> bool {
-                let mut idx = 0usize;
-                while idx < expected.len() {
-                    if request.version_string[idx] != expected[idx] {
-                        return false;
-                    }
-                    idx += 1;
-                }
-                request.version_string[expected.len()] == 0
-            };
             let mut echoed_match = compatible && matches_cstr(active_ver);
             if compatible && !echoed_match && !self.is_auto_mode() {
                 let mut cfg_buf = [0u8; 64];
@@ -2139,6 +2173,87 @@ pub(crate) mod tests {
                 }
             }
         }
+    }
+
+    #[test]
+    fn gmc_profile_615_version_checks_reject_other_interfaces() {
+        use nv_rs_abi::{RmApiVersion, Wire};
+
+        // Each store is local: no process-wide profile selection is changed while other
+        // tests run. Even the legacy wildcard/unknown ABI values cannot bypass the profile.
+        for client_abi in [0, 580, 620, 615, u16::MAX] {
+            for auto in [false, true] {
+                for strict in [false, true] {
+                    let store = VersionStore::new();
+                    store.set_client_abi(client_abi);
+                    store.set_auto_mode(auto);
+                    store.set_strict_check(strict);
+                    store.set_configured(b"615.71.09");
+                    store.set_override(b"620.73.04");
+                    store.set_profile_mode(true);
+
+                    for command in [0, u32::from(b'1')] {
+                        for other in [&b"580.178.04"[..], &b"620.73.04"[..], &b"615.71.10"[..]] {
+                            let mut wrong = make_version_ioctl(command, other);
+                            assert_eq!(
+                                store.perform_version_check(&mut wrong, Some(other), |_| panic!(
+                                    "a different profile interface must not negotiate"
+                                ),),
+                                -22
+                            );
+                            let reply = RmApiVersion::decode(&wrong).unwrap();
+                            assert_eq!(read_cstr(&reply.version_string), b"615.71.09");
+                        }
+
+                        let mut accepted = make_version_ioctl(command, b"615.71.09");
+                        let mut recorded = false;
+                        assert_eq!(
+                            store.perform_version_check(
+                                &mut accepted,
+                                Some(b"580.178.04"),
+                                |version| {
+                                    recorded = true;
+                                    version == b"615.71.09"
+                                },
+                            ),
+                            0
+                        );
+                        assert_eq!(recorded, !strict);
+                    }
+
+                    let mut query = make_version_ioctl(u32::from(b'2'), b"580.178.04");
+                    assert_eq!(
+                        store.perform_version_check(&mut query, Some(b"620.73.04"), |_| {
+                            panic!("a version query must not negotiate")
+                        }),
+                        0
+                    );
+                    let reply = RmApiVersion::decode(&query).unwrap();
+                    assert_eq!(read_cstr(&reply.version_string), b"615.71.09");
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn gmc_profile_identity_ignores_legacy_auto_fallbacks() {
+        let store = VersionStore::new();
+        store.set_client_abi(580);
+        store.set_auto_mode(true);
+        store.set_configured(b"615.71.09");
+        store.set_override(b"615.71.09");
+        store.set_profile_mode(true);
+
+        assert!(!store.prefer_pre_gsp_auto_default());
+        store.sync_auto_booted(b"580.196.07");
+        store.set_override(b"620.73.04");
+        let mut version = [0u8; 64];
+        let len = store.copy_version(&mut version);
+        assert_eq!(&version[..len], b"615.71.09");
+        let len = store.copy_effective(&mut version, Some(b"580.178.04"));
+        assert_eq!(&version[..len], b"615.71.09");
+        let len = store.copy_configured(&mut version);
+        assert_eq!(&version[..len], b"615.71.09");
     }
 
     #[test]

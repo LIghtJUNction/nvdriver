@@ -441,15 +441,21 @@ int main(void)
 
 
 RUST_FIXTURE = r'''
+use core::ffi::c_void;
 use core::ptr;
-use core::sync::atomic::{AtomicBool, AtomicI32, AtomicPtr, AtomicU32, Ordering};
+use core::sync::atomic::{AtomicBool, AtomicI32, AtomicPtr, AtomicU32, AtomicU64, Ordering};
 use std::sync::Mutex;
 const EBUSY: i32 = -16;
 static LOCKED: AtomicBool = AtomicBool::new(false);
 static TEARDOWN_ERROR: AtomicI32 = AtomicI32::new(0);
 static EVENTS: Mutex<Vec<(&str, u32)>> = Mutex::new(Vec::new());
 static ROUTES: Mutex<Vec<u32>> = Mutex::new(Vec::new());
-struct Ga10xGpu { gpu_id: u32 }
+struct Ga10xGpu {
+    gpu_id: u32,
+    pci: *mut c_void,
+    gmc_dsn: u64,
+    gmc_rearm_on_clean_stop: bool,
+}
 impl Ga10xGpu {
     fn teardown(&mut self) -> Result<(), i32> {
         assert!(LOCKED.load(Ordering::SeqCst));
@@ -463,13 +469,13 @@ impl Drop for Ga10xGpu {
         EVENTS.lock().unwrap().push(("drop", self.gpu_id));
     }
 }
-struct Heap<T>(Option<Box<T>>);
+struct Heap<T>(Box<T>);
 impl<T> Heap<T> {
-    unsafe fn from_raw(value: *mut T) -> Self {
-        Self(if value.is_null() { None } else { Some(unsafe { Box::from_raw(value) }) })
+    unsafe fn from_raw(value: *mut T) -> Option<Self> {
+        if value.is_null() { None } else { Some(Self(unsafe { Box::from_raw(value) })) }
     }
+    fn get(&mut self) -> &mut T { &mut self.0 }
 }
-impl<T> Drop for Heap<T> { fn drop(&mut self) { drop(self.0.take()); } }
 unsafe fn nv_rs_rmapi_node_lock() {
     assert!(!LOCKED.swap(true, Ordering::SeqCst));
     EVENTS.lock().unwrap().push(("lock", 0));
@@ -486,6 +492,14 @@ mod gsp_route {
         super::ROUTES.lock().unwrap().retain(|id| *id != gpu_id);
     }
 }
+mod ga10x_gsp {
+    pub fn note(pci: *mut core::ffi::c_void, _what: &'static [u8], gpu: u64, b: u64, c: u64, d: u64) {
+        assert!(super::LOCKED.load(super::Ordering::SeqCst));
+        assert_eq!(pci, super::fake_pci(gpu as u32));
+        assert_eq!((b, c, d), (0, 0, 0));
+        super::EVENTS.lock().unwrap().push(("rearm", gpu as u32));
+    }
+}
 @@RUST_DEFINITIONS@@
 @@RUST_FUNCTIONS@@
 
@@ -496,15 +510,30 @@ fn reset() {
         slot.gpu_id.store(0, Ordering::SeqCst);
         slot.state.store(FREE, Ordering::SeqCst);
     }
+    for attempt in GMC_TRIED.iter() {
+        attempt.store(0, Ordering::SeqCst);
+    }
     LOCKED.store(false, Ordering::SeqCst);
     TEARDOWN_ERROR.store(0, Ordering::SeqCst);
     EVENTS.lock().unwrap().clear();
     ROUTES.lock().unwrap().clear();
 }
+fn fake_pci(gpu_id: u32) -> *mut c_void {
+    // An opaque identity for the logging boundary; never dereferenced.
+    (gpu_id as usize + 1) as *mut c_void
+}
 fn install(index: usize, gpu_id: u32, state: u32) {
+    install_gmc(index, gpu_id, state, 0, false);
+}
+fn install_gmc(index: usize, gpu_id: u32, state: u32, dsn: u64, rearm_on_clean_stop: bool) {
     assert!(SLOTS[index].gpu.load(Ordering::SeqCst).is_null());
     SLOTS[index].gpu_id.store(gpu_id, Ordering::Relaxed);
-    SLOTS[index].gpu.store(Box::into_raw(Box::new(Ga10xGpu { gpu_id })), Ordering::Relaxed);
+    SLOTS[index].gpu.store(Box::into_raw(Box::new(Ga10xGpu {
+        gpu_id,
+        pci: fake_pci(gpu_id),
+        gmc_dsn: dsn,
+        gmc_rearm_on_clean_stop: rearm_on_clean_stop,
+    })), Ordering::Relaxed);
     SLOTS[index].state.store(state, Ordering::Release);
     ROUTES.lock().unwrap().push(gpu_id);
 }
@@ -577,6 +606,7 @@ fn active_and_booting_slots_are_not_retired_by_retry() {
 #[test]
 fn empty_ending_slot_still_forgets_route_after_end() {
     reset();
+    assert!(!gmc_tried_before(7, 0x42));
     SLOTS[0].gpu_id.store(7, Ordering::Relaxed);
     SLOTS[0].state.store(ENDING, Ordering::Release);
     ROUTES.lock().unwrap().push(7);
@@ -584,8 +614,99 @@ fn empty_ending_slot_still_forgets_route_after_end() {
     assert_eq!(SLOTS[0].state.load(Ordering::Acquire), FREE);
     assert!(ROUTES.lock().unwrap().is_empty());
     assert_eq!(*EVENTS.lock().unwrap(), vec![("lock", 0), ("forget", 7), ("unlock", 0)]);
+    assert!(gmc_tried_before(7, 0x42));
+}
+#[test]
+fn failed_start_owner_retirement_never_rearms_the_gmc_attempt() {
+    reset();
+    let dsn = 0x1234_5678_90ab_cdef;
+    assert!(!gmc_tried_before(7, dsn));
+    install_gmc(0, 7, ENDING, dsn, false);
+    let pointer = SLOTS[0].gpu.load(Ordering::Acquire);
+
+    TEARDOWN_ERROR.store(-16, Ordering::SeqCst);
+    assert_eq!(nv_rs_ga10x_retry_runtime_stop(7, -5), -16);
+    assert_eq!(SLOTS[0].gpu.load(Ordering::Acquire), pointer);
+    assert!(nv_rs_ga10x_runtime_stop_pending(7));
+    assert!(gmc_tried_before(7, dsn));
+    assert_eq!(*ROUTES.lock().unwrap(), vec![7]);
+
+    TEARDOWN_ERROR.store(0, Ordering::SeqCst);
+    assert_eq!(nv_rs_ga10x_retry_runtime_stop(7, -16), 0);
+    assert!(SLOTS[0].gpu.load(Ordering::Acquire).is_null());
+    assert_eq!(SLOTS[0].state.load(Ordering::Acquire), FREE);
+    assert!(ROUTES.lock().unwrap().is_empty());
+    assert!(gmc_tried_before(7, dsn), "retiring failed boot ownership must not grant another boot");
+    assert!(!EVENTS.lock().unwrap().iter().any(|(name, _)| *name == "rearm"));
+}
+#[test]
+fn successful_gmc_owner_rearms_only_after_teardown_and_preserves_other_gpu() {
+    reset();
+    let dsn = 0x2345_6789_abcd_ef01;
+    let other_dsn = 0x3456_789a_bcde_f012;
+    assert!(!gmc_tried_before(7, dsn));
+    assert!(!gmc_tried_before(8, other_dsn));
+    install_gmc(0, 7, ACTIVE, dsn, true);
+    install_gmc(1, 8, ENDING, other_dsn, false);
+    let pointer = SLOTS[0].gpu.load(Ordering::Acquire);
+    let other = SLOTS[1].gpu.load(Ordering::Acquire);
+
+    TEARDOWN_ERROR.store(-16, Ordering::SeqCst);
+    unsafe { nv_rs_rmapi_node_lock() };
+    assert_eq!(end(7), Err(-16));
+    unsafe { nv_rs_rmapi_node_unlock() };
+    assert_eq!(SLOTS[0].gpu.load(Ordering::Acquire), pointer);
+    assert!(nv_rs_ga10x_runtime_stop_pending(7));
+    assert!(gmc_tried_before(7, dsn));
+    assert!(gmc_tried_before(8, other_dsn));
+    assert_eq!(*EVENTS.lock().unwrap(), vec![("lock", 0), ("teardown", 7), ("unlock", 0)]);
+
+    EVENTS.lock().unwrap().clear();
+    TEARDOWN_ERROR.store(0, Ordering::SeqCst);
+    assert_eq!(nv_rs_ga10x_retry_runtime_stop(7, -16), 0);
+    assert_eq!(*EVENTS.lock().unwrap(), vec![
+        ("lock", 0), ("teardown", 7), ("rearm", 7), ("drop", 7), ("forget", 7), ("unlock", 0)
+    ]);
+    assert!(SLOTS[0].gpu.load(Ordering::Acquire).is_null());
+    assert_eq!(SLOTS[0].state.load(Ordering::Acquire), FREE);
+    assert!(!gmc_tried_before(7, dsn), "a confirmed stop of a successful boot permits a new attempt");
+    assert!(gmc_tried_before(8, other_dsn));
+    assert_eq!(SLOTS[1].gpu.load(Ordering::Acquire), other);
+    assert!(nv_rs_ga10x_runtime_stop_pending(8));
+    assert_eq!(*ROUTES.lock().unwrap(), vec![8]);
+}
+#[test]
+fn clean_stop_uses_captured_identity_without_rearming_a_replacement_card() {
+    reset();
+    let original_dsn = 0x1234_5678;
+    let replacement_dsn = 0x8765_4321;
+    assert!(!gmc_tried_before(7, original_dsn));
+    install_gmc(0, 7, ENDING, original_dsn, true);
+    assert!(!gmc_tried_before(7, replacement_dsn));
+
+    assert_eq!(nv_rs_ga10x_retry_runtime_stop(7, -5), 0);
+    assert!(SLOTS[0].gpu.load(Ordering::Acquire).is_null());
+    assert_eq!(SLOTS[0].state.load(Ordering::Acquire), FREE);
+    assert!(gmc_tried_before(7, replacement_dsn));
+    assert!(GMC_TRIED.iter().any(|entry| entry.load(Ordering::Acquire) == gmc_key(7, replacement_dsn)));
+    assert!(!GMC_TRIED.iter().any(|entry| entry.load(Ordering::Acquire) == gmc_key(7, original_dsn)));
 }
 '''
+
+
+def generate_rust(rust_source: str) -> str:
+    rust_definitions = [definition(rust_source, f'const {name}') for name in (
+        'MAX_GPUS', 'FREE', 'BOOTING', 'ACTIVE', 'ENDING', 'GMC_TRIED_ENTRIES',
+    )]
+    rust_definitions += [definition(rust_source, 'struct Slot', True),
+                         definition(rust_source, 'const EMPTY', True),
+                         definition(rust_source, 'static SLOTS'),
+                         definition(rust_source, 'static GMC_TRIED')]
+    rust_names = ('gmc_key', 'gmc_tried_before', 'gmc_rearm', 'prepare_reload', 'end',
+                  'nv_rs_ga10x_runtime_stop_pending', 'nv_rs_ga10x_retry_runtime_stop')
+    rust_code = RUST_FIXTURE.replace('@@RUST_DEFINITIONS@@', '\n'.join(rust_definitions))
+    return rust_code.replace('@@RUST_FUNCTIONS@@', '\n\n'.join(
+        rust_function(rust_source, name) for name in rust_names))
 
 
 def generate(c_source: str, rust_source: str) -> tuple[str, str]:
@@ -601,12 +722,7 @@ def generate(c_source: str, rust_source: str) -> tuple[str, str]:
     )
     c_code = C_FIXTURE.replace('@@OWNER_STRUCT@@', definition(c_source, 'struct nv_rs_gpu_owner', True))
     c_code = c_code.replace('@@C_FUNCTIONS@@', '\n\n'.join(c_function(c_source, *entry) for entry in c_names))
-    rust_definitions = [definition(rust_source, f'const {name}') for name in ('MAX_GPUS', 'FREE', 'BOOTING', 'ACTIVE', 'ENDING')]
-    rust_definitions += [definition(rust_source, 'struct Slot', True), definition(rust_source, 'const EMPTY', True), definition(rust_source, 'static SLOTS')]
-    rust_names = ('prepare_reload', 'end', 'nv_rs_ga10x_runtime_stop_pending', 'nv_rs_ga10x_retry_runtime_stop')
-    rust_code = RUST_FIXTURE.replace('@@RUST_DEFINITIONS@@', '\n'.join(rust_definitions))
-    rust_code = rust_code.replace('@@RUST_FUNCTIONS@@', '\n\n'.join(rust_function(rust_source, name) for name in rust_names))
-    return c_code, rust_code
+    return c_code, generate_rust(rust_source)
 
 
 def main() -> None:
@@ -638,4 +754,3 @@ def main() -> None:
 
 if __name__ == '__main__':
     main()
-
