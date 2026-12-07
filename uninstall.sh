@@ -13,24 +13,88 @@ REMOVE_FIRMWARE=${REMOVE_FIRMWARE:-0}
 
 have_systemd() { command -v systemctl >/dev/null 2>&1; }
 
+# Manual aliases can outlive a service installation. Treat inspection and
+# unmount failures as incomplete cleanup, and preserve nonempty files and links.
+cleanup_manual_aliases() {
+  local node rc
+  for node in /dev/nvidia[0-9]* /dev/nvidiactl /dev/nvidia-uvm /dev/nvidia-modeset; do
+    [ -e "$node" ] || [ -L "$node" ] || continue
+    if mountpoint --nofollow -q -- "$node"; then
+      sudo umount -- "$node" || return 1
+    else
+      rc=$?
+      [ "$rc" -eq 32 ] || return 1
+    fi
+    if [ ! -L "$node" ] && [ -f "$node" ] && [ ! -c "$node" ] && [ ! -s "$node" ]; then
+      sudo rm -f -- "$node" || return 1
+    fi
+  done
+}
+
+cleanup_dev_nodes() {
+  local managed=0 load_state source_dir helper
+  if [ -e /etc/systemd/system/nvdriver-devnodes.service ] ||
+     [ -L /etc/systemd/system/nvdriver-devnodes.service ] ||
+     [ -e /usr/local/sbin/nvdriver-bind-dev-nodes ] ||
+     [ -L /usr/local/sbin/nvdriver-bind-dev-nodes ]; then
+    managed=1
+  fi
+  if have_systemd; then
+    if ! load_state=$(systemctl show --property=LoadState --value nvdriver-devnodes.service); then
+      echo "ERROR: cannot inspect nvdriver-devnodes.service; device-node cleanup is unconfirmed." >&2
+      return 1
+    fi
+    case "$load_state" in
+      loaded|masked)
+        managed=1
+        sudo systemctl stop nvdriver-devnodes.service || return 1
+        ;;
+      not-found) ;;
+      *)
+        echo "ERROR: nvdriver-devnodes.service has unexpected LoadState '$load_state'." >&2
+        return 1
+        ;;
+    esac
+  fi
+  if [ "$managed" -eq 0 ]; then
+    # install.sh's BIND_DEV_NODES=0 CONFIGURE_MODPROBE=0 mode may leave stock
+    # NVIDIA in charge of these paths. Its nodes are not ours to retire.
+    if { [ -d /sys/module/nvidia ] && [ ! -L /sys/module/nvidia ]; } ||
+       [ -d /sys/module/nvidia_uvm ] || [ -d /sys/module/nvidia_drm ]; then
+      return 0
+    fi
+    # Without systemd, install.sh binds directly and installs neither marker.
+    # While our core is loaded the helper can check the current caps provider.
+    if [ ! -d /sys/module/nvidia_rs ]; then
+      cleanup_manual_aliases
+      return $?
+    fi
+  fi
+  source_dir=$(cd -- "$(dirname -- "${BASH_SOURCE[0]}")" && pwd) || return 1
+  helper="$source_dir/tools/bind_dev_nodes.sh"
+  if [ ! -f "$helper" ]; then
+    echo "ERROR: $helper is missing; restore the checkout's device-node helper and retry." >&2
+    return 1
+  fi
+  # Stopping an inactive unit does not run ExecStop. Check remaining aliases
+  # and caps explicitly, before unregistering their provider or deleting tools.
+  sudo bash "$helper" --unbind
+}
+
 if [ "$UNLOAD" = "1" ]; then
   echo "== unload =="
   if have_systemd; then
     sudo systemctl stop nvidia-persistenced 2>/dev/null || true
-    sudo systemctl stop nvdriver-devnodes.service 2>/dev/null || true
   fi
-  # bind mounts the service did not own (e.g. from install.sh's own --bind)
-  for f in /dev/nvidia[0-9]* /dev/nvidiactl /dev/nvidia-uvm /dev/nvidia-modeset; do
-    if mountpoint -q "$f" 2>/dev/null; then
-      sudo umount "$f" 2>/dev/null || true
-    fi
-    # Remove regular-file placeholders created by bind_dev_nodes.sh (including
-    # those already unmounted by nvdriver-devnodes.service); preserve real char
-    # devices, symlinks, and anything still mounted.
-    if ! mountpoint -q "$f" 2>/dev/null && [ -f "$f" ] && [ ! -c "$f" ] && [ ! -L "$f" ]; then
-      sudo rm -f -- "$f"
-    fi
-  done
+fi
+# UNLOAD=0 skips module removal, but still must not delete a live cleanup unit
+# or its helper before the device paths it manages have been retired.
+if ! cleanup_dev_nodes; then
+  echo "ABORT: device-node cleanup is incomplete; module files, helper and service unit are retained. Resolve the reported error and retry ./uninstall.sh." >&2
+  exit 1
+fi
+
+if [ "$UNLOAD" = "1" ]; then
   for m in nvidia_rs_drm nvidia_rs_modeset nvidia_rs_peermem nvidia_rs_modeset_bridge nvidia_rs_uvm_bridge nvidia_rs; do
     # A short-circuiting grep can give lsmod SIGPIPE under pipefail.
     module_list=$(lsmod)

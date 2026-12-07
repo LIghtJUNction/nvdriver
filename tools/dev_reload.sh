@@ -160,21 +160,22 @@ restore_saved_devices() (
     apply_saved_aliases --bind || restore_status=1
     # Capability nodes and standard aliases can recover independently.
     if [ "${1:-}" = reload ]; then
-        if ! sudo bash tools/bind_dev_nodes.sh --reconcile-caps; then
-            echo "failed to reconcile capability device nodes" >&2
-            restore_status=1
-        fi
+        caps_mode=--reconcile-caps
     elif [ -n "$CAPS_REMOVED" ]; then
-        set -f
-        # Pass opaque removal receipts back to the helper, which validates
-        # their metadata and original directory before restoring any node.
-        # Keep receipt splitting and positional arguments in this subshell.
-        # shellcheck disable=SC2086
-        set -- $CAPS_REMOVED
-        if ! sudo bash tools/bind_dev_nodes.sh --restore-caps "$@"; then
-            echo "failed to restore removed capability device nodes" >&2
-            restore_status=1
-        fi
+        caps_mode=--restore-caps
+    else
+        exit "$restore_status"
+    fi
+    set -f
+    # Preserve ownership and restrictions when the new driver has a new major,
+    # as well as during rollback. The helper validates each opaque receipt and
+    # its original directory; a failed receipt must never use default metadata.
+    # Keep receipt splitting and positional arguments in this subshell.
+    # shellcheck disable=SC2086
+    set -- $CAPS_REMOVED
+    if ! sudo bash tools/bind_dev_nodes.sh "$caps_mode" "$@"; then
+        echo "failed to restore capability device nodes ($caps_mode)" >&2
+        restore_status=1
     fi
     exit "$restore_status"
 )
@@ -289,9 +290,11 @@ if [ -e /sys/module/nvidia_rs ]; then
             exit 1
         fi
         if ! wait "$UNBIND" || [ -e "$d" ]; then
-            echo "unbind of ${d##*/} failed; not attempting rmmod or insmod." >&2
+            echo "unbind of ${d##*/} failed; restoring original display modules, nodes and persistence." >&2
             sudo journalctl -k --no-pager --since "$STAMP" | tail -20
+            restore_display_modules || echo "failed to restore display modules" >&2
             restore_saved_devices || echo "failed to restore all original device nodes" >&2
+            restore_persistence
             exit 1
         fi
     done
@@ -329,4 +332,3 @@ else
     ls -l /dev/nvidiactl /dev/nvidia0 /dev/nvidia-uvm 2>&1
 fi
 sh tools/dev_health.sh post
-

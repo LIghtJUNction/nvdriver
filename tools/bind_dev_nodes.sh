@@ -9,7 +9,8 @@ set -euo pipefail
 usage() {
     echo "Usage: $0 [--bind|--unbind]"
     echo "       $0 --bind|--unbind --only ALIAS..."
-    echo "       $0 --reconcile-caps|--unbind-caps"
+    echo "       $0 --reconcile-caps [RECEIPT...]"
+    echo "       $0 --unbind-caps"
     echo "       $0 --restore-caps RECEIPT..."
     echo "       $0 --check-layout"
     echo "       $0 -h|--help"
@@ -36,24 +37,24 @@ parse_caps_receipt() {
 
 MODE="${1---bind}"
 CAPS_TO_RESTORE=()
+declare -A CAPS_SELECTED=()
+CAPS_RECEIPT_DIR=""
 case "$MODE" in
     --bind|--unbind) [ "$#" -eq 0 ] || shift ;;
-    --reconcile-caps|--unbind-caps|--check-layout)
+    --unbind-caps|--check-layout)
         [ "$#" -eq 1 ] || { usage >&2; exit 2; }
         shift
         ;;
-    --restore-caps)
-        [ "$#" -ge 2 ] || { usage >&2; exit 2; }
+    --restore-caps|--reconcile-caps)
+        [ "$MODE" = --reconcile-caps ] || [ "$#" -ge 2 ] || { usage >&2; exit 2; }
         shift
-        declare -A CAPS_SELECTED=()
-        CAPS_RECEIPT_DIR=""
         for receipt in "$@"; do
             parse_caps_receipt "$receipt" || { usage >&2; exit 2; }
             [ -z "${CAPS_SELECTED[$RECEIPT_MINOR]:-}" ] || { usage >&2; exit 2; }
             receipt_dir="$RECEIPT_DIR_DEV:$RECEIPT_DIR_INO"
             [ -z "$CAPS_RECEIPT_DIR" ] || [ "$CAPS_RECEIPT_DIR" = "$receipt_dir" ] || { usage >&2; exit 2; }
             CAPS_RECEIPT_DIR="$receipt_dir"
-            CAPS_SELECTED["$RECEIPT_MINOR"]=1
+            CAPS_SELECTED["$RECEIPT_MINOR"]="$receipt"
             CAPS_TO_RESTORE+=("$receipt")
         done
         set --
@@ -305,8 +306,8 @@ caps_directory_unchanged() {
 
 read_caps_node_metadata() {
     local metadata raw_mode
-    metadata=$(stat -Lc '%t:%T:%a:%u:%g' -- "$1") || return 1
-    if [[ ! "$metadata" =~ ^([0-9a-f]+:[0-9a-f]+):([0-7]{1,4}):(0|[1-9][0-9]{0,9}):(0|[1-9][0-9]{0,9})$ ]]; then
+    metadata=$(stat -Lc '%t:%T:%a:%u:%g:%d:%i' -- "$1") || return 1
+    if [[ ! "$metadata" =~ ^([0-9a-f]+:[0-9a-f]+):([0-7]{1,4}):(0|[1-9][0-9]{0,9}):(0|[1-9][0-9]{0,9}):(0|[1-9][0-9]*):([1-9][0-9]*)$ ]]; then
         echo "ABORT: invalid capability-node metadata for $1." >&2
         return 1
     fi
@@ -314,6 +315,7 @@ read_caps_node_metadata() {
     raw_mode="${BASH_REMATCH[2]}"
     CAP_NODE_UID="${BASH_REMATCH[3]}"
     CAP_NODE_GID="${BASH_REMATCH[4]}"
+    CAP_NODE_ID="${BASH_REMATCH[5]}:${BASH_REMATCH[6]}"
     CAP_NODE_MODE=$(printf '%04o' "$((8#$raw_mode))") || return 1
     [ "$CAP_NODE_UID" -le 4294967294 ] && [ "$CAP_NODE_GID" -le 4294967294 ] || return 1
 }
@@ -331,7 +333,7 @@ caps_node_not_mounted() {
 # concurrent owner's path. Failed ownership/mode setup never exposes the node.
 create_caps_node() (
     local minor="$1" major="$2" mode="$3" owner_uid="$4" owner_gid="$5"
-    local stage cap_node="./nvidia-cap$1" expected
+    local stage cap_node="./nvidia-cap$1" expected live_major
     caps_directory_unchanged 0 || return 1
     stage=$(mktemp -d -- .nvdriver-caps.XXXXXXXX) || return 1
     trap 'rm -f -- "$stage/node"; rmdir -- "$stage"' EXIT
@@ -347,6 +349,11 @@ create_caps_node() (
         return 1
     fi
     caps_directory_unchanged 0 || return 1
+    live_major=$(read_caps_major) || return 1
+    if [ "$live_major" != "$major" ]; then
+        echo "ABORT: capability registration changed before publishing $cap_node." >&2
+        return 1
+    fi
     ln -T -- "$stage/node" "$cap_node" || return 1
 )
 
@@ -354,19 +361,24 @@ unbind_caps() (
     local caps_dir=/dev/nvidia-caps caps_major live_major minor cap_node want_dev receipt
     local -a owned_minors=()
     caps_major=$(read_caps_major) || return 1
-    # Once registration is gone, filenames cannot establish ownership.
-    [ -n "$caps_major" ] || return 0
     if [ ! -e "$caps_dir" ] && [ ! -L "$caps_dir" ]; then return 0; fi
     pin_caps_directory "$caps_dir" 0 || return 1
     # Validate the whole owned set before deleting any member.
     for minor in 1 2 4323; do
         cap_node="./nvidia-cap$minor"
+        if [ -L "$cap_node" ]; then
+            echo "ABORT: capability link $caps_dir/nvidia-cap$minor cannot be retired safely." >&2
+            return 1
+        fi
         [ -c "$cap_node" ] || continue
         read_caps_node_metadata "$cap_node" || return 1
+        if [ -z "$caps_major" ]; then
+            echo "ABORT: capability device $caps_dir/nvidia-cap$minor remains without a current registration." >&2
+            return 1
+        fi
         want_dev=$(printf '%x:%x' "$caps_major" "$minor") || return 1
-        [ "$CAP_NODE_DEV" = "$want_dev" ] || continue
-        if [ -L "$cap_node" ]; then
-            echo "ABORT: matching capability link $caps_dir/nvidia-cap$minor cannot be retired safely." >&2
+        if [ "$CAP_NODE_DEV" != "$want_dev" ]; then
+            echo "ABORT: capability device $caps_dir/nvidia-cap$minor has unproven ownership ($CAP_NODE_DEV)." >&2
             return 1
         fi
         caps_node_not_mounted "$cap_node" || return 1
@@ -395,6 +407,14 @@ unbind_caps() (
         # Rechecks bound races; they do not make unlink atomic with inspection.
         rm -- "$cap_node" <&- || return 1
         printf '%s\n' "$receipt"
+    done
+    caps_directory_unchanged 0 || return 1
+    for minor in 1 2 4323; do
+        cap_node="./nvidia-cap$minor"
+        if [ -c "$cap_node" ] || [ -L "$cap_node" ]; then
+            echo "ABORT: capability device path appeared during retirement: $caps_dir/nvidia-cap$minor." >&2
+            return 1
+        fi
     done
 )
 
@@ -447,53 +467,209 @@ restore_caps() (
     return "$restore_status"
 )
 
-reconcile_caps() (
-    local caps_dir=/dev/nvidia-caps caps_major minor cap_node want_dev policy_mode
-    local check_only=${1:-} linked_directory=0
-    local -A current_devices=()
-    caps_major=$(read_caps_major) || return 1
-    [ -n "$caps_major" ] || return 0
-    if [ -L "$caps_dir" ]; then
-        linked_directory=1
-    elif [ ! -e "$caps_dir" ]; then
-        [ "$check_only" != --check-only ] || return 0
-        mkdir -p -m 755 -- "$caps_dir" || return 1
+caps_reconcile_expected() {
+    local minor="$1" policy_mode
+    CAP_EXPECTED_DEV=$(printf '%x:%x' "$2" "$minor") || return 1
+    policy_mode=$(caps_policy_mode "$minor") || return 1
+    CAP_EXPECTED_RECEIPT="${CAPS_SELECTED[$minor]:-}"
+    CAP_EXPECTED_MODE="$policy_mode"
+    CAP_EXPECTED_UID=0
+    CAP_EXPECTED_GID=0
+    if [ -n "$CAP_EXPECTED_RECEIPT" ]; then
+        parse_caps_receipt "$CAP_EXPECTED_RECEIPT" || return 1
+        CAP_EXPECTED_MODE=$(printf '%04o' "$((8#$RECEIPT_MODE & 8#$policy_mode))") || return 1
+        CAP_EXPECTED_UID="$RECEIPT_UID"
+        CAP_EXPECTED_GID="$RECEIPT_GID"
     fi
-    pin_caps_directory "$caps_dir" 1 || return 1
+}
+
+caps_metadata_matches_expected() {
+    [ "$CAP_NODE_UID" = "$CAP_EXPECTED_UID" ] &&
+    [ "$CAP_NODE_GID" = "$CAP_EXPECTED_GID" ] &&
+    [ "$((8#$CAP_NODE_MODE & ~8#$CAP_EXPECTED_MODE))" -eq 0 ]
+}
+
+# Inspect again at the point of use. A preflight observation is not proof that
+# udev (or another owner) has left the node unchanged until reconciliation.
+inspect_caps_reconcile() {
+    local cap_node="$1" linked_directory="$2"
+    CAP_RECONCILE_ACTION=replace
+    CAP_ENTRY_ID=""
+    if [ -e "$cap_node" ] || [ -L "$cap_node" ]; then
+        CAP_ENTRY_ID=$(stat -c '%d:%i' -- "$cap_node") || return 1
+    fi
+    if [ -c "$cap_node" ]; then
+        read_caps_node_metadata "$cap_node" || return 1
+        if [ "$CAP_NODE_DEV" = "$CAP_EXPECTED_DEV" ]; then
+            # Existing correct links/mounts remain read-only uses. A receipt
+            # additionally requires the saved owner and permission restrictions.
+            if [ -z "$CAP_EXPECTED_RECEIPT" ] || caps_metadata_matches_expected; then
+                CAP_RECONCILE_ACTION=current
+                return 0
+            fi
+            if [ "$linked_directory" -eq 1 ] || [ -L "$cap_node" ]; then
+                echo "ABORT: capability metadata cannot be changed through a link: $cap_node." >&2
+                return 1
+            fi
+            if [ "$CAP_NODE_ID" != "$CAP_ENTRY_ID" ]; then
+                echo "ABORT: capability node changed during inspection: $cap_node." >&2
+                return 1
+            fi
+            caps_node_not_mounted "$cap_node" || return 1
+            CAP_RECONCILE_ACTION=metadata
+            return 0
+        fi
+    fi
+    if [ -n "$CAP_EXPECTED_RECEIPT" ] && [ -n "$CAP_ENTRY_ID" ]; then
+        echo "ABORT: capability path $cap_node conflicts with its removal receipt." >&2
+        return 1
+    fi
+    if [ "$linked_directory" -eq 1 ]; then
+        echo "ABORT: $CAPS_DIR_PATH/${cap_node#./} needs repair through a linked directory." >&2
+        return 1
+    fi
+    if [ ! -L "$cap_node" ] && [ -d "$cap_node" ]; then
+        echo "ABORT: capability node $cap_node is a directory." >&2
+        return 1
+    fi
+    caps_node_not_mounted "$cap_node" || return 1
+}
+
+# Pin an existing real node with a non-dereferencing hardlink before changing
+# metadata. Never chmod/chown a public path that may have been replaced by a
+# foreign inode or symlink. This bounds races; it is not an atomic namespace lock.
+restrict_caps_node() (
+    local minor="$1" major="$2" expected_id="$3" mode="$4" owner_uid="$5" owner_gid="$6"
+    local cap_node="./nvidia-cap$1" stage expected_dev live_major restricted_mode
+    caps_directory_unchanged 0 || return 1
+    stage=$(mktemp -d -- .nvdriver-caps.XXXXXXXX) || return 1
+    trap 'rm -f -- "$stage/node"; rmdir -- "$stage"' EXIT
+    chmod 700 -- "$stage" || return 1
+    ln -P -T -- "$cap_node" "$stage/node" || return 1
+    if [ -L "$stage/node" ] || [ ! -c "$stage/node" ]; then
+        echo "ABORT: capability node changed while pinning $cap_node." >&2
+        return 1
+    fi
+    expected_dev=$(printf '%x:%x' "$major" "$minor") || return 1
+    read_caps_node_metadata "$stage/node" || return 1
+    if [ "$CAP_NODE_ID" != "$expected_id" ] || [ "$CAP_NODE_DEV" != "$expected_dev" ]; then
+        echo "ABORT: capability identity changed while pinning $cap_node." >&2
+        return 1
+    fi
+    caps_directory_unchanged 0 || return 1
+    if [ -L "$cap_node" ] || [ ! -c "$cap_node" ]; then return 1; fi
+    read_caps_node_metadata "$cap_node" || return 1
+    if [ "$CAP_NODE_ID" != "$expected_id" ] || [ "$CAP_NODE_DEV" != "$expected_dev" ]; then
+        echo "ABORT: capability path changed before restricting $cap_node." >&2
+        return 1
+    fi
+    caps_node_not_mounted "$cap_node" || return 1
+    live_major=$(read_caps_major) || return 1
+    [ "$live_major" = "$major" ] || return 1
+    # Preserve any additional restrictions already applied by the new driver.
+    restricted_mode=$(printf '%04o' "$((8#$mode & 8#$CAP_NODE_MODE))") || return 1
+    chmod 0000 -- "$stage/node" || return 1
+    chown --no-dereference -- "$owner_uid:$owner_gid" "$stage/node" || return 1
+    chmod "$restricted_mode" -- "$stage/node" || return 1
+    read_caps_node_metadata "$stage/node" || return 1
+    if [ "$CAP_NODE_ID" != "$expected_id" ] || [ "$CAP_NODE_DEV" != "$expected_dev" ] ||
+       [ "$CAP_NODE_MODE" != "$restricted_mode" ] || [ "$CAP_NODE_UID" != "$owner_uid" ] ||
+       [ "$CAP_NODE_GID" != "$owner_gid" ]; then
+        echo "ABORT: capability metadata restoration failed for $cap_node." >&2
+        return 1
+    fi
+    caps_directory_unchanged 0 || return 1
+    if [ -L "$cap_node" ] || [ ! -c "$cap_node" ]; then return 1; fi
+    read_caps_node_metadata "$cap_node" || return 1
+    [ "$CAP_NODE_ID" = "$expected_id" ] && [ "$CAP_NODE_DEV" = "$expected_dev" ] &&
+    [ "$CAP_NODE_MODE" = "$restricted_mode" ] && [ "$CAP_NODE_UID" = "$owner_uid" ] &&
+    [ "$CAP_NODE_GID" = "$owner_gid" ]
+)
+
+reconcile_caps() (
+    local caps_dir=/dev/nvidia-caps caps_major live_major minor cap_node
+    local check_only=${1:-} linked_directory=0 reconcile_status=0 current_id
+    local -A preflight_entries=()
+    caps_major=$(read_caps_major) || return 1
+    if [ -z "$caps_major" ]; then
+        [ "${#CAPS_TO_RESTORE[@]}" -eq 0 ] && return 0
+        echo "ABORT: cannot reconcile saved capability nodes without a current registration." >&2
+        return 1
+    fi
+    if [ "${#CAPS_TO_RESTORE[@]}" -ne 0 ]; then
+        # Receipt identity is checked before creating any default nodes.
+        pin_caps_directory "$caps_dir" 0 || return 1
+        if [ "$CAPS_DIR_ID" != "$CAPS_RECEIPT_DIR" ]; then
+            echo "ABORT: refusing to reconcile into a replacement capability directory." >&2
+            return 1
+        fi
+    else
+        if [ -L "$caps_dir" ]; then
+            linked_directory=1
+        elif [ ! -e "$caps_dir" ]; then
+            [ "$check_only" != --check-only ] || return 0
+            mkdir -p -m 755 -- "$caps_dir" || return 1
+        fi
+        pin_caps_directory "$caps_dir" 1 || return 1
+    fi
     for minor in 1 2 4323; do
         cap_node="./nvidia-cap$minor"
-        want_dev=$(printf '%x:%x' "$caps_major" "$minor") || return 1
-        if [ -c "$cap_node" ]; then
-            current_devices["$minor"]=$(stat -Lc '%t:%T' -- "$cap_node") || return 1
-        fi
-        # Correct links/mounts are read-only uses, not ownership claims.
-        [ "${current_devices[$minor]:-}" != "$want_dev" ] || continue
-        if [ "$linked_directory" -eq 1 ]; then
-            echo "ABORT: $caps_dir/nvidia-cap$minor needs repair through a linked directory." >&2
-            return 1
-        fi
-        if [ ! -L "$cap_node" ] && [ -d "$cap_node" ]; then
-            echo "ABORT: capability node $cap_node is a directory." >&2
-            return 1
-        fi
-        caps_node_not_mounted "$cap_node" || return 1
+        caps_reconcile_expected "$minor" "$caps_major" || return 1
+        inspect_caps_reconcile "$cap_node" "$linked_directory" || return 1
+        preflight_entries["$minor"]="$CAP_ENTRY_ID"
     done
-    caps_directory_unchanged 1 || return 1
+    caps_directory_unchanged "$linked_directory" || return 1
     [ "$check_only" != --check-only ] || return 0
-    [ "$linked_directory" -eq 0 ] || return 0
     for minor in 1 2 4323; do
         cap_node="./nvidia-cap$minor"
-        want_dev=$(printf '%x:%x' "$caps_major" "$minor") || return 1
-        [ "${current_devices[$minor]:-}" != "$want_dev" ] || continue
-        caps_directory_unchanged 0 || return 1
-        caps_node_not_mounted "$cap_node" || return 1
-        if [ -e "$cap_node" ] || [ -L "$cap_node" ]; then
-            rm -f -- "$cap_node" || return 1
+        caps_directory_unchanged "$linked_directory" || return 1
+        live_major=$(read_caps_major) || return 1
+        if [ "$live_major" != "$caps_major" ]; then
+            echo "ABORT: capability registration changed during reconciliation." >&2
+            return 1
         fi
-        policy_mode=$(caps_policy_mode "$minor") || return 1
-        create_caps_node "$minor" "$caps_major" "$policy_mode" 0 0 || return 1
+        caps_reconcile_expected "$minor" "$caps_major" || return 1
+        if ! inspect_caps_reconcile "$cap_node" "$linked_directory"; then
+            reconcile_status=1
+            continue
+        fi
+        # The current observation, never the cached preflight result, decides.
+        [ "$CAP_RECONCILE_ACTION" != current ] || continue
+        if [ "$CAP_RECONCILE_ACTION" = metadata ]; then
+            restrict_caps_node "$minor" "$caps_major" "$CAP_ENTRY_ID" "$CAP_EXPECTED_MODE" \
+                "$CAP_EXPECTED_UID" "$CAP_EXPECTED_GID" || reconcile_status=1
+            continue
+        fi
+        if [ -n "$CAP_ENTRY_ID" ]; then
+            if [ "$CAP_ENTRY_ID" != "${preflight_entries[$minor]:-}" ]; then
+                echo "ABORT: capability path was replaced after preflight: $cap_node." >&2
+                reconcile_status=1
+                continue
+            fi
+            current_id=$(stat -c '%d:%i' -- "$cap_node") || { reconcile_status=1; continue; }
+            if [ "$current_id" != "$CAP_ENTRY_ID" ]; then
+                echo "ABORT: capability path changed before repair: $cap_node." >&2
+                reconcile_status=1
+                continue
+            fi
+            rm -- "$cap_node" <&- || { reconcile_status=1; continue; }
+        fi
+        create_caps_node "$minor" "$caps_major" "$CAP_EXPECTED_MODE" \
+            "$CAP_EXPECTED_UID" "$CAP_EXPECTED_GID" || reconcile_status=1
     done
-    caps_directory_unchanged 0
+    caps_directory_unchanged "$linked_directory" || return 1
+    live_major=$(read_caps_major) || return 1
+    [ "$live_major" = "$caps_major" ] || return 1
+    for minor in 1 2 4323; do
+        caps_reconcile_expected "$minor" "$caps_major" || return 1
+        if ! inspect_caps_reconcile "./nvidia-cap$minor" "$linked_directory" ||
+           [ "$CAP_RECONCILE_ACTION" != current ]; then
+            echo "ABORT: capability node nvidia-cap$minor was not reconciled." >&2
+            reconcile_status=1
+        fi
+    done
+    caps_directory_unchanged "$linked_directory" || return 1
+    return "$reconcile_status"
 )
 
 check_caps_layout() (
