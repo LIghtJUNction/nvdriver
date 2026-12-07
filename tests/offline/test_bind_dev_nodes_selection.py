@@ -15,7 +15,7 @@ import unittest
 ROOT = Path(__file__).resolve().parents[2]
 SOURCE = Path(os.environ.get("NV_BIND_NODE_SCRIPT", str(ROOT / "tools/bind_dev_nodes.sh")))
 COMMAND = r'''
-import json, os, stat, subprocess, sys, tempfile
+import json, os, signal, stat, subprocess, sys, tempfile
 from pathlib import Path
 root = Path(os.environ["NODE_FIXTURE_ROOT"])
 name, args = Path(sys.argv[0]).name, sys.argv[1:]
@@ -162,6 +162,14 @@ def run():
         print(output)
         if target.name == "nvidia-cap4323" and formats[0].startswith("%t:%T"):
             replace_cap_after_preflight()
+            if os.environ.get("NODE_CHANGE_MAJOR_AFTER_FINAL_AUDIT"):
+                counter = root / "cap4323-stat-count"
+                count = int(counter.read_text()) + 1 if counter.exists() else 1
+                counter.write_text(str(count))
+                # Existing correct nodes are read once in each of preflight,
+                # reconciliation and final audit. Change only after the last.
+                if count == 3:
+                    change_major(241)
         once = root / "stat-relink-done"
         if target.name == os.environ.get("NODE_RELINK_CAPS_AFTER_STAT") and not once.exists():
             once.touch()
@@ -219,6 +227,11 @@ def run():
                 chars.pop(str(target), None)
                 metadata.pop(str(target), None)
                 after_cap_removal(target)
+                if target.name == os.environ.get("NODE_RM_UNLINK_SIGNAL"):
+                    save()
+                    # Kill only this isolated command stub after its temporary
+                    # unlink; the real helper must preserve Bash's status 137.
+                    os.kill(os.getpid(), signal.SIGKILL)
         save()
         return 0
     if name == "mkdir":
@@ -263,6 +276,8 @@ def run():
         target = path(args[-1], True)
         if target.name == "node" and fail_stage("chmod"):
             return 7
+        if target.name == "node" and (root / ("chowned-" + target.parent.name)).exists() and fail_stage("final-chmod"):
+            return 7
         mode = int(args[0], 8)
         target.chmod(mode)
         update_inode_metadata(target, mode=mode)
@@ -273,9 +288,14 @@ def run():
         assert args[:2] == ["--no-dereference", "--"] and target.name == "node"
         if fail_stage("chown"):
             return 7
-        assert attributes(target)["mode"] == 0, "ownership must be set while the pinned node is inaccessible"
+        current_mode = attributes(target)["mode"]
+        if target.stat().st_nlink == 1:
+            assert current_mode == 0, "a new node must be inaccessible while its owner is set"
+        else:
+            assert current_mode & ~0o444 == 0, "existing-node access must be narrowed before changing its owner"
         uid, gid = map(int, args[-2].split(":"))
         update_inode_metadata(target, uid=uid, gid=gid)
+        (root / ("chowned-" + target.parent.name)).touch()
         save()
         return 0
     if name == "ln":
@@ -1032,6 +1052,40 @@ class AliasSelectionTests(unittest.TestCase):
         self.assertFalse(self.caps_mutations())
 
 
+    def test_unbind_caps_killed_rm_preserves_ambiguity_and_prior_receipts(self):
+        paths = self.create_current_caps()
+        self.create_fake_char("nvidia-cap2", 240, 2, mode=0o400, uid=123, gid=456)
+        receipt = self.receipt(1)
+        self.env["NODE_RM_UNLINK_SIGNAL"] = "nvidia-cap2"
+        result = self.invoke("--unbind-caps")
+        self.assertEqual(result.returncode, 137, result.stderr)
+        self.assertEqual(result.stdout, receipt + "\n")
+        self.assertFalse(paths[0].exists())
+        self.assertFalse(paths[1].exists())
+        self.assertTrue(paths[2].exists())
+        self.assertEqual([Path(call[-1]).name for call in self.final_caps_removals()],
+                         ["nvidia-cap1", "nvidia-cap2"])
+
+    def test_unbind_caps_failed_receipt_delivery_is_an_uncertain_completion(self):
+        paths = self.create_current_caps()
+        receipt = self.receipt(1)
+        with Path(self.env["BASH_ENV"]).open("a") as stream:
+            stream.write(r'''
+printf() {
+    if [[ "$#" -eq 2 && "$1" == '%s\n' && "$2" == 2:* ]]; then
+        return 1
+    fi
+    builtin printf "$@"
+}
+''')
+        result = self.invoke("--unbind-caps")
+        self.assertEqual(result.returncode, 128, result.stderr)
+        self.assertEqual(result.stdout, receipt + "\n")
+        self.assertIn("receipt could not be delivered", result.stderr)
+        self.assertFalse(paths[0].exists())
+        self.assertFalse(paths[1].exists())
+        self.assertTrue(paths[2].exists())
+
     def test_unbind_caps_partial_failure_reports_only_removed_minors(self):
         paths = self.create_current_caps()
         receipt = self.receipt(1)
@@ -1460,6 +1514,16 @@ class AliasSelectionTests(unittest.TestCase):
         self.assertTrue((self.root / "dev/nvidia-caps/nvidia-cap4323").exists())
         self.assert_no_staging_left()
 
+    def test_reconcile_rereads_registration_after_the_final_node_audit(self):
+        paths = self.create_current_caps()
+        inodes = [path.stat().st_ino for path in paths]
+        self.env["NODE_CHANGE_MAJOR_AFTER_FINAL_AUDIT"] = "1"
+        result = self.invoke("--reconcile-caps")
+        self.assertNotEqual(result.returncode, 0)
+        self.assertIn("241 nvidia-caps", (self.root / "proc/devices").read_text())
+        self.assertEqual([path.stat().st_ino for path in paths], inodes)
+        self.assertFalse(self.caps_mutations())
+
     def test_reconcile_receipts_preserve_restrictions_across_a_major_change(self):
         extra, inode = self.unrelated_caps_link()
         attributes = ((1, 0o400, 123, 456), (2, 0o400, 1001, 1002), (4323, 0, 321, 654))
@@ -1500,6 +1564,20 @@ class AliasSelectionTests(unittest.TestCase):
         self.assertEqual(target.stat().st_ino, inode)
         self.assertEqual(self.fake_metadata()[str(target)], {"mode": 0, "uid": 123, "gid": 456})
         self.assertFalse(self.final_caps_removals() + self.calls("mknod"))
+        self.assert_no_staging_left()
+
+    def test_reconcile_owner_repair_does_not_need_a_post_chown_chmod(self):
+        self.create_current_caps()
+        target = self.create_fake_char("nvidia-cap2", 240, 2, mode=0o666)
+        inode = target.stat().st_ino
+        self.env["NODE_STAGE_FAIL_ONCE"] = "final-chmod"
+        result = self.invoke("--reconcile-caps", self.receipt(2, mode=0o400, uid=123, gid=456))
+        self.assertEqual(result.returncode, 0, result.stderr)
+        self.assertFalse((self.root / "stage-failed-final-chmod").exists())
+        self.assertEqual(target.stat().st_ino, inode)
+        self.assertEqual(self.fake_metadata()[str(target)], {"mode": 0o400, "uid": 123, "gid": 456})
+        node_modes = [call[1] for call in self.calls("chmod") if Path(call[-1]).name == "node"]
+        self.assertEqual(node_modes, ["0400"])
         self.assert_no_staging_left()
 
     def test_reconcile_receipt_conflict_has_no_default_fallback(self):
@@ -1592,7 +1670,7 @@ class AliasSelectionTests(unittest.TestCase):
                 self.assertEqual(target.stat().st_ino, inode)
                 values = self.fake_metadata()[str(target)]
                 self.assertEqual((values["uid"], values["gid"]), (123, 456))
-                self.assertEqual(values["mode"] & ~0o400, 0)
+                self.assertEqual(values["mode"], 0o400, "retry must recover intended read access, not accept its own transient 0000")
                 self.assertFalse(self.final_caps_removals() + self.calls("mknod"))
                 self.assert_no_staging_left()
 

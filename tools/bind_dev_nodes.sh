@@ -405,8 +405,13 @@ unbind_caps() (
         parse_caps_receipt "$receipt" || return 1
         caps_directory_unchanged 0 || return 1
         # Rechecks bound races; they do not make unlink atomic with inspection.
-        rm -- "$cap_node" <&- || return 1
-        printf '%s\n' "$receipt"
+        # A killed rm may have completed unlink without returning success.
+        # Preserve its status so the journal keeps that uncertainty fenced.
+        rm -- "$cap_node" <&- || return "$?"
+        if ! printf '%s\n' "$receipt"; then
+            echo "ABORT: capability node was removed but its receipt could not be delivered." >&2
+            return 128
+        fi
     done
     caps_directory_unchanged 0 || return 1
     for minor in 1 2 4323; do
@@ -568,9 +573,11 @@ restrict_caps_node() (
     [ "$live_major" = "$major" ] || return 1
     # Preserve any additional restrictions already applied by the new driver.
     restricted_mode=$(printf '%04o' "$((8#$mode & 8#$CAP_NODE_MODE))") || return 1
-    chmod 0000 -- "$stage/node" || return 1
-    chown --no-dereference -- "$owner_uid:$owner_gid" "$stage/node" || return 1
+    # Narrow access before changing the owner. A failed chown then leaves the
+    # intended restriction available for retry, rather than a transient 0000
+    # mode that is indistinguishable from an administrator's stricter policy.
     chmod "$restricted_mode" -- "$stage/node" || return 1
+    chown --no-dereference -- "$owner_uid:$owner_gid" "$stage/node" || return 1
     read_caps_node_metadata "$stage/node" || return 1
     if [ "$CAP_NODE_ID" != "$expected_id" ] || [ "$CAP_NODE_DEV" != "$expected_dev" ] ||
        [ "$CAP_NODE_MODE" != "$restricted_mode" ] || [ "$CAP_NODE_UID" != "$owner_uid" ] ||
@@ -669,6 +676,11 @@ reconcile_caps() (
         fi
     done
     caps_directory_unchanged "$linked_directory" || return 1
+    live_major=$(read_caps_major) || return 1
+    if [ "$live_major" != "$caps_major" ]; then
+        echo "ABORT: capability registration changed during the final node audit." >&2
+        return 1
+    fi
     return "$reconcile_status"
 )
 
@@ -774,7 +786,7 @@ case "$MODE" in
         ;;
     --unbind-caps)
         check_binding_environment || exit 1
-        unbind_caps || exit 1
+        unbind_caps || exit "$?"
         ;;
     --restore-caps)
         check_binding_environment || exit 1

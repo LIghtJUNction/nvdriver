@@ -24,6 +24,17 @@ case "$NV_RS_DEV_RELOAD_BDF" in
 *) echo "refusing: set NV_RS_DEV_RELOAD_BDF=<lowercase domain:bus:dev.fn> (the one GPU this reload may unbind)" >&2; exit 2 ;;
 esac
 [ -d "/sys/bus/pci/devices/$NV_RS_DEV_RELOAD_BDF" ] || { echo "refusing: PCI device $NV_RS_DEV_RELOAD_BDF does not exist" >&2; exit 2; }
+# Serialize the whole reload, including any background worker that outlives a
+# timeout. The root supervisor also preserves capability metadata across retries.
+caps_state() { python3 tools/dev_reload_caps.py "$@"; }
+if [ "${1:-}" = --nv-rs-caps-locked ]; then
+    shift
+    caps_state check-lock || exit "$?"
+else
+    exec sudo -- python3 tools/dev_reload_caps.py run \
+        "$NV_RS_DEV_RELOAD_BDF" "${NV_RS_CUDA_LIBDIR:-}" -- "$@"
+fi
+CAPS_REMOVED=$(caps_state load "$NV_RS_DEV_RELOAD_BDF" --check-directory) || exit "$?"
 for d in /sys/bus/pci/drivers/nvidia_rs/*:*:*.*; do
     [ -e "$d" ] || continue
     [ "${d##*/}" = "$NV_RS_DEV_RELOAD_BDF" ] || { echo "refusing: nvidia_rs is also bound to ${d##*/}; only $NV_RS_DEV_RELOAD_BDF is allowed"; exit 2; }
@@ -203,7 +214,6 @@ restore_persistence() {
 }
 
 SAVED_ALIASES=""
-CAPS_REMOVED=""
 if [ -e /sys/module/nvidia_rs ]; then
     # A failed snapshot must precede service shutdown or alias changes.
     SAVED_ALIASES=$(snapshot_aliases) || exit 1
@@ -269,7 +279,10 @@ if [ -e /sys/module/nvidia_rs ]; then
     # Prove ownership while the old dynamic caps major is still registered.
     # After unregistering it, an identical major may belong to another driver.
     caps_status=0
-    CAPS_REMOVED=$(sudo bash tools/bind_dev_nodes.sh --unbind-caps) || caps_status=$?
+    caps_state unbind-caps "$NV_RS_DEV_RELOAD_BDF" || caps_status=$?
+    # Completed receipts are durable before recovery begins. An interrupted or
+    # malformed stream stays fenced and must never authorize default metadata.
+    CAPS_REMOVED=$(caps_state load "$NV_RS_DEV_RELOAD_BDF") || exit "$?"
     if [ "$caps_status" -ne 0 ]; then
         echo "failed to remove old capability device nodes; aborting reload" >&2
         restore_display_modules || echo "failed to restore display modules" >&2
@@ -331,4 +344,5 @@ if [ -e /dev/nvidia-modeset ]; then
 else
     ls -l /dev/nvidiactl /dev/nvidia0 /dev/nvidia-uvm 2>&1
 fi
-sh tools/dev_health.sh post
+sh tools/dev_health.sh post || exit "$?"
+caps_state clear "$NV_RS_DEV_RELOAD_BDF"

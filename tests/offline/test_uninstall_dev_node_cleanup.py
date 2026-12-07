@@ -89,6 +89,12 @@ def run():
                 return 1
             print(config.get("load_state", "loaded"))
             return 0
+        if args == ["show", "--property=ActiveState", "--value", "nvdriver-devnodes.service"]:
+            if config.get("unit_activity_error"):
+                print("fixture: cannot inspect service activity", file=sys.stderr)
+                return 1
+            print(config.get("active_state", "inactive"))
+            return 0
         if not privileged:
             raise RuntimeError("unprivileged service mutation")
         if args == ["stop", "nvidia-persistenced"]:
@@ -99,11 +105,38 @@ def run():
                 return 9
             if config.get("load_state") == "not-found":
                 return 5
+            if config.get("legacy_exec_stop") and config.get("active_state") == "active":
+                remaining = [str(minor) for minor in (1, 2, 4323)
+                             if os.path.lexists(root / "dev/nvidia-caps" / ("nvidia-cap" + str(minor)))]
+                record("legacy-exec-stop", remaining)
+                for minor in (1, 2, 4323):
+                    (root / "dev/nvidia-caps" / ("nvidia-cap" + str(minor))).unlink(missing_ok=True)
             # An inactive unit's stop is successful without running ExecStop.
             # Leave nodes for the explicit helper call to discover and retire.
             (root / "devnodes-active").unlink(missing_ok=True)
         elif args not in (["disable", "nvdriver-devnodes.service"], ["daemon-reload"]):
             raise RuntimeError("unexpected systemctl arguments")
+        return 0
+    if name in ("is-char", "stat"):
+        if name == "stat" and (len(args) != 3 or args[:2] != ["-Lc", "%t:%T"]):
+            raise RuntimeError("unexpected stat arguments")
+        if name == "is-char" and len(args) != 1:
+            raise RuntimeError("unexpected char predicate arguments")
+        target = inside(args[-1])
+        if name == "stat" and config.get("stat_error") == target.name:
+            print("fixture: cannot inspect device number", file=sys.stderr)
+            return 1
+        try:
+            resolved = target.resolve(strict=True)
+        except FileNotFoundError:
+            return 1
+        if not resolved.is_relative_to(root):
+            raise RuntimeError("device metadata outside fixture")
+        rdev = config.get("rdev", {}).get(str(resolved.relative_to(root)))
+        if rdev is None:
+            return 1
+        if name == "stat":
+            print(rdev)
         return 0
     if name == "lsmod":
         for module in sorted((root / "sys/module").iterdir()):
@@ -245,20 +278,29 @@ class UninstallDeviceNodeCleanupTests(unittest.TestCase):
         stub = self.root / "command_stub.py"
         stub.write_text("#!" + sys.executable + "\n" + COMMAND_STUB)
         stub.chmod(0o700)
-        for name in ("sudo", "systemctl", "lsmod", "mountpoint", "udevadm"):
+        for name in ("sudo", "systemctl", "lsmod", "mountpoint", "udevadm", "stat", "is-char"):
             (self.root / "bin" / name).symlink_to(stub)
         for name in ("dirname", "grep"):
             executable = shutil.which(name)
             if executable is None:
                 self.skipTest("missing read utility: " + name)
             (self.root / "bin" / name).symlink_to(executable)
+        self.bash_env = self.root / "bash_env"
+        self.bash_env.write_text('''[() {
+  if [[ $# -eq 3 && "$1" == -c && "$3" == ']' ]]; then
+    "$NV_UNINSTALL_FIXTURE_ROOT/bin/is-char" "$2"
+  else
+    builtin [ "$@"
+  fi
+}
+''')
         self.config = {"load_state": "loaded"}
 
     def invoke(self, **overrides):
         (self.root / "config.json").write_text(json.dumps(self.config))
         environment = {
             "PATH": str(self.root / "bin"), "LC_ALL": "C", "PYTHONNOUSERSITE": "1",
-            "NV_UNINSTALL_FIXTURE_ROOT": str(self.root), **overrides,
+            "NV_UNINSTALL_FIXTURE_ROOT": str(self.root), "BASH_ENV": str(self.bash_env), **overrides,
         }
         result = subprocess.run([self.bash, str(self.script)], cwd=self.root, env=environment,
                                 text=True, capture_output=True, timeout=15)
@@ -275,6 +317,17 @@ class UninstallDeviceNodeCleanupTests(unittest.TestCase):
         self.unit.unlink()
         self.installed_helper.unlink()
         self.config["load_state"] = "not-found"
+
+    def prepare_stock_rollback(self):
+        (self.root / "sys/module/nvidia").mkdir()
+        (self.root / "mounts.json").write_text("[]")
+        self.config["active_state"] = "inactive"
+        self.config["rdev"] = {
+            "dev/nvidiactl": "c3:ff", "dev/nvidia0": "c3:0",
+            "dev/nvidia-rs-rmapi-ctl": "a:7c", "dev/nvidia-rs-rmapi-gpu0": "a:7d",
+        }
+        for relative in self.config["rdev"]:
+            (self.root / relative).touch()
 
     def assert_recovery_preserved(self, result, *, markers=True, core=True):
         self.assertNotEqual(result.returncode, 0, result)
@@ -299,7 +352,7 @@ class UninstallDeviceNodeCleanupTests(unittest.TestCase):
         stop = {"command": "systemctl", "args": ["stop", "nvdriver-devnodes.service"]}
         helper = {"command": "helper", "args": ["--unbind"]}
         self.assertEqual(self.calls("helper"), [helper])
-        self.assertLess(self.events.index(stop), self.events.index(helper))
+        self.assertLess(self.events.index(helper), self.events.index(stop))
         self.assertLess(self.events.index(helper), self.events.index(self.calls("tee")[0]))
         self.assertLess(self.events.index(helper), self.events.index(self.calls("rmmod")[0]))
         self.assertLess(self.events.index(helper), self.events.index(self.calls("rm")[0]))
@@ -312,8 +365,10 @@ class UninstallDeviceNodeCleanupTests(unittest.TestCase):
         self.config["service_stop_error"] = True
         result = self.invoke()
         self.assert_recovery_preserved(result)
-        self.assertFalse(self.calls("helper"))
-        self.assertTrue(all(cap.exists() for cap in self.caps))
+        self.assertEqual(len(self.calls("helper")), 1)
+        self.assertTrue(all(not cap.exists() for cap in self.caps))
+        self.assertLess(self.events.index(self.calls("helper")[0]), self.events.index(
+            {"command": "systemctl", "args": ["stop", "nvdriver-devnodes.service"]}))
 
     def test_service_inspection_error_is_not_treated_as_a_missing_unit(self):
         self.config["unit_inspection_error"] = True
@@ -351,7 +406,7 @@ class UninstallDeviceNodeCleanupTests(unittest.TestCase):
 
     def test_stock_driver_opt_out_preserves_foreign_nodes_and_skips_caps_cleanup(self):
         self.remove_install_markers()
-        (self.root / "sys/module/nvidia").mkdir()
+        self.prepare_stock_rollback()
         self.caps[0].unlink()
         self.caps[0].symlink_to(self.sentinel)
         control = self.root / "dev/nvidiactl"
@@ -364,6 +419,99 @@ class UninstallDeviceNodeCleanupTests(unittest.TestCase):
         self.assertEqual(before, {path: path.lstat().st_ino for path in before})
         self.assertTrue((self.root / "sys/module/nvidia").exists())
         self.assertEqual([event["args"] for event in self.calls("rmmod")], [["nvidia_rs"]])
+        self.assert_unrelated_preserved()
+
+    def test_installer_markers_allow_verified_inactive_stock_rollback(self):
+        self.prepare_stock_rollback()
+        self.config["legacy_exec_stop"] = True
+        self.caps[0].unlink()
+        self.caps[0].symlink_to(self.sentinel)
+        preserved = [*self.caps, self.root / "dev/nvidia0", self.root / "dev/nvidiactl"]
+        before = {path: path.lstat().st_ino for path in preserved}
+        result = self.invoke()
+        self.assertEqual(result.returncode, 0, result)
+        self.assertFalse(self.calls("helper") + self.calls("umount") + self.calls("legacy-exec-stop"))
+        self.assertNotIn({"command": "systemctl", "args": ["stop", "nvdriver-devnodes.service"]}, self.events)
+        self.assertEqual(before, {path: path.lstat().st_ino for path in preserved})
+        self.assertFalse(self.unit.exists() or self.installed_helper.exists())
+        self.assertFalse((self.root / "etc/modprobe.d/nvdriver.conf").exists())
+        self.assertTrue((self.root / "sys/module/nvidia").exists())
+        self.assertTrue(all("--nofollow" in event["args"] for event in self.calls("mountpoint")))
+        self.assert_unrelated_preserved()
+
+    def test_stock_rollback_rejects_mounted_alias_or_mount_inspection_failure(self):
+        self.prepare_stock_rollback()
+        for failure in ("mounted", "inspection"):
+            with self.subTest(failure=failure):
+                (self.root / "mounts.json").write_text(json.dumps(["nvidia0"] if failure == "mounted" else []))
+                if failure == "inspection":
+                    self.config["mountpoint_error"] = "nvidia0"
+                result = self.invoke()
+                self.assert_recovery_preserved(result)
+                self.assertFalse(self.calls("helper") + self.calls("umount"))
+                self.assertNotIn({"command": "systemctl", "args": ["stop", "nvdriver-devnodes.service"]}, self.events)
+
+    def test_stock_rollback_requires_confirmed_inactive_unit(self):
+        self.prepare_stock_rollback()
+        self.config["legacy_exec_stop"] = True
+        for state in ("active", "activating", "failed", "", "inspection-error"):
+            with self.subTest(state=state):
+                self.config["active_state"] = state
+                self.config["unit_activity_error"] = state == "inspection-error"
+                result = self.invoke(UNLOAD="0")
+                self.assert_recovery_preserved(result)
+                self.assertFalse(self.calls("helper") + self.calls("legacy-exec-stop"))
+                self.assertNotIn({"command": "systemctl", "args": ["stop", "nvdriver-devnodes.service"]}, self.events)
+                self.assertTrue(all(cap.exists() for cap in self.caps))
+
+    def test_stock_rollback_rejects_unmounted_alias_addressing_our_source(self):
+        self.prepare_stock_rollback()
+        control = self.root / "dev/nvidiactl"
+        for kind in ("native-character", "legacy-symlink"):
+            with self.subTest(kind=kind):
+                if kind == "native-character":
+                    self.config["rdev"]["dev/nvidiactl"] = self.config["rdev"]["dev/nvidia-rs-rmapi-ctl"]
+                else:
+                    control.unlink()
+                    control.symlink_to(self.root / "dev/nvidia-rs-rmapi-ctl")
+                inode = control.lstat().st_ino
+                result = self.invoke()
+                self.assert_recovery_preserved(result)
+                self.assertEqual(control.lstat().st_ino, inode)
+                self.assertFalse(self.calls("helper") + self.calls("umount"))
+                self.assertNotIn({"command": "systemctl", "args": ["stop", "nvdriver-devnodes.service"]}, self.events)
+
+    def test_stock_rollback_device_inspection_failure_preserves_recovery_files(self):
+        self.prepare_stock_rollback()
+        self.config["stat_error"] = "nvidiactl"
+        result = self.invoke()
+        self.assert_recovery_preserved(result)
+        self.assertFalse(self.calls("helper"))
+        self.assertNotIn({"command": "systemctl", "args": ["stop", "nvdriver-devnodes.service"]}, self.events)
+
+    def test_legacy_exec_stop_cannot_delete_foreign_caps_before_checkout_guard(self):
+        self.config.update(active_state="active", legacy_exec_stop=True)
+        self.caps[0].unlink()
+        self.caps[0].symlink_to(self.sentinel)
+        inode = self.caps[0].lstat().st_ino
+        result = self.invoke(UNLOAD="0")
+        self.assert_recovery_preserved(result)
+        self.assertEqual(len(self.calls("helper")), 1)
+        self.assertFalse(self.calls("legacy-exec-stop"))
+        self.assertNotIn({"command": "systemctl", "args": ["stop", "nvdriver-devnodes.service"]}, self.events)
+        self.assertEqual(self.caps[0].lstat().st_ino, inode)
+        self.assert_unrelated_preserved()
+
+    def test_checkout_cleanup_retires_owned_caps_before_legacy_exec_stop(self):
+        self.config.update(active_state="active", legacy_exec_stop=True)
+        result = self.invoke(UNLOAD="0")
+        self.assertEqual(result.returncode, 0, result)
+        self.assertEqual(self.calls("legacy-exec-stop"), [{"command": "legacy-exec-stop", "args": []}])
+        self.assertLess(self.events.index(self.calls("helper")[0]), self.events.index(self.calls("legacy-exec-stop")[0]))
+        self.assertTrue(all(not cap.exists() for cap in self.caps))
+        self.assertFalse(self.unit.exists() or self.installed_helper.exists())
+        self.assertTrue((self.root / "sys/module/nvidia_rs").exists())
+        self.assertFalse(self.calls("rmmod") + self.calls("tee"))
         self.assert_unrelated_preserved()
 
     def test_foreign_caps_cleanup_failure_keeps_driver_and_recovery_files(self):

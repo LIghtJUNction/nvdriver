@@ -13,6 +13,14 @@ REMOVE_FIRMWARE=${REMOVE_FIRMWARE:-0}
 
 have_systemd() { command -v systemctl >/dev/null 2>&1; }
 
+stock_provider_state() {
+  if { [ -d /sys/module/nvidia ] && [ ! -L /sys/module/nvidia ]; } ||
+     [ -d /sys/module/nvidia_uvm ] || [ -d /sys/module/nvidia_drm ]; then
+    return 0
+  fi
+  return 1
+}
+
 # Manual aliases can outlive a service installation. Treat inspection and
 # unmount failures as incomplete cleanup, and preserve nonempty files and links.
 cleanup_manual_aliases() {
@@ -31,8 +39,38 @@ cleanup_manual_aliases() {
   done
 }
 
+stock_aliases_unbound() {
+  local node source rc source_dev node_dev
+  for node in /dev/nvidiactl /dev/nvidia-uvm /dev/nvidia-modeset /dev/nvidia[0-9]*; do
+    [ -e "$node" ] || [ -L "$node" ] || continue
+    if mountpoint --nofollow -q -- "$node"; then
+      echo "ERROR: $node is still mounted; cannot verify a never-bound stock-driver installation." >&2
+      return 1
+    else
+      rc=$?
+      [ "$rc" -eq 32 ] || return 1
+    fi
+    case "${node##*/}" in
+      nvidiactl) source=/dev/nvidia-rs-rmapi-ctl ;;
+      nvidia-uvm) source=/dev/nvidia-rs-uvm ;;
+      nvidia-modeset) source=/dev/nvidia-rs-modeset ;;
+      nvidia[0-9]*) source="/dev/nvidia-rs-rmapi-gpu${node##*/nvidia}" ;;
+    esac
+    # Native character aliases and older symlinks need no bind mount. If an
+    # alias addresses our source device, leave the ambiguous state for repair.
+    if [ -c "$source" ] && [ -c "$node" ]; then
+      source_dev=$(stat -Lc '%t:%T' "$source") || return 1
+      node_dev=$(stat -Lc '%t:%T' "$node") || return 1
+      if [ "$source_dev" = "$node_dev" ]; then
+        echo "ERROR: $node still addresses $source; device-node cleanup is required." >&2
+        return 1
+      fi
+    fi
+  done
+}
+
 cleanup_dev_nodes() {
-  local managed=0 load_state source_dir helper
+  local managed=0 load_state=not-found active_state source_dir helper stock_rc
   if [ -e /etc/systemd/system/nvdriver-devnodes.service ] ||
      [ -L /etc/systemd/system/nvdriver-devnodes.service ] ||
      [ -e /usr/local/sbin/nvdriver-bind-dev-nodes ] ||
@@ -47,7 +85,6 @@ cleanup_dev_nodes() {
     case "$load_state" in
       loaded|masked)
         managed=1
-        sudo systemctl stop nvdriver-devnodes.service || return 1
         ;;
       not-found) ;;
       *)
@@ -56,13 +93,29 @@ cleanup_dev_nodes() {
         ;;
     esac
   fi
-  if [ "$managed" -eq 0 ]; then
-    # install.sh's BIND_DEV_NODES=0 CONFIGURE_MODPROBE=0 mode may leave stock
-    # NVIDIA in charge of these paths. Its nodes are not ours to retire.
-    if { [ -d /sys/module/nvidia ] && [ ! -L /sys/module/nvidia ]; } ||
-       [ -d /sys/module/nvidia_uvm ] || [ -d /sys/module/nvidia_drm ]; then
-      return 0
+  # Installation can write the unit/helper before discovering that stock
+  # NVIDIA is still loaded. Verify that no alias was bound before undoing that
+  # installation; its markers alone do not prove ownership of stock nodes.
+  if stock_provider_state; then
+    if [ "$load_state" != not-found ]; then
+      if ! active_state=$(systemctl show --property=ActiveState --value nvdriver-devnodes.service); then
+        echo "ERROR: cannot inspect nvdriver-devnodes.service activity." >&2
+        return 1
+      fi
+      if [ "$active_state" != inactive ]; then
+        echo "ERROR: stock NVIDIA is loaded and nvdriver-devnodes.service is '$active_state'; cleanup ownership is unconfirmed." >&2
+        return 1
+      fi
     fi
+    stock_aliases_unbound || return 1
+    # The verified inactive unit never needs ExecStop. An older installed
+    # helper could otherwise delete stock capability nodes during rollback.
+    return 0
+  else
+    stock_rc=$?
+    [ "$stock_rc" -eq 1 ] || return "$stock_rc"
+  fi
+  if [ "$managed" -eq 0 ]; then
     # Without systemd, install.sh binds directly and installs neither marker.
     # While our core is loaded the helper can check the current caps provider.
     if [ ! -d /sys/module/nvidia_rs ]; then
@@ -76,9 +129,12 @@ cleanup_dev_nodes() {
     echo "ERROR: $helper is missing; restore the checkout's device-node helper and retry." >&2
     return 1
   fi
-  # Stopping an inactive unit does not run ExecStop. Check remaining aliases
-  # and caps explicitly, before unregistering their provider or deleting tools.
-  sudo bash "$helper" --unbind
+  # The installed ExecStop can belong to an older, less strict helper. The
+  # checkout's ownership checks must succeed before that code can run.
+  sudo bash "$helper" --unbind || return 1
+  if [ "$load_state" != not-found ]; then
+    sudo systemctl stop nvdriver-devnodes.service || return 1
+  fi
 }
 
 if [ "$UNLOAD" = "1" ]; then
