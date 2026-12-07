@@ -103,8 +103,51 @@ rmmod_wait() {
     return 0
 }
 
-REBIND=0
+valid_alias() {
+    case "$1" in
+        nvidiactl|nvidia-uvm|nvidia-modeset) return 0 ;;
+        nvidia0|nvidia[1-9]*)
+            alias_index=${1#nvidia}
+            case "$alias_index" in *[!0-9]*) return 1 ;; esac
+            [ "${#alias_index}" -le 10 ]
+            ;;
+        *) return 1 ;;
+    esac
+}
+
+snapshot_aliases() {
+    for alias_path in /dev/nvidiactl /dev/nvidia-uvm /dev/nvidia-modeset /dev/nvidia[0-9]*; do
+        alias_name=${alias_path##*/}
+        valid_alias "$alias_name" || continue
+        [ -e "$alias_path" ] || [ -L "$alias_path" ] || continue
+        if mountpoint --nofollow -q -- "$alias_path" 2>/dev/null; then
+            printf '%s\n' "$alias_name"
+        else
+            alias_rc=$?
+            if [ "$alias_rc" -ne 32 ]; then
+                echo "cannot inspect device alias $alias_path (mountpoint exit $alias_rc)" >&2
+                return 1
+            fi
+        fi
+    done
+    return 0
+}
+
+apply_saved_aliases() (
+    alias_mode=$1
+    [ -n "$SAVED_ALIASES" ] || exit 0
+    set -f
+    # Only validated basenames enter this newline-separated snapshot.
+    # Keep splitting and positional parameters local to this subshell.
+    # shellcheck disable=SC2086
+    set -- $SAVED_ALIASES
+    sudo bash tools/bind_dev_nodes.sh "$alias_mode" --only "$@"
+)
+
+SAVED_ALIASES=""
 if [ -e /sys/module/nvidia_rs ]; then
+    # A failed snapshot must precede service shutdown or alias changes.
+    SAVED_ALIASES=$(snapshot_aliases) || exit 1
     PERSISTED=0
     systemctl is-active --quiet nvidia-persistenced 2>/dev/null && PERSISTED=1
     sudo systemctl stop nvidia-persistenced 2>/dev/null
@@ -116,15 +159,16 @@ if [ -e /sys/module/nvidia_rs ]; then
         [ "$PERSISTED" -eq 0 ] || sudo systemctl start nvidia-persistenced 2>/dev/null
         exit 1
     fi
-    # The standard-path aliases keep the old inodes across a reload; drop them now and rebind after insmod.
-    mountpoint -q /dev/nvidiactl 2>/dev/null && REBIND=1
-    if ! sudo bash tools/bind_dev_nodes.sh --unbind; then
+    # Mounted aliases keep old inodes across reload. Preserve the exact set.
+    if ! apply_saved_aliases --unbind; then
         echo "failed to unbind /dev/nvidia* node aliases; aborting reload" >&2
+        apply_saved_aliases --bind || echo "failed to restore original device aliases" >&2
+        [ "$PERSISTED" -eq 0 ] || sudo systemctl start nvidia-persistenced 2>/dev/null
         exit 1
     fi
     if [ "$RELOAD_DRM" -ne 0 ]; then
         if ! rmmod_wait nvidia_rs_drm; then
-            [ "$REBIND" -eq 0 ] || sudo bash tools/bind_dev_nodes.sh --bind
+            apply_saved_aliases --bind || echo "failed to restore original device aliases" >&2
             [ "$PERSISTED" -eq 0 ] || sudo systemctl start nvidia-persistenced 2>/dev/null
             exit 1
         fi
@@ -137,7 +181,7 @@ if [ -e /sys/module/nvidia_rs ]; then
                 # shellcheck disable=SC2086
                 sudo insmod "$DRM_KO" $DRM_ARGS || echo "failed to restore $DRM_KO after nvidia_rs_modeset rmmod failure" >&2
             fi
-            [ "$REBIND" -eq 0 ] || sudo bash tools/bind_dev_nodes.sh --bind
+            apply_saved_aliases --bind || echo "failed to restore original device aliases" >&2
             [ "$PERSISTED" -eq 0 ] || sudo systemctl start nvidia-persistenced 2>/dev/null
             exit 1
         fi
@@ -173,9 +217,7 @@ if [ "$RELOAD_DRM" -ne 0 ]; then
     sudo insmod "$DRM_KO" $DRM_ARGS || { echo "insmod $DRM_KO failed"; sudo journalctl -k --no-pager --since "$STAMP" | tail -30; exit 1; }
 fi
 sudo udevadm settle
-if [ "$REBIND" -ne 0 ]; then
-    sudo bash tools/bind_dev_nodes.sh --bind || { echo "failed to rebind /dev/nvidia* node aliases" >&2; exit 1; }
-fi
+apply_saved_aliases --bind || { echo "failed to rebind /dev/nvidia* node aliases" >&2; exit 1; }
 sudo journalctl -k --no-pager --since "$STAMP" -g 'nvidia_rs' | grep -v 'TRACE' | tail -40
 if [ -e /dev/nvidia-modeset ]; then
     ls -l /dev/nvidiactl /dev/nvidia0 /dev/nvidia-uvm /dev/nvidia-modeset 2>&1
@@ -183,3 +225,4 @@ else
     ls -l /dev/nvidiactl /dev/nvidia0 /dev/nvidia-uvm 2>&1
 fi
 sh tools/dev_health.sh post
+

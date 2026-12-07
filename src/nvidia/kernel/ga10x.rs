@@ -1365,6 +1365,10 @@ impl Ga10xGpu {
                 drop(unsafe { Heap::from_raw(self.gsp) });
             } else {
                 dma_leaked = true;
+                // Keep system memory allocated while falcons are unconfirmed stopped,
+                // but release the PCI leases so unbind/rmmod releases BAR0 (#739).
+                gsp.abandon_dma_pci();
+                self.sys.abandon_pci();
                 ga10x_gsp::error(
                     self.pci,
                     b"GSP-RM not confirmed stopped: its system memory is kept and slot quarantined\0",
@@ -1571,12 +1575,19 @@ fn boot(pci: *mut c_void, gpu_id: u32) -> Result<(), i32> {
     })();
     match r {
         Ok(p) => {
+            // Capture the booted firmware version before publishing the slot as ACTIVE so
+            // concurrent removal cannot free `p` or `(*p).gsp` prior to the dereference.
+            let booted_ver = unsafe { (*(*p).gsp).booted_driver_version() };
             slot.pci_token.store(pci as usize, Ordering::Relaxed);
             slot.dsn.store(cur_dsn, Ordering::Relaxed);
             slot.dma_leaked.store(false, Ordering::Relaxed);
             slot.pending_hbm_baseline.store(0, Ordering::Relaxed);
             slot.gpu.store(p, Ordering::Relaxed);
             slot.state.store(ACTIVE, Ordering::Release);
+            {
+                let _ver_guard = crate::rmapi_node::VersionLockGuard::acquire();
+                nv_rs_core::rmapi::client::sync_auto_booted_driver_version(booted_ver);
+            }
             Ok(())
         }
         Err((e, dma_leaked, pending_hbm)) => {
