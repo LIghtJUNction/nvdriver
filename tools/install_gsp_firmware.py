@@ -13,6 +13,7 @@ import tempfile
 
 
 GSP_IMAGES = {"gsp_tu10x.bin", "gsp_ga10x.bin"}
+INCOMPLETE_MARKER = ".install-incomplete"
 
 
 def check_root_controlled(path, info):
@@ -164,8 +165,26 @@ def install_archives(sources, destdir):
                         raise ValueError(f"firmware archive verification failed: {source_file}")
                     staged.flush()
                     os.fchmod(staged.fileno(), 0o644)
+            # Readers must refuse an interrupted publication, even after the
+            # process exits and releases the lock. Mark only this batch's
+            # releases; reinstalling another release cannot certify them.
+            incomplete = [store / version / INCOMPLETE_MARKER for version in versions]
+            for marker in incomplete:
+                marker_fd = os.open(marker, os.O_CREAT | os.O_RDONLY |
+                                    os.O_NOFOLLOW | os.O_NONBLOCK, 0o600)
+                try:
+                    info = os.fstat(marker_fd)
+                    if (not stat.S_ISREG(info.st_mode) or info.st_uid != os.geteuid() or
+                            info.st_mode & 0o077):
+                        raise ValueError(f"unsafe firmware publication marker: {marker}")
+                finally:
+                    os.close(marker_fd)
             for temporary, destination in staged_files:
                 os.replace(temporary, destination)
+            # Images, licenses and manifests have all been published. Deliberately
+            # leave markers in place when any replacement above fails.
+            for marker in incomplete:
+                marker.unlink()
         finally:
             for temporary, _ in staged_files:
                 temporary.unlink(missing_ok=True)
