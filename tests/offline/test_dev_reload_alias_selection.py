@@ -3,9 +3,12 @@
 
 The production shell script runs with its /sys, /proc and /dev paths relocated
 into a temporary fixture. Commands that can change host state are replaced by
-fixture executables. Set NV_RELOAD_ALIAS_SCRIPT to test another script revision.
+fixture executables. The real caps companion holds real flock descriptors and
+writes real journal files; only its UID and filesystem/PATH roots are relocated.
+Set NV_RELOAD_ALIAS_SCRIPT to test another script revision.
 """
 
+import fcntl
 import json
 import os
 from pathlib import Path
@@ -26,6 +29,7 @@ BDF = "0000:01:00.0"
 ALIASES = ("nvidiactl", "nvidia0", "nvidia1", "nvidia-uvm", "nvidia-modeset")
 
 COMMAND_STUB = r'''
+import importlib.util
 import json
 import os
 from pathlib import Path
@@ -82,9 +86,31 @@ def save_capability_owner(minor, owner=None):
     state.write_text(json.dumps(owners))
 
 if name == "sudo":
+    with (root / "sudo-auth.jsonl").open("a") as authentication:
+        authentication.write(json.dumps(args) + "\n")
     while args and args[0] in ("-n", "--"):
         args.pop(0)
-    sys.exit(subprocess.run(args, check=False).returncode)
+    inherited = os.environ.get("NV_RS_DEV_RELOAD_CAPS_LOCK_FD")
+    keep = (int(inherited),) if inherited is not None else ()
+    sys.exit(subprocess.run(args, check=False, pass_fds=keep).returncode)
+elif name == "python3":
+    if not args or Path(args[0]).resolve() != root / "tools/dev_reload_caps.py":
+        raise SystemExit("unexpected state-helper invocation")
+    spec = importlib.util.spec_from_file_location("reload_caps_fixture", args[0])
+    helper = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(helper)
+    helper.OWNER_UID = os.geteuid()
+    helper.STATE_DIR = root / "run/nvdriver-dev-reload-caps"
+    helper.BOOT_ID = root / "proc/sys/kernel/random/boot_id"
+    helper.DEV_DIR = root / "dev"
+    helper.SYSTEM_PATH = os.environ["PATH"]
+    if args[1:] == ["check-lock"]:
+        (root / "body-process-group").write_text(str(os.getpgrp()))
+    sys.argv = [args[0], *args[1:]]
+    sys.exit(helper.main())
+elif name == "uname" and args == ["-r"]:
+    print("fixture-kernel")
+    sys.exit(0)
 elif name == "sleep":
     time.sleep(0 if config.get("fast_poll") else 0.02)
     sys.exit(0)
@@ -144,6 +170,9 @@ elif name == "alias-helper":
                     for parts in receipts):
                 sys.exit(7)
         if mode == "--unbind-caps":
+            journal = json.loads((root / "run/nvdriver-dev-reload-caps/journal.json").read_text())
+            if not journal["cleanup_pending"]:
+                raise SystemExit("capability cleanup before durable pending fence")
             # Refuse any unproven canonical device before removing an owned one.
             for minor in (1, 2, 4323):
                 target = caps / f"nvidia-cap{minor}"
@@ -163,6 +192,11 @@ elif name == "alias-helper":
                                f"{uid}:{gid}:{directory.st_dev}:{directory.st_ino}")
                     target.unlink()
                     save_capability_owner(minor)
+                    if minor == config.get("caps_unbind_interrupted_after"):
+                        sys.exit(137)
+                    if minor == config.get("caps_invalid_receipt_after"):
+                        print(config.get("caps_invalid_receipt", "2:0400:$(touch pwned):0:1:1"), flush=True)
+                        sys.exit(0)
                     print(receipt, flush=True)
                     if (config.get("caps_unbind_failure")
                             or minor == config.get("caps_unbind_failure_after")):
@@ -280,15 +314,24 @@ elif name == "tee":
     data = sys.stdin.read()
     target.write_text(data)
     if target.name == "unbind":
+        if config.get("delayed_pci_unbind"):
+            (root / "delayed-unbind-ready").write_text(str(os.getpid()))
+            while not (root / "release-unbind").exists():
+                time.sleep(0.01)
         if config.get("pci_unbind_failure"):
             sys.exit(6)
         if not config.get("pci_unbind_still_bound"):
             (target.parent / data.strip()).unlink(missing_ok=True)
+        if config.get("delayed_pci_unbind"):
+            (root / "delayed-unbind-done").touch()
     sys.stdout.write(data)
 elif name == "udevadm":
     if config.get("udev_failure"):
         sys.exit(6)
-elif name in ("journalctl", "health"):
+elif name == "health":
+    if args == ["post"] and config.get("post_health_failure"):
+        sys.exit(1)
+elif name == "journalctl":
     pass
 else:
     raise SystemExit("unexpected fixture command: " + name)
@@ -313,8 +356,11 @@ class ReloadAliasSelectionTests(unittest.TestCase):
         self.temp = tempfile.TemporaryDirectory(prefix="nvdriver-alias-reload-")
         self.addCleanup(self.temp.cleanup)
         self.root = Path(self.temp.name)
-        for directory in ("bin", "tools", "kernel-open", "dev", "proc", "sys/module"):
+        for directory in ("bin", "tools", "kernel-open", "dev", "proc", "sys/module", "run"):
             (self.root / directory).mkdir(parents=True, exist_ok=True)
+        boot = self.root / "proc/sys/kernel/random/boot_id"
+        boot.parent.mkdir(parents=True)
+        boot.write_text("00000000-1111-2222-3333-444444444444\n")
         (self.root / "proc/123/fd").mkdir(parents=True)
         (self.root / "proc/123/comm").write_text("fixture-client\n")
         (self.root / "sys/bus/pci/devices" / BDF).mkdir(parents=True)
@@ -337,7 +383,7 @@ class ReloadAliasSelectionTests(unittest.TestCase):
         stub = self.root / "command_stub.py"
         stub.write_text("#!" + sys.executable + "\n" + COMMAND_STUB)
         stub.chmod(0o700)
-        for name in ("sudo", "systemctl", "mountpoint", "rmmod", "insmod", "tee", "sleep", "udevadm", "journalctl", "ls"):
+        for name in ("sudo", "systemctl", "mountpoint", "rmmod", "insmod", "tee", "sleep", "udevadm", "journalctl", "ls", "python3", "uname"):
             (self.root / "bin" / name).symlink_to(stub)
         for name, command in (("bind_dev_nodes.sh", "alias-helper"), ("dev_health.sh", "health")):
             script = self.root / "tools" / name
@@ -348,6 +394,9 @@ class ReloadAliasSelectionTests(unittest.TestCase):
             source = source.replace("/" + name + "/", str(self.root / name) + "/")
         self.script = self.root / "tools/dev_reload.sh"
         self.script.write_text(source)
+        state_source = Path(os.environ.get("NV_RELOAD_CAPS_HELPER", SOURCE.with_name("dev_reload_caps.py")))
+        shutil.copyfile(state_source, self.root / "tools/dev_reload_caps.py")
+        self.journal = self.root / "run/nvdriver-dev-reload-caps/journal.json"
         self.config = {"all_aliases": list(ALIASES)}
         self.wanted = set()
         self.result = None
@@ -394,6 +443,11 @@ class ReloadAliasSelectionTests(unittest.TestCase):
 
     def calls(self, command):
         return [event["args"] for event in self.events if event["command"] == command]
+
+    def retry_config(self, **changes):
+        self.config.update(changes)
+        (self.root / "config.json").write_text(json.dumps(self.config))
+        (self.root / "commands.jsonl").unlink(missing_ok=True)
 
     def assert_snapshot_restored(self):
         current = set(json.loads((self.root / "mounted.json").read_text()))
@@ -492,6 +546,12 @@ class ReloadAliasSelectionTests(unittest.TestCase):
             "kernel-open/nvidia_rs.ko", "pci_target=" + BDF,
             "runtime_engines=1", "debug_name=two words", "dyndbg=+p",
         ]])
+        authentication = [json.loads(line) for line in (self.root / "sudo-auth.jsonl").read_text().splitlines()]
+        self.assertEqual(len(authentication), 1, authentication)
+        self.assertEqual(authentication[0][:5], [
+            "--", "python3", "tools/dev_reload_caps.py", "run", BDF,
+        ])
+        self.assertEqual(authentication[0][6:], ["--", "debug_name=two words", "dyndbg=+p"])
         self.assertEqual(sum(call[0] == "stop" for call in self.calls("systemctl")), 1)
 
     def test_uvm_only_snapshot(self):
@@ -543,6 +603,13 @@ class ReloadAliasSelectionTests(unittest.TestCase):
         self.assertFalse((self.root / "caps-reconciled").exists())
         self.assert_snapshot_restored()
         self.assertNotIn(["post"], self.calls("health"))
+        saved = self.journal.read_bytes()
+        self.retry_config(replace_caps_directory_on_load=False)
+        result = self.run_reload()
+        self.assertNotEqual(result.returncode, 0, result)
+        self.assertEqual(self.events, [])
+        self.assertEqual(self.journal.read_bytes(), saved)
+        self.assertEqual({path.name for path in caps.iterdir()}, {"replacement-owner"})
 
     def test_capability_failure_still_restores_all_standard_aliases(self):
         self.fixture({"nvidiactl", "nvidia1", "nvidia-uvm"}, caps_reconcile_failure=True)
@@ -765,6 +832,312 @@ class ReloadAliasSelectionTests(unittest.TestCase):
         self.assertFalse(self.caps_calls("--reconcile-caps"))
         self.assertNotIn(["post"], self.calls("health"))
 
+    def test_failed_core_load_retry_preserves_capability_restrictions(self):
+        self.fixture(set(), insmod_failure="nvidia_rs")
+        self.restrict_capability()
+        result = self.run_reload()
+        self.assertNotEqual(result.returncode, 0, result)
+        saved = json.loads(self.journal.read_text())
+        self.assertFalse(saved["cleanup_pending"])
+        self.assertEqual(saved["receipts"][1].split(":"), self.restricted_receipt)
+        self.assertEqual(self.journal.stat().st_mode & 0o777, 0o600)
+        self.assertEqual(self.journal.parent.stat().st_mode & 0o777, 0o700)
+        self.assertEqual((self.journal.parent / "lock").stat().st_mode & 0o777, 0o600)
+        self.assertFalse((self.root / "sys/module/nvidia_rs").exists())
+        self.retry_config(insmod_failure=None)
+        result = self.run_reload()
+        self.assertEqual(result.returncode, 0, result)
+        self.assert_restricted_capability(241)
+        self.assertEqual(self.caps_calls("--reconcile-caps")[0][1:], saved["receipts"])
+        self.assertFalse(self.journal.exists())
+
+    def test_post_health_retry_retains_the_first_receipt_metadata(self):
+        self.fixture(set(), post_health_failure=True)
+        self.restrict_capability()
+        result = self.run_reload()
+        self.assertNotEqual(result.returncode, 0, result)
+        self.assert_restricted_capability(241)
+        original = json.loads(self.journal.read_text())["receipts"]
+        # Model a later udev pass applying defaults. Recovery must keep the
+        # original receipt, instead of replacing it with this newer metadata.
+        (self.root / "dev/nvidia-caps/nvidia-cap2").chmod(0o444)
+        (self.root / "caps-owners.json").write_text(json.dumps({"2": [os.geteuid(), os.getegid()]}))
+        self.retry_config(post_health_failure=False)
+        result = self.run_reload()
+        self.assertEqual(result.returncode, 0, result)
+        self.assert_restricted_capability(241)
+        self.assertEqual(self.caps_calls("--reconcile-caps")[0][1:], original)
+        self.assertFalse(self.journal.exists())
+
+    def test_empty_receipt_record_allows_a_corrected_preflight_retry(self):
+        self.fixture(set())
+        self.restrict_capability()
+        foreign = self.root / "dev/nvidia-caps/nvidia-cap1"
+        foreign.write_text("239:1\n")
+        result = self.run_reload()
+        self.assertEqual(result.returncode, 7, result)
+        saved = json.loads(self.journal.read_text())
+        self.assertEqual(saved["receipts"], [])
+        self.assertFalse(saved["cleanup_pending"])
+        foreign.write_text("240:1\n")
+        self.retry_config()
+        result = self.run_reload()
+        self.assertEqual(result.returncode, 0, result)
+        self.assert_restricted_capability(241)
+        self.assertFalse(self.journal.exists())
+
+    def exercise_uncertain_capability_cleanup(self, **config):
+        self.fixture(set(), **config)
+        self.restrict_capability()
+        result = self.run_reload()
+        self.assertNotEqual(result.returncode, 0, result)
+        saved = self.journal.read_bytes()
+        self.assertTrue(json.loads(saved)["cleanup_pending"])
+        self.assertFalse((self.root / "dev/nvidia-caps/nvidia-cap2").exists())
+        self.assertFalse(self.calls("rmmod") + self.calls("insmod"))
+        self.assertFalse(self.caps_calls("--restore-caps") + self.caps_calls("--reconcile-caps"))
+        self.assertFalse((self.root / "pwned").exists())
+        self.retry_config(caps_unbind_interrupted_after=None, caps_invalid_receipt_after=None)
+        result = self.run_reload()
+        self.assertNotEqual(result.returncode, 0, result)
+        self.assertIn("cleanup was interrupted", result.stderr)
+        self.assertEqual(self.events, [])
+        self.assertEqual(self.journal.read_bytes(), saved)
+        self.assertFalse((self.root / "dev/nvidia-caps/nvidia-cap2").exists())
+
+    def test_interrupted_cleanup_retains_its_pending_fence(self):
+        self.exercise_uncertain_capability_cleanup(caps_unbind_interrupted_after=2)
+
+    def test_invalid_cleanup_output_never_authorizes_defaults(self):
+        self.exercise_uncertain_capability_cleanup(caps_invalid_receipt_after=2)
+
+    def test_oversized_cleanup_output_never_authorizes_defaults(self):
+        self.exercise_uncertain_capability_cleanup(caps_invalid_receipt_after=2, caps_invalid_receipt="x" * 4097)
+
+    def test_invalid_capability_journal_refuses_before_mutation(self):
+        self.fixture(set(), insmod_failure="nvidia_rs")
+        self.restrict_capability()
+        self.assertNotEqual(self.run_reload().returncode, 0)
+        saved = self.journal.read_bytes()
+        valid = json.loads(saved)
+        variants = []
+        for field, value in (
+            ("schema", True), ("bdf", "0000:02:00.0"), ("boot_id", "other-boot"),
+            ("kernel_release", "other-kernel"), ("cleanup_pending", 1),
+            ("receipts", "2:0400:0:0:1:1"),
+            ("receipts", ["2:0400:0:0:1:1", "2:0400:0:0:1:1"]),
+            ("receipts", ["1:0400:0:0:1:1", "2:0400:0:0:1:2"]),
+            ("receipts", ["2:0400:4294967295:0:1:1"]),
+            ("receipts", ["2:0400:0:0:18446744073709551616:1"]),
+            ("receipts", ["2:0400:0:0:1:0"]),
+            ("receipts", ["2:0400:0:0:1:$(touch pwned)"]),
+            ("command", "touch pwned"),
+        ):
+            changed = dict(valid)
+            changed[field] = value
+            variants.append(json.dumps(changed).encode())
+        variants.extend((saved.replace(b'"schema": 1', b'"schema": 1, "schema": 1'),
+                         b" " * 8193, bytes([255]), b"[" * 2000))
+        for invalid in variants:
+            with self.subTest(data=invalid[:70]):
+                self.journal.write_bytes(invalid)
+                self.retry_config(insmod_failure=None)
+                result = self.run_reload()
+                self.assertNotEqual(result.returncode, 0, result)
+                self.assertEqual(self.events, [])
+                self.assertEqual(self.journal.read_bytes(), invalid)
+                self.assertFalse((self.root / "pwned").exists())
+
+    def test_unsafe_capability_journal_refuses_without_blocking(self):
+        self.fixture(set(), insmod_failure="nvidia_rs")
+        self.assertNotEqual(self.run_reload().returncode, 0)
+        saved = self.journal.read_bytes()
+        outside = self.root / "untrusted-journal"
+        for kind in ("mode", "symlink", "hardlink", "fifo"):
+            with self.subTest(kind=kind):
+                self.journal.unlink()
+                outside.unlink(missing_ok=True)
+                outside.write_bytes(saved)
+                outside.chmod(0o600)
+                if kind == "mode":
+                    self.journal.write_bytes(saved)
+                    self.journal.chmod(0o666)
+                elif kind == "symlink":
+                    self.journal.symlink_to(outside)
+                elif kind == "hardlink":
+                    os.link(outside, self.journal)
+                else:
+                    os.mkfifo(self.journal, 0o600)
+                self.retry_config(insmod_failure=None)
+                started = time.monotonic()
+                result = self.run_reload()
+                self.assertNotEqual(result.returncode, 0, result)
+                self.assertLess(time.monotonic() - started, 3)
+                self.assertEqual(self.events, [])
+                self.assertEqual(outside.read_bytes(), saved)
+
+    def test_unsafe_capability_lock_and_directory_refuse_before_commands(self):
+        self.fixture(set())
+        self.journal.parent.mkdir(mode=0o700)
+        lock = self.journal.parent / "lock"
+        for kind in ("lock-mode", "lock-link", "directory-mode"):
+            with self.subTest(kind=kind):
+                lock.unlink(missing_ok=True)
+                lock.write_text("")
+                lock.chmod(0o600)
+                self.journal.parent.chmod(0o700)
+                if kind == "lock-mode":
+                    lock.chmod(0o666)
+                elif kind == "lock-link":
+                    lock.unlink()
+                    target = self.root / "untrusted-lock"
+                    target.write_text("")
+                    target.chmod(0o600)
+                    lock.symlink_to(target)
+                else:
+                    self.journal.parent.chmod(0o755)
+                result = self.run_reload()
+                self.assertNotEqual(result.returncode, 0, result)
+                self.assertEqual(self.events, [])
+                self.assertFalse(self.journal.exists())
+        self.journal.parent.chmod(0o700)
+
+    def exercise_core_timeout_recovery(self, command):
+        delay = {"delayed_rmmod": "nvidia_rs"} if command == "rmmod" else {"delayed_pci_unbind": True}
+        self.fixture(set(), fast_poll=True, **delay)
+        self.restrict_capability()
+        stdout = self.root / "timeout.stdout"
+        stderr = self.root / "timeout.stderr"
+        arguments = [self.shell, str(self.script)]
+        marker = "rmmod" if command == "rmmod" else "unbind"
+        release = self.root / ("release-" + marker)
+        with stdout.open("w") as output, stderr.open("w") as errors:
+            process = subprocess.Popen(arguments, cwd=self.root, env=self.environment(),
+                                       stdout=output, stderr=errors, start_new_session=True)
+            try:
+                status = process.wait(timeout=10)
+                self.assertNotEqual(status, 0, stdout.read_text() + stderr.read_text())
+                self.assertIn("has not returned after 60 s", stdout.read_text())
+                worker = int((self.root / ("delayed-" + marker + "-ready")).read_text())
+                os.kill(worker, 0)
+                self.assertFalse((self.root / ("delayed-" + marker + "-done")).exists())
+                saved = self.journal.read_bytes()
+                plan = json.loads(saved)
+                self.assertFalse(plan["cleanup_pending"])
+                self.assertEqual(plan["receipts"][1].split(":"), self.restricted_receipt)
+                with (self.journal.parent / "lock").open("r+") as lock:
+                    with self.assertRaises(BlockingIOError):
+                        fcntl.flock(lock.fileno(), fcntl.LOCK_EX | fcntl.LOCK_NB)
+                before = (self.root / "commands.jsonl").read_bytes()
+                refused = self.run_reload()
+                self.assertNotEqual(refused.returncode, 0, refused)
+                self.assertIn("another reload transaction", refused.stderr)
+                self.assertEqual((self.root / "commands.jsonl").read_bytes(), before)
+                self.assertEqual(self.journal.read_bytes(), saved)
+                self.assert_caps(None)
+                release.touch()
+                deadline = time.monotonic() + 5
+                while time.monotonic() < deadline:
+                    try:
+                        os.kill(worker, 0)
+                    except ProcessLookupError:
+                        break
+                    time.sleep(0.01)
+                else:
+                    self.fail("timed-out fixture worker did not exit after release")
+                self.assertTrue((self.root / ("delayed-" + marker + "-done")).exists())
+            finally:
+                release.touch()
+                for group in (self.root / "body-process-group",):
+                    if group.exists():
+                        try:
+                            os.killpg(int(group.read_text()), signal.SIGKILL)
+                        except ProcessLookupError:
+                            pass
+                try:
+                    os.killpg(process.pid, signal.SIGKILL)
+                except ProcessLookupError:
+                    pass
+                process.wait(timeout=5)
+        self.retry_config(delayed_rmmod=None, delayed_pci_unbind=False)
+        result = self.run_reload()
+        self.assertEqual(result.returncode, 0, result)
+        self.assert_restricted_capability(241)
+        self.assertFalse(self.journal.exists())
+
+    def test_pci_timeout_blocks_concurrent_reload_and_preserves_receipts(self):
+        self.exercise_core_timeout_recovery("unbind")
+
+    def test_core_timeout_blocks_concurrent_reload_and_preserves_receipts(self):
+        self.exercise_core_timeout_recovery("rmmod")
+
+    def test_real_caps_helper_signal_keeps_the_upstream_recovery_fence(self) -> None:
+        # Reuse the existing actual-helper harness: its device files, command
+        # replacements and predicates are all confined to another temp fixture.
+        # This crosses the helper -> state boundary, catching accidental signal
+        # normalization that a high-level fake helper cannot detect.
+        import importlib.util
+        from unittest import mock
+
+        def load_module(name, path):
+            spec = importlib.util.spec_from_file_location(name, path)
+            module = importlib.util.module_from_spec(spec)
+            spec.loader.exec_module(module)
+            return module
+
+        fixture_source = Path(os.environ.get(
+            "NV_BIND_NODE_FIXTURE",
+            SOURCE.parent.parent / "tests/offline/test_bind_dev_nodes_selection.py",
+        ))
+        node_tests = load_module("reload_real_caps_fixture", fixture_source)
+        node_tests.SOURCE = Path(os.environ.get("NV_BIND_NODE_SCRIPT", SOURCE.with_name("bind_dev_nodes.sh")))
+        nodes = node_tests.AliasSelectionTests()
+        self.addCleanup(nodes.doCleanups)
+        nodes.setUp()
+        first = nodes.create_fake_char("nvidia-cap1", 240, 1, mode=0o400, uid=123, gid=456)
+        interrupted = nodes.create_fake_char("nvidia-cap2", 240, 2, mode=0o400, uid=9123, gid=9124)
+        first_receipt = nodes.receipt(1, mode=0o400, uid=123, gid=456)
+        nodes.env["NODE_RM_UNLINK_SIGNAL"] = "nvidia-cap2"
+        (nodes.root / "tools").mkdir()
+        shutil.copyfile(nodes.script, nodes.root / "tools/bind_dev_nodes.sh")
+        (nodes.root / "bin/bash").symlink_to(nodes.bash)
+        uname = nodes.root / "bin/uname"
+        uname.write_text('#!/bin/sh\n[ "$#" -eq 1 ] && [ "$1" = -r ] || exit 97\nprintf "fixture-kernel\\n"\n')
+        uname.chmod(0o700)
+        state_source = Path(os.environ.get("NV_RELOAD_CAPS_HELPER", SOURCE.with_name("dev_reload_caps.py")))
+        state = load_module("reload_real_caps_state", state_source)
+        state.OWNER_UID = os.geteuid()
+        state.STATE_DIR = nodes.root / "run/nvdriver-dev-reload-caps"
+        state.STATE_DIR.mkdir(parents=True, mode=0o700)
+        state.DEV_DIR = nodes.root / "dev"
+        state.BOOT_ID = nodes.root / "boot-id"
+        state.BOOT_ID.write_text("00000000-1111-2222-3333-444444444444\n")
+        lock = os.open(state.STATE_DIR / "lock", os.O_RDWR | os.O_CREAT | os.O_EXCL, 0o600)
+        fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
+        nodes.env[state.LOCK_ENV] = str(lock)
+        previous_directory = Path.cwd()
+        try:
+            with mock.patch.dict(os.environ, nodes.env, clear=True):
+                os.chdir(nodes.root)
+                with self.assertRaisesRegex(state.Refusal, "terminated without confirming complete receipts"):
+                    state.unbind_capabilities(BDF)
+                journal = state.STATE_DIR / "journal.json"
+                saved = journal.read_bytes()
+                plan = json.loads(saved)
+                self.assertEqual(plan["receipts"], [first_receipt])
+                self.assertTrue(plan["cleanup_pending"])
+                self.assertFalse(first.exists())
+                self.assertFalse(interrupted.exists())
+                self.assertFalse(nodes.calls("mknod"))
+                commands = (nodes.root / "commands.jsonl").read_bytes()
+                with self.assertRaisesRegex(state.Refusal, "cleanup was interrupted"):
+                    state.unbind_capabilities(BDF)
+                self.assertEqual(journal.read_bytes(), saved)
+                self.assertEqual((nodes.root / "commands.jsonl").read_bytes(), commands)
+        finally:
+            os.chdir(previous_directory)
+            os.close(lock)
+
     def test_failed_core_unload_recreates_caps_for_the_loaded_driver(self):
         self.fixture({"nvidiactl"}, rmmod_failure="nvidia_rs")
         result = self.run_reload()
@@ -901,6 +1274,14 @@ class ReloadAliasSelectionTests(unittest.TestCase):
                 self.assertTrue((self.root / "service-active").exists())
             finally:
                 (self.root / "release-rmmod").touch()
+                try:
+                    # The real supervisor gives its body a private session.
+                    # Kill that known fixture group as well as the outer shim.
+                    group = self.root / "body-process-group"
+                    if group.exists():
+                        os.killpg(int(group.read_text()), signal.SIGKILL)
+                except ProcessLookupError:
+                    pass
                 try:
                     os.killpg(process.pid, signal.SIGKILL)
                 except ProcessLookupError:
