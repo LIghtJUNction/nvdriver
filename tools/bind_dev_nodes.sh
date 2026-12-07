@@ -9,7 +9,7 @@ set -euo pipefail
 usage() {
     echo "Usage: $0 [--bind|--unbind]"
     echo "       $0 --bind|--unbind --only ALIAS..."
-    echo "       $0 --reconcile-caps"
+    echo "       $0 --reconcile-caps|--unbind-caps"
     echo "       $0 -h|--help"
     echo "Default: --bind. ALIAS is nvidiactl, nvidia-uvm, nvidia-modeset or nvidiaN."
 }
@@ -17,7 +17,7 @@ usage() {
 MODE="${1---bind}"
 case "$MODE" in
     --bind|--unbind) [ "$#" -eq 0 ] || shift ;;
-    --reconcile-caps)
+    --reconcile-caps|--unbind-caps)
         [ "$#" -eq 1 ] || { usage >&2; exit 2; }
         shift
         ;;
@@ -122,7 +122,9 @@ check_binding_environment() {
         echo "ABORT: stock NVIDIA kernel module (nvidia/nvidia_uvm/nvidia_drm) is loaded; refusing to overwrite /dev/nvidia*." >&2
         return 1
     fi
-    if [ ! -c /dev/nvidia-rs-rmapi-ctl ]; then
+    # A selective restore depends only on its requested sources. The caps
+    # operations use the current registration, even if the ctl node is absent.
+    if [ "$MODE" = --bind ] && [ "$SELECTIVE" -eq 0 ] && [ ! -c /dev/nvidia-rs-rmapi-ctl ]; then
         echo "ABORT: /dev/nvidia-rs-rmapi-ctl not found (is nvidia_rs loaded?)." >&2
         return 1
     fi
@@ -202,13 +204,8 @@ verify_selected_aliases() {
     done
 }
 
-reconcile_caps() {
-    local caps_dir=/dev/nvidia-caps caps_major minor cap_node want_dev
-    local -A current_devices=()
-    if [ -L "$caps_dir" ] || { [ -e "$caps_dir" ] && [ ! -d "$caps_dir" ]; }; then
-        echo "ABORT: $caps_dir must be a real directory." >&2
-        return 1
-    fi
+read_caps_major() {
+    local caps_major normalized_major
     if ! caps_major=$(awk '/^Character devices:/{c=1;next} /^Block devices:/{c=0} c && $2 == "nvidia-caps" { print $1 }' /proc/devices); then
         echo "ABORT: cannot read capability-device registration." >&2
         return 1
@@ -217,8 +214,59 @@ reconcile_caps() {
         echo "ABORT: invalid capability-device registration." >&2
         return 1
     fi
+    if [ -n "$caps_major" ]; then
+        normalized_major=$(printf '%u' "$caps_major" 2>/dev/null) || return 1
+        if [ "$normalized_major" != "$caps_major" ]; then
+            echo "ABORT: invalid capability-device major." >&2
+            return 1
+        fi
+    fi
+    printf '%s\n' "$caps_major"
+}
+
+unbind_caps() {
+    local caps_dir=/dev/nvidia-caps caps_major minor cap_node want_dev current_dev
+    local -a owned_nodes=()
+    caps_major=$(read_caps_major) || return 1
+    # Once the registration is gone, filenames cannot establish ownership.
+    [ -n "$caps_major" ] || return 0
+    if [ -L "$caps_dir" ] || { [ -e "$caps_dir" ] && [ ! -d "$caps_dir" ]; }; then
+        echo "ABORT: $caps_dir must be a real directory." >&2
+        return 1
+    fi
+    [ -d "$caps_dir" ] || return 0
+    # Check every owned node before removing any. A known filename alone does
+    # not authorize deleting a link, a different device, or another file type.
+    for minor in 1 2 4323; do
+        cap_node="$caps_dir/nvidia-cap${minor}"
+        [ ! -L "$cap_node" ] && [ -c "$cap_node" ] || continue
+        current_dev=$(stat -Lc '%t:%T' "$cap_node") || return 1
+        want_dev=$(printf '%x:%x' "$caps_major" "$minor") || return 1
+        [ "$current_dev" = "$want_dev" ] || continue
+        if is_mounted "$cap_node"; then
+            echo "ABORT: capability node $cap_node is mounted." >&2
+            return 1
+        else
+            [ "$?" -eq 1 ] || return 1
+        fi
+        owned_nodes+=("$cap_node")
+    done
+    for cap_node in "${owned_nodes[@]}"; do
+        rm -f -- "$cap_node" || return 1
+    done
+}
+
+reconcile_caps() {
+    local caps_dir=/dev/nvidia-caps caps_major minor cap_node want_dev
+    local -A current_devices=()
+    caps_major=$(read_caps_major) || return 1
+    # Cleanup needs the old registration and belongs before module teardown.
+    [ -n "$caps_major" ] || return 0
+    if [ -L "$caps_dir" ] || { [ -e "$caps_dir" ] && [ ! -d "$caps_dir" ]; }; then
+        echo "ABORT: $caps_dir must be a real directory." >&2
+        return 1
+    fi
     if [ ! -d "$caps_dir" ]; then
-        [ -n "$caps_major" ] || return 0
         mkdir -p -m 755 -- "$caps_dir" || return 1
     fi
     if [ -L "$caps_dir" ] || [ ! -d "$caps_dir" ]; then
@@ -244,15 +292,7 @@ reconcile_caps() {
     done
     for minor in 1 2 4323; do
         cap_node="$caps_dir/nvidia-cap${minor}"
-        if [ -z "$caps_major" ]; then
-            # With no registration, remove only previously generated device
-            # nodes. Links and unrelated entries retain their owners.
-            if [ -n "${current_devices[$minor]:-}" ]; then
-                rm -f -- "$cap_node" || return 1
-            fi
-            continue
-        fi
-        want_dev=$(printf '%x:%x' "$caps_major" "$minor")
+        want_dev=$(printf '%x:%x' "$caps_major" "$minor") || return 1
         [ "${current_devices[$minor]:-}" != "$want_dev" ] || continue
         if [ -e "$cap_node" ] || [ -L "$cap_node" ]; then
             rm -f -- "$cap_node" || return 1
@@ -319,6 +359,10 @@ case "$MODE" in
         check_binding_environment || exit 1
         reconcile_caps || exit 1
         ;;
+    --unbind-caps)
+        check_binding_environment || exit 1
+        unbind_caps || exit 1
+        ;;
     --unbind)
         for dst in /dev/nvidiactl /dev/nvidia-uvm /dev/nvidia-modeset /dev/nvidia[0-9]*; do
             [ -e "$dst" ] || continue
@@ -326,10 +370,8 @@ case "$MODE" in
             unbind_one "$dst"
         done
         if [ "$SELECTIVE" -eq 0 ] && [ ! -d /sys/module/nvidia ] && [ -d /dev/nvidia-caps ]; then
-            for cap_node in /dev/nvidia-caps/nvidia-cap1 /dev/nvidia-caps/nvidia-cap2 /dev/nvidia-caps/nvidia-cap4323; do
-                [ -c "$cap_node" ] && rm -f "$cap_node"
-            done
-            rmdir /dev/nvidia-caps 2>/dev/null || true
+            check_binding_environment || exit 1
+            unbind_caps || exit 1
         fi
         ;;
 esac

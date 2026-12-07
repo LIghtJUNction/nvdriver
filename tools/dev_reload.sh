@@ -141,7 +141,29 @@ apply_saved_aliases() (
     # Keep splitting and positional parameters local to this subshell.
     # shellcheck disable=SC2086
     set -- $SAVED_ALIASES
+    if [ "$alias_mode" = --bind ]; then
+        alias_status=0
+        # A missing source must not prevent recovery of the other saved aliases.
+        for alias_name do
+            if ! sudo bash tools/bind_dev_nodes.sh --bind --only "$alias_name"; then
+                echo "failed to restore /dev/$alias_name" >&2
+                alias_status=1
+            fi
+        done
+        exit "$alias_status"
+    fi
     sudo bash tools/bind_dev_nodes.sh "$alias_mode" --only "$@"
+)
+
+restore_saved_devices() (
+    restore_status=0
+    apply_saved_aliases --bind || restore_status=1
+    # Capability nodes and standard aliases can recover independently.
+    if ! sudo bash tools/bind_dev_nodes.sh --reconcile-caps; then
+        echo "failed to reconcile capability device nodes" >&2
+        restore_status=1
+    fi
+    exit "$restore_status"
 )
 
 SAVED_ALIASES=""
@@ -162,14 +184,26 @@ if [ -e /sys/module/nvidia_rs ]; then
     # Mounted aliases keep old inodes across reload. Preserve the exact set.
     if ! apply_saved_aliases --unbind; then
         echo "failed to unbind /dev/nvidia* node aliases; aborting reload" >&2
-        apply_saved_aliases --bind || echo "failed to restore original device aliases" >&2
+        restore_saved_devices || echo "failed to restore all original device nodes" >&2
+        [ "$PERSISTED" -eq 0 ] || sudo systemctl start nvidia-persistenced 2>/dev/null
+        exit 1
+    fi
+    # Prove ownership while the old dynamic caps major is still registered.
+    # After unregistering it, an identical major may belong to another driver.
+    if ! sudo bash tools/bind_dev_nodes.sh --unbind-caps; then
+        echo "failed to remove old capability device nodes; aborting reload" >&2
+        restore_saved_devices || echo "failed to restore all original device nodes" >&2
         [ "$PERSISTED" -eq 0 ] || sudo systemctl start nvidia-persistenced 2>/dev/null
         exit 1
     fi
     if [ "$RELOAD_DRM" -ne 0 ]; then
-        if ! rmmod_wait nvidia_rs_drm; then
-            apply_saved_aliases --bind || echo "failed to restore original device aliases" >&2
-            [ "$PERSISTED" -eq 0 ] || sudo systemctl start nvidia-persistenced 2>/dev/null
+        rmmod_rc=0
+        rmmod_wait nvidia_rs_drm || rmmod_rc=$?
+        if [ "$rmmod_rc" -ne 0 ]; then
+            if [ "$rmmod_rc" -ne 124 ]; then
+                restore_saved_devices || echo "failed to restore all original device nodes" >&2
+                [ "$PERSISTED" -eq 0 ] || sudo systemctl start nvidia-persistenced 2>/dev/null
+            fi
             exit 1
         fi
     fi
@@ -181,8 +215,10 @@ if [ -e /sys/module/nvidia_rs ]; then
                 # shellcheck disable=SC2086
                 sudo insmod "$DRM_KO" $DRM_ARGS || echo "failed to restore $DRM_KO after nvidia_rs_modeset rmmod failure" >&2
             fi
-            apply_saved_aliases --bind || echo "failed to restore original device aliases" >&2
-            [ "$PERSISTED" -eq 0 ] || sudo systemctl start nvidia-persistenced 2>/dev/null
+            if [ "$rmmod_rc" -ne 124 ]; then
+                restore_saved_devices || echo "failed to restore all original device nodes" >&2
+                [ "$PERSISTED" -eq 0 ] || sudo systemctl start nvidia-persistenced 2>/dev/null
+            fi
             exit 1
         fi
     fi
@@ -201,24 +237,37 @@ if [ -e /sys/module/nvidia_rs ]; then
         if ! wait "$UNBIND" || [ -e "$d" ]; then
             echo "unbind of ${d##*/} failed; not attempting rmmod or insmod." >&2
             sudo journalctl -k --no-pager --since "$STAMP" | tail -20
+            restore_saved_devices || echo "failed to restore all original device nodes" >&2
             exit 1
         fi
     done
-    rmmod_wait nvidia_rs || exit 1
+    rmmod_rc=0
+    rmmod_wait nvidia_rs || rmmod_rc=$?
+    if [ "$rmmod_rc" -ne 0 ]; then
+        if [ "$rmmod_rc" -ne 124 ]; then
+            restore_saved_devices || echo "failed to restore all original device nodes" >&2
+        fi
+        exit 1
+    fi
 fi
 
-sudo insmod "$KO" "$@" || { echo "insmod failed"; sudo journalctl -k --no-pager --since "$STAMP" | tail -30; exit 1; }
-if [ "$RELOAD_MODESET" -ne 0 ]; then
+load_status=0
+sudo insmod "$KO" "$@" || { echo "insmod failed"; sudo journalctl -k --no-pager --since "$STAMP" | tail -30; load_status=1; }
+if [ "$load_status" -eq 0 ] && [ "$RELOAD_MODESET" -ne 0 ]; then
     # shellcheck disable=SC2086
-    sudo insmod "$MODESET_KO" $MODESET_ARGS || { echo "insmod $MODESET_KO failed"; sudo journalctl -k --no-pager --since "$STAMP" | tail -30; exit 1; }
+    sudo insmod "$MODESET_KO" $MODESET_ARGS || { echo "insmod $MODESET_KO failed"; sudo journalctl -k --no-pager --since "$STAMP" | tail -30; load_status=1; }
 fi
-if [ "$RELOAD_DRM" -ne 0 ]; then
+if [ "$load_status" -eq 0 ] && [ "$RELOAD_DRM" -ne 0 ]; then
     # shellcheck disable=SC2086
-    sudo insmod "$DRM_KO" $DRM_ARGS || { echo "insmod $DRM_KO failed"; sudo journalctl -k --no-pager --since "$STAMP" | tail -30; exit 1; }
+    sudo insmod "$DRM_KO" $DRM_ARGS || { echo "insmod $DRM_KO failed"; sudo journalctl -k --no-pager --since "$STAMP" | tail -30; load_status=1; }
 fi
-sudo udevadm settle || exit 1
-sudo bash tools/bind_dev_nodes.sh --reconcile-caps || { echo "failed to reconcile capability device nodes" >&2; exit 1; }
-apply_saved_aliases --bind || { echo "failed to rebind /dev/nvidia* node aliases" >&2; exit 1; }
+if [ -e /sys/module/nvidia_rs ]; then
+    # A failed display-module load or udev settle can still leave healthy core
+    # nodes. Restore everything available without hiding the original failure.
+    sudo udevadm settle || load_status=1
+    restore_saved_devices || load_status=1
+fi
+[ "$load_status" -eq 0 ] || exit 1
 sudo journalctl -k --no-pager --since "$STAMP" -g 'nvidia_rs' | grep -v 'TRACE' | tail -40
 if [ -e /dev/nvidia-modeset ]; then
     ls -l /dev/nvidiactl /dev/nvidia0 /dev/nvidia-uvm /dev/nvidia-modeset 2>&1
