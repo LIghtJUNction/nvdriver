@@ -27,6 +27,12 @@ Run the same reload command with the original BDF and compatible module images.
 The recovery plan is tied to the PCI address, current boot and running kernel.
 Its contents are validated JSON data; shell commands are never read from it.
 
+Saved display-module flags describe what recovery must restore. Reload also
+checks which modules are loaded now. A display dependency absent from the
+original plan blocks new teardown; it is not silently adopted into that plan or
+removed on the operator's behalf. Modules already absent on a retry are not
+removed again.
+
 The supervisor passes its transaction lock to child commands. On cancellation,
 it returns after the reload shell exits and closes only its own lock descriptor.
 A command still running or blocked inside the kernel keeps the inherited lock
@@ -160,13 +166,31 @@ mismatched node causes refusal. Capability teardown and receipt restoration
 require the original real directory.
 
 Default provisioning shares the reload transaction locks. Full binding,
-`--reconcile-caps` without `--only-removed`, and installer `--check-layout`
-preflight refuse while a reload worker holds either recovery lock or either
-recovery journal remains. This also covers the installed device-node service: it
-cannot create a removed node at default permissions while recovery lacks
-confirmed metadata. The helper treats any journal as a reason to stop; malformed
-or pending records do not authorize provisioning. Selected aliases and explicit
+full unbind, `--reconcile-caps` without `--only-removed`, and installer
+`--check-layout` preflight refuse while a reload worker holds either recovery
+lock or either recovery journal remains. Full unbind keeps those locks through
+device cleanup. The updated installed device-node service therefore cannot
+create default-permission nodes or discard capability receipts by stopping
+during recovery. The helper treats any journal as a reason to stop; malformed or
+pending records do not authorize these operations. Selected aliases and explicit
 receipt-based recovery remain available to the transaction that owns recovery.
+
+`--check-recovery` checks only this coordination state. It does not inspect or
+change device paths. Uninstall runs it before stopping services, including on
+stock-driver rollback and core-absent paths, and retains recovery tools when the
+check fails. The full unbind step checks again and holds the locks while changing
+devices. These checks do not make the entire installer or uninstaller one atomic
+transaction. Checking can create private coordination files under `/run`.
+
+Before a fresh plan or another destructive retry, reload also checks the managed
+`nvdriver-devnodes.service` deployment. A loaded service must use the supported
+unit and the same binding helper as the checkout, with no pending start or stop.
+An older installed helper cannot honor a new journal merely because the checkout
+was updated. An explicitly masked, inactive service is another accepted state;
+a service that is only disabled can still be started. An unknown deployment or
+inspection failure stops reload before new teardown. Pending independent
+recovery remains available. Reload reports the prerequisite and does not update
+or mask the service itself.
 
 Capability-node staging and metadata changes require a real directory owned by
 root with no group or world write permission. A writable directory lets another

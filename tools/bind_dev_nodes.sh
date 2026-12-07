@@ -14,6 +14,7 @@ usage() {
     echo "       $0 --unbind-caps [--expect-directory DEVICE:INODE]"
     echo "       $0 --restore-caps RECEIPT..."
     echo "       $0 --check-layout"
+    echo "       $0 --check-recovery"
     echo "       $0 -h|--help"
     echo "Default: --bind. ALIAS is nvidiactl, nvidia-uvm, nvidia-modeset or nvidiaN."
     echo "Caps receipts: minor:mode:uid:gid:directory-device:directory-inode."
@@ -62,7 +63,7 @@ case "$MODE" in
             shift 2
         fi
         ;;
-    --check-layout)
+    --check-layout|--check-recovery)
         [ "$#" -eq 1 ] || { usage >&2; exit 2; }
         shift
         ;;
@@ -111,8 +112,8 @@ selected() {
     [ "$SELECTIVE" -eq 0 ] || [ -n "${SELECTED[$1]:-}" ]
 }
 
-# Provisioning must not race either reload transaction or replace its saved
-# restrictions with defaults. Recovery uses explicit aliases/removal receipts.
+# Default device operations must not race either reload transaction or discard
+# its saved state. Recovery uses explicit aliases and removal receipts.
 # Keep independent flock descriptions open until this process and its children
 # exit; an inherited reload descriptor never grants a provisioning bypass.
 PROVISION_LOCK_FDS=()
@@ -132,7 +133,11 @@ read_provision_directory() {
 
 read_provision_lock() {
     local metadata
-    if [ -L "$1" ] || [ ! -f "$1" ]; then
+    if [ -L "$1" ]; then
+        echo "ABORT: recovery lock must not be a symbolic link: $1." >&2
+        return 1
+    fi
+    if [ ! -f "$1" ]; then
         echo "ABORT: recovery lock must be a real regular file: $1." >&2
         return 1
     fi
@@ -144,8 +149,31 @@ read_provision_lock() {
     PROVISION_LOCK_METADATA="$metadata"
 }
 
+create_provision_lock() (
+    local directory="$1" expected_dir="$2" temporary observed
+    cd -P -- "$directory" || return 1
+    observed=$(stat -Lc '%d:%i' -- .) || return 1
+    [ "$observed" = "$expected_dir" ] || return 1
+    read_provision_directory "$directory" || return 1
+    [ "$PROVISION_DIR_ID" = "$expected_dir" ] || return 1
+    # mktemp requests mode 0600 at creation. An inherited default ACL can
+    # override umask for a shell redirection that instead requests 0666.
+    temporary=$(umask 077; mktemp -- .lock.XXXXXXXX) || return 1
+    trap 'rm -f -- "$temporary"' EXIT
+    read_provision_lock "$temporary" || return 1
+    read_provision_directory "$directory" || return 1
+    [ "$PROVISION_DIR_ID" = "$expected_dir" ] || return 1
+    # Publish without replacing a concurrently created lock. A concurrent
+    # winner must pass the same validation before it can be opened or locked.
+    if ! ln -T -- "$temporary" ./lock; then
+        [ -e ./lock ] || [ -L ./lock ] || return 1
+    fi
+    rm -- "$temporary" || return 1
+    trap - EXIT
+)
+
 guard_provisioning() {
-    local directory lock_path dir_id lock_metadata fd fd_metadata old_umask
+    local directory lock_path dir_id lock_metadata fd fd_metadata
     for directory in /run/nvdriver-dev-reload-caps /run/nvidia-rs-dev-reload; do
         if [ ! -e "$directory" ] && [ ! -L "$directory" ]; then
             (umask 077; mkdir -m 700 -- "$directory") || return 1
@@ -153,24 +181,18 @@ guard_provisioning() {
         read_provision_directory "$directory" || return 1
         dir_id="$PROVISION_DIR_ID"
         lock_path="$directory/lock"
-        lock_metadata=""
-        if [ -e "$lock_path" ] || [ -L "$lock_path" ]; then
-            read_provision_lock "$lock_path" || return 1
-            lock_metadata="$PROVISION_LOCK_METADATA"
+        if [ ! -e "$lock_path" ] && [ ! -L "$lock_path" ]; then
+            create_provision_lock "$directory" "$dir_id" || return 1
         fi
-        old_umask=$(umask)
-        umask 077
-        if exec {fd}<>"$lock_path"; then
-            umask "$old_umask"
-        else
-            umask "$old_umask"
-            return 1
-        fi
+        read_provision_lock "$lock_path" || return 1
+        lock_metadata="$PROVISION_LOCK_METADATA"
+        # Read-only open has no O_CREAT fallback if the inspected path vanishes.
+        exec {fd}<"$lock_path" || return 1
         PROVISION_LOCK_FDS+=("$fd")
         read_provision_directory "$directory" || return 1
         [ "$PROVISION_DIR_ID" = "$dir_id" ] || return 1
         read_provision_lock "$lock_path" || return 1
-        if [ -n "$lock_metadata" ] && [ "$PROVISION_LOCK_METADATA" != "$lock_metadata" ]; then
+        if [ "$PROVISION_LOCK_METADATA" != "$lock_metadata" ]; then
             echo "ABORT: recovery lock changed while opening $lock_path." >&2
             return 1
         fi
@@ -178,7 +200,7 @@ guard_provisioning() {
         fd_metadata=$(stat -Lc '%u:%a:%h:%d:%i' -- "/proc/$$/fd/$fd") || return 1
         [ "$fd_metadata" = "$lock_metadata" ] || return 1
         if ! flock -n "$fd"; then
-            echo "ABORT: cannot acquire reload transaction lock; refusing default device provisioning." >&2
+            echo "ABORT: cannot acquire reload transaction lock; refusing device operation." >&2
             return 1
         fi
         read_provision_directory "$directory" || return 1
@@ -188,7 +210,7 @@ guard_provisioning() {
         fd_metadata=$(stat -Lc '%u:%a:%h:%d:%i' -- "/proc/$$/fd/$fd") || return 1
         [ "$fd_metadata" = "$lock_metadata" ] || return 1
         if [ -e "$directory/journal.json" ] || [ -L "$directory/journal.json" ]; then
-            echo "ABORT: recovery journal exists at $directory/journal.json; complete recovery before default device provisioning." >&2
+            echo "ABORT: recovery journal exists at $directory/journal.json; complete recovery before this device operation." >&2
             return 1
         fi
     done
@@ -976,6 +998,9 @@ case "$MODE" in
             reconcile_caps || exit 1
         fi
         ;;
+    --check-recovery)
+        guard_provisioning || exit 1
+        ;;
     --check-layout)
         guard_provisioning || exit 1
         check_caps_layout || exit 1
@@ -995,8 +1020,10 @@ case "$MODE" in
         ;;
     --unbind)
         if [ "$SELECTIVE" -eq 0 ]; then
-            # A caps refusal must leave working aliases mounted. The deletion
-            # pass repeats this same preflight against fresh observations.
+            guard_provisioning || exit 1
+            # Check caps ownership/layout before changing aliases, then repeat
+            # the preflight in the deletion pass. These locks serialize the
+            # participating tools, not unrelated privileged namespace writers.
             if [ -e /dev/nvidia-caps ] || [ -L /dev/nvidia-caps ]; then
                 check_binding_environment || exit 1
             fi

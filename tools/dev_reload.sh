@@ -141,6 +141,14 @@ read_bool_param() {
     esac
 }
 
+check_display_dependencies() {
+    if { [ "$RELOAD_MODESET" -eq 0 ] && [ -e /sys/module/nvidia_rs_modeset ]; } ||
+       { [ "$RELOAD_DRM" -eq 0 ] && [ -e /sys/module/nvidia_rs_drm ]; }; then
+        echo "refusing: a display module appeared outside the saved recovery plan" >&2
+        return 2
+    fi
+}
+
 if [ "$RECOVERY" -eq 0 ]; then
     if [ -e /sys/module/nvidia_rs_modeset ]; then
         RELOAD_MODESET=1
@@ -159,11 +167,8 @@ if [ "$RECOVERY" -eq 0 ]; then
             [ -z "$v" ] || DRM_ARGS="$DRM_ARGS $p=$v"
         done
     fi
-elif { [ "$RELOAD_MODESET" -eq 0 ] && [ -e /sys/module/nvidia_rs_modeset ]; } ||
-     { [ "$RELOAD_DRM" -eq 0 ] && [ -e /sys/module/nvidia_rs_drm ]; }; then
-    echo "refusing: a display module appeared outside the saved recovery plan" >&2
-    exit 2
 fi
+check_display_dependencies || exit "$?"
 # Paths are resolved from this invocation, never taken from journal contents.
 NEED_ROLLBACK=1
 if [ "$UNLOAD_ONLY" -ne 0 ] && [ ! -e /sys/module/nvidia_rs ] &&
@@ -432,6 +437,8 @@ fi
 if [ "$RECOVERY" -eq 0 ]; then
     state create "$NV_RS_DEV_RELOAD_BDF" "$RELOAD_MODESET" "$MODESET_ARGS" \
         "$RELOAD_DRM" "$DRM_ARGS" "$ALIASES" "$PERSISTED" || exit "$?"
+else
+    state check-service || exit "$?"
 fi
 
 if [ "$LOADED" -eq 1 ]; then
@@ -451,6 +458,14 @@ if [ "$LOADED" -eq 1 ]; then
         [ "$admission" != open ] || restore_before_prepare
         exit 1
     fi
+    # The saved flags describe recovery intent. Recheck live dependencies after
+    # service/holder inspection, before the first device-node or PCI mutation.
+    check_display_dependencies || {
+        result=$?
+        [ "$admission" != open ] || restore_before_prepare
+        echo "Display dependencies changed; keeping the plan unless its original state was fully restored." >&2
+        exit "$result"
+    }
     # Use the still-live registration to remove only its matching capability
     # nodes. Once the major is unregistered, filenames cannot prove ownership.
     caps_status=0
@@ -491,6 +506,11 @@ if [ "$LOADED" -eq 1 ]; then
             fi
             exit "$modeset_error"
         }
+    fi
+    if [ -e /sys/module/nvidia_rs_modeset ] || [ -e /sys/module/nvidia_rs_drm ]; then
+        echo "refusing: a live display dependency remains before firmware shutdown; keeping the recovery plan unless fully restored" >&2
+        [ "$admission" != open ] || restore_before_prepare
+        exit 2
     fi
     if [ -e "$TARGET" ] && [ -n "$prepare" ]; then
         # shellcheck disable=SC2016

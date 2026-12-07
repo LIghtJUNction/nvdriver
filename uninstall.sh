@@ -13,6 +13,17 @@ REMOVE_FIRMWARE=${REMOVE_FIRMWARE:-0}
 
 have_systemd() { command -v systemctl >/dev/null 2>&1; }
 
+check_reload_recovery() {
+  local source_dir helper
+  source_dir=$(cd -- "$(dirname -- "${BASH_SOURCE[0]}")" && pwd) || return 1
+  helper="$source_dir/tools/bind_dev_nodes.sh"
+  if [ ! -f "$helper" ]; then
+    echo "ERROR: $helper is missing; restore the checkout's device-node helper and retry." >&2
+    return 1
+  fi
+  sudo bash "$helper" --check-recovery
+}
+
 stock_provider_state() {
   local module state stock_uvm
   for module in nvidia nvidia_uvm; do
@@ -156,6 +167,14 @@ cleanup_dev_nodes() {
     sudo systemctl stop nvdriver-devnodes.service || return 1
   fi
 }
+
+# Check even stock-driver and core-absent rollback paths before stopping a
+# service or removing recovery tools. Full unbind checks again and holds the
+# same coordination locks while it changes device paths.
+if ! check_reload_recovery; then
+  echo "ABORT: reload recovery checks failed; uninstall stopped before service or device changes. Resolve the reported error and retry ./uninstall.sh." >&2
+  exit 1
+fi
 
 if [ "$UNLOAD" = "1" ]; then
   echo "== unload =="

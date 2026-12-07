@@ -9,6 +9,7 @@ Set NV_RELOAD_ALIAS_SCRIPT to test another script revision.
 """
 
 import fcntl
+import importlib.util
 import json
 import os
 from pathlib import Path
@@ -19,11 +20,16 @@ import sys
 import tempfile
 import time
 import unittest
+from contextlib import contextmanager
+from unittest import mock
 
 
 SOURCE = Path(os.environ.get(
     "NV_RELOAD_ALIAS_SCRIPT",
     str(Path(__file__).resolve().parents[2] / "tools" / "dev_reload.sh"),
+))
+INSTALL_SOURCE = Path(os.environ.get(
+    "NV_RELOAD_INSTALL_SCRIPT", str(Path(__file__).resolve().parents[2] / "install.sh"),
 ))
 BDF = "0000:01:00.0"
 ALIASES = ("nvidiactl", "nvidia0", "nvidia1", "nvidia-uvm", "nvidia-modeset")
@@ -105,6 +111,10 @@ elif name == "python3":
     helper.BOOT_ID = root / "proc/sys/kernel/random/boot_id"
     helper.DEV_DIR = root / "dev"
     helper.SYSTEM_PATH = os.environ["PATH"]
+    helper.INSTALLED_HELPER = root / "usr/local/sbin/nvdriver-bind-dev-nodes"
+    helper.MANAGED_UNIT = root / "etc/systemd/system/nvdriver-devnodes.service"
+    helper.UNIT_SEARCH_DIRS = tuple(root / path for path in (
+        "etc/systemd/system", "run/systemd/system", "usr/lib/systemd/system", "lib/systemd/system"))
     if args[1:2] == ["run"]:
         (root / "supervisor-process").write_text(str(os.getpid()))
     if args[1:] == ["check-lock"]:
@@ -142,12 +152,38 @@ if name == "mountpoint":
     sys.exit(0 if alias in mounted() else 32)
 elif name == "systemctl":
     service = root / "service-active"
+    if args[0] == "show":
+        if args[-1] == "nvidia-persistenced.service":
+            if config.get("persistence_query_failure") or (
+                    config.get("service_query_failure_after_stop") and (root / "service-stop-count").exists()):
+                sys.exit(1)
+            print("LoadState=" + config.get("persistence_load_state", "loaded"))
+            print("ActiveState=" + config.get("persistence_active_state", "active" if service.exists() else "inactive"))
+            sys.exit(0)
+        if config.get("devnodes_query_failure"):
+            sys.exit(4)
+        properties = {
+            "LoadState": "not-found", "ActiveState": "inactive", "SubState": "dead",
+            "MainPID": "0", "ControlPID": "0", "Job": "0", "FragmentPath": "",
+            "DropInPaths": "", "NeedDaemonReload": "no", "Type": "", "RemainAfterExit": "no",
+        }
+        properties.update(config.get("devnodes_properties", {}))
+        for key, value in properties.items():
+            if key != config.get("devnodes_missing_property"):
+                print(f"{key}={value}")
+        if config.get("devnodes_duplicate_property"):
+            print("MainPID=0")
+        sys.exit(0)
     if args[0] == "is-active":
+        if config.get("service_query_failure_after_stop") and (root / "service-stop-count").exists():
+            sys.exit(1)
         sys.exit(0 if service.exists() else 3)
     if args[0] == "stop":
         counter = root / "service-stop-count"
         count = int(counter.read_text()) + 1 if counter.exists() else 1
         counter.write_text(str(count))
+        if count == config.get("load_display_on_stop_at"):
+            (root / "sys/module" / config["late_display_module"]).mkdir(exist_ok=True)
         if count == config.get("service_stop_failure_at"):
             sys.exit(5)
         service.unlink(missing_ok=True)
@@ -528,6 +564,48 @@ class ReloadAliasSelectionTests(unittest.TestCase):
         (self.root / "config.json").write_text(json.dumps(self.config))
         (self.root / "commands.jsonl").unlink(missing_ok=True)
 
+    def companion(self):
+        spec = importlib.util.spec_from_file_location("reload_caps_direct_fixture", self.root / "tools/dev_reload_caps.py")
+        state = importlib.util.module_from_spec(spec)
+        spec.loader.exec_module(state)
+        state.OWNER_UID = os.geteuid()
+        state.STATE_DIR = self.journal.parent
+        state.BOOT_ID = self.root / "proc/sys/kernel/random/boot_id"
+        state.DEV_DIR = self.root / "dev"
+        state.INSTALLED_HELPER = self.root / "usr/local/sbin/nvdriver-bind-dev-nodes"
+        state.MANAGED_UNIT = self.root / "etc/systemd/system/nvdriver-devnodes.service"
+        state.UNIT_SEARCH_DIRS = tuple(self.root / path for path in (
+            "etc/systemd/system", "run/systemd/system", "usr/lib/systemd/system", "lib/systemd/system"))
+        return state
+
+    @contextmanager
+    def locked_companion(self):
+        state = self.companion()
+        state.STATE_DIR.mkdir(mode=0o700, exist_ok=True)
+        fd = os.open(state.STATE_DIR / "lock", os.O_RDWR | os.O_CREAT | os.O_NOFOLLOW, 0o600)
+        fcntl.flock(fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
+        try:
+            with mock.patch.dict(os.environ, {state.LOCK_ENV: str(fd)}):
+                yield state
+        finally:
+            os.close(fd)
+
+    def install_managed_service(self, *, legacy=False):
+        state = self.companion()
+        state.MANAGED_UNIT.parent.mkdir(parents=True, exist_ok=True)
+        state.MANAGED_UNIT.write_bytes(state.MANAGED_UNIT_BYTES)
+        state.MANAGED_UNIT.chmod(0o644)
+        state.INSTALLED_HELPER.parent.mkdir(parents=True, exist_ok=True)
+        state.INSTALLED_HELPER.write_bytes(
+            b"#!/bin/sh\necho legacy-helper-must-never-run >&2\nexit 99\n" if legacy
+            else (self.root / "tools/bind_dev_nodes.sh").read_bytes())
+        state.INSTALLED_HELPER.chmod(0o755)
+        self.retry_config(devnodes_properties={
+            "LoadState": "loaded", "ActiveState": "active", "SubState": "exited",
+            "FragmentPath": str(state.MANAGED_UNIT), "Type": "oneshot", "RemainAfterExit": "yes",
+        })
+        return state
+
     def assert_snapshot_restored(self):
         current = set(json.loads((self.root / "mounted.json").read_text()))
         self.assertEqual(current, self.wanted, self.result)
@@ -617,6 +695,223 @@ class ReloadAliasSelectionTests(unittest.TestCase):
                 str(path.readlink()) if path.is_symlink() else path.read_bytes(),
             ) for path in paths
         }
+
+    def assert_no_teardown(self):
+        self.assertFalse(self.calls("rmmod") + self.calls("insmod") + self.calls("tee") + self.calls("alias-helper"))
+        self.assertFalse(any(call[0] in ("start", "stop") for call in self.calls("systemctl")))
+
+    def test_managed_service_template_matches_installer(self):
+        import re
+        match = re.search(
+            r"sudo tee /etc/systemd/system/nvdriver-devnodes\.service[^\n]*<<'EOF'\n(.*?)\nEOF",
+            INSTALL_SOURCE.read_text(), re.S,
+        )
+        self.assertIsNotNone(match, "installer must expose the managed unit contract")
+        self.assertEqual(self.companion().MANAGED_UNIT_BYTES, (match.group(1) + "\n").encode())
+
+    def test_current_managed_service_allows_reload(self):
+        self.fixture({"nvidiactl", "nvidia1"})
+        self.install_managed_service()
+        result = self.run_reload()
+        self.assertEqual(result.returncode, 0, result)
+        self.assert_snapshot_restored()
+        self.assertFalse(self.journal.exists())
+
+    def test_legacy_managed_service_refuses_before_new_snapshot(self):
+        self.fixture({"nvidiactl", "nvidia1"})
+        self.install_managed_service(legacy=True)
+        original = self.node_identity()
+        result = self.run_reload()
+        self.assertEqual(result.returncode, 2, result)
+        self.assertIn("installed device-node helper does not match", result.stderr)
+        self.assertNotIn("legacy-helper-must-never-run", result.stderr)
+        self.assertFalse(self.journal.exists())
+        self.assertEqual(self.node_identity(), original)
+        self.assertTrue((self.root / "service-active").exists())
+        self.assert_no_teardown()
+
+    def test_masked_inactive_legacy_service_is_quiesced(self):
+        self.fixture(set())
+        self.install_managed_service(legacy=True)
+        properties = dict(self.config["devnodes_properties"], LoadState="masked", ActiveState="inactive", SubState="dead")
+        self.retry_config(devnodes_properties=properties)
+        result = self.run_reload()
+        self.assertEqual(result.returncode, 0, result)
+        self.assertNotIn("legacy-helper-must-never-run", result.stderr)
+
+    def test_unknown_or_running_managed_service_refuses_without_mutation(self):
+        self.fixture({"nvidia1"})
+        self.install_managed_service()
+        valid = dict(self.config["devnodes_properties"])
+        cases = (
+            {"MainPID": "123"}, {"ControlPID": "124"}, {"Job": "125 start"},
+            {"LoadState": "error"}, {"ActiveState": "activating", "SubState": "start"},
+            {"ActiveState": "failed", "SubState": "failed"}, {"NeedDaemonReload": "yes"},
+            {"Type": "simple"}, {"RemainAfterExit": "no"},
+            {"FragmentPath": "/unrecognized/custom.service"}, {"DropInPaths": "/custom/override.conf"},
+        )
+        original = self.node_identity()
+        for changed in cases:
+            with self.subTest(changed=changed):
+                self.retry_config(devnodes_properties={**valid, **changed})
+                result = self.run_reload()
+                self.assertEqual(result.returncode, 2, result)
+                self.assertFalse(self.journal.exists())
+                self.assertEqual(self.node_identity(), original)
+                self.assert_no_teardown()
+        for changed in ({"devnodes_query_failure": True}, {"devnodes_missing_property": "MainPID"},
+                        {"devnodes_duplicate_property": True}):
+            with self.subTest(changed=changed):
+                self.retry_config(devnodes_properties=valid, devnodes_query_failure=False,
+                                  devnodes_missing_property=None, devnodes_duplicate_property=False)
+                self.retry_config(**changed)
+                result = self.run_reload()
+                self.assertEqual(result.returncode, 2, result)
+                self.assertFalse(self.journal.exists())
+                self.assert_no_teardown()
+
+    def test_changed_or_unsafe_installed_files_refuse_before_new_snapshot(self):
+        self.fixture(set())
+        state = self.install_managed_service()
+        valid_unit = state.MANAGED_UNIT.read_bytes()
+        valid_helper = state.INSTALLED_HELPER.read_bytes()
+        for kind in ("custom-unit", "writable-unit", "writable-helper", "linked-helper", "missing-helper"):
+            with self.subTest(kind=kind):
+                state.MANAGED_UNIT.write_bytes(valid_unit)
+                state.MANAGED_UNIT.chmod(0o644)
+                state.INSTALLED_HELPER.unlink(missing_ok=True)
+                state.INSTALLED_HELPER.write_bytes(valid_helper)
+                state.INSTALLED_HELPER.chmod(0o755)
+                if kind == "custom-unit":
+                    state.MANAGED_UNIT.write_bytes(valid_unit + b"\n# customized deployment\n")
+                elif kind == "writable-unit":
+                    state.MANAGED_UNIT.chmod(0o666)
+                elif kind == "writable-helper":
+                    state.INSTALLED_HELPER.chmod(0o777)
+                else:
+                    state.INSTALLED_HELPER.unlink()
+                    if kind == "linked-helper":
+                        state.INSTALLED_HELPER.symlink_to(self.root / "tools/bind_dev_nodes.sh")
+                self.retry_config()
+                result = self.run_reload()
+                self.assertEqual(result.returncode, 2, result)
+                self.assertFalse(self.journal.exists())
+                self.assert_no_teardown()
+
+    def test_absent_systemctl_requires_no_managed_deployment_markers(self):
+        self.fixture(set())
+        with self.locked_companion() as state, mock.patch.object(state.shutil, "which", return_value=None):
+            state.check_managed_service()
+            self.assertFalse(state.persistence_state())
+            for marker in (state.INSTALLED_HELPER, state.MANAGED_UNIT,
+                           state.UNIT_SEARCH_DIRS[1] / (state.MANAGED_UNIT.name + ".d")):
+                with self.subTest(marker=marker):
+                    marker.parent.mkdir(parents=True, exist_ok=True)
+                    marker.touch()
+                    with self.assertRaisesRegex(state.Refusal, "cannot inspect managed"):
+                        state.check_managed_service()
+                    marker.unlink()
+
+    def test_destructive_retry_rechecks_installed_helper_but_pending_recovery_is_available(self):
+        self.fixture({"nvidiactl", "nvidia1"}, post_health_failure=True)
+        state = self.install_managed_service()
+        self.assertNotEqual(self.run_reload().returncode, 0)
+        saved = self.journal.read_bytes()
+        state.INSTALLED_HELPER.write_text("#!/bin/sh\nexit 99\n")
+        self.retry_config(post_health_failure=False)
+        original = self.node_identity()
+        result = self.run_reload()
+        self.assertEqual(result.returncode, 2, result)
+        self.assertIn("installed device-node helper does not match", result.stderr)
+        self.assertEqual(self.journal.read_bytes(), saved)
+        self.assertEqual(self.node_identity(), original)
+        self.assert_no_teardown()
+        # An already-pending original plan may still recover independent
+        # resources without executing the old service helper or doing teardown.
+        plan = json.loads(saved)
+        plan["cleanup_pending"] = True
+        self.journal.write_text(json.dumps(plan))
+        pending = self.journal.read_bytes()
+        (self.root / "sys/bus/pci/drivers/nvidia_rs" / BDF).symlink_to(self.root / "sys/bus/pci/devices" / BDF)
+        (self.root / "service-active").unlink(missing_ok=True)
+        self.retry_config()
+        result = self.run_reload()
+        self.assertEqual(result.returncode, 2, result)
+        self.assert_snapshot_restored()
+        self.assertTrue((self.root / "service-active").exists())
+        self.assertFalse(self.calls("rmmod") + self.calls("tee"))
+        self.assertFalse(any(call[0] == "show" and call[-1] == "nvdriver-devnodes.service"
+                             for call in self.calls("systemctl")))
+        self.assertFalse(any(call[0] != "--bind" for call in self.calls("alias-helper")))
+        self.assertEqual(self.journal.read_bytes(), pending)
+
+    def maximal_receipt_plan(self, *, reserve):
+        maximum = "7777:4294967294:4294967294:18446744073709551615:18446744073709551615"
+        receipts = [f"{minor}:{maximum}" for minor in (1, 2, 4323)]
+        plan = {"schema": 2, "bdf": BDF, "boot_id": "00000000-1111-2222-3333-444444444444",
+                "kernel_release": "fixture-kernel", "receipts": receipts if reserve else [],
+                "cleanup_pending": False, "original": {
+                    "aliases": [], "persistence_active": False,
+                    "modeset": {"loaded": False, "parameters": {}},
+                    "drm": {"loaded": False, "parameters": {}},
+                }}
+        aliases = plan["original"]["aliases"]
+        while True:
+            aliases.append(f"nvidia{1000000000 + len(aliases)}")
+            if len((json.dumps(plan, sort_keys=True, indent=2) + "\n").encode()) > 8192:
+                aliases.pop()
+                break
+        return plan, receipts
+
+    def test_original_snapshot_reserves_all_receipts_before_acceptance(self):
+        self.fixture(set())
+        plan, _ = self.maximal_receipt_plan(reserve=False)
+        with self.locked_companion() as state:
+            def command(argv, **options):
+                self.assertEqual(argv, ["uname", "-r"])
+                return subprocess.CompletedProcess(argv, 0, "fixture-kernel\n", "")
+            with mock.patch.object(state, "command", side_effect=command), mock.patch.object(state.shutil, "which", return_value=None):
+                with self.assertRaisesRegex(state.Refusal, "insufficient space"):
+                    state.record_original(BDF, "0", " ".join(plan["original"]["aliases"]), "0", "", "0", "")
+        self.assertFalse(self.journal.exists())
+        self.assert_caps(240)
+
+    def test_older_full_snapshot_refuses_cleanup_before_pending_or_unlink(self):
+        self.fixture(set())
+        plan, _ = self.maximal_receipt_plan(reserve=False)
+        with self.locked_companion() as state:
+            def command(argv, **options):
+                self.assertEqual(argv, ["uname", "-r"], "must not reach destructive helper")
+                return subprocess.CompletedProcess(argv, 0, "fixture-kernel\n", "")
+            with mock.patch.object(state, "command", side_effect=command):
+                state.write_plan(plan, BDF)  # Simulate a valid older journal.
+                saved = self.journal.read_bytes()
+                with self.assertRaisesRegex(state.Refusal, "insufficient space"):
+                    state.unbind_capabilities(BDF)
+                self.assertEqual(self.journal.read_bytes(), saved)
+        self.assert_caps(240)
+
+    def test_largest_reserved_snapshot_can_commit_maximum_receipts(self):
+        self.fixture(set())
+        plan, receipts = self.maximal_receipt_plan(reserve=True)
+        calls = []
+        with self.locked_companion() as state:
+            def command(argv, **options):
+                if argv == ["uname", "-r"]:
+                    return subprocess.CompletedProcess(argv, 0, "fixture-kernel\n", "")
+                self.assertEqual(argv, ["bash", "tools/bind_dev_nodes.sh", "--unbind-caps"])
+                self.assertTrue(json.loads(self.journal.read_text())["cleanup_pending"])
+                calls.append(argv)
+                return subprocess.CompletedProcess(argv, 0, "\n".join(receipts) + "\n", "")
+            with mock.patch.object(state, "command", side_effect=command), mock.patch.object(state.shutil, "which", return_value=None):
+                state.record_original(BDF, "0", " ".join(plan["original"]["aliases"]), "0", "", "0", "")
+                self.assertEqual(state.unbind_capabilities(BDF), 0)
+                saved = state.read_plan(BDF)
+                self.assertFalse(saved["cleanup_pending"])
+                self.assertEqual(saved["receipts"], receipts)
+                self.assertEqual(saved["original"], plan["original"])
+                self.assertLessEqual(self.journal.stat().st_size, state.MAX_BYTES)
+        self.assertEqual(len(calls), 1)
 
     def test_gpu_only_snapshot_and_module_arguments(self):
         self.fixture({"nvidia1"})
@@ -1362,6 +1657,10 @@ class ReloadAliasSelectionTests(unittest.TestCase):
         state.STATE_DIR = nodes.root / "run/nvdriver-dev-reload-caps"
         state.STATE_DIR.mkdir(parents=True, mode=0o700)
         state.DEV_DIR = nodes.root / "dev"
+        state.INSTALLED_HELPER = nodes.root / "usr/local/sbin/nvdriver-bind-dev-nodes"
+        state.MANAGED_UNIT = nodes.root / "etc/systemd/system/nvdriver-devnodes.service"
+        state.UNIT_SEARCH_DIRS = tuple(nodes.root / path for path in (
+            "etc/systemd/system", "run/systemd/system", "usr/lib/systemd/system", "lib/systemd/system"))
         state.BOOT_ID = nodes.root / "boot-id"
         state.BOOT_ID.write_text("00000000-1111-2222-3333-444444444444\n")
         lock = os.open(state.STATE_DIR / "lock", os.O_RDWR | os.O_CREAT | os.O_EXCL, 0o600)
@@ -1371,7 +1670,10 @@ class ReloadAliasSelectionTests(unittest.TestCase):
         try:
             with mock.patch.dict(os.environ, nodes.env, clear=True):
                 os.chdir(nodes.root)
-                state.record_original(BDF, "0", "", "0", "", "0", "")
+                # This helper-only harness has no systemd deployment. Keep
+                # detection local; never inspect the test runner's services.
+                with mock.patch.object(state.shutil, "which", return_value=None):
+                    state.record_original(BDF, "0", "", "0", "", "0", "")
                 with self.assertRaisesRegex(state.Refusal, "terminated without confirming complete receipts"):
                     state.unbind_capabilities(BDF)
                 journal = state.STATE_DIR / "journal.json"
@@ -1467,6 +1769,95 @@ class ReloadAliasSelectionTests(unittest.TestCase):
         self.assertEqual(self.node_identity(), original)
         self.assertFalse(self.calls("rmmod") + self.calls("insmod") + self.calls("alias-helper"))
         self.assertTrue((self.root / "service-active").exists())
+        self.assertFalse(self.journal.exists(), "fresh unmodified transaction must not block normal provisioning")
+
+    def test_holder_refusal_keeps_failed_service_recovery_and_existing_plan(self):
+        self.fixture({"nvidiactl", "nvidia1"}, holder_before_display=True, service_start_inactive=True)
+        original = self.node_identity()
+        result = self.run_reload()
+        self.assertNotEqual(result.returncode, 0, result)
+        self.assertFalse((self.root / "service-active").exists())
+        saved = self.journal.read_bytes()
+        self.assertTrue(json.loads(saved)["original"]["persistence_active"])
+        self.retry_config(service_start_inactive=False)
+        result = self.run_reload()
+        self.assertNotEqual(result.returncode, 0, result)
+        self.assertTrue((self.root / "service-active").exists())
+        self.assertEqual(self.node_identity(), original)
+        self.assertEqual(self.journal.read_bytes(), saved, "an earlier plan is never retired by this refusal")
+        self.assertFalse(self.calls("rmmod") + self.calls("insmod") + self.calls("alias-helper"))
+
+    def test_holder_retirement_requires_confirmed_inactive_original_service(self):
+        self.fixture({"nvidia1"}, holder_before_display=True)
+        (self.root / "service-active").unlink()
+        result = self.run_reload()
+        self.assertNotEqual(result.returncode, 0, result)
+        self.assertFalse(self.journal.exists())
+        self.retry_config(service_query_failure_after_stop=True)
+        (self.root / "service-stop-count").unlink()
+        result = self.run_reload()
+        self.assertNotEqual(result.returncode, 0, result)
+        self.assertTrue(self.journal.exists(), "failed state inspection must retain the fresh plan")
+        self.assertFalse(json.loads(self.journal.read_text())["original"]["persistence_active"])
+        self.assertFalse((self.root / "service-active").exists())
+
+    def test_fresh_persistence_query_failure_refuses_without_inventing_inactive_state(self):
+        self.fixture({"nvidiactl", "nvidia1"}, persistence_query_failure=True)
+        original = self.node_identity()
+        result = self.run_reload()
+        self.assertEqual(result.returncode, 2, result)
+        self.assertIn("cannot inspect the original persistence service state", result.stderr)
+        self.assertTrue((self.root / "service-active").exists())
+        self.assertFalse(self.journal.exists())
+        self.assertEqual(self.node_identity(), original)
+        self.assert_no_teardown()
+
+    def test_absent_persistence_service_allows_fresh_holder_journal_retirement(self):
+        self.fixture({"nvidia1"}, holder_before_display=True, persistence_load_state="not-found")
+        (self.root / "service-active").unlink()
+        result = self.run_reload()
+        self.assertEqual(result.returncode, 1, result)
+        self.assertFalse(self.journal.exists())
+        self.assertFalse((self.root / "service-active").exists())
+        self.assertFalse(self.calls("rmmod") + self.calls("insmod") + self.calls("alias-helper"))
+        self.assertFalse(any(call[0] == "start" for call in self.calls("systemctl")))
+
+    def test_retry_refuses_display_dependencies_missing_from_original_plan(self):
+        self.fixture({"nvidiactl", "nvidia1"}, post_health_failure=True)
+        self.assertNotEqual(self.run_reload().returncode, 0)
+        saved = self.journal.read_bytes()
+        self.assertFalse(json.loads(saved)["original"]["modeset"]["loaded"])
+        (self.root / "sys/bus/pci/drivers/nvidia_rs" / BDF).symlink_to(self.root / "sys/bus/pci/devices" / BDF)
+        original = self.node_identity()
+        for module in ("nvidia_rs_modeset", "nvidia_rs_drm"):
+            with self.subTest(module=module):
+                directory = self.root / "sys/module" / module
+                directory.mkdir()
+                self.retry_config(post_health_failure=False)
+                result = self.run_reload()
+                self.assertEqual(result.returncode, 2, result)
+                self.assertIn("not in the original reload plan", result.stderr)
+                self.assertTrue(directory.exists())
+                self.assertTrue((self.root / "sys/bus/pci/drivers/nvidia_rs" / BDF).exists())
+                self.assertEqual(self.journal.read_bytes(), saved)
+                self.assertEqual(self.node_identity(), original)
+                self.assert_no_teardown()
+                directory.rmdir()
+
+    def test_late_display_dependency_refuses_before_aliases_caps_or_pci_teardown(self):
+        self.fixture({"nvidiactl", "nvidia1"}, load_display_on_stop_at=1, late_display_module="nvidia_rs_modeset")
+        original = self.node_identity()
+        result = self.run_reload()
+        self.assertNotEqual(result.returncode, 0, result)
+        self.assertIn("live display module remains", result.stderr)
+        self.assertFalse(self.calls("rmmod") + self.calls("insmod") + self.calls("tee"))
+        self.assertTrue((self.root / "sys/bus/pci/drivers/nvidia_rs" / BDF).exists())
+        self.assertTrue((self.root / "sys/module/nvidia_rs_modeset").exists())
+        self.assertTrue((self.root / "service-active").exists())
+        self.assertFalse(any(call[0] != "--bind" for call in self.calls("alias-helper")))
+        self.assertEqual(self.node_identity(), original)
+        self.assert_snapshot_restored()
+        self.assertFalse(json.loads(self.journal.read_text())["original"]["modeset"]["loaded"])
 
     def test_display_removal_requires_restored_active_persistence(self):
         self.fixture({"nvidiactl", "nvidia1"}, modules=("nvidia_rs_drm",),

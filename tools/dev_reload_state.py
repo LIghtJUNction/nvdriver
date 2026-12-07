@@ -9,6 +9,7 @@ import os
 from pathlib import Path
 import re
 import secrets
+import shutil
 import signal
 import stat
 import subprocess
@@ -24,6 +25,28 @@ PCI_DEVICES = Path("/sys/bus/pci/devices")
 SYSTEM_PATH = "/usr/sbin:/usr/bin:/sbin:/bin"
 LOCK_ENV = "NV_RS_DEV_RELOAD_LOCK_FD"
 MAX_BYTES = 16384
+INSTALLED_HELPER = Path("/usr/local/sbin/nvdriver-bind-dev-nodes")
+MANAGED_UNIT = Path("/etc/systemd/system/nvdriver-devnodes.service")
+UNIT_SEARCH_DIRS = tuple(Path(path) for path in (
+    "/etc/systemd/system", "/run/systemd/system", "/usr/lib/systemd/system", "/lib/systemd/system",
+))
+# Keep this exact contract in sync with the unit emitted by install.sh. Checking
+# the known fragment avoids interpreting arbitrary systemd Exec* command text.
+MANAGED_UNIT_BYTES = b"""[Unit]
+Description=Bind-mount nvidia_rs character devices onto /dev/nvidia*
+After=systemd-modules-load.service systemd-udev-trigger.service
+Before=docker.service containerd.service nvidia-cdi-refresh.service nvidia-persistenced.service
+
+[Service]
+Type=oneshot
+RemainAfterExit=yes
+ExecStartPre=/bin/sh -c 'for i in $(seq 1 60); do [ -c /dev/nvidia-rs-rmapi-ctl ] && exit 0; sleep 1; done; exit 1'
+ExecStart=/usr/local/sbin/nvdriver-bind-dev-nodes --bind
+ExecStop=/usr/local/sbin/nvdriver-bind-dev-nodes --unbind
+
+[Install]
+WantedBy=multi-user.target
+"""
 BDF = re.compile(r"[0-9a-f]{4,8}:[0-9a-f]{2}:[01][0-9a-f]\.[0-7]")
 ALIAS = re.compile(r"nvidia(?:ctl|-uvm|-modeset|0|[1-9][0-9]{0,9})")
 CAP_RECEIPT = re.compile(
@@ -97,6 +120,83 @@ def command(argv, *, capture=False, check=True):
     if check and result.returncode:
         raise Refusal(f"command failed ({result.returncode}): {argv[0]}")
     return result
+
+
+def trusted_file_bytes(path):
+    fd = os.open(path, os.O_RDONLY | os.O_NONBLOCK | os.O_NOFOLLOW | os.O_CLOEXEC)
+    with os.fdopen(fd, "rb") as stream:
+        info = os.fstat(stream.fileno())
+        if (not stat.S_ISREG(info.st_mode) or info.st_uid != OWNER_UID
+                or stat.S_IMODE(info.st_mode) & 0o022 or info.st_nlink != 1
+                or info.st_size > 1024 * 1024):
+            raise Refusal("unsafe managed device-node service file")
+        data = stream.read(1024 * 1024 + 1)
+        if len(data) > 1024 * 1024:
+            raise Refusal("managed device-node service file is too large")
+        return data
+
+
+def managed_service_markers():
+    paths = [INSTALLED_HELPER]
+    for directory in UNIT_SEARCH_DIRS:
+        paths.extend((directory / MANAGED_UNIT.name, directory / (MANAGED_UNIT.name + ".d")))
+    for path in paths:
+        try:
+            path.lstat()
+        except FileNotFoundError:
+            continue
+        return True
+    return False
+
+
+def check_managed_service():
+    """Require the managed provisioner to honor journals, or be quiesced."""
+    inherited_lock()
+    guidance = ("update the installed nvdriver device-node helper and managed unit, "
+                "or mask the inactive nvdriver-devnodes.service before reloading")
+    if shutil.which("systemctl") is None:
+        if not managed_service_markers():
+            return
+        raise Refusal("cannot inspect managed device-node provisioning; " + guidance)
+    properties = ("LoadState", "ActiveState", "SubState", "MainPID", "ControlPID", "Job",
+                  "FragmentPath", "DropInPaths", "NeedDaemonReload", "Type", "RemainAfterExit")
+    result = command(["systemctl", "show", "--no-pager", "--all",
+                      *("--property=" + name for name in properties), "--", MANAGED_UNIT.name],
+                     capture=True, check=False)
+    if result.returncode or len(result.stdout) > 16384:
+        raise Refusal("cannot inspect managed device-node service; " + guidance)
+    values = {}
+    for line in result.stdout.splitlines():
+        key, separator, value = line.partition("=")
+        if not separator or key not in properties or key in values:
+            raise Refusal("unexpected managed device-node service state; " + guidance)
+        values[key] = value
+    if set(values) != set(properties):
+        raise Refusal("incomplete managed device-node service state; " + guidance)
+    if (values["MainPID"] != "0" or values["ControlPID"] != "0"
+            or values["Job"] not in ("", "0") or values["NeedDaemonReload"] != "no"):
+        raise Refusal("managed device-node service is not settled; " + guidance)
+    inactive = (values["ActiveState"], values["SubState"]) == ("inactive", "dead")
+    if values["LoadState"] == "not-found" and inactive and not managed_service_markers():
+        return
+    if values["LoadState"] == "masked" and inactive:
+        return
+    if (values["LoadState"] != "loaded"
+            or not (inactive or (values["ActiveState"], values["SubState"]) == ("active", "exited"))
+            or values["Type"] != "oneshot" or values["RemainAfterExit"] != "yes"
+            or values["FragmentPath"] != str(MANAGED_UNIT) or values["DropInPaths"]):
+        raise Refusal("unrecognized managed device-node service contract; " + guidance)
+    source = Path(__file__).resolve().with_name("bind_dev_nodes.sh")
+    try:
+        installed_unit = trusted_file_bytes(MANAGED_UNIT)
+        installed_helper = trusted_file_bytes(INSTALLED_HELPER)
+        current_helper = source.read_bytes()
+    except (OSError, Refusal) as error:
+        raise Refusal(f"cannot verify managed device-node deployment ({error}); {guidance}") from error
+    if installed_unit != MANAGED_UNIT_BYTES:
+        raise Refusal("managed device-node unit differs from install.sh; " + guidance)
+    if installed_helper != current_helper:
+        raise Refusal("installed device-node helper does not match this recovery-aware checkout; " + guidance)
 
 
 def identity(bdf):
@@ -258,6 +358,7 @@ def create_plan(args):
         "persistence_active": args.persisted == "1",
         "capabilities": {"receipts": [], "cleanup_pending": False},
     }
+    check_managed_service()
     write_plan(data, args.bdf)
 
 
@@ -543,6 +644,7 @@ def main():
     run.add_argument("cuda_libdir")
     run.add_argument("arguments", nargs=argparse.REMAINDER)
     sub.add_parser("check-lock")
+    sub.add_parser("check-service")
     sub.add_parser("aliases")
     sub.add_parser("abandon-missing", help="discard a validated plan only when its saved PCI device is absent")
     for action in ("load", "clear", "restore-aliases", "verify-restored", "caps-pending"):
@@ -563,6 +665,9 @@ def main():
             return 0
         inherited_lock()
         if args.action == "check-lock":
+            return 0
+        if args.action == "check-service":
+            check_managed_service()
             return 0
         if args.action == "aliases":
             print(" ".join(mounted_aliases()))
