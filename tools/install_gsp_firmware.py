@@ -165,6 +165,17 @@ def install_archives(sources, destdir):
                         raise ValueError(f"firmware archive verification failed: {source_file}")
                     staged.flush()
                     os.fchmod(staged.fileno(), 0o644)
+            # Check every final target after all destination directories exist.
+            # Replacing a directory is a predictable failure; reject it before
+            # marking or publishing any release. lstat preserves safe replacement
+            # of symlinks and other non-directory entries without following them.
+            for _, destination in staged_files:
+                try:
+                    info = destination.lstat()
+                except FileNotFoundError:
+                    continue
+                if stat.S_ISDIR(info.st_mode):
+                    raise ValueError(f"firmware destination is a directory: {destination}")
             # Readers must refuse an interrupted publication, even after the
             # process exits and releases the lock. Mark only this batch's
             # releases; reinstalling another release cannot certify them.
