@@ -103,6 +103,7 @@ if [ -n "$RECOVERY_DATA" ]; then
 $RECOVERY_DATA
 RECOVERY_PLAN
     RECOVERY=1
+    CAPS_REMOVED=$(state caps "$NV_RS_DEV_RELOAD_BDF" --check-directory) || exit "$?"
     echo "Resuming the saved reload recovery plan for $NV_RS_DEV_RELOAD_BDF."
 fi
 
@@ -234,7 +235,12 @@ restore_saved_devices() (
         state restore-aliases "$NV_RS_DEV_RELOAD_BDF" || restore_status=$?
     fi
     # A capability error must not prevent recovery of unrelated aliases.
-    sudo -n bash tools/bind_dev_nodes.sh --reconcile-caps || restore_status=$?
+    set -f
+    # Saved opaque receipts retain the original owner and restrictions even
+    # after a prior invocation removed the core or a new major was registered.
+    # shellcheck disable=SC2086
+    set -- $CAPS_REMOVED
+    sudo -n bash tools/bind_dev_nodes.sh --reconcile-caps "$@" || restore_status=$?
     return "$restore_status"
 )
 
@@ -403,11 +409,16 @@ if [ "$LOADED" -eq 1 ]; then
     fi
     # Use the still-live registration to remove only its matching capability
     # nodes. Once the major is unregistered, filenames cannot prove ownership.
-    CAPS_REMOVED=$(sudo -n bash tools/bind_dev_nodes.sh --unbind-caps) || {
-        result=$?
+    caps_status=0
+    state unbind-caps "$NV_RS_DEV_RELOAD_BDF" || caps_status=$?
+    # The state helper durably records completed receipts before returning.
+    # An interrupted/invalid receipt stream remains fenced in the journal and
+    # must not be treated as an empty set eligible for default reconstruction.
+    CAPS_REMOVED=$(state caps "$NV_RS_DEV_RELOAD_BDF") || exit "$?"
+    if [ "$caps_status" -ne 0 ]; then
         [ "$admission" != open ] || restore_before_prepare
-        exit "$result"
-    }
+        exit "$caps_status"
+    fi
     # Display modules must release their GPU state before the firmware shutdown gate.
     if [ "$RELOAD_DRM" -ne 0 ] && [ -e /sys/module/nvidia_rs_drm ]; then
         module_step 'rmmod nvidia_rs_drm' rmmod nvidia_rs_drm || {

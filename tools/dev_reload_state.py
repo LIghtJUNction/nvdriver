@@ -26,6 +26,10 @@ LOCK_ENV = "NV_RS_DEV_RELOAD_LOCK_FD"
 MAX_BYTES = 16384
 BDF = re.compile(r"[0-9a-f]{4,8}:[0-9a-f]{2}:[01][0-9a-f]\.[0-7]")
 ALIAS = re.compile(r"nvidia(?:ctl|-uvm|-modeset|0|[1-9][0-9]{0,9})")
+CAP_RECEIPT = re.compile(
+    r"(1|2|4323):([0-7]{4}):(0|[1-9][0-9]{0,9}):(0|[1-9][0-9]{0,9}):"
+    r"(0|[1-9][0-9]{0,19}):([1-9][0-9]{0,19})"
+)
 PARAMETERS = {
     "modeset": {"virtual_display": 1, "max_alloc_mb": (1 << 64) - 1},
     "drm": {"modeset": 1, "fbdev": 1, "compat_drm_name": 1},
@@ -117,10 +121,30 @@ def boolean(value):
         raise Refusal("recovery flag must be a JSON boolean")
 
 
+def validate_receipts(receipts):
+    if type(receipts) is not list or len(receipts) > 3:
+        raise Refusal("invalid capability receipt list")
+    minors = []
+    directories = set()
+    for receipt in receipts:
+        match = CAP_RECEIPT.fullmatch(receipt) if type(receipt) is str else None
+        if match is None:
+            raise Refusal("invalid capability removal receipt")
+        minor, _mode, uid, gid, device, inode = match.groups()
+        if max(int(uid), int(gid)) > (1 << 32) - 2 or max(int(device), int(inode)) > (1 << 64) - 1:
+            raise Refusal("capability receipt number is out of range")
+        minors.append(int(minor))
+        directories.add((device, inode))
+    if minors != sorted(set(minors)) or len(directories) > 1:
+        raise Refusal("capability receipts are not a canonical single-directory set")
+    return receipts
+
+
 def validate(data, bdf):
-    keys(data, ("schema", "bdf", "boot_id", "kernel_release", "modules", "aliases", "persistence_active"))
-    if type(data["schema"]) is not int or data["schema"] != 1:
+    if type(data) is not dict or type(data.get("schema")) is not int or data["schema"] not in (1, 2):
         raise Refusal("unsupported recovery journal schema")
+    expected = ("schema", "bdf", "boot_id", "kernel_release", "modules", "aliases", "persistence_active")
+    keys(data, expected + (("capabilities",) if data["schema"] == 2 else ()))
     if type(data["bdf"]) is not str or not BDF.fullmatch(data["bdf"]):
         raise Refusal("invalid saved recovery BDF")
     if (data["bdf"], data["boot_id"], data["kernel_release"]) != identity(data["bdf"] if bdf is None else bdf):
@@ -146,6 +170,10 @@ def validate(data, bdf):
         raise Refusal("invalid recovery alias name")
     if aliases != sorted(set(aliases)):
         raise Refusal("recovery alias list is not canonical")
+    if data["schema"] == 2:
+        keys(data["capabilities"], ("receipts", "cleanup_pending"))
+        boolean(data["capabilities"]["cleanup_pending"])
+        validate_receipts(data["capabilities"]["receipts"])
     return data
 
 
@@ -221,15 +249,20 @@ def create_plan(args):
     if args.persisted not in ("0", "1"):
         raise Refusal("invalid persistence-service snapshot")
     data = {
-        "schema": 1, "bdf": bdf, "boot_id": boot, "kernel_release": kernel,
+        "schema": 2, "bdf": bdf, "boot_id": boot, "kernel_release": kernel,
         "modules": {
             "modeset": module_data("modeset", args.modeset, args.modeset_args),
             "drm": module_data("drm", args.drm, args.drm_args),
         },
         "aliases": sorted(args.aliases.split()),
         "persistence_active": args.persisted == "1",
+        "capabilities": {"receipts": [], "cleanup_pending": False},
     }
-    validate(data, args.bdf)
+    write_plan(data, args.bdf)
+
+
+def write_plan(data, bdf):
+    validate(data, bdf)
     encoded = (json.dumps(data, sort_keys=True, indent=2) + "\n").encode()
     if len(encoded) > MAX_BYTES:
         raise Refusal("recovery snapshot is too large")
@@ -250,6 +283,59 @@ def create_plan(args):
         except FileNotFoundError:
             pass
         os.close(dfd)
+
+
+def capability_receipts(data):
+    if data["schema"] != 2:
+        raise Refusal("legacy recovery journal has no capability permissions; automatic recovery cannot infer them")
+    if data["capabilities"]["cleanup_pending"]:
+        raise Refusal("capability cleanup was interrupted before its receipts were confirmed; keeping the recovery journal")
+    return data["capabilities"]["receipts"]
+
+
+def check_capability_directory(receipts):
+    if not receipts:
+        return
+    expected = tuple(map(int, receipts[0].split(":")[-2:]))
+    current = (DEV_DIR / "nvidia-caps").lstat()
+    if not stat.S_ISDIR(current.st_mode) or (current.st_dev, current.st_ino) != expected:
+        raise Refusal("capability directory was replaced since its original removal")
+
+
+def unbind_capabilities(bdf):
+    data = read_plan(bdf, required=True)
+    saved = capability_receipts(data)
+    check_capability_directory(saved)
+    # Fence an interrupted state-helper transaction before invoking cleanup.
+    # This does not make each external unlink/receipt pair atomic; an abnormal
+    # helper exit or interrupted receipt persistence must leave uncertainty
+    # durable so that a later invocation cannot infer missing permissions.
+    data["capabilities"]["cleanup_pending"] = True
+    write_plan(data, bdf)
+    result = command(["bash", "tools/bind_dev_nodes.sh", "--unbind-caps"], capture=True, check=False)
+    if result.stderr:
+        sys.stderr.write(result.stderr)
+    if len(result.stdout) > 4096:
+        raise Refusal("capability cleanup returned too much receipt data")
+    removed = validate_receipts(result.stdout.splitlines())
+    if saved and removed and saved[0].split(":")[-2:] != removed[0].split(":")[-2:]:
+        raise Refusal("new capability receipts refer to a different directory")
+    # The earliest receipt is authoritative. Nodes recreated by a later core
+    # must never replace the original restrictions with their default metadata.
+    combined = {receipt.split(":", 1)[0]: receipt for receipt in saved}
+    for receipt in removed:
+        combined.setdefault(receipt.split(":", 1)[0], receipt)
+    receipts = [combined[minor] for minor in sorted(combined, key=int)]
+    validate_receipts(receipts)
+    data["capabilities"]["receipts"] = receipts
+    if result.returncode < 0 or result.returncode >= 128:
+        write_plan(data, bdf)
+        raise Refusal("capability cleanup terminated without confirming complete receipts")
+    # A normal helper failure still reports every completed deletion. Persist
+    # that partial set before allowing the shell to attempt safe rollback.
+    data["capabilities"]["cleanup_pending"] = False
+    write_plan(data, bdf)
+    return result.returncode
 
 
 def print_plan(data):
@@ -285,6 +371,7 @@ def restore_aliases(bdf):
 
 def verify_restored(bdf):
     data = read_plan(bdf, required=True)
+    capability_receipts(data)
     for name, saved in data["modules"].items():
         path = MODULE_DIR / ("nvidia_rs_" + name)
         if path.is_dir() != saved["loaded"]:
@@ -465,6 +552,10 @@ def main():
     sub.add_parser("abandon-missing", help="discard a validated plan only when its saved PCI device is absent")
     for action in ("load", "clear", "restore-aliases", "verify-restored"):
         sub.add_parser(action).add_argument("bdf")
+    caps = sub.add_parser("caps")
+    caps.add_argument("bdf")
+    caps.add_argument("--check-directory", action="store_true")
+    sub.add_parser("unbind-caps").add_argument("bdf")
     create = sub.add_parser("create")
     for name in ("bdf", "modeset", "modeset_args", "drm", "drm_args", "aliases", "persisted"):
         create.add_argument(name)
@@ -486,6 +577,13 @@ def main():
                 print_plan(data)
         elif args.action == "create":
             create_plan(args)
+        elif args.action == "caps":
+            receipts = capability_receipts(read_plan(args.bdf, required=True))
+            if args.check_directory:
+                check_capability_directory(receipts)
+            print(" ".join(receipts))
+        elif args.action == "unbind-caps":
+            return unbind_capabilities(args.bdf)
         elif args.action == "clear":
             clear_plan(args.bdf)
         elif args.action == "restore-aliases":
