@@ -448,6 +448,8 @@ use std::sync::Mutex;
 const EBUSY: i32 = -16;
 static LOCKED: AtomicBool = AtomicBool::new(false);
 static TEARDOWN_ERROR: AtomicI32 = AtomicI32::new(0);
+static RUSD_UNLINK_ERROR: AtomicI32 = AtomicI32::new(0);
+static RUSD_UNLINK_CALLS: AtomicU32 = AtomicU32::new(0);
 static EVENTS: Mutex<Vec<(&str, u32)>> = Mutex::new(Vec::new());
 static ROUTES: Mutex<Vec<u32>> = Mutex::new(Vec::new());
 struct Ga10xGpu {
@@ -455,12 +457,38 @@ struct Ga10xGpu {
     pci: *mut c_void,
     gmc_dsn: u64,
     gmc_rearm_on_clean_stop: bool,
+    rusd_linked: bool,
+    rusd_may_be_linked: bool,
+    rusd_unlink_attempted: bool,
 }
 impl Ga10xGpu {
+    @@RUSD_UNLINK@@
+
+    // The RUSD helper is production code; the firmware stop remains an injected boundary.
     fn teardown(&mut self) -> Result<(), i32> {
         assert!(LOCKED.load(Ordering::SeqCst));
+        self.rusd_unlink();
         EVENTS.lock().unwrap().push(("teardown", self.gpu_id));
         match TEARDOWN_ERROR.load(Ordering::SeqCst) { 0 => Ok(()), error => Err(error) }
+    }
+    fn internal_control(&mut self, command: u32, _params: &mut [u8]) -> Result<(), i32> {
+        assert!(LOCKED.load(Ordering::SeqCst));
+        assert_eq!(command, nv_rs_core::rmapi::rusd::cmd_init_user_shared_data());
+        RUSD_UNLINK_CALLS.fetch_add(1, Ordering::SeqCst);
+        match RUSD_UNLINK_ERROR.load(Ordering::SeqCst) { 0 => Ok(()), error => Err(error) }
+    }
+}
+mod nv_rs_core {
+    pub mod rmapi {
+        pub mod rusd {
+            // Byte encoding has its own core tests. This boundary checks the unlink's intent.
+            pub fn init_params(link: bool, dma: u64) -> [u8; 0] {
+                assert!(!link);
+                assert_eq!(dma, 0);
+                []
+            }
+            pub fn cmd_init_user_shared_data() -> u32 { 0x2080_0afe }
+        }
     }
 }
 impl Drop for Ga10xGpu {
@@ -510,11 +538,14 @@ fn reset() {
         slot.gpu_id.store(0, Ordering::SeqCst);
         slot.state.store(FREE, Ordering::SeqCst);
     }
-    for attempt in GMC_TRIED.iter() {
-        attempt.store(0, Ordering::SeqCst);
+    for (id, dsn) in GMC_TRIED_ID.iter().zip(GMC_TRIED_DSN.iter()) {
+        id.store(0, Ordering::SeqCst);
+        dsn.store(0, Ordering::SeqCst);
     }
     LOCKED.store(false, Ordering::SeqCst);
     TEARDOWN_ERROR.store(0, Ordering::SeqCst);
+    RUSD_UNLINK_ERROR.store(0, Ordering::SeqCst);
+    RUSD_UNLINK_CALLS.store(0, Ordering::SeqCst);
     EVENTS.lock().unwrap().clear();
     ROUTES.lock().unwrap().clear();
 }
@@ -533,6 +564,9 @@ fn install_gmc(index: usize, gpu_id: u32, state: u32, dsn: u64, rearm_on_clean_s
         pci: fake_pci(gpu_id),
         gmc_dsn: dsn,
         gmc_rearm_on_clean_stop: rearm_on_clean_stop,
+        rusd_linked: false,
+        rusd_may_be_linked: false,
+        rusd_unlink_attempted: false,
     })), Ordering::Relaxed);
     SLOTS[index].state.store(state, Ordering::Release);
     ROUTES.lock().unwrap().push(gpu_id);
@@ -688,8 +722,86 @@ fn clean_stop_uses_captured_identity_without_rearming_a_replacement_card() {
     assert!(SLOTS[0].gpu.load(Ordering::Acquire).is_null());
     assert_eq!(SLOTS[0].state.load(Ordering::Acquire), FREE);
     assert!(gmc_tried_before(7, replacement_dsn));
-    assert!(GMC_TRIED.iter().any(|entry| entry.load(Ordering::Acquire) == gmc_key(7, replacement_dsn)));
-    assert!(!GMC_TRIED.iter().any(|entry| entry.load(Ordering::Acquire) == gmc_key(7, original_dsn)));
+    let entry = gmc_entry(7).expect("replacement card still owns its attempt");
+    assert_eq!(GMC_TRIED_ID[entry].load(Ordering::Acquire), 8);
+    assert_eq!(GMC_TRIED_DSN[entry].load(Ordering::Acquire), replacement_dsn);
+}
+#[test]
+fn equal_folded_serials_keep_distinct_full_device_identities() {
+    reset();
+    let original_dsn = 1u64;
+    let replacement_dsn = 1u64 << 32;
+    let fold = |dsn: u64| (dsn ^ (dsn >> 32)) & 0xffff_ffff;
+    assert_eq!(fold(original_dsn), fold(replacement_dsn));
+    assert_ne!(original_dsn, replacement_dsn);
+
+    assert!(!gmc_tried_before(7, original_dsn));
+    assert!(gmc_tried_before(7, original_dsn));
+    assert!(!gmc_tried_before(7, replacement_dsn),
+        "a different whole DSN at the same address is a different card");
+    assert!(gmc_tried_before(7, replacement_dsn));
+    let entry = gmc_entry(7).unwrap();
+    assert_eq!(GMC_TRIED_DSN[entry].load(Ordering::Acquire), replacement_dsn);
+
+    gmc_rearm(7, original_dsn);
+    assert_eq!(gmc_entry(7), Some(entry),
+        "retiring the old card must not rearm its replacement with the same folded DSN");
+    assert!(gmc_tried_before(7, replacement_dsn));
+    gmc_rearm(7, replacement_dsn);
+    assert_eq!(gmc_entry(7), None);
+    assert!(!gmc_tried_before(7, replacement_dsn));
+}
+#[test]
+fn uncertain_rusd_link_keeps_owner_and_unlink_is_not_repeated_on_retry() {
+    reset();
+    install(0, 7, ENDING);
+    let pointer = SLOTS[0].gpu.load(Ordering::Acquire);
+    unsafe { (*pointer).rusd_may_be_linked = true; }
+    RUSD_UNLINK_ERROR.store(-5, Ordering::SeqCst);
+    TEARDOWN_ERROR.store(-16, Ordering::SeqCst);
+
+    assert_eq!(nv_rs_ga10x_retry_runtime_stop(7, -5), -16);
+    assert_eq!(SLOTS[0].gpu.load(Ordering::Acquire), pointer);
+    assert!(unsafe { (*pointer).rusd_may_be_linked });
+    assert!(!unsafe { (*pointer).rusd_linked });
+    assert!(unsafe { (*pointer).rusd_unlink_attempted });
+    assert_eq!(RUSD_UNLINK_CALLS.load(Ordering::SeqCst), 1);
+    assert_eq!(*ROUTES.lock().unwrap(), vec![7]);
+
+    assert_eq!(nv_rs_ga10x_retry_runtime_stop(7, -16), -16);
+    assert_eq!(SLOTS[0].gpu.load(Ordering::Acquire), pointer);
+    assert_eq!(RUSD_UNLINK_CALLS.load(Ordering::SeqCst), 1,
+        "a pending firmware stop must not receive another unlink control");
+    TEARDOWN_ERROR.store(0, Ordering::SeqCst);
+    assert_eq!(nv_rs_ga10x_retry_runtime_stop(7, -16), 0);
+    assert!(SLOTS[0].gpu.load(Ordering::Acquire).is_null());
+    assert_eq!(RUSD_UNLINK_CALLS.load(Ordering::SeqCst), 1);
+    assert!(ROUTES.lock().unwrap().is_empty());
+}
+#[test]
+fn confirmed_rusd_unlink_does_not_replace_the_firmware_stop_gate() {
+    reset();
+    install(0, 7, ENDING);
+    let pointer = SLOTS[0].gpu.load(Ordering::Acquire);
+    unsafe {
+        (*pointer).rusd_linked = true;
+        (*pointer).rusd_may_be_linked = true;
+    }
+    TEARDOWN_ERROR.store(-16, Ordering::SeqCst);
+
+    assert_eq!(nv_rs_ga10x_retry_runtime_stop(7, -5), -16);
+    assert_eq!(SLOTS[0].gpu.load(Ordering::Acquire), pointer);
+    assert!(!unsafe { (*pointer).rusd_linked });
+    assert!(!unsafe { (*pointer).rusd_may_be_linked });
+    assert!(nv_rs_ga10x_runtime_stop_pending(7));
+    assert_eq!(RUSD_UNLINK_CALLS.load(Ordering::SeqCst), 1);
+    assert_eq!(*ROUTES.lock().unwrap(), vec![7]);
+
+    TEARDOWN_ERROR.store(0, Ordering::SeqCst);
+    assert_eq!(nv_rs_ga10x_retry_runtime_stop(7, -16), 0);
+    assert!(SLOTS[0].gpu.load(Ordering::Acquire).is_null());
+    assert_eq!(RUSD_UNLINK_CALLS.load(Ordering::SeqCst), 1);
+    assert!(ROUTES.lock().unwrap().is_empty());
 }
 '''
 
@@ -701,10 +813,12 @@ def generate_rust(rust_source: str) -> str:
     rust_definitions += [definition(rust_source, 'struct Slot', True),
                          definition(rust_source, 'const EMPTY', True),
                          definition(rust_source, 'static SLOTS'),
-                         definition(rust_source, 'static GMC_TRIED')]
-    rust_names = ('gmc_key', 'gmc_tried_before', 'gmc_rearm', 'prepare_reload', 'end',
+                         definition(rust_source, 'static GMC_TRIED_ID'),
+                         definition(rust_source, 'static GMC_TRIED_DSN')]
+    rust_names = ('gmc_entry', 'gmc_tried_before', 'gmc_rearm', 'prepare_reload', 'end',
                   'nv_rs_ga10x_runtime_stop_pending', 'nv_rs_ga10x_retry_runtime_stop')
-    rust_code = RUST_FIXTURE.replace('@@RUST_DEFINITIONS@@', '\n'.join(rust_definitions))
+    rust_code = RUST_FIXTURE.replace('@@RUSD_UNLINK@@', rust_function(rust_source, 'rusd_unlink'))
+    rust_code = rust_code.replace('@@RUST_DEFINITIONS@@', '\n'.join(rust_definitions))
     return rust_code.replace('@@RUST_FUNCTIONS@@', '\n\n'.join(
         rust_function(rust_source, name) for name in rust_names))
 
