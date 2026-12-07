@@ -166,16 +166,11 @@ restore_saved_devices() (
         fi
     elif [ -n "$CAPS_REMOVED" ]; then
         set -f
-        # The cleanup helper reports only successfully removed fixed minors.
-        # Validate its output and keep argument splitting inside this subshell.
+        # Pass opaque removal receipts back to the helper, which validates
+        # their metadata and original directory before restoring any node.
+        # Keep receipt splitting and positional arguments in this subshell.
         # shellcheck disable=SC2086
         set -- $CAPS_REMOVED
-        for minor do
-            case "$minor" in
-                1|2|4323) ;;
-                *) echo "invalid removed capability minor: $minor" >&2; exit 1 ;;
-            esac
-        done
         if ! sudo bash tools/bind_dev_nodes.sh --restore-caps "$@"; then
             echo "failed to restore removed capability device nodes" >&2
             restore_status=1

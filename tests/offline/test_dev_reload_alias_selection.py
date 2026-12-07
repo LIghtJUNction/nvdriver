@@ -29,6 +29,7 @@ COMMAND_STUB = r'''
 import json
 import os
 from pathlib import Path
+import re
 import shutil
 import subprocess
 import sys
@@ -100,9 +101,18 @@ elif name == "ls":
 elif name == "alias-helper":
     mode = args[0]
     if mode in ("--unbind-caps", "--reconcile-caps", "--restore-caps"):
+        receipts = []
         if mode == "--restore-caps":
-            if (len(args) < 2 or len(set(args[1:])) != len(args[1:])
-                    or not set(args[1:]) <= {"1", "2", "4323"}):
+            if len(args) < 2:
+                sys.exit(2)
+            for token in args[1:]:
+                parts = token.split(":")
+                if (len(parts) != 6 or parts[0] not in {"1", "2", "4323"}
+                        or re.fullmatch(r"[0-7]{4}", parts[1]) is None
+                        or any(re.fullmatch(r"0|[1-9][0-9]*", part) is None for part in parts[2:])):
+                    sys.exit(2)
+                receipts.append(parts)
+            if len({parts[0] for parts in receipts}) != len(receipts):
                 sys.exit(2)
         elif args != [mode]:
             sys.exit(2)
@@ -113,23 +123,42 @@ elif name == "alias-helper":
                 target = root / "dev/nvidia-caps" / f"nvidia-cap{minor}"
                 if (major is not None and not target.is_symlink() and target.is_file()
                         and target.read_text() == f"{major}:{minor}\n"):
+                    metadata = target.stat()
+                    directory = target.parent.stat()
+                    receipt = (f"{minor}:{metadata.st_mode & 0o7777:04o}:"
+                               f"{metadata.st_uid}:{metadata.st_gid}:{directory.st_dev}:{directory.st_ino}")
                     target.unlink()
-                    print(minor, flush=True)
+                    print(receipt, flush=True)
                     if (config.get("caps_unbind_failure")
                             or minor == config.get("caps_unbind_failure_after")):
+                        if config.get("replace_caps_directory"):
+                            target.parent.rename(root / "previous-caps")
+                            target.parent.mkdir()
+                            (target.parent / "replacement-owner").write_text("untouched replacement\n")
                         sys.exit(7)
         elif mode == "--restore-caps":
             if major is None:
                 sys.exit(7)
+            caps = root / "dev/nvidia-caps"
+            directory = caps.stat()
+            if caps.is_symlink() or any(
+                    (int(parts[4]), int(parts[5])) != (directory.st_dev, directory.st_ino)
+                    for parts in receipts):
+                sys.exit(7)
             failed = False
-            for minor in args[1:]:
+            for minor, mode_bits, uid, gid, _, _ in receipts:
                 target = root / "dev/nvidia-caps" / f"nvidia-cap{minor}"
                 expected = f"{major}:{minor}\n"
+                allowed_mode = int(mode_bits, 8) & (0o444 if minor == "2" else 0o400)
                 if target.exists() or target.is_symlink():
-                    if not target.is_file() or target.read_text() != expected:
+                    metadata = target.stat()
+                    if (not target.is_file() or target.read_text() != expected
+                            or metadata.st_mode & 0o7777 & ~allowed_mode
+                            or (metadata.st_uid, metadata.st_gid) != (int(uid), int(gid))):
                         failed = True
                 else:
                     target.write_text(expected)
+                    target.chmod(allowed_mode)
             sys.exit(7 if failed else 0)
         else:
             if config.get("caps_reconcile_failure"):
@@ -137,7 +166,13 @@ elif name == "alias-helper":
             if major is not None:
                 for minor in (1, 2, 4323):
                     target = root / "dev/nvidia-caps" / f"nvidia-cap{minor}"
-                    target.write_text(f"{major}:{minor}\n")
+                    expected = f"{major}:{minor}\n"
+                    if target.is_file() and target.read_text() == expected:
+                        continue
+                    if target.exists() or target.is_symlink():
+                        target.unlink()
+                    target.write_text(expected)
+                    target.chmod(0o444 if minor == 2 else 0o400)
             (root / "caps-reconciled").touch()
         sys.exit(0)
     selected = args[2:] if len(args) > 1 and args[1] == "--only" else config["all_aliases"]
@@ -347,6 +382,14 @@ class ReloadAliasSelectionTests(unittest.TestCase):
             else:
                 self.assertEqual(target.read_text(), f"{major}:{minor}\n")
 
+    def assert_restore_receipts(self, minors):
+        calls = [call for call in self.calls("alias-helper") if call[0] == "--restore-caps"]
+        self.assertEqual(len(calls), 1, calls)
+        receipts = [token.split(":") for token in calls[0][1:]]
+        self.assertTrue(all(len(parts) == 6 for parts in receipts), receipts)
+        self.assertEqual([parts[0] for parts in receipts], minors)
+        return receipts
+
     def assert_caps_removed_before_core_teardown(self):
         cleanup_event = {"command": "alias-helper", "args": ["--unbind-caps"]}
         self.assertIn(cleanup_event, self.events)
@@ -473,7 +516,7 @@ class ReloadAliasSelectionTests(unittest.TestCase):
         self.assert_caps(240)
         self.assertFalse(self.calls("rmmod") + self.calls("insmod"), self.events)
         self.assertTrue((self.root / "service-active").exists())
-        self.assertIn(["--restore-caps", "1"], self.calls("alias-helper"))
+        self.assert_restore_receipts(["1"])
         self.assertNotIn(["--reconcile-caps"], self.calls("alias-helper"))
 
     def test_partial_caps_cleanup_restores_only_deleted_owned_nodes(self):
@@ -489,10 +532,39 @@ class ReloadAliasSelectionTests(unittest.TestCase):
         self.assertEqual((foreign.lstat().st_ino, foreign.read_bytes()), original)
         self.assertEqual((caps / "nvidia-cap2").read_text(), "240:2\n")
         self.assertFalse((caps / "nvidia-cap4323").exists())
-        self.assertIn(["--restore-caps", "2"], self.calls("alias-helper"))
+        self.assert_restore_receipts(["2"])
         self.assertNotIn(["--reconcile-caps"], self.calls("alias-helper"))
         self.assertFalse(self.calls("rmmod") + self.calls("insmod"), self.events)
         self.assertTrue((self.root / "service-active").exists())
+
+    def test_partial_caps_rollback_preserves_local_access_restrictions(self):
+        self.fixture({"nvidiactl"}, caps_unbind_failure_after=2)
+        node = self.root / "dev/nvidia-caps/nvidia-cap2"
+        node.chmod(0o400)
+        original = node.stat()
+        directory = node.parent.stat()
+        result = self.run_reload()
+        self.assertEqual(result.returncode, 7, result)
+        receipt = self.assert_restore_receipts(["1", "2"])[1]
+        self.assertEqual(receipt, ["2", "0400", str(original.st_uid), str(original.st_gid),
+                                   str(directory.st_dev), str(directory.st_ino)])
+        restored = node.stat()
+        self.assertEqual((restored.st_mode & 0o7777, restored.st_uid, restored.st_gid),
+                         (0o400, original.st_uid, original.st_gid))
+        self.assert_snapshot_restored()
+
+    def test_caps_rollback_refuses_a_replacement_directory(self):
+        self.fixture({"nvidiactl"}, caps_unbind_failure=True, replace_caps_directory=True)
+        caps = self.root / "dev/nvidia-caps"
+        original_directory = caps.stat()
+        result = self.run_reload()
+        self.assertEqual(result.returncode, 7, result)
+        receipt = self.assert_restore_receipts(["1"])[0]
+        self.assertEqual(receipt[-2:], [str(original_directory.st_dev), str(original_directory.st_ino)])
+        self.assertNotEqual(caps.stat().st_ino, original_directory.st_ino)
+        self.assertEqual({path.name for path in caps.iterdir()}, {"replacement-owner"})
+        self.assertEqual((caps / "replacement-owner").read_text(), "untouched replacement\n")
+        self.assert_snapshot_restored()
 
     def test_drm_unload_failure_restores_exact_snapshot(self):
         self.fixture({"nvidia1"}, modules=("nvidia_rs_drm",), rmmod_failure="nvidia_rs_drm")

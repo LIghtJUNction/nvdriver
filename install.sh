@@ -172,6 +172,15 @@ if sb_enabled; then
   done
 fi
 
+if [ "$BIND_DEV_NODES" = "1" ]; then
+  echo "== check device-node layout =="
+  if ! sudo bash tools/bind_dev_nodes.sh --check-layout; then
+    echo "ABORT: device-node layout is not ready for a driver installation; no running modules or host configuration were changed." >&2
+    echo "       Prepare the reported paths, then rerun; use BIND_DEV_NODES=0 only when device-node binding is intentionally managed elsewhere." >&2
+    exit 1
+  fi
+fi
+
 echo "== unload =="
 PERSISTENCED_WAS_ACTIVE=0
 if systemctl is-active --quiet nvidia-persistenced 2>/dev/null; then
@@ -386,6 +395,7 @@ if [ "$BUILD_BRIDGES" = "1" ]; then
   sudo modprobe nvidia_rs_uvm_bridge || true
   sudo modprobe nvidia_rs_modeset_bridge || true
 fi
+DEVICE_BIND_STATUS=0
 if [ "$BIND_DEV_NODES" = "1" ]; then
   if [ -d /sys/module/nvidia ] && [ ! -L /sys/module/nvidia ]; then
     # bind_dev_nodes.sh refuses to cover the stock driver's nodes; failing here under set -e would skip
@@ -393,23 +403,34 @@ if [ "$BIND_DEV_NODES" = "1" ]; then
     echo "WARN: stock nvidia is still loaded; /dev/nvidia* not bound now; nvdriver-devnodes.service binds them on the next boot, once the blacklist keeps stock nvidia out." >&2
     echo "      On a host that keeps stock nvidia for another GPU, run ./uninstall.sh (or remove /etc/modprobe.d/nvdriver.conf and disable nvdriver-devnodes.service) before rerunning with BIND_DEV_NODES=0 CONFIGURE_MODPROBE=0." >&2
   else
-    sudo bash tools/bind_dev_nodes.sh --bind
+    sudo bash tools/bind_dev_nodes.sh --bind || {
+      DEVICE_BIND_STATUS=$?
+      echo "ERROR: device-node binding failed after module installation (exit $DEVICE_BIND_STATUS); continuing module verification and persistence-service recovery." >&2
+    }
   fi
 fi
 
 echo "== verify =="
-loaded=$(modinfo -n nvidia_rs)
-built_src=$(modinfo -F srcversion kernel-open/nvidia_rs.ko)
+VERIFY_STATUS=0
+loaded=$(modinfo -n nvidia_rs) || VERIFY_STATUS=1
+built_src=$(modinfo -F srcversion kernel-open/nvidia_rs.ko) || VERIFY_STATUS=1
 loaded_src=$(cat /sys/module/nvidia_rs/srcversion 2>/dev/null || true)
 echo "module file: $loaded"
 echo "built srcversion: $built_src, loaded: $loaded_src"
-[ -n "$loaded_src" ] && [ "$built_src" = "$loaded_src" ] || {
+if [ "$VERIFY_STATUS" -ne 0 ] || [ -z "$loaded_src" ] || [ "$built_src" != "$loaded_src" ]; then
   echo "ABORT: loaded nvidia_rs srcversion differs from freshly built module" >&2
-  exit 1
-}
-echo "nvdriver installed and verified."
+  VERIFY_STATUS=1
+fi
 if [ "$PERSISTENCED_WAS_ACTIVE" = "1" ]; then
   sudo systemctl start nvidia-persistenced 2>/dev/null || echo "WARN: nvidia-persistenced did not restart; check 'systemctl status nvidia-persistenced'." >&2
 fi
+if [ "$DEVICE_BIND_STATUS" -ne 0 ]; then
+  echo "ABORT: device-node binding is incomplete. Installed files and host configuration remain in place." >&2
+  echo "       Resolve the helper's reported device-node error, then run 'sudo bash tools/bind_dev_nodes.sh --bind' and verify the device nodes before using the driver." >&2
+  exit "$DEVICE_BIND_STATUS"
+fi
+[ "$VERIFY_STATUS" -eq 0 ] || exit "$VERIFY_STATUS"
+echo "nvdriver installed and verified."
 
 install_volta_forever
+
