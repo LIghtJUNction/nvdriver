@@ -278,24 +278,35 @@ unbind_caps() {
 
 reconcile_caps() {
     local caps_dir=/dev/nvidia-caps caps_major minor cap_node want_dev
+    local check_only=${1:-} linked_directory=0
     local -A current_devices=()
     caps_major=$(read_caps_major) || return 1
     # Cleanup needs the old registration and belongs before module teardown.
     [ -n "$caps_major" ] || return 0
-    if [ -L "$caps_dir" ] || { [ -e "$caps_dir" ] && [ ! -d "$caps_dir" ]; }; then
-        echo "ABORT: $caps_dir must be a real directory." >&2
-        return 1
-    fi
-    if [ ! -d "$caps_dir" ]; then
-        mkdir -p -m 755 -- "$caps_dir" || return 1
-    fi
-    if [ -L "$caps_dir" ] || [ ! -d "$caps_dir" ]; then
-        echo "ABORT: $caps_dir must be a real directory." >&2
+    if [ -L "$caps_dir" ]; then
+        linked_directory=1
+        if [ ! -d "$caps_dir" ]; then
+            echo "ABORT: $caps_dir does not resolve to a directory." >&2
+            return 1
+        fi
+    elif [ -e "$caps_dir" ] && [ ! -d "$caps_dir" ]; then
+        echo "ABORT: $caps_dir must be a directory." >&2
         return 1
     fi
     # Check the complete managed set before replacing any node.
     for minor in 1 2 4323; do
         cap_node="$caps_dir/nvidia-cap${minor}"
+        want_dev=$(printf '%x:%x' "$caps_major" "$minor") || return 1
+        if [ -c "$cap_node" ]; then
+            current_devices["$minor"]=$(stat -Lc '%t:%T' "$cap_node") || return 1
+        fi
+        # An already-correct link or mount needs no mutation or ownership
+        # claim. This also permits a correctly populated linked directory.
+        [ "${current_devices[$minor]:-}" != "$want_dev" ] || continue
+        if [ "$linked_directory" -eq 1 ]; then
+            echo "ABORT: $cap_node needs repair through a linked directory." >&2
+            return 1
+        fi
         if [ ! -L "$cap_node" ] && [ -d "$cap_node" ]; then
             echo "ABORT: capability node $cap_node is a directory." >&2
             return 1
@@ -306,16 +317,26 @@ reconcile_caps() {
         else
             [ "$?" -eq 1 ] || return 1
         fi
-        if [ ! -L "$cap_node" ] && [ -c "$cap_node" ]; then
-            current_devices["$minor"]=$(stat -Lc '%t:%T' "$cap_node") || return 1
-        fi
     done
+    [ "$check_only" != --check-only ] || return 0
+    [ "$linked_directory" -eq 0 ] || return 0
+    if [ ! -d "$caps_dir" ]; then
+        mkdir -p -m 755 -- "$caps_dir" || return 1
+    fi
     for minor in 1 2 4323; do
         cap_node="$caps_dir/nvidia-cap${minor}"
         want_dev=$(printf '%x:%x' "$caps_major" "$minor") || return 1
         [ "${current_devices[$minor]:-}" != "$want_dev" ] || continue
+        if [ -L "$caps_dir" ] || [ ! -d "$caps_dir" ]; then
+            echo "ABORT: $caps_dir changed during capability-node repair." >&2
+            return 1
+        fi
         if [ -e "$cap_node" ] || [ -L "$cap_node" ]; then
             rm -f -- "$cap_node" || return 1
+        fi
+        if [ -L "$caps_dir" ] || [ ! -d "$caps_dir" ]; then
+            echo "ABORT: $caps_dir changed during capability-node repair." >&2
+            return 1
         fi
         mknod -m 444 -- "$cap_node" c "$caps_major" "$minor" || return 1
     done
@@ -326,6 +347,10 @@ case "$MODE" in
         check_binding_environment || exit 1
         if [ "$SELECTIVE" -eq 1 ]; then
             validate_selected_sources || exit 1
+        else
+            # Reject an unsafe caps layout before changing standard aliases.
+            # The final reconciliation rereads registration and layout.
+            reconcile_caps --check-only || exit 1
         fi
         read_native_registration || exit 1
         # When nvidia_rs registered major 195 directly (stock nvidia.ko unloaded),

@@ -84,4 +84,9 @@ capability reconciliation are both attempted independently; either failure
 keeps the recovery plan. Capability handling also runs when there are no saved
 standard aliases.
 
-The default binding invocation retains the helper's existing full-device behavior.
+The default binding invocation checks the capability layout before changing
+standard aliases. An existing capability-directory symlink is accepted for
+read-only use when all three nodes already have the expected device numbers.
+Neither binding nor reconciliation repairs nodes through that directory link;
+a missing or mismatched node causes refusal. Capability teardown still requires
+a real directory because it removes nodes before the registration disappears.
