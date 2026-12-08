@@ -1858,7 +1858,7 @@ if "--worker" in sys.argv:
 
         fixture_source = Path(os.environ.get(
             "NV_BIND_NODE_FIXTURE",
-            SOURCE.parent.parent / "tests/offline/test_bind_dev_nodes_selection.py",
+            Path(__file__).with_name("test_bind_dev_nodes_selection.py"),
         ))
         node_tests = load_module("reload_real_caps_fixture", fixture_source)
         node_tests.SOURCE = Path(os.environ.get("NV_BIND_NODE_SCRIPT", SOURCE.with_name("bind_dev_nodes.sh")))

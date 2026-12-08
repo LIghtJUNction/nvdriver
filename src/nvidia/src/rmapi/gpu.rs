@@ -1080,7 +1080,7 @@ pub const IMPLEMENTED: [u32; 2077] = [
     ctrl_ext5::CMD_DEV_GPU_0297,
     ctrl_ext5::CMD_DEV_FIFO_1107,
     ctrl_ext5::CMD_DEV_FIFO_1108,
-    ctrl_ext5::CMD_DEV_FIFO_1109,
+    ctrl_ext5::CMD_DEV_GR_CAPS_V2,
     ctrl_ext5::CMD_DEV_FB_1303,
     ctrl_ext5::CMD_DEV_FIFO17_1707,
     ctrl_ext5::CMD_DEV_FIFO17_170E,
@@ -2406,6 +2406,7 @@ pub const BYTE_TABLE_ENTRIES: usize = 0x29;
 pub const MAX_SUBDEVICES: u32 = 8;
 pub const MAX_DEVICE_INSTANCE: u32 = 0x1f;
 
+const DEVICE_FLAG_RETRY_PTE_ALLOC_IN_SYS: u32 = 0x4;
 const DEVICE_FLAG_VASPACE_SIZE: u32 = 0x8;
 const DEVICE_FLAG_RESTRICT_RANGE: u32 = 0x800;
 const DEVICE_FLAG_2000: u32 = 0x2000;
@@ -2695,6 +2696,8 @@ pub struct GpuFacts {
     pub fb_topology: Option<FbTopology>,
     /// GV100 GPC/TPC floorsweeping masks read at attach (`0x2080122a`, `0x2080122b`, `0x20803801`).
     pub gr_fs: Option<GrFloorsweeping>,
+    /// The loaded GV100 runtime has published KernelGraphics static information.
+    pub gv100_gr_static_info_loaded: bool,
     /// Pre-GSP framebuffer, L2 cache, and DRAM bus geometry read from BAR0 (`0x20801301`/`0x20801303`).
     pub fb_geo: Option<FbGeometry>,
     /// Hardware FBPA/L2 ECC enabled state from `0x9a050c` bit 0 (`NV_PFB_FBPA_ECC_CONTROL`).
@@ -2980,6 +2983,7 @@ impl GpuFacts {
             bars: None,
             fb_topology: None,
             gr_fs: None,
+            gv100_gr_static_info_loaded: false,
             fb_geo: None,
             ecc_enabled: false,
             active_nvlink_mask: 0,
@@ -3633,6 +3637,14 @@ pub fn bus_info_v2(gpu_id: u32, params: &mut [u8]) -> NvStatus {
     status::OK
 }
 
+/// Extract the checked nested output for a legacy NV0080 capability table.
+fn legacy_caps_table<'a>(params: &[u8], nested: &'a mut [u8], size: usize) -> Option<&'a mut [u8]> {
+    if params.len() != 16 || get(params, 0) != size as u32 || quad(params, 8) == 0 {
+        return None;
+    }
+    nested.get_mut(..size)
+}
+
 /// 0x20801802 `NV2080_CTRL_CMD_BUS_GET_INFO` (v1 converter, 16-byte top params +
 /// `count * 8` nested list of `(index, data)` pairs).
 #[inline(never)]
@@ -4238,16 +4250,27 @@ pub fn gr_info_for_arch(
     params: &[u8],
     nested: &mut [u8],
 ) -> NvStatus {
+    let Some(entries) = gr_info_list(params, nested) else {
+        return status::INVALID_ARGUMENT;
+    };
+    fill_gr_info(arch, fs, entries)
+}
+
+fn gr_info_list<'a>(params: &[u8], nested: &'a mut [u8]) -> Option<&'a mut [[u8; 8]]> {
     let count = get(params, 0) as usize;
-    let list_ptr = u64::from(get(params, 8)) | (u64::from(get(params, 12)) << 32);
+    let list_ptr = quad(params, 8);
     // Under R580 (`gr_info_max_size() == 0x3a`), keep the native handler limited to 58 entries
     // (`0x00..=0x39`); R620-only indices (`0x3a..=0x3e`) are answered in `gsp_route` via
     // `r620::gr_info_fill_r620_only`. Under GMC/615, `gr_info_max_size()` is 0x3f.
-    if list_ptr == 0
-        || count == 0
-        || count > crate::rmapi::abi::gr_info_max_size()
-        || nested.len() < 8 * count
-    {
+    if list_ptr == 0 || count == 0 || count > crate::rmapi::abi::gr_info_max_size() {
+        return None;
+    }
+    nested.as_chunks_mut::<8>().0.get_mut(..count)
+}
+
+fn fill_gr_info(arch: [u32; 3], fs: &GrFloorsweeping, entries: &mut [[u8; 8]]) -> NvStatus {
+    // Both pointer-based controls copy their temporary list back only after every index succeeds.
+    if entries.iter().any(|entry| get(entry, 0) > 0x39) {
         return status::INVALID_ARGUMENT;
     }
     let gpc_count = fs.gpc_mask.count_ones();
@@ -4257,11 +4280,8 @@ pub fn gr_info_for_arch(
     }
     let (sms_per_tpc, sm_version) = gr_arch_sm_params(arch);
     let sm_count = tpc_count * sms_per_tpc;
-    for i in 0..count {
-        let idx = get(nested, 8 * i);
-        if idx > 0x39 {
-            return status::INVALID_ARGUMENT;
-        }
+    for entry in entries {
+        let idx = get(entry, 0);
         let val: u32 = match idx {
             0x00 => 0x8,
             0x03 => 0x200,
@@ -4288,20 +4308,20 @@ pub fn gr_info_for_arch(
             0x34 => 0xf,
             _ => 0,
         };
-        put(nested, 8 * i + 4, val);
+        put(entry, 4, val);
     }
     status::OK
 }
 
+// Stock GV100 table in reports/native-hello-original-580/rea-ioctl-nested-single-gpu.json.
+const GV100_GR_CAPS: [u8; 23] = [
+    0xb0, 0x2e, 0x00, 0x00, 0x00, 0x00, 0x00, 0x01, 0x00, 0x00, 0x00, 0x10, 0x01, 0x08, 0x00, 0x10,
+    0x10, 0x00, 0x80, 0x00, 0x04, 0x80, 0x00,
+];
+
 /// 0x20801227 `NV2080_CTRL_CMD_GR_GET_CAPS_V2` (`_nv058160rm` [D], 48 bytes).
 pub fn gr_caps_v2(params: &mut [u8]) -> NvStatus {
-    const GV100_GR_CAPS: [u8; 23] = [
-        0xb0, 0x2e, 0x00, 0x00, 0x00, 0x00, 0x00, 0x01, 0x00, 0x00, 0x00, 0x10, 0x01, 0x08, 0x00,
-        0x10, 0x10, 0x00, 0x80, 0x00, 0x04, 0x80, 0x00,
-    ];
-    for (i, &b) in GV100_GR_CAPS.iter().enumerate() {
-        params[i] = b;
-    }
+    params[..GV100_GR_CAPS.len()].copy_from_slice(&GV100_GR_CAPS);
     params[0x28] = 1;
     status::OK
 }
@@ -4730,6 +4750,9 @@ pub struct Entry {
     pub va_mode: u32,
     /// A device made without VA flags and sizes: its default address space is the plain one.
     pub va_plain: bool,
+    /// The selected default VA space has the geometry of `VaSpace::DEVICE_DEFAULT`.
+    /// Retrying page-table allocations in system memory changes placement only.
+    pub default_va_geometry: bool,
     /// `0x2` (`NV01_CONTEXT_DMA`) byte offset and limit within the backing memory object.
     pub dma_offset: u64,
     pub dma_limit: u64,
@@ -6053,6 +6076,7 @@ impl<const N: usize, A: RmAlloc> GpuClasses<N, A> {
             watchdog: Requests::default(),
             va_mode: 0,
             va_plain: false,
+            default_va_geometry: false,
             dma_offset: 0,
             dma_limit: 0,
             default_pdb: None,
@@ -6387,16 +6411,17 @@ impl<const N: usize, A: RmAlloc> GpuClasses<N, A> {
         share_client: u32,
         gpu_id: u32,
     ) -> Option<(u64, Option<PageDir>)> {
-        self.entries
-            .iter()
-            .flatten()
-            .find(|e| {
-                e.client == share_client
-                    && e.kind == Kind::Device
-                    && e.gpu_id == gpu_id
-                    && e.default_space_id != 0
-            })
+        self.shared_device_with_default_space(share_client, gpu_id)
             .map(|e| (e.default_space_id, e.default_pdb))
+    }
+
+    fn shared_device_with_default_space(&self, share_client: u32, gpu_id: u32) -> Option<&Entry> {
+        self.entries.iter().flatten().find(|e| {
+            e.client == share_client
+                && e.kind == Kind::Device
+                && e.gpu_id == gpu_id
+                && e.default_space_id != 0
+        })
     }
     /// Visits every live (non-pending) `DmaMapRecord` owned by `client` referencing `handle`
     /// as the virtual DMA object, memory handle, or resolved backing memory handle.
@@ -6427,11 +6452,7 @@ impl<const N: usize, A: RmAlloc> GpuClasses<N, A> {
     }
     /// The page directory recorded for an address space (`None`: none, or no such space).
     pub fn page_directory(&self, client: u32, handle: u32) -> Option<PageDir> {
-        self.spaces
-            .iter()
-            .flatten()
-            .find(|entry| entry.client == client && entry.handle == handle)
-            .and_then(|entry| entry.directory)
+        self.space_directory(client, handle)
     }
     /// Records (or with `None` forgets) the page directory of an externally owned
     /// address space across every live handle sharing its `space_id`: what
@@ -7263,13 +7284,26 @@ impl<const N: usize, A: RmAlloc> Bound<'_, N, A> {
         if !self.gpus.accessible(gpu_id, scope.caller) {
             return status::INSUFFICIENT_PERMISSIONS;
         }
-        let (default_space_id, default_pdb) = if share != 0 && share != object.client {
-            self.classes
-                .shared_device_default_space(share, gpu_id)
-                .unwrap_or_else(|| (self.classes.alloc_space_id(), None))
-        } else {
-            (self.classes.alloc_space_id(), None)
-        };
+        let no_bounds = va_size == 0 && va_start == 0 && va_limit == 0;
+        let va_plain = flags == 0 && no_bounds;
+        let default_geometry = no_bounds && flags & !DEVICE_FLAG_RETRY_PTE_ALLOC_IN_SYS == 0;
+        let (default_space_id, default_pdb, default_va_geometry) =
+            if share != 0 && share != object.client {
+                self.classes
+                    .shared_device_with_default_space(share, gpu_id)
+                    .map(|owner| {
+                        (
+                            owner.default_space_id,
+                            owner.default_pdb,
+                            default_geometry && owner.default_va_geometry,
+                        )
+                    })
+                    .unwrap_or_else(|| (self.classes.alloc_space_id(), None, va_plain))
+            } else {
+                // hClientShare == 0 names the GPU's global space, not this device's own space.
+                let known_geometry = va_plain || (share == object.client && default_geometry);
+                (self.classes.alloc_space_id(), None, known_geometry)
+            };
         self.classes.insert(Entry {
             client: object.client,
             handle: object.handle,
@@ -7280,7 +7314,8 @@ impl<const N: usize, A: RmAlloc> Bound<'_, N, A> {
             cache_instance: self.gpus.instance_of(gpu_id).map(|instance| instance as u8),
             watchdog: Requests::default(),
             va_mode: get(params, 48),
-            va_plain: flags == 0 && va_size == 0 && va_start == 0 && va_limit == 0,
+            va_plain,
+            default_va_geometry,
             dma_offset: 0,
             dma_limit: 0,
             default_pdb,
@@ -7321,6 +7356,7 @@ impl<const N: usize, A: RmAlloc> Bound<'_, N, A> {
             watchdog: Requests::default(),
             va_mode: 0,
             va_plain: false,
+            default_va_geometry: false,
             dma_offset: 0,
             dma_limit: 0,
             default_pdb: None,
@@ -7494,7 +7530,7 @@ impl<const N: usize, A: RmAlloc> Bound<'_, N, A> {
             if device.va_mode == 2 {
                 return status::INVALID_STATE;
             }
-            if !device.va_plain {
+            if !device.default_va_geometry {
                 return status::NOT_SUPPORTED;
             }
             VaSpace::DEVICE_DEFAULT
@@ -8929,6 +8965,7 @@ impl<const N: usize, A: RmAlloc> Bound<'_, N, A> {
             watchdog: Requests::default(),
             va_mode: 0,
             va_plain: false,
+            default_va_geometry: false,
             dma_offset: 0,
             dma_limit: 0,
             default_pdb: None,
@@ -9078,6 +9115,7 @@ impl<const N: usize, A: RmAlloc> Bound<'_, N, A> {
             watchdog: Requests::default(),
             va_mode: 0,
             va_plain: false,
+            default_va_geometry: false,
             dma_offset: 0,
             dma_limit: 0,
             default_pdb: None,
@@ -11303,10 +11341,47 @@ impl<const N: usize, A: RmAlloc> Objects for Bound<'_, N, A> {
             CMD_THERMAL_SYSTEM_EXECUTE_V2 => {
                 crate::rmapi::nvml_ctrl::thermal_system_execute_v2(gpu.temp_celsius, params)
             }
+            ctrl_ext7::CMD_DEV_1104 | CMD_GR_INFO if gpu.is_gv100() => {
+                let Some(entries) = gr_info_list(params, self.nested) else {
+                    return status::INVALID_ARGUMENT;
+                };
+                if !gpu.gv100_gr_static_info_loaded {
+                    return status::INVALID_STATE;
+                }
+                match &gpu.gr_fs {
+                    Some(fs) => fill_gr_info(gpu.arch(), fs, entries),
+                    None => status::NOT_SUPPORTED,
+                }
+            }
             CMD_GR_INFO => match &gpu.gr_fs {
                 Some(fs) => gr_info_for_arch(gpu.arch(), fs, params, self.nested),
                 None => status::NOT_SUPPORTED,
             },
+            // On GV100 the live engine is published after GR load and a successful golden save.
+            // Attach-time GPC/TPC masks alone do not provide the KernelGraphics static info.
+            ctrl_ext3::CMD_DEV_GR_1102 if gpu.is_gv100() => {
+                let Some(table) = legacy_caps_table(params, self.nested, GV100_GR_CAPS.len())
+                else {
+                    return status::INVALID_ARGUMENT;
+                };
+                if !gpu.gv100_gr_static_info_loaded {
+                    return status::INVALID_STATE;
+                }
+                table.copy_from_slice(&GV100_GR_CAPS);
+                status::OK
+            }
+            ctrl_ext5::CMD_DEV_GR_CAPS_V2 | CMD_GR_CAPS_V2 if gpu.is_gv100() => {
+                // Device V2 (_nv022236rm) skips the copy if a prior subdevice supplied the table.
+                // Subdevice V2 (_nv058160rm) requires static info even in that case.
+                let populated = params[0x28] != 0;
+                if (method.id == CMD_GR_CAPS_V2 || !populated) && !gpu.gv100_gr_static_info_loaded {
+                    status::INVALID_STATE
+                } else if populated {
+                    status::OK
+                } else {
+                    gr_caps_v2(params)
+                }
+            }
             CMD_GR_CAPS_V2 => match &gpu.gr_fs {
                 Some(_) => gr_caps_v2(params),
                 None => status::NOT_SUPPORTED,
@@ -11327,13 +11402,24 @@ impl<const N: usize, A: RmAlloc> Objects for Bound<'_, N, A> {
             CMD_GPU_SHORT_NAME_STRING => {
                 gpu_short_name_string_for_gpu(gpu, &gsp_short_name, params)
             }
-            // 0x801307 `_nv022176rm` [A] -> `_nv043913rm` [D]: GV100 FB caps bytes.
-            CMD_FB_CAPS_V2 => {
-                params[0] = 0x0b;
-                params[1] = 0x01;
-                params[2] = if gpu.props.is_virtual { 0x02 } else { 0x12 };
+            // The original device controls return the same table in both ABI layouts.
+            ctrl_ext3::CMD_DEV_FB_1301 | CMD_FB_CAPS_V2 => {
+                let caps = [0x0b, 0x01, if gpu.props.is_virtual { 0x02 } else { 0x12 }];
+                let output = if method.id == CMD_FB_CAPS_V2 {
+                    params
+                } else {
+                    let Some(table) = legacy_caps_table(params, self.nested, caps.len()) else {
+                        return status::INVALID_ARGUMENT;
+                    };
+                    table
+                };
+                output[..caps.len()].copy_from_slice(&caps);
                 status::OK
             }
+            ctrl_ext3::CMD_DEV_FIFO_1701 => match legacy_caps_table(params, self.nested, 2) {
+                Some(table) => ctrl_ext5::fifo_caps_v2(table),
+                None => status::INVALID_ARGUMENT,
+            },
             // 0x801308 `_nv022261rm` [A]: stores ZBC reference mode (< 4) at Device+0x1dc.
             CMD_FB_SET_ZBC_REFERENCED => {
                 if get(params, 0) < 4 {
@@ -11472,15 +11558,7 @@ impl<const N: usize, A: RmAlloc> Objects for Bound<'_, N, A> {
                 }
                 None => status::NOT_SUPPORTED,
             },
-            0x80_1713 => {
-                if params.len() < 2 {
-                    return status::INVALID_PARAM_STRUCT;
-                }
-                params[0] = 0x06;
-                params[1] = 0x20;
-                status::OK
-            }
-            0x80_1109 => {
+            ctrl_ext5::CMD_DEV_GR_CAPS_V2 => {
                 if params.len() < 20 {
                     return status::INVALID_PARAM_STRUCT;
                 }

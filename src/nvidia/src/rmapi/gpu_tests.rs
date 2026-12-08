@@ -111,7 +111,17 @@ fn root(node: &mut Node, who: &Caller) -> u32 {
 }
 
 fn alloc(node: &mut Node, who: &Caller, parent: u32, class: u32, params: &[u8]) -> (u32, u32) {
-    let client: u32 = 0xc1d0_0000;
+    alloc_for_client(node, who, 0xc1d0_0000, parent, class, params)
+}
+
+fn alloc_for_client(
+    node: &mut Node,
+    who: &Caller,
+    client: u32,
+    parent: u32,
+    class: u32,
+    params: &[u8],
+) -> (u32, u32) {
     let mut request = [0u8; 0x30];
     request[0..4].copy_from_slice(&client.to_le_bytes());
     request[4..8].copy_from_slice(&parent.to_le_bytes());
@@ -132,6 +142,295 @@ fn device_block(client: u32) -> [u8; 56] {
     block[4..8].copy_from_slice(&client.to_le_bytes());
     block[48] = 2;
     block
+}
+
+fn capability_control(
+    node: &mut Node,
+    engine: &mut impl super::channel::Engine,
+    call: &Call,
+    handles: [u32; 2],
+    cmd: u32,
+    params: &mut [u8],
+    nested: &mut [u8],
+) -> u32 {
+    let mut top = [0; 32];
+    top[0..4].copy_from_slice(&handles[0].to_le_bytes());
+    top[4..8].copy_from_slice(&handles[1].to_le_bytes());
+    top[8..12].copy_from_slice(&cmd.to_le_bytes());
+    top[16..24].copy_from_slice(&0x1000u64.to_le_bytes());
+    top[24..28].copy_from_slice(&(params.len() as u32).to_le_bytes());
+    assert_eq!(
+        node.execute_full(
+            &mut super::memory::NoOs,
+            engine,
+            call,
+            &mut top,
+            params,
+            nested,
+            &mut UserWrites::default(),
+        ),
+        0
+    );
+    word(&top, 28)
+}
+
+#[test]
+fn legacy_device_capability_tables_match_the_inline_controls() {
+    use super::{channel::NoEngine, ctrl_ext3};
+
+    let mut node = Box::new(Node::new());
+    node.gpus.add(v100(0)).unwrap();
+    node.gpu_open(0).unwrap();
+    let who = caller(0, false, 1);
+    let owner = root(&mut node, &who);
+    let (rc, device) = alloc(&mut node, &who, owner, CLASS_DEVICE, &device_block(owner));
+    assert_eq!(rc, 0);
+    let call = Call {
+        caller: who,
+        escape: escape::RM_CONTROL,
+        control_node: true,
+    };
+    let mut control = |cmd, params: &mut [u8], nested: &mut [u8]| {
+        capability_control(
+            &mut node,
+            &mut NoEngine,
+            &call,
+            [owner, device],
+            cmd,
+            params,
+            nested,
+        )
+    };
+    for (legacy, v2, expected) in [
+        (
+            ctrl_ext3::CMD_DEV_FB_1301,
+            CMD_FB_CAPS_V2,
+            &[0x0b, 0x01, 0x12][..],
+        ),
+        (
+            ctrl_ext3::CMD_DEV_FIFO_1701,
+            super::ctrl_ext5::CMD_DEV_FIFO17_1713,
+            &[0x06, 0x20],
+        ),
+    ] {
+        let mut inline = std::vec![0; expected.len()];
+        assert_eq!(control(v2, &mut inline, &mut []), 0);
+        assert_eq!(inline, expected);
+        let mut params = [0; 16];
+        params[..4].copy_from_slice(&(expected.len() as u32).to_le_bytes());
+        params[8..].copy_from_slice(&0x2000u64.to_le_bytes());
+        let mut table = std::vec![0xa5; expected.len()];
+        assert_eq!(control(legacy, &mut params, &mut table), 0);
+        assert_eq!(table, inline);
+    }
+}
+
+#[test]
+fn gv100_legacy_gr_info_returns_the_requested_entries_after_engine_load() {
+    let mut node = Box::new(Node::new());
+    node.gpus.add(v100(0)).unwrap();
+    node.gpu_open(0).unwrap();
+    let who = caller(0, false, 1);
+    let owner = root(&mut node, &who);
+    let (rc, device) = alloc(&mut node, &who, owner, CLASS_DEVICE, &device_block(owner));
+    assert_eq!(rc, 0);
+    let (rc, subdevice) = alloc(&mut node, &who, device, CLASS_SUBDEVICE, &[0; 4]);
+    assert_eq!(rc, 0);
+    let call = Call {
+        caller: who,
+        escape: escape::RM_CONTROL,
+        control_node: true,
+    };
+    node.gpus.facts_mut(0xb300).unwrap().gr_fs = Some(GrFloorsweeping {
+        gpc_mask: 0b11,
+        tpc_masks: [0b111, 0b11, 0, 0, 0, 0, 0, 0],
+    });
+
+    for loaded in [false, true] {
+        node.gpus
+            .facts_mut(0xb300)
+            .unwrap()
+            .gv100_gr_static_info_loaded = loaded;
+        for (object, cmd, size) in [
+            (device, super::ctrl_ext7::CMD_DEV_1104, 16),
+            (subdevice, CMD_GR_INFO, 32),
+        ] {
+            let mut params = [0; 32];
+            params[..4].copy_from_slice(&2u32.to_le_bytes());
+            params[8..16].copy_from_slice(&0x2000u64.to_le_bytes());
+            for second_index in [0x08u32, 0x40] {
+                let mut entries = [0xa5; 16];
+                entries[..4].fill(0); // MAXCLIPS is the only index the 620 Vulkan ICD requests.
+                entries[8..12].copy_from_slice(&second_index.to_le_bytes());
+                let before = entries;
+                let rc = capability_control(
+                    &mut node,
+                    &mut super::channel::NoEngine,
+                    &call,
+                    [owner, object],
+                    cmd,
+                    &mut params[..size],
+                    &mut entries,
+                );
+                if !loaded {
+                    assert_eq!(rc, status::INVALID_STATE.0);
+                    assert_eq!(entries, before);
+                } else if second_index == 0x40 {
+                    assert_eq!(rc, status::INVALID_ARGUMENT.0);
+                    assert_eq!(entries, before);
+                } else {
+                    assert_eq!(rc, status::OK.0);
+                    assert_eq!((word(&entries, 4), word(&entries, 12)), (8, 10));
+                }
+            }
+        }
+    }
+}
+
+#[test]
+fn gv100_graphics_caps_use_the_loaded_engine_for_all_three_layouts() {
+    // Stock 580.178.04: reports/native-hello-original-580/rea-ioctl-nested-single-gpu.json.
+    let captured = hex("b02e000000000001000000100108001010008000048000");
+    let mut node = Box::new(Node::new());
+    node.gpus.add(v100(0)).unwrap();
+    node.gpu_open(0).unwrap();
+    let who = caller(0, false, 1);
+    let owner = root(&mut node, &who);
+    let (rc, device) = alloc(&mut node, &who, owner, CLASS_DEVICE, &device_block(owner));
+    assert_eq!(rc, 0);
+    let (rc, subdevice) = alloc(&mut node, &who, device, CLASS_SUBDEVICE, &[0; 4]);
+    assert_eq!(rc, 0);
+    let call = Call {
+        caller: who,
+        escape: escape::RM_CONTROL,
+        control_node: true,
+    };
+    let mut engine = super::channel::NoEngine;
+
+    for loaded in [false, true, false] {
+        node.gpus
+            .facts_mut(0xb300)
+            .unwrap()
+            .gv100_gr_static_info_loaded = loaded;
+        let mut query = |object, cmd, params: &mut [u8], nested: &mut [u8]| {
+            capability_control(
+                &mut node,
+                &mut engine,
+                &call,
+                [owner, object],
+                cmd,
+                params,
+                nested,
+            )
+        };
+        let mut legacy = [0; 16];
+        legacy[..4].copy_from_slice(&23u32.to_le_bytes());
+        legacy[8..].copy_from_slice(&0x2000u64.to_le_bytes());
+        let mut table = [0xa5; 23];
+        let expected = if loaded {
+            status::OK
+        } else {
+            status::INVALID_STATE
+        };
+        assert_eq!(
+            query(device, 0x80_1102, &mut legacy, &mut table),
+            expected.0
+        );
+        assert_eq!(&table[..], if loaded { &captured[..] } else { &[0xa5; 23] });
+        legacy[0] = 22;
+        assert_eq!(
+            query(device, 0x80_1102, &mut legacy, &mut table),
+            status::INVALID_ARGUMENT.0
+        );
+        for (object, cmd) in [(device, 0x80_1109), (subdevice, CMD_GR_CAPS_V2)] {
+            let mut inline = [0xa5; 48];
+            inline[0x28] = 0;
+            let mut expected_bytes = inline;
+            if loaded {
+                expected_bytes[..23].copy_from_slice(&captured);
+                expected_bytes[0x28] = 1;
+            }
+            assert_eq!(query(object, cmd, &mut inline, &mut []), expected.0);
+            assert_eq!(inline, expected_bytes);
+            // The device V2 skips an already-populated table. The subdevice still checks its state.
+            let mut populated = [0x5a; 48];
+            populated[0x28] = 1;
+            let original = populated;
+            let expected = if loaded || object == device {
+                status::OK
+            } else {
+                status::INVALID_STATE
+            };
+            assert_eq!(query(object, cmd, &mut populated, &mut []), expected.0);
+            assert_eq!(populated, original);
+        }
+    }
+}
+
+#[test]
+fn device_default_va_caps_with_pte_retry() {
+    let mut node = Box::new(Node::new());
+    node.gpus.add(v100(0)).unwrap();
+    node.gpu_open(0).unwrap();
+    let who = caller(0, false, 1);
+    let client = root(&mut node, &who);
+    let call = Call {
+        caller: who,
+        escape: escape::RM_CONTROL,
+        control_node: true,
+    };
+    let caps = |node: &mut Node, owner: u32, share: u32, flags: u32, va_size: u64| {
+        let mut device_params = [0; 56];
+        device_params[4..8].copy_from_slice(&share.to_le_bytes());
+        device_params[16..20].copy_from_slice(&flags.to_le_bytes());
+        device_params[24..32].copy_from_slice(&va_size.to_le_bytes());
+        let (status, device) =
+            alloc_for_client(node, &who, owner, owner, CLASS_DEVICE, &device_params);
+        assert_eq!(status, 0);
+        let mut request = [0u8; 32];
+        request[0..4].copy_from_slice(&owner.to_le_bytes());
+        request[4..8].copy_from_slice(&device.to_le_bytes());
+        request[8..12].copy_from_slice(&super::vaspace::CMD_VA_CAPS.to_le_bytes());
+        request[16..24].copy_from_slice(&0x1000u64.to_le_bytes());
+        request[24..28].copy_from_slice(&(super::vaspace::VA_CAPS_BYTES as u32).to_le_bytes());
+        let mut caps = std::vec![0; super::vaspace::VA_CAPS_BYTES];
+        let (rc, reply) = escape_call(node, &call, &request, &mut caps);
+        assert_eq!(rc, 0);
+        (word(&reply, 28), caps)
+    };
+    let (rc, ordinary) = caps(&mut node, client, client, 0, 0);
+    assert_eq!(rc, 0);
+    assert_eq!(word(&ordinary, 0), 49);
+    // Both 192-byte replies are identical in the stock GV100 instruction oracle.
+    let expected = (0, ordinary);
+    assert_eq!(caps(&mut node, client, client, 0x4, 0), expected);
+    let second = root(&mut node, &who);
+    assert_eq!(caps(&mut node, second, client, 0x4, 0), expected);
+    assert_eq!(
+        caps(&mut node, second, client, 0x404, 0).0,
+        status::NOT_SUPPORTED.0
+    );
+    // A null share refers to the GPU global space; an own-space reply is unavailable here.
+    assert_eq!(
+        caps(&mut node, client, 0, 0x4, 0).0,
+        status::NOT_SUPPORTED.0
+    );
+    // A requested 128 KiB page size or a configured VA size needs its own geometry.
+    assert_eq!(
+        caps(&mut node, client, client, 0x404, 0).0,
+        status::NOT_SUPPORTED.0
+    );
+    assert_eq!(
+        caps(&mut node, client, client, 0x0c, 1 << 32).0,
+        status::NOT_SUPPORTED.0
+    );
+    let mut invalid_size = [0; 56];
+    invalid_size[4..8].copy_from_slice(&client.to_le_bytes());
+    invalid_size[16] = 0x0c;
+    assert_eq!(
+        alloc(&mut node, &who, client, CLASS_DEVICE, &invalid_size).0,
+        status::INVALID_ARGUMENT.0
+    );
 }
 
 #[test]
@@ -5197,6 +5496,7 @@ fn wave9_r620_resized_controls_and_multigen_gsp_ucode_names() {
             watchdog: crate::rmapi::providers::kernel_rc::Requests::default(),
             va_mode: 0,
             va_plain: false,
+            default_va_geometry: false,
             dma_offset: 0,
             dma_limit: 0,
             default_pdb: None,
@@ -5219,6 +5519,7 @@ fn wave9_r620_resized_controls_and_multigen_gsp_ucode_names() {
             watchdog: crate::rmapi::providers::kernel_rc::Requests::default(),
             va_mode: 0,
             va_plain: false,
+            default_va_geometry: false,
             dma_offset: 0,
             dma_limit: 0,
             default_pdb: None,
@@ -5256,6 +5557,7 @@ fn wave9_r620_resized_controls_and_multigen_gsp_ucode_names() {
             watchdog: crate::rmapi::providers::kernel_rc::Requests::default(),
             va_mode: 0,
             va_plain: false,
+            default_va_geometry: false,
             dma_offset: 0,
             dma_limit: 0,
             default_pdb: None,
@@ -9613,6 +9915,7 @@ fn first_subdevice_for_gpu_matches_gpu_id_zero_exactly() {
             watchdog: crate::rmapi::providers::kernel_rc::Requests::default(),
             va_mode: 0,
             va_plain: false,
+            default_va_geometry: false,
             dma_offset: 0,
             dma_limit: 0,
             default_pdb: None,
@@ -9646,6 +9949,7 @@ fn first_subdevice_for_gpu_matches_gpu_id_zero_exactly() {
             watchdog: crate::rmapi::providers::kernel_rc::Requests::default(),
             va_mode: 0,
             va_plain: false,
+            default_va_geometry: false,
             dma_offset: 0,
             dma_limit: 0,
             default_pdb: None,

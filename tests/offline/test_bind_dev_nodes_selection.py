@@ -461,7 +461,12 @@ def run():
             assert current_mode == 0, "a new node must be inaccessible while its owner is set"
         else:
             assert current_mode & ~0o444 == 0, "existing-node access must be narrowed before changing its owner"
-        uid, gid = map(int, args[-2].split(":"))
+        # GNU chown interprets bare numeric strings as account names first.
+        ids = args[-2].split(":")
+        uid, gid = map(int, ids)
+        if os.environ.get("NODE_NUMERIC_ACCOUNT_COLLISION"):
+            uid = uid + 1000 if not ids[0].startswith("+") else uid
+            gid = gid + 1000 if not ids[1].startswith("+") else gid
         update_inode_metadata(target, uid=uid, gid=gid)
         (root / ("chowned-" + target.parent.name)).touch()
         save()
@@ -1520,6 +1525,40 @@ printf() {
                 self.assertEqual(target.stat().st_ino, inode)
                 self.assertEqual(self.fake_metadata()[str(target)], {"mode": mode, "uid": uid, "gid": gid})
                 self.assertFalse(self.caps_mutations())
+
+    def test_receipt_ownership_uses_numeric_ids_for_create_and_repair(self):
+        self.env["NODE_NUMERIC_ACCOUNT_COLLISION"] = "1"
+        receipt = self.receipt(2, mode=0o400, uid=123, gid=456)
+        result = self.invoke("--restore-caps", receipt)
+        self.assertEqual(result.returncode, 0, result.stderr)
+        target = self.root / "dev/nvidia-caps/nvidia-cap2"
+        self.assertEqual(self.fake_metadata()[str(target)],
+                         {"mode": 0o400, "uid": 123, "gid": 456})
+        self.create_current_caps()
+        target = self.create_fake_char("nvidia-cap2", 240, 2, mode=0o666)
+        result = self.invoke("--reconcile-caps", receipt)
+        self.assertEqual(result.returncode, 0, result.stderr)
+        self.assertEqual(self.fake_metadata()[str(target)],
+                         {"mode": 0o400, "uid": 123, "gid": 456})
+
+    def test_restore_reports_failed_cleanup_after_publication(self):
+        self.env["NODE_RM_FAIL"] = "node"
+        result = self.invoke("--restore-caps", self.receipt(2))
+        self.assertNotEqual(result.returncode, 0)
+        self.assertIn("could not clean capability staging entry", result.stderr)
+        self.assertTrue((self.root / "dev/nvidia-caps/nvidia-cap2").exists())
+        self.assertTrue(list((self.root / "dev/nvidia-caps").glob(".nvdriver-caps.*/node")))
+
+    def test_reconcile_reports_failed_cleanup_after_metadata_repair(self):
+        self.create_current_caps()
+        target = self.create_fake_char("nvidia-cap2", 240, 2, mode=0o666)
+        self.env["NODE_RM_FAIL"] = "node"
+        result = self.invoke("--reconcile-caps", self.receipt(2, mode=0o400, uid=123, gid=456))
+        self.assertNotEqual(result.returncode, 0)
+        self.assertIn("could not clean capability staging entry", result.stderr)
+        self.assertEqual(self.fake_metadata()[str(target)],
+                         {"mode": 0o400, "uid": 123, "gid": 456})
+        self.assertEqual(target.stat().st_nlink, 2)
 
     def test_restore_staging_failures_leave_target_absent_and_allow_retry(self):
         receipt = self.receipt(2, mode=0o640, uid=123, gid=456)
