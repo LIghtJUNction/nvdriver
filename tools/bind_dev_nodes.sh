@@ -563,6 +563,7 @@ preflight_unbind_caps() {
             echo "ABORT: capability link $caps_dir/nvidia-cap$minor cannot be retired safely." >&2
             return 1
         fi
+        caps_node_not_mounted "$cap_node" || return 1
         [ -c "$cap_node" ] || continue
         read_caps_node_metadata "$cap_node" || return 1
         if [ -z "$caps_major" ]; then
@@ -574,7 +575,6 @@ preflight_unbind_caps() {
             echo "ABORT: capability device $caps_dir/nvidia-cap$minor has unproven ownership ($CAP_NODE_DEV)." >&2
             return 1
         fi
-        caps_node_not_mounted "$cap_node" || return 1
         receipt="$minor:$CAP_NODE_MODE:$CAP_NODE_UID:$CAP_NODE_GID:$CAPS_DIR_ID"
         parse_caps_receipt "$receipt" || return 1
         CAPS_UNBIND_MINORS+=("$minor")
@@ -621,6 +621,7 @@ unbind_caps() (
     caps_directory_unchanged 0 || return 1
     for minor in 1 2 4323; do
         cap_node="./nvidia-cap$minor"
+        caps_node_not_mounted "$cap_node" || return 1
         if [ -c "$cap_node" ] || [ -L "$cap_node" ]; then
             echo "ABORT: capability device path appeared during retirement: $caps_dir/nvidia-cap$minor." >&2
             return 1
@@ -932,6 +933,7 @@ report_remaining_caps() (
     pin_caps_directory "$caps_dir" 1 || return 1
     for minor in 1 2 4323; do
         cap_node="./nvidia-cap$minor"
+        caps_node_not_mounted "$cap_node" || remaining=1
         if [ -c "$cap_node" ] || [ -L "$cap_node" ]; then
             echo "ABORT: capability device path remains: $caps_dir/nvidia-cap$minor; ownership was not established." >&2
             remaining=1
