@@ -45,7 +45,7 @@ class TestDevLoopScripts(unittest.TestCase):
             )
             self.assertEqual(proc.returncode, 2, f"expected exit 2 for BDF={bad_bdf!r}")
 
-    def exercise_reload(self, aliases="nvidia-uvm", snapshot_status=0):
+    def exercise_reload(self, aliases="nvidia-uvm", snapshot_status=0, unbind_status=0):
         with tempfile.TemporaryDirectory() as td:
             root = Path(td)
             tools = root / "tools"
@@ -71,7 +71,7 @@ class TestDevLoopScripts(unittest.TestCase):
                 'insmod) printf "%s\\n" "$*" ;;\n'
                 'bash) if [ "$3" = --list-bound ]; then printf "%s\\n" $TEST_ALIASES; '
                 'exit "$TEST_SNAPSHOT_STATUS"; '
-                'else printf "%s\\n" "$*"; fi ;;\n'
+                'else printf "%s\\n" "$*"; if [ "$3" = --unbind ]; then exit "$TEST_UNBIND_STATUS"; fi; fi ;;\n'
                 'esac\n',
                 "mountpoint": '[ "$2" = "$TEST_ROOT/dev/nvidia-uvm" ]\n',
                 "systemctl": "exit 1\n",
@@ -82,7 +82,8 @@ class TestDevLoopScripts(unittest.TestCase):
                 command.write_text("#!/bin/sh\n" + body)
                 command.chmod(0o755)
             env = dict(os.environ, PATH=f"{bin_dir}:{os.defpath}", TEST_ROOT=td,
-                       NV_RS_DEV_RELOAD_BDF=bdf, TEST_ALIASES=aliases, TEST_SNAPSHOT_STATUS=str(snapshot_status))
+                       NV_RS_DEV_RELOAD_BDF=bdf, TEST_ALIASES=aliases, TEST_SNAPSHOT_STATUS=str(snapshot_status),
+                       TEST_UNBIND_STATUS=str(unbind_status))
             proc = subprocess.run(
                 ["sh", str(script), "driver.ko", "uvm_sysfs_compat=0"],
                 env=env, capture_output=True, text=True, timeout=5,
@@ -105,6 +106,13 @@ class TestDevLoopScripts(unittest.TestCase):
                 self.assertIn("sudo:bash tools/bind_dev_nodes.sh --list-bound", proc.stderr)
                 for action in ("sudo:systemctl stop", "sudo:rmmod", "sudo:insmod", "--unbind"):
                     self.assertNotIn(action, proc.stdout + proc.stderr)
+
+    def test_failed_unbind_restores_saved_aliases_without_unloading(self):
+        proc = self.exercise_reload("nvidiactl nvidia-uvm", unbind_status=1)
+        self.assertNotEqual(proc.returncode, 0)
+        self.assertIn("bash tools/bind_dev_nodes.sh --bind --only nvidiactl nvidia-uvm", proc.stdout)
+        self.assertNotIn("sudo:rmmod", proc.stderr)
+        self.assertNotIn("sudo:insmod", proc.stderr)
 
     def test_reload_restores_only_saved_mounts_including_gpu_only(self):
         for aliases in ("", "nvidia12", "nvidia-uvm nvidia12 nvidia-modeset"):
@@ -206,7 +214,7 @@ class TestBindDevNodesArguments(unittest.TestCase):
 
 class TestSelectedDeviceAliases(unittest.TestCase):
     def exercise(self, args, mounted=(), missing=(), foreign=(), caps=False,
-                 symlink_sources=(), mount_error=0):
+                 symlink_sources=(), mount_error=0, unmount_error=False):
         with tempfile.TemporaryDirectory() as td:
             root = Path(td)
             for name in ("dev", "sys", "proc", "bin"):
@@ -245,10 +253,12 @@ class TestSelectedDeviceAliases(unittest.TestCase):
                     '  for path do :; done\n'
                     '  case " $TEST_MOUNTS " in *" ${path##*/} "*) exit 0;; *) exit 32;; esac\n'
                     'fi\n'
+                    'if [ "${0##*/}" = umount ] && [ "$TEST_UNMOUNT_ERROR" = 1 ]; then exit 1; fi\n'
                 )
                 command.chmod(0o755)
             env = dict(os.environ, PATH=f"{root}/bin:{os.defpath}", TEST_ROOT=td,
-                       TEST_MOUNTS=" ".join(mounted), TEST_MOUNT_ERROR=str(mount_error))
+                       TEST_MOUNTS=" ".join(mounted), TEST_MOUNT_ERROR=str(mount_error),
+                       TEST_UNMOUNT_ERROR=str(int(unmount_error)))
             proc = subprocess.run(["bash", str(script), *args], env=env,
                                   capture_output=True, text=True, timeout=5)
             log = root / "calls"
@@ -290,6 +300,13 @@ class TestSelectedDeviceAliases(unittest.TestCase):
                 self.assertEqual(len(mutations), 1, calls)
                 self.assertTrue(mutations[0].endswith("/dev/nvidia12"), calls)
                 self.assertNotIn("/dev/nvidia-uvm", "\n".join(calls))
+
+    def test_selective_unbind_stops_at_first_failure(self):
+        proc, calls = self.exercise(["--unbind", "--only", "nvidiactl", "nvidia-uvm"],
+                                    mounted=("nvidiactl", "nvidia-uvm"), unmount_error=True)
+        self.assertNotEqual(proc.returncode, 0)
+        self.assertTrue(any(line.startswith("umount ") and line.endswith("/dev/nvidiactl") for line in calls))
+        self.assertNotIn("/dev/nvidia-uvm", "\n".join(calls))
 
     def test_missing_selected_source_does_not_skip_healthy_alias(self):
         proc, calls = self.exercise(["--bind", "--only", "nvidiactl", "nvidia12"], missing=("nvidiactl",))

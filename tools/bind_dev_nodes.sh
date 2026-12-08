@@ -208,7 +208,8 @@ case "$MODE" in
         for dst in /dev/nvidiactl /dev/nvidia-uvm /dev/nvidia-modeset /dev/nvidia[0-9]*; do
             [ -e "$dst" ] || continue
             selected "${dst##*/}" || continue
-            unbind_one "$dst" || record_alias_failure
+            # Do not remove further aliases or caps after a teardown failure.
+            unbind_one "$dst" || exit 1
         done
         if [ ! -d /sys/module/nvidia ] && [ -d /dev/nvidia-caps ]; then
             for cap_node in /dev/nvidia-caps/nvidia-cap1 /dev/nvidia-caps/nvidia-cap2 /dev/nvidia-caps/nvidia-cap4323; do

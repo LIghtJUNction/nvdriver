@@ -135,6 +135,9 @@ if [ -e /sys/module/nvidia_rs ]; then
     # The standard-path aliases keep the old inodes across a reload; drop them now and rebind after insmod.
     if ! apply_saved_aliases --unbind; then
         echo "failed to unbind /dev/nvidia* node aliases; aborting reload" >&2
+        if [ -n "$SAVED_ALIASES" ]; then
+            apply_saved_aliases --bind || echo "failed to restore saved aliases after unbind failure" >&2
+        fi
         exit 1
     fi
     if [ "$RELOAD_DRM" -ne 0 ]; then
