@@ -20,7 +20,7 @@ import sys
 import tempfile
 import time
 import unittest
-from contextlib import contextmanager
+from contextlib import ExitStack, contextmanager
 from unittest import mock
 
 
@@ -657,24 +657,41 @@ if "--worker" in sys.argv:
         return state
 
     @contextmanager
+    def fixture_locks(self, state, flags):
+        # Register cleanup before flock or any later acquisition can fail.
+        with ExitStack() as stack:
+            lifecycle_fd = os.open(state.LIFECYCLE_DIR / "lock", os.O_RDWR | os.O_CREAT | flags, 0o600)
+            stack.callback(os.close, lifecycle_fd)
+            fcntl.flock(lifecycle_fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
+            fd = os.open(state.STATE_DIR / "lock", os.O_RDWR | os.O_CREAT | flags, 0o600)
+            stack.callback(os.close, fd)
+            fcntl.flock(fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
+            legacy_dfd, legacy_fd = state.acquire_named_lock(state.LEGACY_DIR, "legacy reload", "busy")
+            stack.callback(os.close, legacy_dfd)
+            stack.callback(os.close, legacy_fd)
+            yield lifecycle_fd, fd, legacy_fd
+
+    @contextmanager
     def locked_companion(self):
         state = self.companion()
         state.LIFECYCLE_DIR.mkdir(mode=0o700, exist_ok=True)
-        lifecycle_fd = os.open(state.LIFECYCLE_DIR / "lock", os.O_RDWR | os.O_CREAT | os.O_NOFOLLOW, 0o600)
-        fcntl.flock(lifecycle_fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
         state.STATE_DIR.mkdir(mode=0o700, exist_ok=True)
-        fd = os.open(state.STATE_DIR / "lock", os.O_RDWR | os.O_CREAT | os.O_NOFOLLOW, 0o600)
-        fcntl.flock(fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
-        legacy_dfd, legacy_fd = state.acquire_named_lock(state.LEGACY_DIR, "legacy reload", "busy")
-        try:
+        with self.fixture_locks(state, os.O_NOFOLLOW) as (lifecycle_fd, fd, legacy_fd):
             with mock.patch.dict(os.environ, {state.LOCK_ENV: str(fd), state.LIFECYCLE_LOCK_ENV: str(lifecycle_fd),
                                               state.LEGACY_LOCK_ENV: str(legacy_fd)}):
                 yield state
-        finally:
-            os.close(legacy_fd)
-            os.close(legacy_dfd)
-            os.close(fd)
-            os.close(lifecycle_fd)
+
+    def test_fixture_locks_release_on_legacy_setup_failure(self):
+        state = self.companion()
+        with mock.patch.object(self, "companion", return_value=state), \
+                mock.patch.object(state, "acquire_named_lock", side_effect=OSError("legacy open failed")):
+            with self.assertRaisesRegex(OSError, "legacy open failed"):
+                with self.locked_companion():
+                    self.fail("fixture setup should have refused")
+        # Both earlier locks must be independently acquirable after failure.
+        for directory in (state.LIFECYCLE_DIR, state.STATE_DIR):
+            with (directory / "lock").open("r+") as lock:
+                fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
 
     def install_managed_service(self, *, legacy=False):
         state = self.companion()
@@ -2002,43 +2019,35 @@ if "--worker" in sys.argv:
             "etc/systemd/system", "run/systemd/system", "usr/lib/systemd/system", "lib/systemd/system"))
         state.BOOT_ID = nodes.root / "boot-id"
         state.BOOT_ID.write_text("00000000-1111-2222-3333-444444444444\n")
-        lifecycle_lock = os.open(state.LIFECYCLE_DIR / "lock", os.O_RDWR | os.O_CREAT | os.O_EXCL, 0o600)
-        fcntl.flock(lifecycle_lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
-        lock = os.open(state.STATE_DIR / "lock", os.O_RDWR | os.O_CREAT | os.O_EXCL, 0o600)
-        fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
-        legacy_dfd, legacy_fd = state.acquire_named_lock(state.LEGACY_DIR, "legacy reload", "busy")
-        nodes.env[state.LEGACY_LOCK_ENV] = str(legacy_fd)
-        nodes.env[state.LOCK_ENV] = str(lock)
-        nodes.env[state.LIFECYCLE_LOCK_ENV] = str(lifecycle_lock)
-        previous_directory = Path.cwd()
-        try:
-            with mock.patch.dict(os.environ, nodes.env, clear=True):
-                os.chdir(nodes.root)
-                # This helper-only harness has no systemd deployment. Keep
-                # detection local; never inspect the test runner's services.
-                with mock.patch.object(state.shutil, "which", return_value=None):
-                    state.record_original(BDF, "0", "", "0", "", "0", "")
-                with self.assertRaisesRegex(state.Refusal, "terminated without confirming complete receipts"):
-                    state.unbind_capabilities(BDF)
-                journal = state.STATE_DIR / "journal.json"
-                saved = journal.read_bytes()
-                plan = json.loads(saved)
-                self.assertEqual(plan["receipts"], [first_receipt])
-                self.assertTrue(plan["cleanup_pending"])
-                self.assertFalse(first.exists())
-                self.assertFalse(interrupted.exists())
-                self.assertFalse(nodes.calls("mknod"))
-                commands = (nodes.root / "commands.jsonl").read_bytes()
-                with self.assertRaisesRegex(state.Refusal, "cleanup was interrupted"):
-                    state.unbind_capabilities(BDF)
-                self.assertEqual(journal.read_bytes(), saved)
-                self.assertEqual((nodes.root / "commands.jsonl").read_bytes(), commands)
-        finally:
-            os.chdir(previous_directory)
-            os.close(legacy_fd)
-            os.close(legacy_dfd)
-            os.close(lock)
-            os.close(lifecycle_lock)
+        with self.fixture_locks(state, os.O_EXCL) as (lifecycle_lock, lock, legacy_fd):
+            nodes.env[state.LEGACY_LOCK_ENV] = str(legacy_fd)
+            nodes.env[state.LOCK_ENV] = str(lock)
+            nodes.env[state.LIFECYCLE_LOCK_ENV] = str(lifecycle_lock)
+            previous_directory = Path.cwd()
+            try:
+                with mock.patch.dict(os.environ, nodes.env, clear=True):
+                    os.chdir(nodes.root)
+                    # This helper-only harness has no systemd deployment. Keep
+                    # detection local; never inspect the test runner's services.
+                    with mock.patch.object(state.shutil, "which", return_value=None):
+                        state.record_original(BDF, "0", "", "0", "", "0", "")
+                    with self.assertRaisesRegex(state.Refusal, "terminated without confirming complete receipts"):
+                        state.unbind_capabilities(BDF)
+                    journal = state.STATE_DIR / "journal.json"
+                    saved = journal.read_bytes()
+                    plan = json.loads(saved)
+                    self.assertEqual(plan["receipts"], [first_receipt])
+                    self.assertTrue(plan["cleanup_pending"])
+                    self.assertFalse(first.exists())
+                    self.assertFalse(interrupted.exists())
+                    self.assertFalse(nodes.calls("mknod"))
+                    commands = (nodes.root / "commands.jsonl").read_bytes()
+                    with self.assertRaisesRegex(state.Refusal, "cleanup was interrupted"):
+                        state.unbind_capabilities(BDF)
+                    self.assertEqual(journal.read_bytes(), saved)
+                    self.assertEqual((nodes.root / "commands.jsonl").read_bytes(), commands)
+            finally:
+                os.chdir(previous_directory)
 
     def test_failed_core_unload_recreates_caps_for_the_loaded_driver(self):
         self.fixture({"nvidiactl", "nvidia1", "nvidia-modeset"},
