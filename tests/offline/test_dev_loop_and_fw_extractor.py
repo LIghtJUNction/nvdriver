@@ -92,7 +92,7 @@ class TestDevLoopScripts(unittest.TestCase):
 
 
 class TestBindDevNodesArguments(unittest.TestCase):
-    def run_script(self, args, uvm_entry=None):
+    def run_script(self, args, uvm_entry=None, node_names=(), unbind_success=False):
         bash = shutil.which("bash")
         if bash is None:
             self.skipTest("bash not available")
@@ -114,15 +114,17 @@ class TestBindDevNodesArguments(unittest.TestCase):
                 source = source.replace(f"/{name}/", f"{root}/{name}/")
             script = root / "bind_dev_nodes.sh"
             script.write_text(source)
-            (root / "dev/nvidiactl").touch()
+            for name in ("nvidiactl", *node_names):
+                (root / "dev" / name).touch()
             log = root / "commands.log"
             for name in ("mountpoint", "mount", "umount", "mknod", "rm", "rmdir",
                          "mkdir", "touch", "stat", "grep", "awk", "cat"):
                 command = root / "bin" / name
+                status = {"mountpoint": 1, "rm": 0}.get(name, 97) if unbind_success else 97
                 command.write_text(
                     '#!/bin/sh\n'
                     'printf "%s\\n" "${0##*/} $*" >> "$NODE_COMMAND_LOG"\n'
-                    'exit 97\n'
+                    f'exit {status}\n'
                 )
                 command.chmod(0o755)
             env = os.environ.copy()
@@ -132,6 +134,18 @@ class TestBindDevNodesArguments(unittest.TestCase):
                 env=env, capture_output=True, text=True, timeout=5,
             )
             return proc, log.read_text() if log.exists() else ""
+
+    def test_unbind_ignores_noncanonical_gpu_names(self):
+        valid = ("nvidia0", "nvidia12", "nvidia-uvm", "nvidia-modeset")
+        foreign = ("nvidia0-backup", "nvidia1old", "nvidia01", "nvidia00", "nvidia12.bak")
+        proc, calls = self.run_script(["--unbind"], node_names=valid + foreign,
+                                      unbind_success=True)
+        self.assertEqual(proc.returncode, 0, proc.stderr)
+        removals = [Path(line.split()[-1]).name for line in calls.splitlines()
+                    if line.startswith("rm ")]
+        self.assertCountEqual(removals, ("nvidiactl", *valid))
+        for name in foreign:
+            self.assertNotIn(f"/{name}", calls)
 
     def test_rejects_invalid_arguments_before_device_operations(self):
         for args in (
