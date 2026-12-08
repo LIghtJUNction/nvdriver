@@ -492,6 +492,15 @@ cleanup_caps_stage() {
     rmdir -- "$stage"
 }
 
+finish_caps_stage() {
+    local status="$1" stage="$2"
+    if ! cleanup_caps_stage "$stage"; then
+        echo "ABORT: could not clean capability staging entry $stage." >&2
+        if [ "$status" -eq 0 ]; then status=1; fi
+    fi
+    exit "$status"
+}
+
 read_caps_node_metadata() {
     local metadata raw_mode
     metadata=$(stat -Lc '%t:%T:%a:%u:%g:%d:%i' -- "$1") || return 1
@@ -524,11 +533,11 @@ create_caps_node() (
     local stage cap_node="./nvidia-cap$1" expected live_major
     caps_directory_mutable || return 1
     stage=$(mktemp -d -- .nvdriver-caps.XXXXXXXX) || return 1
-    trap 'cleanup_caps_stage "$stage"' EXIT
+    trap 'finish_caps_stage "$?" "$stage"' EXIT
     caps_directory_mutable || return 1
     if [ -L "$stage" ] || [ ! -d "$stage" ]; then return 1; fi
     mknod -m 0000 -- "$stage/node" c "$major" "$minor" || return 1
-    chown --no-dereference -- "$owner_uid:$owner_gid" "$stage/node" || return 1
+    chown --no-dereference -- "+$owner_uid:+$owner_gid" "$stage/node" || return 1
     chmod "$mode" -- "$stage/node" || return 1
     read_caps_node_metadata "$stage/node" || return 1
     expected=$(printf '%x:%x' "$major" "$minor") || return 1
@@ -766,7 +775,7 @@ restrict_caps_node() (
     local cap_node="./nvidia-cap$1" stage expected_dev live_major restricted_mode
     caps_directory_mutable || return 1
     stage=$(mktemp -d -- .nvdriver-caps.XXXXXXXX) || return 1
-    trap 'cleanup_caps_stage "$stage"' EXIT
+    trap 'finish_caps_stage "$?" "$stage"' EXIT
     caps_directory_mutable || return 1
     if [ -L "$stage" ] || [ ! -d "$stage" ]; then return 1; fi
     ln -P -T -- "$cap_node" "$stage/node" || return 1
@@ -797,7 +806,7 @@ restrict_caps_node() (
     # mode that is indistinguishable from an administrator's stricter policy.
     caps_directory_mutable || return 1
     chmod "$restricted_mode" -- "$stage/node" || return 1
-    chown --no-dereference -- "$owner_uid:$owner_gid" "$stage/node" || return 1
+    chown --no-dereference -- "+$owner_uid:+$owner_gid" "$stage/node" || return 1
     read_caps_node_metadata "$stage/node" || return 1
     if [ "$CAP_NODE_ID" != "$expected_id" ] || [ "$CAP_NODE_DEV" != "$expected_dev" ] ||
        [ "$CAP_NODE_MODE" != "$restricted_mode" ] || [ "$CAP_NODE_UID" != "$owner_uid" ] ||
