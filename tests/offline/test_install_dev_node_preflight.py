@@ -410,6 +410,12 @@ class InstallDeviceNodePreflightTests(unittest.TestCase):
         self.assertEqual((self.root / "sys/module/nvidia_rs/srcversion").read_text(), "original-source\n")
         self.assertTrue((self.root / "persistence-active").exists())
 
+    def test_host_phase_applies_the_upstream_uvm_default_only_once(self):
+        result = self.invoke(MODPROBE_ARGS="uvm_sysfs_compat=0 runtime_engines=0")
+        self.assertEqual(result.returncode, 0, result)
+        self.assertEqual([event["args"] for event in self.events if event["command"] == "modprobe"],
+                         [["nvidia_rs", "uvm_sysfs_compat=1", "uvm_sysfs_compat=0", "runtime_engines=0"]])
+
     def test_host_phase_preserves_explicit_install_settings(self):
         result = self.invoke(BIND_DEV_NODES="0", CONFIGURE_MODPROBE="0", CONFIGURE_UDEV="0",
                              MODPROBE_ARGS="runtime_engines=0 pci_target=0000:02:00.0")

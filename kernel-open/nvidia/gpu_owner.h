@@ -11,6 +11,8 @@ void nv_rs_open_trace(const char *where);
  * callback code alive through the return after module_put. */
 bool nv_rs_gpu_module_get(void);
 void nv_rs_gpu_module_put(void);
+void nv_rs_gpu_module_init_commit(void);
+bool nv_rs_gpu_module_init_committed(void);
 bool nv_rs_is_runtime_kthread(void);
 int nv_rs_gpu_owner_queue_init(void);
 /* Stop new owner creation first. Waits retained cleanup owners/timers, then
@@ -25,6 +27,11 @@ enum nv_rs_gpu_open_mode {
 };
 /* Exclusive probe selects the diagnostic mode before publishing the node. */
 int nv_rs_gpu_owner_register_open(struct nv_rs_gpu_owner *, enum nv_rs_gpu_open_mode);
+/* Block new diagnostic /dev/nvidia-rs-<bdf> opens and join any in-flight open callback. */
+void nv_rs_gpu_owner_unregister_open(struct nv_rs_gpu_owner *);
+bool nv_rs_gpu_owner_trylock_diagnostic_open(struct nv_rs_gpu_owner *owner);
+void nv_rs_gpu_owner_unlock_diagnostic_open(struct nv_rs_gpu_owner *owner);
+bool nv_rs_gpu_owner_wait_diagnostic_open(struct nv_rs_gpu_owner *owner, unsigned int timeout_ms);
 /* Process context only; retires the prepared registry key, then may sleep
  * waiting for a sequence mutex. Caller holds no lock a sequence needs.
  * No owner access after return. Hardware must already be quiescent. */
@@ -63,6 +70,7 @@ u32 nv_rs_force_pcie_gen(void);
 bool nv_rs_idle_pstate(void);
 u32 nv_rs_idle_pstate_delay_s(void);
 u32 nv_rs_idle_pstate_gpc_khz(void);
+u32 nv_rs_pascal_tlb_ack(void);
 u32 nv_rs_vram_limit_mb(void);
 void nv_rs_p0_boost_log(u32 gpc_from_khz, u32 gpc_to_khz, u32 xbar_to_khz);
 void nv_rs_p0_gpc_clamp_log(u32 gpu_id, u32 req_ndiv, u32 req_khz, u32 applied_ndiv, u32 applied_khz);
@@ -77,11 +85,15 @@ void nv_rs_nvlink_link_log(u32 gpu_a, u32 link_a, u32 gpu_b, u32 link_b, u32 sta
 void nv_rs_nvlink_hshub_log(u32 gpu_id, u32 peer_id, u32 link_mask, u32 cfg0, u32 cfg1, u32 cfg2);
 int nv_rs_gpu_owner_runtime_start(struct nv_rs_gpu_owner *owner);
 int nv_rs_gpu_owner_runtime_stop(struct nv_rs_gpu_owner *owner);
+/* Caller must have confirmed every GPU session stopped via suspend cleanup. */
+void nv_rs_gpu_owner_runtime_cleanup_complete(struct nv_rs_gpu_owner *owner);
 bool nv_rs_gpu_owner_runtime_stop_bounded(struct nv_rs_gpu_owner *owner, unsigned int timeout_ms);
 bool nv_rs_gpu_owner_runtime_active(struct nv_rs_gpu_owner *owner);
 void nv_rs_gpu_owner_set_aer_recovering(struct nv_rs_gpu_owner *owner, bool recovering);
-void nv_rs_runtime_park(struct nv_rs_pci *pci);
+int nv_rs_runtime_park(struct nv_rs_pci *pci);
 int nv_rs_runtime_park_wait(struct nv_rs_pci *pci);
+int nv_rs_runtime_publish_ready(struct nv_rs_pci *pci);
+void nv_rs_runtime_wait_stop(struct nv_rs_pci *pci);
 void nv_rs_runtime_gr_reset_complete(struct nv_rs_pci *pci, int rc);
 int nv_rs_runtime_request_gr_reset(struct nv_rs_pci *pci);
 void nv_rs_runtime_hshub_get_args(struct nv_rs_pci *pci, u32 *out_cfg4);

@@ -18,6 +18,10 @@ for arg in "$@"; do
             ;;
     esac
 done
+case "$SKIP_LIVE" in
+    0|1) ;;
+    *) echo "invalid NV_RS_SKIP_LIVE=$SKIP_LIVE (expected 0 or 1)" >&2; exit 2 ;;
+esac
 LOGS=target/validate-logs; mkdir -p "$LOGS"; rc=0
 step() {
     local name=$1
@@ -61,6 +65,7 @@ step test_rmapi_retained_retry python3 tools/test_rmapi_retained_retry.py
 step test_pm_runtime_admission python3 tools/test_pm_runtime_admission.py
 step test_failed_first_open python3 tools/test_nvdriver_failed_first_open.py kernel-open/nvidia/gpu_owner.c src/nvidia/kernel/ga10x.rs
 step ga10x_firmware_request python3 tools/test_ga10x_firmware_request.py src/nvidia/kernel/ga10x_gsp.rs src/nvidia/src/gpu/gsp_image.rs
+step ga10x_cmdq_push python3 tools/test_ga10x_cmdq_push.py src/nvidia/kernel/ga10x_gsp.rs src/nvidia/src/gpu/ga10x_gsp.rs
 for t in device_software software_manager timeout_runtime pf_software dma_bridge clock_store file_cleanup gpu_arch_codegen gpu_registry pci_bridge registry_bridge rom_capture_bridge system_memory_bridge thread_state_bridge wpr_shadow_owner; do step test_$t sh tools/test_$t.sh; done
 optional_step test_native_compute sh tools/test_native_compute.sh
 step test_kernel_module_gate python3 tests/kernel-module-gate/test_gate_cases.py
@@ -98,11 +103,13 @@ else
     step guest_iommu python3 tools/vm/run_guest.py --iommu
 fi
 step result_gate python3 tests/vm/test_result_gate.py
-# The live step runs target/compat32-rust-driver; build it on a fresh tree (a failure shows up as FAIL live).
+# A fresh tree needs the compat32 probe before the live control test can run.
 if [ "$SKIP_LIVE" = "1" ]; then
     skip_step live "--offline / NV_RS_SKIP_LIVE=1"
+elif [ ! -x target/compat32-rust-driver ] && ! step compat32_build python3 tools/build_compat32_probe.py \
+        --node /dev/nvidia-rsctl --out target/compat32-rust-driver; then
+    skip_step live "compat32 probe build failed"
 else
-    [ -x target/compat32-rust-driver ] || python3 tools/build_compat32_probe.py --node /dev/nvidia-rsctl --out target/compat32-rust-driver >"$LOGS/compat32_build.log" 2>&1
     if [ "${NV_RS_LIVE_CONTROL_GUEST:-0}" = 1 ]; then
         step live python3 tools/vm/run_live_control_guest.py
     else

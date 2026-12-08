@@ -7,6 +7,7 @@ import importlib.util
 import json
 import os
 from pathlib import Path
+import sys
 import tempfile
 import unittest
 
@@ -156,10 +157,74 @@ class TestVmTools(unittest.TestCase):
             with self.assertRaises(SystemExit):
                 mod._parse_ram_mb(bad)
 
+    def test_verify_rust_guest_resolves_compiler_like_the_build(self) -> None:
+        from unittest.mock import patch
+
+        mod = load_module("verify_rust_guest", "tools/vm/verify_rust_guest.py")
+        with tempfile.TemporaryDirectory() as td:
+            bin_dir = Path(td)
+            compiler = bin_dir / "compiler-launcher"
+            compiler.write_text("#!/bin/sh\nexit 0\n")
+            compiler.chmod(0o700)
+            rustc = bin_dir / "rustc"
+            rustc.symlink_to(compiler.name)
+            for setting in (None, "rustc", str(rustc)):
+                with self.subTest(RUSTC=setting):
+                    env = {"PATH": td}
+                    if setting is not None:
+                        env["RUSTC"] = setting
+                    with patch.dict(os.environ, env, clear=True):
+                        self.assertEqual(mod.resolve_rustc(), rustc)
+            with patch.dict(os.environ, {"PATH": td, "RUSTC": "missing-rustc"}, clear=True):
+                with self.assertRaisesRegex(SystemExit, "missing-rustc"):
+                    mod.resolve_rustc()
+
     def test_verify_rust_guest_symbol_matching(self) -> None:
         mod = load_module("verify_rust_guest", "tools/vm/verify_rust_guest.py")
         self.assertTrue(mod.has_defined_symbol("0000000000000000 T vm_rust_backing\n", "vm_rust_backing"))
         self.assertFalse(mod.has_defined_symbol("0000000000000000 T my_vm_rust_backing_helper\n", "vm_rust_backing"))
+
+    def test_guest_report_records_resolved_build_metadata(self) -> None:
+        from unittest.mock import patch
+
+        mod = load_module("verify_rust_guest", "tools/vm/verify_rust_guest.py")
+        with tempfile.TemporaryDirectory() as td:
+            root = Path(td)
+            artifacts = root / "target/vm-module"
+            artifacts.mkdir(parents=True)
+            for name in ("rust_backing.o_binary", "nv_rs_edu_test.ko"):
+                (artifacts / name).touch()
+            compiler = root / "rustc-fixture"
+            compiler.write_text("synthetic compiler")
+            (artifacts / "rust-compiler.txt").write_text("recorded-compiler\n")
+            recorded_flags = "-C opt-level=2 -Z cf-protection=branch -C jump-tables=no"
+            (artifacts / "rust-flags.txt").write_text(recorded_flags + "\n")
+            kernel = root / "kernel"
+            kernel.mkdir()
+            config = kernel / ".config"
+            config.write_text("")
+            override_flags = "-C opt-level=1"
+            with (
+                patch.object(mod, "R", root),
+                patch.object(mod, "run", return_value="0 T vm_rust_backing"),
+                patch.object(mod, "resolve_rustc", return_value=compiler) as resolve,
+                patch.dict(os.environ, {"KERNEL_OUTPUT": str(kernel)}),
+            ):
+                for args, expected in (([f"--build-flags={override_flags}"], override_flags),
+                                       ([], recorded_flags)):
+                    with self.subTest(args=args):
+                        self.assertEqual(mod.main(args), 0)
+                        report = json.loads((root / "reports/vm-rust-object-validation.json").read_text())
+                        self.assertEqual(report["flags"], expected)
+                        self.assertEqual(report["compiler"]["path"], str(compiler))
+                        resolve.assert_called_with("recorded-compiler")
+
+                # The target kernel, not the host, determines mitigation requirements.
+                config.write_text("CONFIG_X86_KERNEL_IBT=y\n")
+                self.assertEqual(mod.main([f"--build-flags={override_flags}"]), 1)
+                report = json.loads((root / "reports/vm-rust-object-validation.json").read_text())
+                self.assertFalse(report["checks"]["target_kernel_ibt_flags"])
+                self.assertEqual(mod.main([]), 0)
 
 
 class TestCaptureOriginalInitKernel(unittest.TestCase):

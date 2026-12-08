@@ -1,6 +1,7 @@
 #!/usr/bin/env python3
 """Reject unsupported Rust module code generation before starting a guest."""
 from pathlib import Path
+import argparse
 import hashlib
 import json
 import os
@@ -15,6 +16,15 @@ def run(*args):
     return subprocess.check_output(args, text=True, env=dict(os.environ, LC_ALL="C"))
 
 
+def resolve_rustc(requested=None):
+    requested = requested or os.environ.get("RUSTC") or shutil.which("rustc") or str(Path.home() / ".cargo/bin/rustc")
+    compiler = shutil.which(requested)
+    if compiler is None:
+        raise SystemExit(f"cannot find an executable rustc at {requested}")
+    # Keep the executable name: rustup selects its proxy tool via argv[0].
+    return Path(compiler).absolute()
+
+
 def has_defined_symbol(nm_output, symbol):
     return any(
         len(parts) >= 3 and parts[-1] == symbol
@@ -23,7 +33,10 @@ def has_defined_symbol(nm_output, symbol):
     )
 
 
-def main():
+def main(argv=None):
+    parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument("--build-flags", help="resolved common Rust flags used to build the guest")
+    args = parser.parse_args(argv)
     O = R / "target/vm-module"
     obj = O / "rust_backing.o_binary"
     module = O / "nv_rs_edu_test.ko"
@@ -61,9 +74,9 @@ def main():
         "no_dynamic_RSP_subtraction": not dynamic,
         "entrypoint_present": has_defined_symbol(nm_output, "vm_rust_backing"),
     }
-    flags = (O / "rust-flags.txt").read_text().strip()
+    flags = args.build_flags if args.build_flags is not None else (O / "rust-flags.txt").read_text().strip()
     compiler_name = (O / "rust-compiler.txt").read_text().strip()
-    compiler = Path(shutil.which(compiler_name) or compiler_name).resolve()
+    compiler = resolve_rustc(compiler_name)
     config_path = Path(os.environ.get("KERNEL_OUTPUT", f"/lib/modules/{os.uname().release}/build")) / ".config"
     config = config_path.read_text()
     ibt = "CONFIG_X86_KERNEL_IBT=y" in config

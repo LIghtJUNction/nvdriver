@@ -536,7 +536,11 @@ impl VersionStore {
                 break;
             }
         }
-        if !matched {
+        if matched {
+            if !record_negotiated(active_ver) {
+                return -12; // ENOMEM
+            }
+        } else {
             Self::rewrite_mismatch_reply(&mut request.version_string, active_ver);
         }
         if nv_rs_abi::Wire::encode(&request, bytes).is_err() {
@@ -2218,7 +2222,9 @@ pub(crate) mod tests {
                             ),
                             0
                         );
-                        assert_eq!(recorded, !strict);
+                        // Strict matches also record the confirmed profile release for
+                        // per-file ABI routing; the profile guard still rejects other releases.
+                        assert!(recorded);
                     }
 
                     let mut query = make_version_ioctl(u32::from(b'2'), b"580.178.04");

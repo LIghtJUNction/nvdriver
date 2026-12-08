@@ -129,6 +129,7 @@ typedef uint64_t u64;
 #define READ_ONCE(value) (value)
 #define WRITE_ONCE(value, new_value) ((value) = (new_value))
 #define dev_err(...) ((void)0)
+#define dev_warn(...) ((void)0)
 #define spin_lock_irqsave(lock, flags) do { assert(nv_rs_rmapi_lock.held); (flags) = 0; } while (0)
 #define spin_unlock_irqrestore(lock, flags) do { assert(nv_rs_rmapi_lock.held); (void)(flags); } while (0)
 #define wait_event(queue, condition) do { assert(!(queue)); assert(condition); } while (0)

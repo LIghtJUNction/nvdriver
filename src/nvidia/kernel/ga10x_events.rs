@@ -26,7 +26,7 @@ use core::sync::atomic::{AtomicBool, AtomicPtr, AtomicU32, AtomicU64, Ordering};
 
 use crate::ga10x::Ga10xGpu;
 use crate::ga10x_gsp::{self, EINVAL, ENODEV};
-use crate::irq::{IrqCallbacks, HANDLED, MSI, NONE, WAKE_THREAD};
+use crate::irq::{HANDLED, IrqCallbacks, MSI, NONE, WAKE_THREAD};
 use nv_rs_core::gpu::ga10x_gsp as fw;
 
 unsafe extern "C" {
@@ -41,6 +41,7 @@ unsafe extern "C" {
     fn nv_rs_irq_bind(irq: *mut c_void, ops: *const IrqCallbacks, ctx: *mut c_void) -> i32;
     fn nv_rs_irq_arm(irq: *mut c_void) -> i32;
     fn nv_rs_irq_close(irq: *mut c_void) -> i32;
+    fn nv_rs_irq_close_lost(irq: *mut c_void) -> i32;
     fn nv_rs_pci_read32_irq(pci: *mut c_void, offset: u64, value: *mut u32) -> i32;
     fn nv_rs_pci_write32_irq(pci: *mut c_void, offset: u64, value: u32) -> i32;
     fn nv_rs_rmapi_engine_events(gpu: u32, mask: u32) -> i32;
@@ -878,16 +879,23 @@ pub(crate) fn arm(g: &mut Ga10xGpu) {
 
 /// At teardown: the enables off, the handler and the vector freed.
 #[inline(never)]
-pub(crate) fn stop(g: &mut Ga10xGpu) -> Result<(), i32> {
+pub(crate) fn stop(g: &mut Ga10xGpu, hardware_live: bool) -> Result<(), i32> {
     let e = &g.ev;
     e.on.store(false, Ordering::Release);
     e.kcb_stopped.store(true, Ordering::Release);
     e.pending.store(0, Ordering::Release);
     let irq = e.irq.swap(core::ptr::null_mut(), Ordering::AcqRel);
     if !irq.is_null() {
-        let error = unsafe { nv_rs_irq_close(irq) };
+        let error = unsafe {
+            if hardware_live {
+                nv_rs_irq_close(irq)
+            } else {
+                nv_rs_irq_close_lost(irq)
+            }
+        };
         if error != 0 {
-            // close failed before freeing the handler; retain it for retry.
+            // Preserve the handle so a subsequent stop/teardown can retry instead of leaking
+            // a registered IRQ owner.
             e.irq.store(irq, Ordering::Release);
             ga10x_gsp::note(
                 g.pci,
