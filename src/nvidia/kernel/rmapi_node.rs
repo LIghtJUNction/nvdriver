@@ -89,7 +89,9 @@ mod kernel_alloc {
     /// `nv_rs_rmapi_kvzalloc`/`nv_rs_rmapi_kvfree`, which count the RM API
     /// node's live allocations.
     pub struct RmapiHeap;
-    impl Heap for RmapiHeap {
+    // SAFETY: `kvzalloc(GFP_KERNEL)` behind a live-allocation counter: exclusive
+    // zeroed memory or NULL, aligned to at least 8 bytes; `kvfree` from any thread.
+    unsafe impl Heap for RmapiHeap {
         const INITIAL_CAP: usize = 16;
         #[inline]
         fn alloc(bytes: usize) -> *mut c_void {
@@ -1257,6 +1259,7 @@ pub(crate) unsafe fn on_gsp_legacy_object_alloc(
             watchdog: nv_rs_core::rmapi::providers::kernel_rc::Requests::default(),
             va_mode: 0,
             va_plain: false,
+            default_va_geometry: false,
             dma_offset: 0,
             dma_limit: 0,
             default_pdb,
@@ -1879,6 +1882,7 @@ pub(crate) unsafe fn activate_runtime(
             });
         }
         if let Some(f) = node.gpus.facts_mut(gpu_id) {
+            f.gv100_gr_static_info_loaded = (&*ptr::addr_of!(LIVE_ENGINES)).by_gpu(gpu_id).is_some();
             let rd = |off: u64| -> u32 {
                 let mut v = 0u32;
                 let _ = nv_rs_pci_read32(pci, off, &mut v);
@@ -2328,6 +2332,7 @@ pub(crate) unsafe fn deactivate_runtime(pci: *mut core::ffi::c_void) {
             if !node_ptr.is_null() {
                 let node = &mut *node_ptr;
                 if let Some(facts) = node.gpus.facts_mut(gpu_id) {
+                    facts.gv100_gr_static_info_loaded = false;
                     facts.video = None;
                     facts.gp104_topology = None;
                 }
@@ -4721,6 +4726,15 @@ pub unsafe extern "C" fn nv_rs_rmapi_gpu_attach_registers(
         }
         match (&mut *node).gpu_attach_registers(minor, &words) {
             Ok(()) => {
+                // The QEMU EDU fixture supplies the recorded GV100 static info alongside its
+                // register transcript. It has no FECS or physical graphics engine to start.
+                #[cfg(nv_rs_edu_guest)]
+                {
+                    let gpus = &mut (&mut *node).gpus;
+                    if let Some(f) = gpus.gpu_id_of_minor(minor).and_then(|id| gpus.facts_mut(id)) {
+                        f.gv100_gr_static_info_loaded = f.is_gv100() && f.pci_device_id == 0x11e8_1234;
+                    }
+                }
                 // If display is not fused off (NV_FUSE_STATUS_OPT_DISPLAY bit 0 == 0),
                 // configure live NVDisplay heads in modeset_ffi using the real `boot0`
                 // (not `words[0]`, which is `0x1373a0` JTAG).
