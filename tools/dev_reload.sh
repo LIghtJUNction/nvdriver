@@ -449,7 +449,14 @@ if [ -e /sys/module/nvidia_rs ]; then
 fi
 
 load_status=0
-sudo insmod "$KO" "$@" || { echo "insmod failed"; sudo journalctl -k --no-pager --since "$STAMP" | tail -30; load_status=1; }
+core_loaded=0
+if sudo insmod "$KO" "$@"; then
+    core_loaded=1
+else
+    echo "insmod failed"
+    sudo journalctl -k --no-pager --since "$STAMP" | tail -30
+    load_status=1
+fi
 if [ "$load_status" -eq 0 ] && [ "$RELOAD_MODESET" -ne 0 ]; then
     # shellcheck disable=SC2086
     sudo insmod "$MODESET_KO" $MODESET_ARGS || { echo "insmod $MODESET_KO failed"; sudo journalctl -k --no-pager --since "$STAMP" | tail -30; load_status=1; }
@@ -464,7 +471,15 @@ if [ -e /sys/module/nvidia_rs ]; then
     sudo udevadm settle || load_status=1
     restore_saved_devices reload || load_status=1
 fi
-[ "$load_status" -eq 0 ] || exit 1
+if [ "$load_status" -ne 0 ]; then
+    # These post-load recovery steps have returned; the earlier unbind and
+    # rmmod timeout paths exit before reaching here. Restart only if the
+    # replacement core actually loaded, and keep the original journal/error.
+    if [ "$core_loaded" -eq 1 ] && [ -e /sys/module/nvidia_rs ]; then
+        restore_persistence
+    fi
+    exit 1
+fi
 sudo journalctl -k --no-pager --since "$STAMP" -g 'nvidia_rs' | grep -v 'TRACE' | tail -40
 if [ -e /dev/nvidia-modeset ]; then
     ls -l /dev/nvidiactl /dev/nvidia0 /dev/nvidia-uvm /dev/nvidia-modeset 2>&1

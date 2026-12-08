@@ -382,7 +382,10 @@ elif name == "rmmod":
     if delayed:
         if config.get("ignore_worker_term"):
             signal.signal(signal.SIGTERM, signal.SIG_IGN)
-        (root / "delayed-rmmod-ready").write_text(str(os.getpid()))
+        ready = root / "delayed-rmmod-ready"
+        pending = ready.with_suffix(".tmp")
+        pending.write_text(str(os.getpid()))
+        pending.replace(ready)
         (root / "delayed-rmmod-service").write_text(
             "active" if (root / "service-active").exists() else "inactive")
         while not (root / "release-rmmod").exists():
@@ -419,7 +422,10 @@ elif name == "tee":
         if config.get("delayed_pci_unbind"):
             if config.get("ignore_worker_term"):
                 signal.signal(signal.SIGTERM, signal.SIG_IGN)
-            (root / "delayed-unbind-ready").write_text(str(os.getpid()))
+            ready = root / "delayed-unbind-ready"
+            pending = ready.with_suffix(".tmp")
+            pending.write_text(str(os.getpid()))
+            pending.replace(ready)
             while not (root / "release-unbind").exists():
                 time.sleep(0.01)
         if config.get("pci_unbind_failure"):
@@ -603,7 +609,10 @@ os.umask(old_mask)
 (root / "lifecycle-config").write_text("fixture configuration\\n")
 if "--worker" in sys.argv:
     signal.signal(signal.SIGTERM, signal.SIG_IGN)
-    (root / "lifecycle-worker-ready").write_text(str(os.getpid()))
+    ready = root / "lifecycle-worker-ready"
+    pending = ready.with_suffix(".tmp")
+    pending.write_text(str(os.getpid()))
+    pending.replace(ready)
     while not (root / "release-lifecycle").exists():
         time.sleep(0.01)
     (root / "lifecycle-worker-done").touch()
@@ -1276,6 +1285,17 @@ if "--worker" in sys.argv:
         self.assert_caps(241)
         self.assert_restricted_capability(241)
         self.assertNotIn(["post"], self.calls("health"))
+        self.assertTrue((self.root / "service-active").exists())
+        self.assertTrue(self.journal.exists())
+
+    def test_failed_alias_restore_keeps_originally_inactive_persistence_stopped(self):
+        self.fixture({"nvidiactl", "nvidia0", "nvidia-uvm"}, missing_aliases=["nvidia-uvm"])
+        (self.root / "service-active").unlink()
+        result = self.run_reload()
+        self.assertNotEqual(result.returncode, 0, result)
+        self.assertTrue(self.journal.exists())
+        self.assertFalse((self.root / "service-active").exists())
+        self.assertFalse(any(call[0] == "start" for call in self.calls("systemctl")))
 
     def test_selected_bind_failure_prevents_success(self):
         self.fixture({"nvidia-uvm"}, selected_bind_failure=True)
@@ -1475,6 +1495,8 @@ if "--worker" in sys.argv:
         self.assertFalse((self.root / "caps-major").exists())
         self.assertFalse(self.caps_calls("--reconcile-caps"))
         self.assertNotIn(["post"], self.calls("health"))
+        self.assertFalse((self.root / "service-active").exists())
+        self.assertTrue(self.journal.exists())
 
     def test_failed_core_load_retry_preserves_capability_restrictions(self):
         self.fixture({"nvidiactl", "nvidia1", "nvidia-uvm", "nvidia-modeset"},
@@ -1965,6 +1987,8 @@ if "--worker" in sys.argv:
         self.assert_caps(241)
         self.assert_restricted_capability(241)
         self.assertNotIn(["post"], self.calls("health"))
+        self.assertTrue((self.root / "service-active").exists())
+        self.assertTrue(self.journal.exists())
 
     def test_drm_load_failure_restores_available_aliases_and_caps(self):
         self.fixture({"nvidiactl", "nvidia0", "nvidia-modeset"},
@@ -1978,6 +2002,8 @@ if "--worker" in sys.argv:
         self.assert_caps(241)
         self.assert_restricted_capability(241)
         self.assertNotIn(["post"], self.calls("health"))
+        self.assertTrue((self.root / "service-active").exists())
+        self.assertTrue(self.journal.exists())
 
     def test_udev_failure_still_restores_available_aliases_and_caps(self):
         self.fixture({"nvidiactl", "nvidia1", "nvidia-uvm"}, udev_failure=True)
@@ -1989,6 +2015,8 @@ if "--worker" in sys.argv:
         self.assert_caps(241)
         self.assert_restricted_capability(241)
         self.assertNotIn(["post"], self.calls("health"))
+        self.assertTrue((self.root / "service-active").exists())
+        self.assertTrue(self.journal.exists())
 
     def test_initial_holder_prevents_display_removal(self):
         self.fixture({"nvidiactl", "nvidia1"}, modules=("nvidia_rs_drm", "nvidia_rs_modeset"),
