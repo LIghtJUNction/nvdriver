@@ -1525,6 +1525,46 @@ if "--worker" in sys.argv:
         self.assertEqual(self.caps_calls("--reconcile-caps")[0][2:], saved["receipts"])
         self.assertFalse(self.journal.exists())
 
+    def test_retry_replays_saved_uvm_sysfs_compat(self):
+        self.fixture({"nvidia-uvm"}, insmod_failure="nvidia_rs")
+        parameter = self.root / "sys/module/nvidia_rs/parameters/uvm_sysfs_compat"
+        parameter.parent.mkdir()
+        parameter.write_text("Y\n")
+        self.assertNotEqual(self.run_reload().returncode, 0)
+        self.assertIn("uvm_sysfs_compat=1", self.calls("insmod")[0])
+        self.assertFalse(parameter.exists())
+        self.assertIs(json.loads(self.journal.read_text())["original"].get("uvm_sysfs_compat"), True)
+        self.retry_config(insmod_failure=None)
+        result = self.run_reload()
+        self.assertEqual(result.returncode, 0, result)
+        self.assertIn("uvm_sysfs_compat=1", self.calls("insmod")[0])
+        self.assertFalse(self.journal.exists())
+
+    def test_retry_explicit_uvm_sysfs_compat_overrides_saved_default(self):
+        self.fixture({"nvidia-uvm"}, insmod_failure="nvidia_rs")
+        parameter = self.root / "sys/module/nvidia_rs/parameters/uvm_sysfs_compat"
+        parameter.parent.mkdir()
+        parameter.write_text("Y\n")
+        self.assertNotEqual(self.run_reload().returncode, 0)
+        self.retry_config(insmod_failure=None)
+        result = self.run_reload("uvm_sysfs_compat=0")
+        self.assertEqual(result.returncode, 0, result)
+        args = self.calls("insmod")[0]
+        self.assertIn("uvm_sysfs_compat=1", args)
+        self.assertEqual(args[-1], "uvm_sysfs_compat=0")
+
+    def test_retry_preserves_disabled_uvm_sysfs_compat(self):
+        self.fixture(set(), insmod_failure="nvidia_rs")
+        parameter = self.root / "sys/module/nvidia_rs/parameters/uvm_sysfs_compat"
+        parameter.parent.mkdir()
+        parameter.write_text("N\n")
+        self.assertNotEqual(self.run_reload().returncode, 0)
+        self.assertIs(json.loads(self.journal.read_text())["original"].get("uvm_sysfs_compat"), False)
+        self.retry_config(insmod_failure=None)
+        result = self.run_reload()
+        self.assertEqual(result.returncode, 0, result)
+        self.assertIn("uvm_sysfs_compat=0", self.calls("insmod")[0])
+
     def test_post_health_retry_retains_the_first_receipt_metadata(self):
         self.fixture(set(), post_health_failure=True)
         self.restrict_capability()
@@ -1711,6 +1751,7 @@ if "--worker" in sys.argv:
             ("original", {**valid["original"], "aliases": ["../nvidiactl"]}),
             ("original", {**valid["original"], "aliases": ["nvidiactl", "nvidiactl"]}),
             ("original", {**valid["original"], "persistence_active": 1}),
+            ("original", {**valid["original"], "uvm_sysfs_compat": 1}),
             ("original", {**valid["original"], "modeset": {"loaded": True, "parameters": {"max_alloc_mb": "$(touch pwned)"}}}),
             ("original", {**valid["original"], "drm": {"loaded": True, "parameters": {"modeset": "2"}}}),
             ("command", "touch pwned"),

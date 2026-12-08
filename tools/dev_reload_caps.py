@@ -316,7 +316,12 @@ def boolean(value):
 
 
 def validate_original(original):
-    keys(original, ("aliases", "persistence_active", "modeset", "drm"))
+    expected = {"aliases", "persistence_active", "modeset", "drm"}
+    # Accept existing schema-2 snapshots without the newly captured flag.
+    if type(original) is dict and "uvm_sysfs_compat" in original:
+        expected.add("uvm_sysfs_compat")
+        boolean(original["uvm_sysfs_compat"])
+    keys(original, expected)
     aliases = original["aliases"]
     if type(aliases) is not list or len(aliases) > 1024 or any(
             type(alias) is not str or not ALIAS.fullmatch(alias) for alias in aliases):
@@ -466,7 +471,8 @@ def capability_receipts(data):
     return data["receipts"]
 
 
-def record_original(bdf, persisted, aliases, modeset_loaded, modeset_args, drm_loaded, drm_args):
+def record_original(bdf, persisted, aliases, modeset_loaded, modeset_args, drm_loaded, drm_args,
+                    uvm_sysfs_compat="unknown"):
     if any(flag not in ("0", "1") for flag in (persisted, modeset_loaded, drm_loaded)):
         raise Refusal("invalid original-state flag")
     names = aliases.split()
@@ -477,6 +483,10 @@ def record_original(bdf, persisted, aliases, modeset_loaded, modeset_args, drm_l
         "modeset": {"loaded": modeset_loaded == "1", "parameters": parse_parameters(modeset_args)},
         "drm": {"loaded": drm_loaded == "1", "parameters": parse_parameters(drm_args)},
     }
+    if uvm_sysfs_compat not in ("0", "1", "unknown"):
+        raise Refusal("invalid original UVM sysfs compatibility flag")
+    if uvm_sysfs_compat != "unknown":
+        original["uvm_sysfs_compat"] = uvm_sysfs_compat == "1"
     validate_original(original)
     # An existing plan remains authoritative even when a retry sees a degraded
     # host. Never replace the first snapshot or its original receipt metadata.
@@ -500,6 +510,7 @@ def print_original_plan(data):
         print(int(module["loaded"]))
         print(" ".join(f"{key}={module['parameters'][key]}"
                        for key in allowed if key in module["parameters"]))
+    print(int(original["uvm_sysfs_compat"]) if "uvm_sysfs_compat" in original else "unknown")
 
 
 def check_capability_directory(receipts):
@@ -720,6 +731,7 @@ def main():
     record = sub.add_parser("record")
     for name in ("bdf", "persisted", "aliases", "modeset_loaded", "modeset_args", "drm_loaded", "drm_args"):
         record.add_argument(name)
+    record.add_argument("uvm_sysfs_compat", choices=("0", "1", "unknown"))
     args = parser.parse_args()
     try:
         if args.action == "run":
@@ -741,7 +753,7 @@ def main():
             return unbind_capabilities(args.bdf)
         elif args.action == "record":
             record_original(args.bdf, args.persisted, args.aliases, args.modeset_loaded,
-                            args.modeset_args, args.drm_loaded, args.drm_args)
+                            args.modeset_args, args.drm_loaded, args.drm_args, args.uvm_sysfs_compat)
         elif args.action == "check-service":
             check_managed_service()
         elif args.action == "persistence":

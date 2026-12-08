@@ -40,6 +40,7 @@ CLEANUP_PENDING=0
 CAPS_REMOVED=""
 SAVED_ALIASES=""
 PERSISTED=0
+UVM_SYSFS_COMPAT=unknown
 RELOAD_MODESET=0
 RELOAD_DRM=0
 MODESET_ARGS=""
@@ -48,8 +49,8 @@ load_original_plan() {
     ORIGINAL_PLAN=$(caps_state plan "$NV_RS_DEV_RELOAD_BDF") || return "$?"
     [ -n "$ORIGINAL_PLAN" ] || return 0
     RECOVERY=1
-    # Seven validated data lines, never shell source. The final blank line
-    # preserves an empty DRM parameter list after command substitution.
+    # Eight validated data lines, never shell source. The last flag is
+    # always nonempty, so an empty DRM parameter list survives substitution.
     {
         IFS= read -r CLEANUP_PENDING
         IFS= read -r PERSISTED
@@ -58,6 +59,7 @@ load_original_plan() {
         IFS= read -r MODESET_ARGS
         IFS= read -r RELOAD_DRM
         IFS= read -r DRM_ARGS
+        IFS= read -r UVM_SYSFS_COMPAT
     } <<EOF
 $ORIGINAL_PLAN
 
@@ -89,8 +91,16 @@ read_bool_param() {
     fi
 }
 
-v=$(read_bool_param /sys/module/nvidia_rs/parameters/uvm_sysfs_compat)
-[ "$v" != 1 ] || set -- uvm_sysfs_compat=1 "$@"
+# A saved original value wins even if a failed attempt removed or replaced
+# the core. Older journals lack this flag; retain the live-state fallback
+# rather than inventing an original setting.
+if [ "$UVM_SYSFS_COMPAT" = unknown ]; then
+    v=$(read_bool_param /sys/module/nvidia_rs/parameters/uvm_sysfs_compat)
+    case "$v" in 0|1) UVM_SYSFS_COMPAT=$v ;; esac
+fi
+case "$UVM_SYSFS_COMPAT" in
+    0|1) set -- "uvm_sysfs_compat=$UVM_SYSFS_COMPAT" "$@" ;;
+esac
 
 if [ "$RECOVERY" -eq 0 ] && [ -e /sys/module/nvidia_rs_modeset ]; then
     [ -f "$MODESET_KO" ] || { echo "missing $MODESET_KO (needed to reload loaded nvidia_rs_modeset)"; exit 2; }
@@ -309,7 +319,7 @@ if [ "$RECOVERY" -eq 0 ]; then
     fi
     PERSISTED=$(caps_state persistence) || exit "$?"
     caps_state record "$NV_RS_DEV_RELOAD_BDF" "$PERSISTED" "$SAVED_ALIASES" \
-        "$RELOAD_MODESET" "$MODESET_ARGS" "$RELOAD_DRM" "$DRM_ARGS" || exit "$?"
+        "$RELOAD_MODESET" "$MODESET_ARGS" "$RELOAD_DRM" "$DRM_ARGS" "$UVM_SYSFS_COMPAT" || exit "$?"
     NEW_PLAN=1
     load_original_plan || exit "$?"
     [ "$RECOVERY" -ne 0 ] || { echo "original recovery plan is missing" >&2; exit 2; }
