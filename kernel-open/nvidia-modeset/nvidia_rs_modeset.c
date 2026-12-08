@@ -284,6 +284,7 @@ struct nv_rs_nvkms_mode_timing {
 	u32 flags;
 	u32 width_mm;
 	u32 height_mm;
+	u16 image_size_mm[2];
 	u32 refresh_mhz;
 	u8  preferred;
 	u8  source;
@@ -6209,7 +6210,9 @@ static bool nv_rs_modeset_check_mode_validation(const u8 *mv,
 	       ((overrides & (1u << 3)) || nv_rs_frequency_in_ranges(mv + 88u, mt->refresh_mhz));
 }
 
-/* Encode nv_rs_nvkms_mode_timing into stock 580 48-byte NvModeTimings layout. */
+/* Encode nv_rs_nvkms_mode_timing into NvModeTimings (580.178.04,
+ * src/common/unix/common/inc/nv_mode_timings.h). _nv000614kms clears 48
+ * bytes and stores sizeMM.w and sizeMM.h at 0x1e and 0x20, respectively. */
 static void nv_rs_modeset_encode_nv_mode_timings(u8 dst[48],
 						 const struct nv_rs_nvkms_mode_timing *mt)
 {
@@ -6234,6 +6237,7 @@ static void nv_rs_modeset_encode_nv_mode_timings(u8 dst[48],
 	memcpy(dst + 24u, &vss, 2);
 	memcpy(dst + 26u, &vse, 2);
 	memcpy(dst + 28u, &vt, 2);
+	memcpy(dst + 30u, mt->image_size_mm, sizeof(mt->image_size_mm));
 	dst[34] = (mt->flags & 0x10u) ? 1u : 0u; /* interlaced */
 	dst[36] = (mt->flags & 0x01u) ? 1u : 0u; /* hSyncPos */
 	dst[37] = (mt->flags & 0x02u) ? 1u : 0u; /* hSyncNeg */

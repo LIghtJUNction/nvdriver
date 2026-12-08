@@ -2716,6 +2716,11 @@ pub struct GpuFacts {
     pub uuid: [u8; 16],
     /// Marketing GPU name populated from GSP-RM static config (NUL-terminated ASCII).
     pub gpu_name: [u8; 64],
+    /// Tesla P100 PCIe 16 GB (10de:15f8) only: the InfoROM read out of its flash file system
+    /// (`gpu::gp100_inforom`) by the Maxwell/Pascal activation; `None` elsewhere or when no
+    /// file system was found, which keeps the InfoROM answers of every other GPU. The object
+    /// lives in a per-GPU static of the kernel crate; the facts only hold the reference.
+    pub gp100_inforom: Option<&'static crate::gpu::gp100_inforom::Gp100InfoRom>,
     /// Live VBIOS revision from PROM BIT `'B'` (`BIOSDATA`) token (e.g. `0x8800_8000` + `0x01`).
     pub bios_version: u32,
     pub bios_oem_version: u8,
@@ -3002,6 +3007,7 @@ impl GpuFacts {
             gpu_initialized: false,
             uuid: [0; 16],
             gpu_name: [0; 64],
+            gp100_inforom: None,
             bios_version: 0x8800_4300,
             bios_oem_version: 0x03,
             vbios_clocks: None,
@@ -3119,6 +3125,14 @@ impl GpuFacts {
         let [architecture, implementation, _] = self.arch();
         (architecture, implementation) == (0x130, 0)
     }
+    /// The InfoROM read from the flash file system, on a Tesla P100 PCIe 16 GB (GP100,
+    /// 10de:15f8) only; `None` on every other chip and board, or when it was not found.
+    pub fn gp100_pcie_16gb_inforom(
+        &self,
+    ) -> Option<&'static crate::gpu::gp100_inforom::Gp100InfoRom> {
+        self.gp100_inforom
+            .filter(|_| self.is_gp100() && self.pci_device_id >> 16 == 0x15f8)
+    }
     /// The board's power policy envelope: VBIOS `PWR_POLICY` limits when captured,
     /// falling back to `nvml_ctrl::pwr_limits_for_board`.
     pub fn pwr_limits(&self) -> crate::rmapi::nvml_ctrl::PwrLimits {
@@ -3136,19 +3150,15 @@ impl GpuFacts {
         limits: crate::rmapi::nvml_ctrl::PwrLimits,
         has_user_override: bool,
     ) {
-        if limits.min_mw == 0
-            || limits.min_mw > limits.default_mw
-            || limits.default_mw > limits.max_mw
-        {
+        if !limits.is_ordered() {
             return;
         }
         let prev_default = self.pwr_limits().default_mw;
         self.vbios_pwr_limits = Some(limits);
-        if !has_user_override && self.power_limit_mw == prev_default {
-            self.power_limit_mw = limits.default_mw;
-        } else {
-            self.power_limit_mw = self.power_limit_mw.clamp(limits.min_mw, limits.max_mw);
-        }
+        self.power_limit_mw = limits.retarget(
+            self.power_limit_mw,
+            !has_user_override && self.power_limit_mw == prev_default,
+        );
     }
     /// Clears any cached VBIOS `PWR_POLICY` limits so the board falls back to
     /// `nvml_ctrl::pwr_limits_for_board`. Preserves an explicit operator override within
@@ -3157,12 +3167,10 @@ impl GpuFacts {
         let Some(prev) = self.vbios_pwr_limits.take() else {
             return;
         };
-        let fallback = self.pwr_limits();
-        if !has_user_override && self.power_limit_mw == prev.default_mw {
-            self.power_limit_mw = fallback.default_mw;
-        } else {
-            self.power_limit_mw = self.power_limit_mw.clamp(fallback.min_mw, fallback.max_mw);
-        }
+        self.power_limit_mw = self.pwr_limits().retarget(
+            self.power_limit_mw,
+            !has_user_override && self.power_limit_mw == prev.default_mw,
+        );
     }
     /// Any pre-GSP GPU (Maxwell GM10x/GM20x, Pascal GP100..GP108, Volta GV100, Xavier GV11B).
     pub fn is_pre_gsp(&self) -> bool {
@@ -4376,7 +4384,7 @@ const GV100_GR_CAPS: [u8; 23] = [
 
 /// 0x20801227 `NV2080_CTRL_CMD_GR_GET_CAPS_V2` (`_nv058160rm` [D], 48 bytes).
 pub fn gr_caps_v2(params: &mut [u8]) -> NvStatus {
-    params[..GV100_GR_CAPS.len()].copy_from_slice(&GV100_GR_CAPS);
+    crate::le::idx::copy(params, &GV100_GR_CAPS);
     params[0x28] = 1;
     status::OK
 }
@@ -7903,10 +7911,14 @@ impl<const N: usize, A: RmAlloc> Bound<'_, N, A> {
 
     /// `0xde` on a GPU with an RUSD buffer (`gpushareddataConstruct_IMPL`): a system-memory object of
     /// `sizeof(NV00DE_SHARED_DATA)` bytes on the GPU's one buffer, which it never releases. `None` for a GPU without
-    /// a buffer. The allocation's `polledDataMask` is the kernel side's to send (`rusd::Table::alloc_poll`).
+    /// a buffer. The allocation's `polledDataMask` is the kernel side's to send (`rusd::Table::alloc_poll`). A shadow
+    /// buffer (GSP-RM 580) is mapped as its 620-layout page, for R620 userspace only; other callers get `None`.
     fn shared_data(&mut self, object: &ObjectRef) -> Option<NvStatus> {
         let device = self.device_above(object)?;
         let buffer = self.classes.rusd.buffer(device.gpu_id)?;
+        if buffer.shadow && !self.classes.rusd.r620_caller {
+            return None;
+        }
         if !self.classes.memory.has_room() {
             return Some(status::INSUFFICIENT_RESOURCES);
         }
@@ -7923,7 +7935,7 @@ impl<const N: usize, A: RmAlloc> Bound<'_, N, A> {
                 client: object.client,
                 handle: object.handle,
                 gpu: device.gpu_id,
-                size: rusd::shared_data_bytes(),
+                size: rusd::object_bytes(buffer.shadow),
                 backing: Backing::System {
                     pages: buffer.pages,
                     contiguous: true,
@@ -9206,6 +9218,7 @@ impl<const N: usize, A: RmAlloc> Objects for Bound<'_, N, A> {
                 | 0x902d
                 | 0x9072
                 | 0xa140
+                | 0xcd40
                 | 0xc46f
                 | 0xc56f
                 | 0xc86f
@@ -10541,6 +10554,25 @@ impl<const N: usize, A: RmAlloc> Objects for Bound<'_, N, A> {
             CMD_GPU_QUERY_ECC_CONFIGURATION => {
                 crate::rmapi::nvml_ctrl::gpu_query_ecc_configuration(gpu.ecc_enabled, params)
             }
+            // Tesla P100 PCIe 16 GB: board info, InfoROM image and object versions from the
+            // InfoROM flash file system [O], which the flat-object scan below does not read.
+            // Other chips and boards, and a P100 whose file system was not found, keep the
+            // answers below.
+            CMD_GPU_GET_OEM_BOARD_INFO if gpu.gp100_pcie_16gb_inforom().is_some() => {
+                crate::rmapi::nvml_ctrl::gp100_oem_board_info(gpu.gp100_pcie_16gb_inforom(), params)
+            }
+            CMD_GPU_GET_INFOROM_OBJECT_VERSION if gpu.gp100_pcie_16gb_inforom().is_some() => {
+                crate::rmapi::nvml_ctrl::gp100_inforom_object_version(
+                    gpu.gp100_pcie_16gb_inforom(),
+                    params,
+                )
+            }
+            CMD_GPU_GET_INFOROM_IMAGE_VERSION if gpu.gp100_pcie_16gb_inforom().is_some() => {
+                crate::rmapi::nvml_ctrl::gp100_inforom_image_version(
+                    gpu.gp100_pcie_16gb_inforom(),
+                    params,
+                )
+            }
             CMD_GPU_GET_OEM_BOARD_INFO => {
                 if params.len() < 136 {
                     return status::INVALID_PARAM_STRUCT;
@@ -11426,7 +11458,7 @@ impl<const N: usize, A: RmAlloc> Objects for Bound<'_, N, A> {
                 if !gpu.gv100_gr_static_info_loaded {
                     return status::INVALID_STATE;
                 }
-                table.copy_from_slice(&GV100_GR_CAPS);
+                crate::le::idx::copy(table, &GV100_GR_CAPS);
                 status::OK
             }
             ctrl_ext5::CMD_DEV_GR_CAPS_V2 | CMD_GR_CAPS_V2 if gpu.is_gv100() => {
@@ -11472,7 +11504,7 @@ impl<const N: usize, A: RmAlloc> Objects for Bound<'_, N, A> {
                     };
                     table
                 };
-                output[..caps.len()].copy_from_slice(&caps);
+                crate::le::idx::copy(output, &caps);
                 status::OK
             }
             ctrl_ext3::CMD_DEV_FIFO_1701 => match legacy_caps_table(params, self.nested, 2) {
