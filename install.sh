@@ -265,6 +265,44 @@ if [ "$BIND_DEV_NODES" = "1" ]; then
   fi
 fi
 
+# Keep the checked artifacts available even if the checkout is cleaned or
+# rebuilt after preflight. The supervisor already holds the lifecycle lock.
+# Use disk-backed private storage instead of the potentially small /run tmpfs.
+MODULE_SNAPSHOT=$(mktemp -d /var/tmp/nvdriver-modules.XXXXXXXX)
+cleanup_module_snapshot() {
+  local status=$?
+  trap - EXIT
+  if ! rm -rf -- "$MODULE_SNAPSHOT"; then
+    echo "ERROR: could not remove private module snapshot $MODULE_SNAPSHOT." >&2
+    if [ "$status" -eq 0 ]; then status=1; fi
+  fi
+  exit "$status"
+}
+trap cleanup_module_snapshot EXIT
+SNAPSHOT_KO_FILES=()
+SNAPSHOT_SECURE_BOOT=0
+if sb_enabled; then SNAPSHOT_SECURE_BOOT=1; fi
+for ko in "${KO_FILES[@]}"; do
+  snapshot_ko="$MODULE_SNAPSHOT/${ko##*/}"
+  if ! cp --reflink=auto -- "$ko" "$snapshot_ko" ||
+     ! cmp -s -- "$ko" "$snapshot_ko" ||
+     ! modinfo -F name "$snapshot_ko" | grep -q .; then
+    echo "ABORT: could not snapshot and validate built module $ko; running driver unchanged." >&2
+    exit 1
+  fi
+  if [ "$SNAPSHOT_SECURE_BOOT" -eq 1 ] &&
+     ! modinfo -F signer "$snapshot_ko" | grep -q .; then
+    echo "ABORT: module snapshot $ko has no signer; running driver unchanged." >&2
+    exit 1
+  fi
+  SNAPSHOT_KO_FILES+=("$snapshot_ko")
+done
+KO_FILES=("${SNAPSHOT_KO_FILES[@]}")
+if ! snapshot_src=$(modinfo -F srcversion "${KO_FILES[0]}") || [ -z "$snapshot_src" ]; then
+  echo "ABORT: module snapshot has no core srcversion; running driver unchanged." >&2
+  exit 1
+fi
+
 echo "== unload =="
 PERSISTENCED_WAS_ACTIVE=0
 if systemctl is-active --quiet nvidia-persistenced 2>/dev/null; then
@@ -480,7 +518,7 @@ fi
 echo "== verify =="
 VERIFY_STATUS=0
 loaded=$(modinfo -n nvidia_rs) || VERIFY_STATUS=1
-built_src=$(modinfo -F srcversion kernel-open/nvidia_rs.ko) || VERIFY_STATUS=1
+built_src=$(modinfo -F srcversion "${KO_FILES[0]}") || VERIFY_STATUS=1
 loaded_src=$(cat /sys/module/nvidia_rs/srcversion 2>/dev/null || true)
 echo "module file: $loaded"
 echo "built srcversion: $built_src, loaded: $loaded_src"

@@ -137,7 +137,8 @@ def run():
             return 7
         if args != ["modules"]:
             raise RuntimeError("unexpected build")
-        (root / "kernel-open/nvidia_rs.ko").write_text("fixture build\n")
+        (root / "kernel-open/nvidia_rs.ko").write_text(
+            "invalid build\n" if config.get("invalid_built_module") else "fixture build\n")
     elif name == "mokutil" and args == ["--sb-state"]:
         print("SecureBoot disabled")
     elif name == "lsmod":
@@ -147,8 +148,11 @@ def run():
     elif name == "modinfo":
         if args == ["-n", "nvidia_rs"]:
             print(root / "lib/modules/fixture-kernel/updates/nvdriver/nvidia_rs.ko")
-        elif args == ["-F", "srcversion", "kernel-open/nvidia_rs.ko"]:
-            print("fixture-source")
+        elif len(args) == 3 and args[0] == "-F" and args[1] in {"name", "srcversion"}:
+            module = inside(args[2])
+            if not module.is_file() or module.read_text() != "fixture build\n":
+                return 1
+            print("nvidia_rs" if args[1] == "name" else "fixture-source")
         else:
             raise RuntimeError("unexpected modinfo arguments")
     elif name == "mountpoint":
@@ -164,6 +168,11 @@ def run():
             raise RuntimeError("unexpected unprivileged systemctl mutation")
         if args == ["stop", "nvidia-persistenced"]:
             service.unlink(missing_ok=True)
+            built = root / "kernel-open/nvidia_rs.ko"
+            if config.get("clean_built_during_teardown"):
+                built.unlink()
+            if config.get("replace_built_during_teardown"):
+                built.write_text("different build\n")
         elif args == ["start", "nvidia-persistenced"]:
             service.touch()
         elif args not in (["daemon-reload"], ["enable", "nvdriver-devnodes.service"]):
@@ -191,6 +200,8 @@ def run():
             source, destination = inside(args[2]), inside(args[3])
             if destination.is_dir():
                 destination /= source.name
+            if not source.is_file():
+                return 1
             shutil.copyfile(source, destination)
             destination.chmod(int(args[1], 8))
         else:
@@ -229,7 +240,7 @@ class InstallDeviceNodePreflightTests(unittest.TestCase):
         self.addCleanup(folder.cleanup)
         self.root = Path(folder.name).resolve()
         for name in ("bin", "tools", "kernel-open", "dev", "sys/module/nvidia_rs",
-                     "sys/bus/pci/devices", "proc", "etc", "lib", "usr/local/sbin", "var"):
+                     "sys/bus/pci/devices", "proc", "etc", "lib", "usr/local/sbin", "var/tmp"):
             (self.root / name).mkdir(parents=True, exist_ok=True)
         (self.root / "sys/module/nvidia_rs/srcversion").write_text("original-source\n")
         (self.root / "persistence-active").touch()
@@ -251,9 +262,10 @@ class InstallDeviceNodePreflightTests(unittest.TestCase):
         for name in ("sudo", "uname", "make", "mokutil", "lsmod", "modinfo", "mountpoint", "systemctl",
                      "bash", "sh", "umount", "rmmod", "install", "depmod", "tee", "udevadm", "modprobe"):
             (self.root / "bin" / name).symlink_to(stub)
-        # These read-only commands inspect only the relocated source/fixture.
-        # No host sudo, install, mount, module or service executable is on PATH.
-        for name in ("dirname", "readlink", "basename", "grep", "cat", "sed", "head", "ls"):
+        # These utilities operate on the relocated fixture, including its
+        # private snapshot. No host privileged mutation executable is on PATH.
+        for name in ("dirname", "readlink", "basename", "grep", "cat", "sed", "head", "ls",
+                     "mktemp", "cp", "cmp", "rm"):
             executable = shutil.which(name)
             if executable is None:
                 self.skipTest("missing read utility: " + name)
@@ -345,7 +357,8 @@ class InstallDeviceNodePreflightTests(unittest.TestCase):
         self.assertTrue((self.root / "persistence-active").exists())
         self.assertTrue((self.root / "etc/modprobe.d/nvdriver.conf").exists())
         bind = self.events.index({"command": "helper", "args": ["--bind"]})
-        verify = self.events.index({"command": "modinfo", "args": ["-F", "srcversion", "kernel-open/nvidia_rs.ko"]})
+        verify = max(index for index, event in enumerate(self.events)
+                     if event["command"] == "modinfo" and event["args"][:2] == ["-F", "srcversion"])
         restart = self.events.index({"command": "systemctl", "args": ["start", "nvidia-persistenced"]})
         self.assertLess(bind, verify)
         self.assertLess(verify, restart)
@@ -410,6 +423,35 @@ class InstallDeviceNodePreflightTests(unittest.TestCase):
         self.assertEqual((self.root / "sys/module/nvidia_rs/srcversion").read_text(), "original-source\n")
         self.assertTrue((self.root / "persistence-active").exists())
 
+    def test_checkout_cleanup_during_teardown_keeps_validated_module(self):
+        self.config["clean_built_during_teardown"] = True
+        result = self.invoke()
+        self.assertEqual(result.returncode, 0, result)
+        self.assertFalse((self.root / "kernel-open/nvidia_rs.ko").exists())
+        installed = self.root / "lib/modules/fixture-kernel/updates/nvdriver/nvidia_rs.ko"
+        self.assertEqual(installed.read_text(), "fixture build\n")
+        self.assertTrue((self.root / "persistence-active").exists())
+        self.assertFalse(list((self.root / "var/tmp").glob("nvdriver-modules.*")))
+
+    def test_checkout_rebuild_during_teardown_installs_original_snapshot(self):
+        self.config["replace_built_during_teardown"] = True
+        result = self.invoke()
+        self.assertEqual(result.returncode, 0, result)
+        self.assertEqual((self.root / "kernel-open/nvidia_rs.ko").read_text(), "different build\n")
+        installed = self.root / "lib/modules/fixture-kernel/updates/nvdriver/nvidia_rs.ko"
+        self.assertEqual(installed.read_text(), "fixture build\n")
+        self.assertTrue((self.root / "persistence-active").exists())
+        self.assertFalse(list((self.root / "var/tmp").glob("nvdriver-modules.*")))
+
+    def test_invalid_module_snapshot_refuses_before_teardown(self):
+        self.config["invalid_built_module"] = True
+        result = self.invoke()
+        self.assertNotEqual(result.returncode, 0, result)
+        self.assertIn("snapshot and validate", result.stderr)
+        self.assertEqual(self.host_mutations(), [])
+        self.assertTrue((self.root / "persistence-active").exists())
+        self.assertFalse(list((self.root / "var/tmp").glob("nvdriver-modules.*")))
+
     def test_host_phase_applies_the_upstream_uvm_default_only_once(self):
         result = self.invoke(MODPROBE_ARGS="uvm_sysfs_compat=0 runtime_engines=0")
         self.assertEqual(result.returncode, 0, result)
@@ -461,7 +503,8 @@ class InstallDeviceNodePreflightTests(unittest.TestCase):
         self.assertIn("device-node binding is incomplete", result.stderr)
         self.assertNotIn("nvdriver installed and verified.", result.stdout)
         self.assertTrue((self.root / "persistence-active").exists())
-        verify = self.events.index({"command": "modinfo", "args": ["-F", "srcversion", "kernel-open/nvidia_rs.ko"]})
+        verify = max(index for index, event in enumerate(self.events)
+                     if event["command"] == "modinfo" and event["args"][:2] == ["-F", "srcversion"])
         restart = self.events.index({"command": "systemctl", "args": ["start", "nvidia-persistenced"]})
         self.assertLess(verify, restart)
 
