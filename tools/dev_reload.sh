@@ -14,6 +14,7 @@
 # arguments, with or without a leading module path. An enabled UVM sysfs alias is carried over.
 # A wedged GSP-RM makes unbind/rmmod wait forever; the script then reports it and leaves
 # the stuck command behind.
+# Exit 3 specifically reports failed udev settling after replacement and alias restoration.
 set -u
 cd "$(dirname "$0")/.." || exit 2
 # Opt-in: the reload unbinds a GPU from nvidia_rs, so it must be told which single device it may touch.
@@ -186,7 +187,7 @@ fi
 if [ "$REBIND" -ne 0 ]; then
     sudo bash tools/bind_dev_nodes.sh --bind || { echo "failed to rebind /dev/nvidia* node aliases" >&2; exit 1; }
 fi
-[ "$UDEV_FAILED" -eq 0 ] || exit 1
+[ "$UDEV_FAILED" -eq 0 ] || exit 3
 sudo journalctl -k --no-pager --since "$STAMP" -g 'nvidia_rs' | grep -v 'TRACE' | tail -40
 if [ -e /dev/nvidia-modeset ]; then
     ls -l /dev/nvidiactl /dev/nvidia0 /dev/nvidia-uvm /dev/nvidia-modeset 2>&1

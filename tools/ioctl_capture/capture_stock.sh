@@ -128,8 +128,10 @@ restore)
     # Reloading nvidia_rs needs tools/dev_reload.sh (development-mode tooling, separate PR).
     if [ -f tools/dev_reload.sh ]; then
         NV_RS_DEV_RELOAD_BDF=${NV_RS_CAPTURE_BDF:-} sh tools/dev_reload.sh || reload_rc=$?
+        # Only exit 3 confirms that this invocation reached replacement.
         if [ "$reload_rc" -ne 0 ] &&
-           [ "$(cat /sys/module/nvidia_rs/initstate 2>/dev/null)" != live ]; then
+           { [ "$reload_rc" -ne 3 ] ||
+             [ "$(cat /sys/module/nvidia_rs/initstate 2>/dev/null)" != live ]; }; then
             exit "$reload_rc"
         fi
     else

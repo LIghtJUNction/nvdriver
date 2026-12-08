@@ -100,16 +100,16 @@ class TestDevLoopScripts(unittest.TestCase):
         for status in (1, 124):
             with self.subTest(status=status):
                 proc = self.exercise_reload(settle_status=status)
-                self.assertNotEqual(proc.returncode, 0)
+                self.assertEqual(proc.returncode, 3)
                 self.assertIn("udev settle failed", proc.stderr)
                 self.assertIn("bash tools/bind_dev_nodes.sh --bind", proc.stdout)
                 self.assertNotIn("health:post", proc.stdout)
 
-
     def test_capture_restore_finalizes_live_core_without_hiding_reload_failure(self):
         for reload_rc, state, trigger_rc in (
-            (0, "live", 0), (1, "live", 0), (7, "live", 9),
-            (0, "live", 9), (2, None, 0), (1, "coming", 0), (1, "going", 0),
+            (0, "live", 0), (3, "live", 0), (3, "live", 9),
+            (0, "live", 9), (2, None, 0), (1, "live", 0),
+            (7, "live", 0), (3, None, 0), (3, "coming", 0), (3, "going", 0),
         ):
             with self.subTest(reload=reload_rc, state=state, trigger=trigger_rc):
                 with tempfile.TemporaryDirectory() as td:
@@ -144,7 +144,7 @@ class TestDevLoopScripts(unittest.TestCase):
                                           capture_output=True, text=True, timeout=5)
                     self.assertEqual(proc.returncode, reload_rc or trigger_rc, proc.stderr)
                     self.assertEqual("misc-replay" in proc.stdout,
-                                     reload_rc == 0 or state == "live")
+                                     reload_rc == 0 or (reload_rc == 3 and state == "live"))
 
 
 class TestBindDevNodesArguments(unittest.TestCase):
