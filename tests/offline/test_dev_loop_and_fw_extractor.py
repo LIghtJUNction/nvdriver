@@ -106,12 +106,13 @@ class TestDevLoopScripts(unittest.TestCase):
                 self.assertNotIn("health:post", proc.stdout)
 
     def test_capture_restore_finalizes_live_core_without_hiding_reload_failure(self):
-        for reload_rc, state, trigger_rc in (
-            (0, "live", 0), (3, "live", 0), (3, "live", 9),
-            (0, "live", 9), (2, None, 0), (1, "live", 0),
-            (7, "live", 0), (3, None, 0), (3, "coming", 0), (3, "going", 0),
+        for reload_rc, state, trigger_rc, health_rc in (
+            (0, "live", 0, 0), (3, "live", 0, 0), (3, "live", 9, 0),
+            (0, "live", 9, 0), (2, None, 0, 0), (1, "live", 0, 0),
+            (7, "live", 0, 0), (3, None, 0, 0), (3, "coming", 0, 0), (3, "going", 0, 0),
+            (3, "live", 0, 1),
         ):
-            with self.subTest(reload=reload_rc, state=state, trigger=trigger_rc):
+            with self.subTest(reload=reload_rc, state=state, trigger=trigger_rc, health=health_rc):
                 with tempfile.TemporaryDirectory() as td:
                     root = Path(td)
                     (root / "tools/ioctl_capture").mkdir(parents=True)
@@ -127,6 +128,8 @@ class TestDevLoopScripts(unittest.TestCase):
                     script = root / "tools/ioctl_capture/capture_stock.sh"
                     script.write_text(source)
                     (root / "tools/dev_reload.sh").write_text(f"exit {reload_rc}\n")
+                    (root / "tools/dev_health.sh").write_text(
+                        f'printf "health:%s\\n" "$1"\nexit {health_rc}\n')
                     for name, body in {
                         "sync": "exit 0\n",
                         "sudo": 'case "$1" in\n'
@@ -144,7 +147,9 @@ class TestDevLoopScripts(unittest.TestCase):
                                           capture_output=True, text=True, timeout=5)
                     self.assertEqual(proc.returncode, reload_rc or trigger_rc, proc.stderr)
                     self.assertEqual("misc-replay" in proc.stdout,
-                                     reload_rc == 0 or (reload_rc == 3 and state == "live"))
+                                     reload_rc == 0 or (reload_rc == 3 and state == "live" and health_rc == 0))
+                    self.assertEqual("health:pre" in proc.stdout, reload_rc == 3 and state == "live")
+                    self.assertNotIn("health:post", proc.stdout)
 
 
 class TestBindDevNodesArguments(unittest.TestCase):

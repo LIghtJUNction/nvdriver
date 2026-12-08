@@ -137,6 +137,11 @@ restore)
     else
         echo "stock modules unloaded; load nvidia_rs yourself (tools/dev_reload.sh is not in this tree)"
     fi
+    # The failed-settle path skipped the post probe. Recheck passive safety
+    # before replaying events, without opening a GPU node before device readiness.
+    if [ "$reload_rc" -eq 3 ]; then
+        sh tools/dev_health.sh pre || exit "$reload_rc"
+    fi
     # A live replacement may still need these events after a failed settle.
     trigger_rc=0
     sudo udevadm trigger --action=add --subsystem-match=misc || trigger_rc=$?
