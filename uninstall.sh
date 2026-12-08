@@ -56,13 +56,32 @@ stock_provider_state() {
   return 1
 }
 
+# Use the binding helper's canonical names, not arbitrary numeric prefixes.
+canonical_alias_source() {
+  local alias="$1"
+  [[ "$alias" =~ ^nvidia(ctl|-uvm|-modeset|0|[1-9][0-9]{0,9})$ ]] || return 1
+  case "$alias" in
+    nvidiactl) printf '%s\n' /dev/nvidia-rs-rmapi-ctl ;;
+    nvidia-uvm) printf '%s\n' /dev/nvidia-rs-uvm ;;
+    nvidia-modeset) printf '%s\n' /dev/nvidia-rs-modeset ;;
+    *) printf '%s\n' "/dev/nvidia-rs-rmapi-gpu${alias#nvidia}" ;;
+  esac
+}
+
 # Manual aliases can outlive a service installation. Treat inspection and
 # unmount failures as incomplete cleanup, and preserve nonempty files and links.
 cleanup_manual_aliases() {
-  local node rc
+  local node rc source
   for node in /dev/nvidia[0-9]* /dev/nvidiactl /dev/nvidia-uvm /dev/nvidia-modeset; do
     [ -e "$node" ] || [ -L "$node" ] || continue
+    source=$(canonical_alias_source "${node##*/}") || continue
     if mountpoint --nofollow -q -- "$node"; then
+      # Matching device numbers alone are insufficient. Verify the inode.
+      if [ -L "$source" ] || [ -L "$node" ] || ! [ -c "$source" ] || ! [ -c "$node" ] ||
+          [ ! "$source" -ef "$node" ]; then
+        echo "ERROR: mounted alias $node has no verified nvdriver source; refusing unmount." >&2
+        return 1
+      fi
       sudo umount -- "$node" || return 1
     else
       rc=$?
@@ -78,6 +97,7 @@ stock_aliases_unbound() {
   local node source rc source_dev node_dev
   for node in /dev/nvidiactl /dev/nvidia-uvm /dev/nvidia-modeset /dev/nvidia[0-9]*; do
     [ -e "$node" ] || [ -L "$node" ] || continue
+    source=$(canonical_alias_source "${node##*/}") || continue
     if mountpoint --nofollow -q -- "$node"; then
       echo "ERROR: $node is still mounted; cannot verify a never-bound stock-driver installation." >&2
       return 1
@@ -85,12 +105,7 @@ stock_aliases_unbound() {
       rc=$?
       [ "$rc" -eq 32 ] || return 1
     fi
-    case "${node##*/}" in
-      nvidiactl) source=/dev/nvidia-rs-rmapi-ctl ;;
-      nvidia-uvm) source=/dev/nvidia-rs-uvm ;;
-      nvidia-modeset) source=/dev/nvidia-rs-modeset ;;
-      nvidia[0-9]*) source="/dev/nvidia-rs-rmapi-gpu${node##*/nvidia}" ;;
-    esac
+
     # Native character aliases and older symlinks need no bind mount. If an
     # alias addresses our source device, leave the ambiguous state for repair.
     if [ -c "$source" ] && [ -c "$node" ]; then

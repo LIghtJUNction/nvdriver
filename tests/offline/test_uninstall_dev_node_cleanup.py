@@ -788,6 +788,7 @@ class UninstallDeviceNodeCleanupTests(unittest.TestCase):
     def test_manual_alias_inspection_or_unmount_error_stops_before_file_removal(self):
         self.remove_install_markers()
         shutil.rmtree(self.root / "sys/module/nvidia_rs")
+        self.prepare_manual_alias_source()
         for error in ("mountpoint_error", "umount_error"):
             with self.subTest(error=error):
                 self.config[error] = "nvidia0"
@@ -797,9 +798,43 @@ class UninstallDeviceNodeCleanupTests(unittest.TestCase):
                 self.assertTrue((self.root / "dev/nvidia0").exists())
                 self.assertFalse(self.calls("helper"))
 
+    def prepare_manual_alias_source(self):
+        target = self.root / "dev/nvidia0"
+        source = self.root / "dev/nvidia-rs-rmapi-gpu0"
+        os.link(target, source)
+        self.config["rdev"] = {
+            "dev/nvidia0": "a:7d", "dev/nvidia-rs-rmapi-gpu0": "a:7d",
+        }
+
+    def test_manual_cleanup_ignores_noncanonical_mounted_path(self):
+        self.remove_install_markers()
+        shutil.rmtree(self.root / "sys/module/nvidia_rs")
+        self.prepare_manual_alias_source()
+        foreign = self.root / "dev/nvidia0-backup"
+        foreign.write_text("foreign mount\n")
+        (self.root / "mounts.json").write_text(json.dumps(["nvidia0", foreign.name]))
+        result = self.invoke(UNLOAD="0")
+        self.assertEqual(result.returncode, 0, result)
+        self.assertEqual(foreign.read_text(), "foreign mount\n")
+        self.assertEqual(json.loads((self.root / "mounts.json").read_text()), [foreign.name])
+        self.assertEqual([Path(event["args"][-1]).name for event in self.calls("umount")], ["nvidia0"])
+
+    def test_manual_cleanup_refuses_unowned_canonical_mount(self):
+        self.remove_install_markers()
+        shutil.rmtree(self.root / "sys/module/nvidia_rs")
+        (self.root / "dev/nvidia-rs-rmapi-gpu0").touch()
+        self.config["rdev"] = {
+            "dev/nvidia0": "a:7d", "dev/nvidia-rs-rmapi-gpu0": "a:7d",
+        }
+        result = self.invoke(UNLOAD="0")
+        self.assert_recovery_preserved(result, markers=False, core=False)
+        self.assertFalse(self.calls("umount"))
+        self.assertEqual(json.loads((self.root / "mounts.json").read_text()), ["nvidia0"])
+
     def test_manual_alias_cleanup_preserves_nonempty_files_and_links(self):
         self.remove_install_markers()
         shutil.rmtree(self.root / "sys/module/nvidia_rs")
+        self.prepare_manual_alias_source()
         owned = self.root / "dev/nvidia0"
         nonempty = self.root / "dev/nvidia1"
         nonempty.write_text("another owner\n")
