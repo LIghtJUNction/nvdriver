@@ -170,7 +170,48 @@ def require_provision_locks():
             raise RuntimeError("provisioning mutation without both held transaction locks")
     with (root / "locked-mutations.jsonl").open("a") as stream:
         stream.write(json.dumps([name, *args]) + "\n")
+def inject_lock_winner(target):
+    action = os.environ.get("NODE_LOCK_PUBLISH_RACE")
+    marker = root / "lock-publish-race"
+    if action and not marker.exists():
+        assert action in ("valid", "mode")
+        target.write_text("concurrent lock owner")
+        target.chmod(0o600 if action == "valid" else 0o644)
+        marker.write_text(json.dumps({"path": str(target), "inode": target.stat().st_ino}))
+def kill_lock_creator_after_publication(target):
+    marker = root / "lock-creator-killed"
+    if not os.environ.get("NODE_LOCK_CREATE_KILL") or marker.exists():
+        return
+    parent = os.getppid()
+    assert str(root).encode() in Path(f"/proc/{parent}/cmdline").read_bytes(), "only kill this fixture's helper subprocess"
+    info = target.stat()
+    marker.write_text(json.dumps({"path": str(target), "inode": info.st_ino,
+                                  "links": info.st_nlink, "mode": stat.S_IMODE(info.st_mode)}))
+    # Kill the real Bash creation subshell so its traps cannot repair a broken
+    # multi-link publication. This command also exits, settling inherited fds.
+    os.kill(parent, signal.SIGKILL)
+    os.kill(os.getpid(), signal.SIGKILL)
 def run():
+    if name == "python3":
+        assert args == ["-"]
+        directory = path(os.getcwd())
+        assert directory in (root / "run/nvdriver-dev-reload-caps", root / "run/nvidia-rs-dev-reload")
+        original_open = os.open
+        def confined_open(value, flags, mode=0o777, *, dir_fd=None):
+            assert value == "lock" and dir_fd is None
+            target = path(value, True)
+            inject_lock_winner(target)
+            fd = original_open(value, flags, mode)
+            kill_lock_creator_after_publication(target)
+            return fd
+        os.open = confined_open
+        try:
+            # Execute the production embedded Python, including its real
+            # O_EXCL creation, permissions and existing-winner behavior.
+            exec(compile(sys.stdin.read(), "<bind-lock-creation>", "exec"), {"__name__": "__main__"})
+        finally:
+            os.open = original_open
+        return 0
     if name == "flock":
         assert len(args) == 2 and args[0] == "-n" and args[1].isdigit()
         fd = int(args[1])
@@ -275,6 +316,33 @@ def run():
     if name == "umount":
         require_provision_locks()
         target = path(args[-1], True)
+        if target.name == os.environ.get("NODE_UMOUNT_FAIL"):
+            if os.environ.get("NODE_CAP_CONFLICT_AT_UMOUNT_FAIL"):
+                conflict = root / "dev/nvidia-caps/nvidia-cap2"
+                assert not conflict.exists() and not conflict.is_symlink()
+                conflict.write_text("concurrent capability owner")
+                chars[str(conflict)] = "f1:2"
+                metadata[str(conflict)] = {"mode": 0o444, "uid": 777, "gid": 888}
+                mark_char(conflict)
+                (root / "rollback-conflict-inode").write_text(str(conflict.stat().st_ino))
+                save()
+            if os.environ.get("NODE_ALIAS_CONFLICT_AT_UMOUNT_FAIL"):
+                conflict = root / "dev/nvidia0"
+                kind = os.environ["NODE_ALIAS_CONFLICT_AT_UMOUNT_FAIL"]
+                assert kind in ("1", "character", "file", "empty-file")
+                assert not conflict.exists() and not conflict.is_symlink()
+                conflict.write_text("" if kind == "empty-file" else "concurrent alias owner")
+                if kind in ("1", "character"):
+                    chars[str(conflict)] = "f2:0"
+                    metadata[str(conflict)] = {"mode": 0o600, "uid": 777, "gid": 888}
+                    mark_char(conflict)
+                if kind == "1":
+                    mounts[conflict.name] = str(conflict)
+                    mount_ids[conflict.name] = attributes(conflict)
+                (root / "alias-conflict-inode").write_text(str(conflict.stat().st_ino))
+                save()
+            print("fixture: cannot unmount " + str(target), file=sys.stderr)
+            return 7
         if target.name not in mounts:
             return 32
         del mounts[target.name]
@@ -292,6 +360,7 @@ def run():
                 if target.is_relative_to(root / "dev"):
                     require_provision_locks()
                 if target.name == os.environ.get("NODE_RM_FAIL"):
+                    print("fixture: cannot remove " + str(target) + ": Read-only file system", file=sys.stderr)
                     return 7
                 try:
                     target.unlink(missing_ok="-f" in args or "--force" in args)
@@ -402,17 +471,12 @@ def run():
             source, target = path(args[-2]), path(args[-1], True)
             assert source.parent == target.parent and target.name == "lock"
             assert target.parent in (root / "run/nvdriver-dev-reload-caps", root / "run/nvidia-rs-dev-reload")
-            action = os.environ.get("NODE_LOCK_PUBLISH_RACE")
-            marker = root / "lock-publish-race"
-            if action and not marker.exists():
-                assert action in ("valid", "mode")
-                target.write_text("concurrent lock owner")
-                target.chmod(0o600 if action == "valid" else 0o644)
-                marker.write_text(json.dumps({"path": str(target), "inode": target.stat().st_ino}))
+            inject_lock_winner(target)
             try:
                 os.link(source, target, follow_symlinks=False)
             except FileExistsError:
                 return 1
+            kill_lock_creator_after_publication(target)
             return 0
         pin = args[:3] == ["-P", "-T", "--"]
         assert pin or args[:2] == ["-T", "--"]
@@ -501,7 +565,7 @@ class AliasSelectionTests(unittest.TestCase):
         command.chmod(0o755)
         for name in ("mountpoint", "stat", "mount", "umount", "touch", "rm",
                      "grep", "awk", "cat", "mkdir", "mknod", "rmdir", "mktemp",
-                     "chmod", "chown", "ln", "flock"):
+                     "chmod", "chown", "ln", "flock", "python3"):
             (self.root / "bin" / name).symlink_to(command)
         self.env = dict(os.environ, PATH=str(self.root / "bin"), NODE_FIXTURE_ROOT=str(self.root),
                         NODE_REAL_MOUNTPOINT=self.mountpoint,
@@ -556,7 +620,7 @@ class AliasSelectionTests(unittest.TestCase):
         if self.env.get("NODE_NATIVE_MAJOR") == "1":
             self.write_devices(240, native=True)
         return subprocess.run([self.bash, str(self.script), *arguments],
-                              env=self.env, capture_output=True, text=True, timeout=10, pass_fds=pass_fds)
+                              env=self.env, capture_output=True, text=True, timeout=20, pass_fds=pass_fds)
 
     def run_helper(self, *aliases, mode="--bind"):
         return self.invoke(mode, "--only", *aliases)
@@ -2600,6 +2664,217 @@ printf() {
             self.assertEqual(self.unselected(), self.original)
             self.assertFalse(self.calls("awk") + self.calls("cat") + self.calls("mountpoint"))
             self.assertFalse(self.calls("mount") + self.calls("umount") + self.device_calls("rm") + self.calls("mknod"))
+
+    def test_killed_lock_creator_leaves_a_single_link_lock_for_fresh_retry(self):
+        self.env["NODE_LOCK_CREATE_KILL"] = "1"
+        result = self.invoke("--check-recovery")
+        self.assertNotEqual(result.returncode, 0)
+        marker = self.root / "lock-creator-killed"
+        self.assertTrue(marker.exists(), "the real creation subprocess must reach the injected kill boundary")
+        created = json.loads(marker.read_text())
+        lock = Path(created["path"])
+        self.assertEqual(lock.stat().st_ino, created["inode"])
+        self.assertFalse(self.caps_mutations())
+        self.assertEqual(self.unselected(), self.original)
+        self.env.pop("NODE_LOCK_CREATE_KILL")
+        # Test the fresh invocation before inspecting the link count: the old
+        # two-link publication must fail because recovery cannot adopt it.
+        retried = self.invoke("--check-recovery")
+        self.assertEqual(retried.returncode, 0, retried.stderr)
+        self.assertEqual(lock.stat().st_ino, created["inode"])
+        self.assertEqual(lock.stat().st_nlink, 1)
+        self.assertEqual(stat.S_IMODE(lock.stat().st_mode), 0o600)
+        self.assertFalse(list((self.root / "run").rglob(".lock.*")))
+        self.assertEqual(self.unselected(), self.original)
+
+    def test_full_unbind_readonly_caps_failure_keeps_working_aliases(self):
+        paths = self.create_current_caps()
+        self.assertEqual(self.run_helper("nvidia0", "nvidia-uvm").returncode, 0)
+        mounted = self.mounted()
+        before = [(path.stat().st_ino, self.fake_metadata()[str(path)]) for path in paths]
+        (self.root / "commands.jsonl").unlink()
+        self.env["NODE_RM_FAIL"] = "nvidia-cap1"
+        result = self.invoke("--unbind")
+        self.assertEqual(self.mounted(), mounted)
+        self.assertEqual(result.returncode, 7, result.stderr)
+        self.assertIn("nvidia-cap1 failed (exit 7)", result.stderr)
+        self.assertEqual([(path.stat().st_ino, self.fake_metadata()[str(path)]) for path in paths], before)
+        self.assertFalse(self.calls("umount") + self.calls("mount") + self.calls("mknod"))
+        self.assertEqual(self.ctl.lstat().st_ino, self.original[0])
+
+    def test_full_unbind_partial_caps_failure_restores_only_confirmed_permissions(self):
+        paths = self.create_current_caps()
+        first = self.create_fake_char("nvidia-cap1", 240, 1, mode=0o000, uid=123, gid=456)
+        self.assertEqual(self.run_helper("nvidia0").returncode, 0)
+        mounted = self.mounted()
+        preserved = [(path.stat().st_ino, self.fake_metadata()[str(path)]) for path in paths[1:]]
+        (self.root / "commands.jsonl").unlink()
+        self.env["NODE_RM_FAIL"] = "nvidia-cap2"
+        result = self.invoke("--unbind")
+        self.assertEqual(result.returncode, 7, result.stderr)
+        self.assertIn("nvidia-cap2 failed (exit 7)", result.stderr)
+        self.assertEqual(self.mounted(), mounted)
+        self.assertEqual(self.fake_chars()[str(first)], "f0:1")
+        self.assertEqual(self.fake_metadata()[str(first)], {"mode": 0o000, "uid": 123, "gid": 456})
+        self.assertEqual([(path.stat().st_ino, self.fake_metadata()[str(path)]) for path in paths[1:]], preserved)
+        self.assertEqual([call[-1] for call in self.calls("mknod")], ["1"])
+        self.assertFalse(self.calls("umount") + self.calls("mount"))
+        self.assertEqual(self.ctl.lstat().st_ino, self.original[0])
+
+    def prepare_unbind_rollback(self):
+        paths = self.create_current_caps()
+        self.create_fake_char("nvidia-cap2", 240, 2, mode=0o400, uid=123, gid=456)
+        self.create_fake_char("nvidia-cap4323", 240, 4323, mode=0o000, uid=789, gid=321)
+        self.assertEqual(self.run_helper("nvidia0", "nvidia1").returncode, 0)
+        mounted = self.mounted()
+        metadata = {str(path): self.fake_metadata()[str(path)] for path in paths}
+        (self.root / "commands.jsonl").unlink()
+        self.env["NODE_UMOUNT_FAIL"] = "nvidia1"
+        return paths, mounted, metadata
+
+    def test_full_unbind_alias_failure_restores_original_mounts_and_caps(self):
+        paths, mounted, metadata = self.prepare_unbind_rollback()
+        self.env["NODE_REQUIRE_PROVISION_LOCKS"] = "1"
+        result = self.invoke("--unbind")
+        self.assertEqual(self.mounted(), mounted)
+        self.assertEqual(result.returncode, 7, result.stderr)
+        self.assertIn("failed to retire alias", result.stderr)
+        self.assertEqual({str(path): self.fake_metadata()[str(path)] for path in paths}, metadata)
+        self.assertEqual([Path(call[-1]).name for call in self.calls("mount")], ["nvidia0"])
+        self.assertFalse((self.root / "dev/nvidia-uvm").exists())
+        self.assertFalse((self.root / "dev/nvidia-modeset").exists())
+        self.assertEqual(self.ctl.lstat().st_ino, self.original[0])
+        self.assertEqual(result.stdout, "")
+
+    def test_full_unbind_failed_alias_restore_still_restores_known_caps(self):
+        paths, _, metadata = self.prepare_unbind_rollback()
+        self.env["NODE_FAIL_ONCE"] = "nvidia0"
+        result = self.invoke("--unbind")
+        self.assertEqual(result.returncode, 7, result.stderr)
+        self.assertIn("failed to restore original mounted alias", result.stderr)
+        self.assertEqual(set(self.mounted()), {"nvidia1"})
+        self.assertEqual({str(path): self.fake_metadata()[str(path)] for path in paths}, metadata)
+        self.assertFalse((self.root / "dev/nvidia0").exists())
+        self.assertFalse((self.root / "dev/nvidia-uvm").exists())
+
+    def test_full_unbind_missing_mounted_source_refuses_before_any_device_change(self):
+        paths = self.create_current_caps()
+        self.assertEqual(self.run_helper("nvidia0").returncode, 0)
+        mounted = self.mounted()
+        identities = [path.stat().st_ino for path in paths]
+        (self.root / "dev/nvidia-rs-rmapi-gpu0").unlink()
+        (self.root / "commands.jsonl").unlink()
+        result = self.invoke("--unbind")
+        self.assertNotEqual(result.returncode, 0)
+        self.assertIn("no recoverable current driver source", result.stderr)
+        self.assertEqual(self.mounted(), mounted)
+        self.assertEqual([path.stat().st_ino for path in paths], identities)
+        self.assertFalse(self.calls("umount") + self.device_calls("rm") + self.calls("mknod"))
+
+    def test_full_unbind_changed_mounted_source_refuses_before_any_device_change(self):
+        paths = self.create_current_caps()
+        self.assertEqual(self.run_helper("nvidia0").returncode, 0)
+        mounted = self.mounted()
+        identities = [path.stat().st_ino for path in paths]
+        # Preserve rdev while replacing the source inode underneath the old
+        # bind mount; matching major/minor alone cannot authorize rollback.
+        self.create_fake_char("nvidia-rs-rmapi-gpu0", 1, 3, directory=self.root / "dev")
+        (self.root / "commands.jsonl").unlink()
+        result = self.invoke("--unbind")
+        self.assertNotEqual(result.returncode, 0)
+        self.assertIn("does not match its current driver source", result.stderr)
+        self.assertEqual(self.mounted(), mounted)
+        self.assertEqual([path.stat().st_ino for path in paths], identities)
+        self.assertFalse(self.calls("umount") + self.device_calls("rm") + self.calls("mknod"))
+
+    def test_full_unbind_caps_rollback_preserves_a_foreign_conflict_and_receipt_evidence(self):
+        paths, mounted, metadata = self.prepare_unbind_rollback()
+        self.env["NODE_CAP_CONFLICT_AT_UMOUNT_FAIL"] = "1"
+        receipt = self.receipt(2, mode=0o400, uid=123, gid=456)
+        result = self.invoke("--unbind")
+        self.assertEqual(result.returncode, 7, result.stderr)
+        self.assertEqual(self.mounted(), mounted)
+        conflict = paths[1]
+        self.assertEqual(conflict.stat().st_ino, int((self.root / "rollback-conflict-inode").read_text()))
+        self.assertEqual(conflict.read_text(), "concurrent capability owner")
+        self.assertEqual(self.fake_chars()[str(conflict)], "f1:2")
+        self.assertEqual(self.fake_metadata()[str(conflict)], {"mode": 0o444, "uid": 777, "gid": 888})
+        for path in (paths[0], paths[2]):
+            self.assertEqual(self.fake_metadata()[str(path)], metadata[str(path)])
+        self.assertIn("capability rollback is incomplete", result.stderr)
+        self.assertIn(receipt, result.stderr)
+
+    def test_full_unbind_alias_rollback_preserves_a_foreign_mount(self):
+        paths, _, metadata = self.prepare_unbind_rollback()
+        self.env["NODE_ALIAS_CONFLICT_AT_UMOUNT_FAIL"] = "1"
+        result = self.invoke("--unbind")
+        self.assertEqual(result.returncode, 7, result.stderr)
+        conflict = self.root / "dev/nvidia0"
+        self.assertIn("refusing to replace an unexpected mount", result.stderr)
+        self.assertEqual(self.mounted()["nvidia0"], str(conflict))
+        self.assertEqual(conflict.stat().st_ino, int((self.root / "alias-conflict-inode").read_text()))
+        self.assertEqual(conflict.read_text(), "concurrent alias owner")
+        self.assertEqual({str(path): self.fake_metadata()[str(path)] for path in paths}, metadata)
+        self.assertFalse(self.calls("mount"))
+
+    def assert_unmounted_foreign_alias_preserved(self, kind):
+        paths, _, metadata = self.prepare_unbind_rollback()
+        self.env["NODE_ALIAS_CONFLICT_AT_UMOUNT_FAIL"] = kind
+        result = self.invoke("--unbind")
+        self.assertEqual(result.returncode, 7, result.stderr)
+        conflict = self.root / "dev/nvidia0"
+        self.assertIn("refusing to cover an unexpected path", result.stderr)
+        self.assertNotIn("nvidia0", self.mounted())
+        self.assertEqual(conflict.stat().st_ino, int((self.root / "alias-conflict-inode").read_text()))
+        self.assertEqual(conflict.read_text(), "" if kind == "empty-file" else "concurrent alias owner")
+        if kind == "character":
+            self.assertEqual(self.fake_chars()[str(conflict)], "f2:0")
+            self.assertEqual(self.fake_metadata()[str(conflict)], {"mode": 0o600, "uid": 777, "gid": 888})
+        self.assertEqual({str(path): self.fake_metadata()[str(path)] for path in paths}, metadata)
+        self.assertFalse(self.calls("mount"))
+        self.assertEqual(self.ctl.lstat().st_ino, self.original[0])
+
+    def test_full_unbind_alias_rollback_preserves_an_unmounted_foreign_character_device(self):
+        self.assert_unmounted_foreign_alias_preserved("character")
+
+    def test_full_unbind_alias_rollback_preserves_an_unmounted_foreign_file(self):
+        self.assert_unmounted_foreign_alias_preserved("file")
+
+    def test_full_unbind_alias_rollback_preserves_an_unmounted_foreign_empty_file(self):
+        self.assert_unmounted_foreign_alias_preserved("empty-file")
+
+    def test_full_unbind_alias_rollback_reuses_the_original_stub_after_failed_removal(self):
+        paths, mounted, metadata = self.prepare_unbind_rollback()
+        self.env.pop("NODE_UMOUNT_FAIL")
+        self.env["NODE_RM_FAIL"] = "nvidia0"
+        stub = self.root / "dev/nvidia0"
+        original_inode = stub.stat().st_ino
+        result = self.invoke("--unbind")
+        self.assertEqual(result.returncode, 7, result.stderr)
+        self.assertIn("failed to retire alias", result.stderr)
+        self.assertNotIn("original mounted aliases could not all be restored", result.stderr)
+        self.assertEqual(self.mounted(), mounted)
+        self.assertEqual(stub.stat().st_ino, original_inode)
+        self.assertEqual({str(path): self.fake_metadata()[str(path)] for path in paths}, metadata)
+        self.assertEqual([Path(call[-1]).name for call in self.calls("mount")], ["nvidia0"])
+
+    def test_full_unbind_uncertain_caps_removal_restores_only_confirmed_receipts(self):
+        paths = self.create_current_caps()
+        self.create_fake_char("nvidia-cap2", 240, 2, mode=0o400, uid=123, gid=456)
+        self.assertEqual(self.run_helper("nvidia0").returncode, 0)
+        mounted = self.mounted()
+        preserved = paths[2].stat().st_ino
+        (self.root / "commands.jsonl").unlink()
+        self.env["NODE_RM_UNLINK_SIGNAL"] = "nvidia-cap2"
+        result = self.invoke("--unbind")
+        self.assertEqual(result.returncode, 137, result.stderr)
+        self.assertIn("nvidia-cap2 failed (exit 137)", result.stderr)
+        self.assertEqual(self.mounted(), mounted)
+        self.assertTrue(paths[0].exists())
+        self.assertFalse(paths[1].exists(), "an unconfirmed removal cannot authorize reconstructed permissions")
+        self.assertEqual(paths[2].stat().st_ino, preserved)
+        self.assertEqual([call[-1] for call in self.calls("mknod")], ["1"])
+        self.assertFalse(self.calls("umount") + self.calls("mount"))
 
 
 if __name__ == "__main__":

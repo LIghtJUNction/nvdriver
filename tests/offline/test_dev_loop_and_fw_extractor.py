@@ -45,9 +45,34 @@ class TestDevLoopScripts(unittest.TestCase):
             )
             self.assertEqual(proc.returncode, 2, f"expected exit 2 for BDF={bad_bdf!r}")
 
+    def test_dev_reload_keeps_builtin_uvm_discovery(self):
+        # Reuse the isolated production-script fixture so this regression
+        # exercises the real supervisor and its recovery/lifecycle locks.
+        spec = importlib.util.spec_from_file_location(
+            "nvdriver_alias_reload_fixture",
+            REPO / "tests/offline/test_dev_reload_alias_selection.py",
+        )
+        module = importlib.util.module_from_spec(spec)
+        spec.loader.exec_module(module)
+        case = module.ReloadAliasSelectionTests()
+        case.setUpClass()
+        self.addCleanup(case.doCleanups)
+        case.setUp()
+        case.fixture({"nvidia-uvm"})
+        params = case.root / "sys/module/nvidia_rs/parameters"
+        params.mkdir(parents=True, exist_ok=True)
+        (params / "uvm_sysfs_compat").write_text("Y\n")
+        result = case.run_reload("kernel-open/nvidia_rs.ko", "uvm_sysfs_compat=0")
+        self.assertEqual(result.returncode, 0, result.stderr)
+        insmod = case.calls("insmod")[0]
+        self.assertEqual([arg for arg in insmod if arg.startswith("uvm_sysfs_compat=")],
+                         ["uvm_sysfs_compat=1", "uvm_sysfs_compat=0"])
+        case.assert_helper_selection(["--unbind", "--bind"])
+        case.assert_snapshot_restored()
+
 
 class TestBindDevNodesArguments(unittest.TestCase):
-    def run_script(self, args):
+    def run_script(self, args, uvm_entry=None):
         bash = shutil.which("bash")
         if bash is None:
             self.skipTest("bash not available")
@@ -55,6 +80,13 @@ class TestBindDevNodesArguments(unittest.TestCase):
             root = Path(td)
             for name in ("dev", "sys", "proc", "bin"):
                 (root / name).mkdir()
+            modules = root / "sys/module"
+            (modules / "nvidia_rs").mkdir(parents=True)
+            if uvm_entry == "stock":
+                (modules / "nvidia_uvm").mkdir()
+            elif uvm_entry:
+                (modules / uvm_entry).mkdir(exist_ok=True)
+                (modules / "nvidia_uvm").symlink_to(uvm_entry)
             # Redirect fixed device paths and trap commands so regressions cannot
             # touch host devices. The stub makes an accidental --unbind observable.
             source = (REPO / "tools/bind_dev_nodes.sh").read_text()
@@ -113,6 +145,18 @@ class TestBindDevNodesArguments(unittest.TestCase):
                 proc, calls = self.run_script(args)
                 self.assertEqual(proc.returncode, 1, proc.stderr)
                 self.assertIn("nvidia-rs-rmapi-ctl not found", proc.stderr)
+                self.assertEqual(calls, "")
+
+    def test_builtin_uvm_sysfs_alias_allows_binding(self):
+        proc, calls = self.run_script(["--bind"], uvm_entry="nvidia_rs")
+        self.assertIn("nvidia-rs-rmapi-ctl not found", proc.stderr)
+        self.assertEqual(calls, "")
+
+    def test_stock_or_foreign_uvm_entry_blocks_binding(self):
+        for entry in ("stock", "other_module"):
+            with self.subTest(entry=entry):
+                proc, calls = self.run_script(["--bind"], uvm_entry=entry)
+                self.assertIn("stock NVIDIA kernel module", proc.stderr)
                 self.assertEqual(calls, "")
 
 

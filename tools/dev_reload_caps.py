@@ -27,6 +27,14 @@ BOOT_ID = Path("/proc/sys/kernel/random/boot_id")
 DEV_DIR = Path("/dev/")
 SYSTEM_PATH = "/usr/sbin:/usr/bin:/sbin:/bin"
 LOCK_ENV = "NV_RS_DEV_RELOAD_CAPS_LOCK_FD"
+LIFECYCLE_DIR = Path("/run/nvdriver-lifecycle")
+LIFECYCLE_LOCK_ENV = "NV_RS_LIFECYCLE_LOCK_FD"
+LIFECYCLE_SETTINGS = {
+    "install": frozenset(("KREL", "STANDALONE_DESKTOP", "LOAD_DESKTOP_KMS", "BUILD_BRIDGES",
+                          "BIND_DEV_NODES", "CONFIGURE_MODPROBE", "CONFIGURE_UDEV", "UNLOAD_STOCK",
+                          "EXTRACT_FIRMWARE", "MODPROBE_ARGS")),
+    "uninstall": frozenset(("UNLOAD", "REMOVE_FIRMWARE")),
+}
 MAX_BYTES = 8192
 INSTALLED_HELPER = Path("/usr/local/sbin/nvdriver-bind-dev-nodes")
 MANAGED_UNIT = Path("/etc/systemd/system/nvdriver-devnodes.service")
@@ -78,14 +86,14 @@ def check_stat(info, kind, mode):
         raise Refusal("reload state must not have hard links")
 
 
-def directory(create=False):
+def secure_directory(path, create=False):
     require_root()
     if create:
         try:
-            STATE_DIR.mkdir(mode=0o700)
+            path.mkdir(mode=0o700)
         except FileExistsError:
             pass
-    fd = os.open(STATE_DIR, os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW | os.O_CLOEXEC)
+    fd = os.open(path, os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW | os.O_CLOEXEC)
     try:
         check_stat(os.fstat(fd), stat.S_ISDIR, 0o700)
         return fd
@@ -94,8 +102,59 @@ def directory(create=False):
         raise
 
 
+def directory(create=False):
+    return secure_directory(STATE_DIR, create)
+
+
+def inherited_lifecycle_lock():
+    require_root()
+    value = os.environ.get(LIFECYCLE_LOCK_ENV, "")
+    if not re.fullmatch(r"[0-9]{1,9}", value) or int(value) < 3:
+        raise Refusal("missing inherited lifecycle lock")
+    fd = int(value)
+    current = os.fstat(fd)
+    check_stat(current, stat.S_ISREG, 0o600)
+    dfd = secure_directory(LIFECYCLE_DIR)
+    try:
+        expected = os.stat("lock", dir_fd=dfd, follow_symlinks=False)
+        check_stat(expected, stat.S_ISREG, 0o600)
+        if (current.st_dev, current.st_ino) != (expected.st_dev, expected.st_ino):
+            raise Refusal("inherited descriptor is not the lifecycle lock")
+        fcntl.flock(fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
+    finally:
+        os.close(dfd)
+    return fd
+
+
+def acquire_lifecycle_lock():
+    # Install/uninstall/reload all acquire this first. Device-node helpers keep
+    # their separate locks, so supervised systemd children cannot deadlock here.
+    dfd = secure_directory(LIFECYCLE_DIR, create=True)
+    fd = None
+    try:
+        fd = os.open("lock", os.O_RDWR | os.O_CREAT | os.O_NOFOLLOW | os.O_CLOEXEC,
+                     0o600, dir_fd=dfd)
+        check_stat(os.fstat(fd), stat.S_ISREG, 0o600)
+        expected = os.stat("lock", dir_fd=dfd, follow_symlinks=False)
+        check_stat(expected, stat.S_ISREG, 0o600)
+        current = os.fstat(fd)
+        if (current.st_dev, current.st_ino) != (expected.st_dev, expected.st_ino):
+            raise Refusal("lifecycle lock changed while opening it")
+        try:
+            fcntl.flock(fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
+        except BlockingIOError:
+            raise Refusal("another lifecycle or reload transaction is still running")
+        return dfd, fd
+    except BaseException:
+        if fd is not None:
+            os.close(fd)
+        os.close(dfd)
+        raise
+
+
 def inherited_lock():
     require_root()
+    inherited_lifecycle_lock()
     value = os.environ.get(LOCK_ENV, "")
     if not re.fullmatch(r"[0-9]{1,9}", value) or int(value) < 3:
         raise Refusal("missing inherited reload lock")
@@ -116,8 +175,9 @@ def inherited_lock():
 
 
 def command(argv, *, capture=False, check=True):
+    lifecycle_fd = inherited_lifecycle_lock()
     fd = inherited_lock()
-    result = subprocess.run(argv, pass_fds=(fd,), text=True,
+    result = subprocess.run(argv, pass_fds=(lifecycle_fd, fd), text=True,
                             stdout=subprocess.PIPE if capture else None,
                             stderr=subprocess.PIPE if capture else None)
     if check and result.returncode:
@@ -156,7 +216,12 @@ def check_managed_service():
     """Require the managed provisioner to honor journals, or be quiesced."""
     inherited_lock()
     guidance = ("update the installed nvdriver device-node helper and managed unit, "
-                "or mask the inactive nvdriver-devnodes.service before reloading")
+                "or first confirm nvdriver-devnodes.service is inactive, back up and move its local "
+                "/etc/systemd/system/nvdriver-devnodes.service file outside systemd's unit search paths, "
+                "then run 'systemctl mask nvdriver-devnodes.service' and 'systemctl daemon-reload'. "
+                "Keep it masked throughout recovery. After recovery, run 'systemctl unmask "
+                "nvdriver-devnodes.service', restore the backed-up unit, run 'systemctl daemon-reload', "
+                "and start the service only when ready")
     if shutil.which("systemctl") is None:
         if not managed_service_markers():
             return
@@ -223,7 +288,7 @@ def persistence_state():
         raise Refusal("incomplete persistence service state")
     if values["LoadState"] in ("not-found", "masked") and values["ActiveState"] == "inactive":
         return False
-    if values["LoadState"] == "loaded" and values["ActiveState"] in ("active", "inactive"):
+    if values["LoadState"] == "loaded" and values["ActiveState"] in ("active", "inactive", "failed"):
         return values["ActiveState"] == "active"
     raise Refusal("persistence service state is unsupported or not settled")
 
@@ -503,25 +568,25 @@ def clear_plan(bdf):
         os.close(dfd)
 
 
-def supervise(args):
-    require_root()
-    if not BDF.fullmatch(args.bdf):
-        raise Refusal("invalid reload BDF")
-    os.umask(0o077)
-    dfd = directory(create=True)
-    fd = None
+def supervised_environment():
+    env = dict(os.environ)
+    excluded = {"BASH_ENV", "ENV", "SHELLOPTS", "BASHOPTS", "CDPATH", "GLOBIGNORE", "PS4", "IFS",
+                "PERL5LIB", "PERL5OPT", "RUBYOPT", "RUBYLIB", "NODE_OPTIONS",
+                "NV_RS_DEV_RELOAD_CAPS_LOCK_FD", "NV_RS_DEV_RELOAD_LOCK_FD", LIFECYCLE_LOCK_ENV}
+    excluded.update(*LIFECYCLE_SETTINGS.values())
+    for name in tuple(env):
+        if name in excluded or name.startswith(("BASH_FUNC_", "PYTHON", "LD_")):
+            env.pop(name)
+    return env
+
+
+def run_supervised_command(arguments, env, descriptors, cwd, *, umask=-1):
     commands = None
     try:
-        fd = os.open("lock", os.O_RDWR | os.O_CREAT | os.O_NOFOLLOW | os.O_CLOEXEC,
-                     0o600, dir_fd=dfd)
-        check_stat(os.fstat(fd), stat.S_ISREG, 0o600)
-        try:
-            fcntl.flock(fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
-        except BlockingIOError:
-            raise Refusal("another reload transaction is still running")
         # sudo normally closes inherited descriptors. This private exec-only
-        # shim preserves the lock in the already-root transaction's descendants.
-        commands = Path(tempfile.mkdtemp(prefix="commands-", dir=STATE_DIR))
+        # shim preserves both locks in already-root descendants. Lifecycle-only
+        # callers hold no device-node lock, so their helper/ExecStop can take it.
+        commands = Path(tempfile.mkdtemp(prefix="commands-", dir=LIFECYCLE_DIR))
         shim = commands / "sudo"
         shim.write_text("#!/bin/sh\n"
                         "while [ \"$#\" -gt 0 ]; do case \"$1\" in -n|--) shift ;; *) break ;; esac; done\n"
@@ -529,18 +594,7 @@ def supervise(args):
                         "case \"$1\" in -*) exit 2 ;; esac\n"
                         "exec \"$@\"\n")
         shim.chmod(0o700)
-        env = dict(os.environ)
-        env[LOCK_ENV] = str(fd)
-        env["NV_RS_DEV_RELOAD_BDF"] = args.bdf
-        if args.cuda_libdir:
-            env["NV_RS_CUDA_LIBDIR"] = args.cuda_libdir
-        else:
-            env.pop("NV_RS_CUDA_LIBDIR", None)
         env["PATH"] = str(commands) + os.pathsep + SYSTEM_PATH
-        arguments = args.arguments
-        if arguments[:1] == ["--"]:
-            arguments = arguments[1:]
-        script = Path(__file__).resolve().with_name("dev_reload.sh")
         child = None
         interrupted = 0
 
@@ -556,8 +610,7 @@ def supervise(args):
         signals = (signal.SIGHUP, signal.SIGINT, signal.SIGTERM)
         previous = {item: signal.signal(item, forward) for item in signals}
         try:
-            child = subprocess.Popen(["sh", str(script), "--nv-rs-caps-locked", *arguments],
-                                     cwd=script.parent.parent, env=env, pass_fds=(fd,),
+            child = subprocess.Popen(arguments, cwd=cwd, env=env, pass_fds=descriptors, umask=umask,
                                      start_new_session=True)
             if interrupted:
                 forward(interrupted, None)
@@ -565,7 +618,7 @@ def supervise(args):
             if interrupted:
                 # The shell has exited, so return cancellation promptly. The
                 # finally block closes only our descriptor, without LOCK_UN:
-                # any wedged descendant keeps the shared lock until it exits.
+                # any wedged descendant keeps the shared locks until it exits.
                 return 128 + interrupted
             return result if result >= 0 else 128 - result
         finally:
@@ -575,8 +628,73 @@ def supervise(args):
         if commands is not None:
             (commands / "sudo").unlink(missing_ok=True)
             commands.rmdir()
+
+
+def supervise(args):
+    require_root()
+    if not BDF.fullmatch(args.bdf):
+        raise Refusal("invalid reload BDF")
+    os.umask(0o077)
+    lifecycle_dfd, lifecycle_fd = acquire_lifecycle_lock()
+    dfd = None
+    fd = None
+    try:
+        dfd = directory(create=True)
+        fd = os.open("lock", os.O_RDWR | os.O_CREAT | os.O_NOFOLLOW | os.O_CLOEXEC,
+                     0o600, dir_fd=dfd)
+        check_stat(os.fstat(fd), stat.S_ISREG, 0o600)
+        try:
+            fcntl.flock(fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
+        except BlockingIOError:
+            raise Refusal("another reload transaction is still running")
+        env = supervised_environment()
+        env[LOCK_ENV] = str(fd)
+        env[LIFECYCLE_LOCK_ENV] = str(lifecycle_fd)
+        env["NV_RS_DEV_RELOAD_BDF"] = args.bdf
+        if args.cuda_libdir:
+            env["NV_RS_CUDA_LIBDIR"] = args.cuda_libdir
+        else:
+            env.pop("NV_RS_CUDA_LIBDIR", None)
+        arguments = args.arguments
+        if arguments[:1] == ["--"]:
+            arguments = arguments[1:]
+        script = Path(__file__).resolve().with_name("dev_reload.sh")
+        return run_supervised_command(["sh", str(script), "--nv-rs-caps-locked", *arguments],
+                                      env, (lifecycle_fd, fd), script.parent.parent)
+    finally:
         if fd is not None:
             os.close(fd)
+        if dfd is not None:
+            os.close(dfd)
+        os.close(lifecycle_fd)
+        os.close(lifecycle_dfd)
+
+
+def supervise_lifecycle(args):
+    require_root()
+    settings = {}
+    if len(args.settings) % 3:
+        raise Refusal("lifecycle settings require --set NAME VALUE triples")
+    for index in range(0, len(args.settings), 3):
+        option, name, value = args.settings[index:index + 3]
+        if option != "--set" or name not in LIFECYCLE_SETTINGS[args.kind] or name in settings or "\0" in value:
+            raise Refusal("unsupported or duplicate lifecycle setting")
+        settings[name] = value
+    script = Path(__file__).resolve().parent.parent / (args.kind + ".sh")
+    if not script.is_file():
+        raise Refusal("lifecycle script is missing from the companion's repository")
+    os.umask(0o077)
+    dfd, fd = acquire_lifecycle_lock()
+    try:
+        env = supervised_environment()
+        env.update(settings)
+        env[LIFECYCLE_LOCK_ENV] = str(fd)
+        return run_supervised_command(["bash", str(script), "--nv-rs-lifecycle-locked"],
+                                      env, (fd,), script.parent, umask=0o022)
+    finally:
+        # Background workers share this OFD. Closing only our descriptor keeps
+        # install/uninstall/reload excluded until the last such worker exits.
+        os.close(fd)
         os.close(dfd)
 
 
@@ -587,7 +705,11 @@ def main():
     run.add_argument("bdf")
     run.add_argument("cuda_libdir")
     run.add_argument("arguments", nargs=argparse.REMAINDER)
+    lifecycle = sub.add_parser("lifecycle")
+    lifecycle.add_argument("kind", choices=tuple(LIFECYCLE_SETTINGS))
+    lifecycle.add_argument("settings", nargs=argparse.REMAINDER)
     sub.add_parser("check-lock")
+    sub.add_parser("check-lifecycle-lock")
     sub.add_parser("check-service")
     sub.add_parser("persistence")
     load = sub.add_parser("load")
@@ -602,6 +724,11 @@ def main():
     try:
         if args.action == "run":
             return supervise(args)
+        if args.action == "lifecycle":
+            return supervise_lifecycle(args)
+        if args.action == "check-lifecycle-lock":
+            inherited_lifecycle_lock()
+            return 0
         inherited_lock()
         if args.action == "load":
             data = read_plan(args.bdf)

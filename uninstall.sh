@@ -11,7 +11,31 @@ set -euo pipefail
 UNLOAD=${UNLOAD:-1}
 REMOVE_FIRMWARE=${REMOVE_FIRMWARE:-0}
 
+SOURCE_DIR=$(cd -- "$(dirname -- "${BASH_SOURCE[0]}")" && pwd)
+if [ "${1:-}" = "--nv-rs-lifecycle-locked" ] && [ "$#" -eq 1 ]; then
+  python3 "$SOURCE_DIR/tools/dev_reload_caps.py" check-lifecycle-lock
+elif [ "$#" -eq 0 ]; then
+  exec sudo -- python3 "$SOURCE_DIR/tools/dev_reload_caps.py" lifecycle uninstall \
+    --set UNLOAD "$UNLOAD" --set REMOVE_FIRMWARE "$REMOVE_FIRMWARE"
+else
+  echo "Usage: ./uninstall.sh (set UNLOAD=0 or REMOVE_FIRMWARE=1 if needed)." >&2
+  exit 2
+fi
+
 have_systemd() { command -v systemctl >/dev/null 2>&1; }
+
+stock_rm_live() {
+  # lsmod also lists modules that have not completed initialization.
+  local name state dev
+  while read -r name _ _ _ state _; do
+    [ "$name" = nvidia ] && [ "$state" = Live ] || continue
+    for dev in /sys/bus/pci/drivers/nvidia/*:*:*.*; do
+      [ ! -e "$dev" ] || return 0
+    done
+    return 1
+  done < /proc/modules
+  return 1
+}
 
 check_reload_recovery() {
   local source_dir helper
@@ -26,7 +50,7 @@ check_reload_recovery() {
 
 stock_provider_state() {
   if { [ -d /sys/module/nvidia ] && [ ! -L /sys/module/nvidia ]; } ||
-     [ -d /sys/module/nvidia_uvm ] || [ -d /sys/module/nvidia_drm ]; then
+     { [ -d /sys/module/nvidia_uvm ] && [ ! /sys/module/nvidia_uvm -ef /sys/module/nvidia_rs ]; } || [ -d /sys/module/nvidia_drm ]; then
     return 0
   fi
   return 1
@@ -148,9 +172,9 @@ cleanup_dev_nodes() {
   fi
 }
 
-# Check even stock-driver and core-absent rollback paths before stopping a
-# service or removing recovery tools. Full unbind checks again and holds the
-# same coordination locks while it changes device paths.
+# The lifecycle supervisor remains locked through the final file removal.
+# Check journals and older reload workers even on stock-driver/core-absent
+# rollback paths before stopping services or removing recovery tools.
 if ! check_reload_recovery; then
   echo "ABORT: reload recovery checks failed; uninstall stopped before service or device changes. Resolve the reported error and retry ./uninstall.sh." >&2
   exit 1
@@ -159,7 +183,12 @@ fi
 if [ "$UNLOAD" = "1" ]; then
   echo "== unload =="
   if have_systemd; then
-    sudo systemctl stop nvidia-persistenced 2>/dev/null || true
+    # Keep the daemon if it can serve stock GPUs or the module state is unknown.
+    if module_list=$(lsmod) &&
+        grep -q '^nvidia_rs ' <<<"$module_list" &&
+        ! grep -q '^nvidia ' <<<"$module_list"; then
+      sudo systemctl stop nvidia-persistenced 2>/dev/null || true
+    fi
   fi
 fi
 # UNLOAD=0 skips module removal, but still must not delete a live cleanup unit
@@ -182,8 +211,17 @@ if [ "$UNLOAD" = "1" ]; then
           echo "WARN: fuser is missing or cannot see open files, so open clients cannot be checked; $m stays loaded and its GPUs stay bound until the next boot (install psmisc and run ./uninstall.sh again)." >&2
           continue
         fi
+        client_nodes=(/dev/nvidia*)
+        # Once stock is live and bound it owns the regular and control RM
+        # ranges. Before then, nvdriver may own major 195 even with compat off.
+        # Keep checking conventional UVM and modeset names in either case.
+        if stock_rm_live &&
+            read -r compat_major 2>/dev/null < /sys/module/nvidia_rs/parameters/compat_chardev_major &&
+            [ "$compat_major" = N ]; then
+          client_nodes=(/dev/nvidia-rs* /dev/nvidia-uvm* /dev/nvidia-modeset)
+        fi
         # A process with a device node open is a real client: leave its GPUs bound.
-        if sudo fuser -s /dev/nvidia* 2>/dev/null; then
+        if sudo fuser -s "${client_nodes[@]}" 2>/dev/null; then
           echo "WARN: $m has open clients and stays loaded until the next boot (sudo fuser -v /dev/nvidia*)." >&2
           continue
         fi
@@ -198,7 +236,7 @@ if [ "$UNLOAD" = "1" ]; then
         done
         # The check above and the unbind are separate steps, so a program can open a GPU node
         # between them; the unbind then removes that GPU under it. Name that loss.
-        if [ ${#unbound[@]} -gt 0 ] && sudo fuser -s /dev/nvidia* 2>/dev/null; then
+        if [ ${#unbound[@]} -gt 0 ] && sudo fuser -s "${client_nodes[@]}" 2>/dev/null; then
           echo "WARN: a program opened a GPU node during uninstall and has lost its GPU (sudo fuser -v /dev/nvidia*); restart it after the module is reloaded." >&2
         fi
         if ! sudo rmmod "$m" 2>/dev/null; then

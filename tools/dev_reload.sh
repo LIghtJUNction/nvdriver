@@ -11,7 +11,7 @@
 # The runtime thread keeps a module reference while a GPU is bound, so the script first
 # unbinds the GPU from nvidia_rs (the driver's own remove/teardown path) and then rmmods.
 # Only pci_target and runtime_engines are defaulted (modprobe.d is not read); pass overrides as
-# arguments, with or without a leading module path.
+# arguments, with or without a leading module path. An enabled UVM sysfs alias is carried over.
 # A wedged GSP-RM makes unbind/rmmod wait forever; the script then reports it and leaves
 # the stuck command behind.
 set -u
@@ -24,8 +24,8 @@ case "$NV_RS_DEV_RELOAD_BDF" in
 *) echo "refusing: set NV_RS_DEV_RELOAD_BDF=<lowercase domain:bus:dev.fn> (the one GPU this reload may unbind)" >&2; exit 2 ;;
 esac
 [ -d "/sys/bus/pci/devices/$NV_RS_DEV_RELOAD_BDF" ] || { echo "refusing: PCI device $NV_RS_DEV_RELOAD_BDF does not exist" >&2; exit 2; }
-# Serialize the whole reload, including any background worker that outlives a
-# timeout. The root supervisor also preserves the original recovery plan.
+# Hold the lifecycle and recovery locks across the whole reload, including
+# background workers that outlive a timeout. Preserve the original recovery plan.
 caps_state() { python3 tools/dev_reload_caps.py "$@"; }
 if [ "${1:-}" = --nv-rs-caps-locked ]; then
     shift
@@ -88,6 +88,9 @@ read_bool_param() {
         esac
     fi
 }
+
+v=$(read_bool_param /sys/module/nvidia_rs/parameters/uvm_sysfs_compat)
+[ "$v" != 1 ] || set -- uvm_sysfs_compat=1 "$@"
 
 if [ "$RECOVERY" -eq 0 ] && [ -e /sys/module/nvidia_rs_modeset ]; then
     [ -f "$MODESET_KO" ] || { echo "missing $MODESET_KO (needed to reload loaded nvidia_rs_modeset)"; exit 2; }

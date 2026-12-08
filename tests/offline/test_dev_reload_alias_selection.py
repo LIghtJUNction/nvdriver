@@ -3,8 +3,8 @@
 
 The production shell script runs with its /sys, /proc and /dev paths relocated
 into a temporary fixture. Commands that can change host state are replaced by
-fixture executables. The real caps companion holds real flock descriptors and
-writes real journal files; only its UID and filesystem/PATH roots are relocated.
+fixture executables. The real companion holds real lifecycle/recovery flocks
+and writes real journal files; only UID and filesystem/PATH roots are relocated.
 Set NV_RELOAD_ALIAS_SCRIPT to test another script revision.
 """
 
@@ -35,6 +35,7 @@ BDF = "0000:01:00.0"
 ALIASES = ("nvidiactl", "nvidia0", "nvidia1", "nvidia-uvm", "nvidia-modeset")
 
 COMMAND_STUB = r'''
+import fcntl
 import importlib.util
 import json
 import os
@@ -92,13 +93,33 @@ def save_capability_owner(minor, owner=None):
         owners[str(minor)] = owner
     state.write_text(json.dumps(owners))
 
+def verify_inherited_locks():
+    for variable, directory in (
+            ("NV_RS_LIFECYCLE_LOCK_FD", "nvdriver-lifecycle"),
+            ("NV_RS_DEV_RELOAD_CAPS_LOCK_FD", "nvdriver-dev-reload-caps")):
+        value = os.environ.get(variable)
+        if value is None:
+            raise SystemExit("fixture command lost inherited " + variable)
+        expected = root / "run" / directory / "lock"
+        inherited = os.fstat(int(value))
+        named = expected.stat()
+        if (inherited.st_dev, inherited.st_ino) != (named.st_dev, named.st_ino):
+            raise SystemExit("fixture command inherited a different lock")
+        with expected.open("r+") as competing:
+            try:
+                fcntl.flock(competing.fileno(), fcntl.LOCK_EX | fcntl.LOCK_NB)
+            except BlockingIOError:
+                pass
+            else:
+                raise SystemExit("fixture command lost the transaction's flock")
+
 if name == "sudo":
     with (root / "sudo-auth.jsonl").open("a") as authentication:
         authentication.write(json.dumps(args) + "\n")
     while args and args[0] in ("-n", "--"):
         args.pop(0)
-    inherited = os.environ.get("NV_RS_DEV_RELOAD_CAPS_LOCK_FD")
-    keep = (int(inherited),) if inherited is not None else ()
+    keep = tuple(int(os.environ[name]) for name in (
+        "NV_RS_LIFECYCLE_LOCK_FD", "NV_RS_DEV_RELOAD_CAPS_LOCK_FD") if name in os.environ)
     sys.exit(subprocess.run(args, check=False, pass_fds=keep).returncode)
 elif name == "python3":
     if not args or Path(args[0]).resolve() != root / "tools/dev_reload_caps.py":
@@ -108,6 +129,7 @@ elif name == "python3":
     spec.loader.exec_module(helper)
     helper.OWNER_UID = os.geteuid()
     helper.STATE_DIR = root / "run/nvdriver-dev-reload-caps"
+    helper.LIFECYCLE_DIR = root / "run/nvdriver-lifecycle"
     helper.BOOT_ID = root / "proc/sys/kernel/random/boot_id"
     helper.DEV_DIR = root / "dev"
     helper.SYSTEM_PATH = os.environ["PATH"]
@@ -115,9 +137,9 @@ elif name == "python3":
     helper.MANAGED_UNIT = root / "etc/systemd/system/nvdriver-devnodes.service"
     helper.UNIT_SEARCH_DIRS = tuple(root / path for path in (
         "etc/systemd/system", "run/systemd/system", "usr/lib/systemd/system", "lib/systemd/system"))
-    if args[1:2] == ["run"]:
+    if args[1:2] in (["run"], ["lifecycle"]):
         (root / "supervisor-process").write_text(str(os.getpid()))
-    if args[1:] == ["check-lock"]:
+    if args[1:] in (["check-lock"], ["check-lifecycle-lock"]):
         (root / "body-process-group").write_text(str(os.getpgrp()))
     if config.get("kill_state_after_caps_helper") and args[1:2] == ["unbind-caps"]:
         real_command = helper.command
@@ -133,12 +155,14 @@ elif name == "python3":
     sys.argv = [args[0], *args[1:]]
     sys.exit(helper.main())
 elif name == "uname" and args == ["-r"]:
+    verify_inherited_locks()
     print("fixture-kernel")
     sys.exit(0)
 elif name == "sleep":
     time.sleep(0 if config.get("fast_poll") else 0.02)
     sys.exit(0)
 
+verify_inherited_locks()
 if name in ("rmmod", "insmod") or (name == "systemctl" and args[0] in ("stop", "start")) or (
         name == "alias-helper" and args[0] in ("--unbind", "--unbind-caps")):
     saved = json.loads((root / "run/nvdriver-dev-reload-caps/journal.json").read_text())
@@ -532,13 +556,15 @@ class ReloadAliasSelectionTests(unittest.TestCase):
         deadline = time.monotonic() + 5
         while time.monotonic() < deadline:
             if done.exists():
-                with (self.journal.parent / "lock").open("r+") as lock:
-                    try:
-                        fcntl.flock(lock.fileno(), fcntl.LOCK_EX | fcntl.LOCK_NB)
-                    except BlockingIOError:
-                        pass
-                    else:
-                        return
+                available = True
+                for path in (self.journal.parent / "lock", self.root / "run/nvdriver-lifecycle/lock"):
+                    with path.open("r+") as lock:
+                        try:
+                            fcntl.flock(lock.fileno(), fcntl.LOCK_EX | fcntl.LOCK_NB)
+                        except BlockingIOError:
+                            available = False
+                if available:
+                    return
             time.sleep(0.01)
         self.fail(f"fixture worker did not complete and release its lock ({marker})")
 
@@ -549,6 +575,49 @@ class ReloadAliasSelectionTests(unittest.TestCase):
         )
         self.read_events()
         return self.result
+
+    def lifecycle_command(self, kind="install", *settings):
+        return [str(self.root / "bin/python3"), str(self.root / "tools/dev_reload_caps.py"),
+                "lifecycle", kind, *settings]
+
+    def lifecycle_fixture(self, *, worker=False):
+        probe = self.root / "lifecycle-probe.py"
+        probe.write_text('''import fcntl, json, os, signal, sys, time
+from pathlib import Path
+root = Path(os.environ["NV_ALIAS_TEST_ROOT"])
+fd = int(os.environ["NV_RS_LIFECYCLE_LOCK_FD"])
+lock = root / "run/nvdriver-lifecycle/lock"
+actual, expected = os.fstat(fd), lock.stat()
+assert (actual.st_dev, actual.st_ino) == (expected.st_dev, expected.st_ino)
+assert "NV_RS_DEV_RELOAD_CAPS_LOCK_FD" not in os.environ
+with lock.open("r+") as other:
+    try:
+        fcntl.flock(other.fileno(), fcntl.LOCK_EX | fcntl.LOCK_NB)
+    except BlockingIOError:
+        pass
+    else:
+        raise AssertionError("lifecycle worker lost its flock")
+old_mask = os.umask(0)
+os.umask(old_mask)
+(root / "lifecycle-observed.json").write_text(json.dumps({"env": dict(os.environ), "umask": old_mask}))
+(root / "lifecycle-config").write_text("fixture configuration\\n")
+if "--worker" in sys.argv:
+    signal.signal(signal.SIGTERM, signal.SIG_IGN)
+    (root / "lifecycle-worker-ready").write_text(str(os.getpid()))
+    while not (root / "release-lifecycle").exists():
+        time.sleep(0.01)
+    (root / "lifecycle-worker-done").touch()
+''')
+        body = ('#!/bin/bash\nset -eu\n'
+                '[ "$#" -eq 1 ] && [ "$1" = --nv-rs-lifecycle-locked ] || exit 95\n'
+                'python3 tools/dev_reload_caps.py check-lifecycle-lock\n')
+        if worker:
+            body += 'sudo -- "$NV_ALIAS_TEST_PYTHON" "$NV_ALIAS_TEST_ROOT/lifecycle-probe.py" --worker &\nwait "$!"\n'
+        else:
+            body += 'exec sudo -- "$NV_ALIAS_TEST_PYTHON" "$NV_ALIAS_TEST_ROOT/lifecycle-probe.py"\n'
+        for kind in ("install", "uninstall"):
+            (self.root / (kind + ".sh")).write_text(body)
+        return body
 
     def calls(self, command):
         return [event["args"] for event in self.events if event["command"] == command]
@@ -564,6 +633,7 @@ class ReloadAliasSelectionTests(unittest.TestCase):
         spec.loader.exec_module(state)
         state.OWNER_UID = os.geteuid()
         state.STATE_DIR = self.journal.parent
+        state.LIFECYCLE_DIR = self.root / "run/nvdriver-lifecycle"
         state.BOOT_ID = self.root / "proc/sys/kernel/random/boot_id"
         state.DEV_DIR = self.root / "dev"
         state.INSTALLED_HELPER = self.root / "usr/local/sbin/nvdriver-bind-dev-nodes"
@@ -575,14 +645,18 @@ class ReloadAliasSelectionTests(unittest.TestCase):
     @contextmanager
     def locked_companion(self):
         state = self.companion()
+        state.LIFECYCLE_DIR.mkdir(mode=0o700, exist_ok=True)
+        lifecycle_fd = os.open(state.LIFECYCLE_DIR / "lock", os.O_RDWR | os.O_CREAT | os.O_NOFOLLOW, 0o600)
+        fcntl.flock(lifecycle_fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
         state.STATE_DIR.mkdir(mode=0o700, exist_ok=True)
         fd = os.open(state.STATE_DIR / "lock", os.O_RDWR | os.O_CREAT | os.O_NOFOLLOW, 0o600)
         fcntl.flock(fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
         try:
-            with mock.patch.dict(os.environ, {state.LOCK_ENV: str(fd)}):
+            with mock.patch.dict(os.environ, {state.LOCK_ENV: str(fd), state.LIFECYCLE_LOCK_ENV: str(lifecycle_fd)}):
                 yield state
         finally:
             os.close(fd)
+            os.close(lifecycle_fd)
 
     def install_managed_service(self, *, legacy=False):
         state = self.companion()
@@ -702,6 +776,161 @@ class ReloadAliasSelectionTests(unittest.TestCase):
         )
         self.assertIsNotNone(match, "installer must expose the managed unit contract")
         self.assertEqual(self.companion().MANAGED_UNIT_BYTES, (match.group(1) + "\n").encode())
+
+    def test_lifecycle_settings_preserve_arguments_and_sanitize_execution_environment(self):
+        self.fixture(set())
+        self.lifecycle_fixture()
+        startup = self.root / "untrusted-startup.sh"
+        startup.write_text('touch "$NV_ALIAS_TEST_ROOT/unsafe-startup-ran"\n')
+        env = self.environment()
+        env.update({"BASH_ENV": str(startup), "ENV": str(startup), "PYTHONPATH": str(self.root / "absent-python"),
+                    "PYTHONINSPECT": "", "LD_PRELOAD": "", "LD_LIBRARY_PATH": "", "NODE_OPTIONS": "--invalid",
+                    "BASH_FUNC_unused%%": "() { :; }", "UNLOAD": "ambient-value-must-not-pass",
+                    "BIND_DEV_NODES": "ambient-value-must-not-pass"})
+        arguments = "--parameter=two words literal=$() `data`"
+        result = subprocess.run(self.lifecycle_command("install", "--set", "BIND_DEV_NODES", "0",
+                                                       "--set", "MODPROBE_ARGS", arguments),
+                                cwd=self.root, env=env, text=True, capture_output=True, timeout=10)
+        self.assertEqual(result.returncode, 0, result)
+        observed = json.loads((self.root / "lifecycle-observed.json").read_text())
+        self.assertEqual(observed["env"]["BIND_DEV_NODES"], "0")
+        self.assertEqual(observed["env"]["MODPROBE_ARGS"], arguments)
+        self.assertNotIn("UNLOAD", observed["env"])
+        for key in ("BASH_ENV", "ENV", "PYTHONPATH", "PYTHONINSPECT", "LD_PRELOAD", "LD_LIBRARY_PATH",
+                    "NODE_OPTIONS", "BASH_FUNC_unused%%"):
+            self.assertNotIn(key, observed["env"])
+        self.assertFalse((self.root / "unsafe-startup-ran").exists())
+        self.assertEqual(observed["umask"], 0o022)
+        self.assertEqual((self.root / "lifecycle-config").stat().st_mode & 0o777, 0o644)
+        self.assertEqual((self.root / "run/nvdriver-lifecycle").stat().st_mode & 0o777, 0o700)
+        self.assertEqual((self.root / "run/nvdriver-lifecycle/lock").stat().st_mode & 0o777, 0o600)
+        self.assertFalse(self.journal.parent.exists(), "host supervisor must not take the node/recovery lock")
+
+    def test_lifecycle_rejects_unknown_or_duplicate_settings_before_execution(self):
+        self.fixture(set())
+        self.lifecycle_fixture()
+        for kind, settings in (
+                ("install", ("--set", "PATH", "/unsafe")),
+                ("install", ("--set", "BASH_ENV", "/unsafe")),
+                ("install", ("--set", "UNLOAD", "0")),
+                ("uninstall", ("--set", "UNLOAD", "0", "--set", "UNLOAD", "1")),
+                ("uninstall", ("--set", "UNLOAD")), ("unknown-script", ())):
+            with self.subTest(kind=kind, settings=settings):
+                result = subprocess.run(self.lifecycle_command(kind, *settings), cwd=self.root,
+                                        env=self.environment(), text=True, capture_output=True, timeout=5)
+                self.assertEqual(result.returncode, 2, result)
+                self.assertFalse((self.root / "lifecycle-config").exists())
+                self.assertFalse((self.root / "run/nvdriver-lifecycle").exists())
+
+    def test_lifecycle_marker_requires_the_valid_inherited_lock(self):
+        self.fixture(set())
+        self.lifecycle_fixture()
+        result = subprocess.run(["bash", str(self.root / "install.sh"), "--nv-rs-lifecycle-locked"],
+                                cwd=self.root, env=self.environment(), text=True, capture_output=True, timeout=5)
+        self.assertEqual(result.returncode, 2, result)
+        self.assertIn("missing inherited lifecycle lock", result.stderr)
+        self.assertFalse((self.root / "lifecycle-config").exists())
+        with self.locked_companion() as state:
+            unrelated = self.root / "unrelated-lock"
+            unrelated.write_text("")
+            unrelated.chmod(0o600)
+            with unrelated.open("r+") as descriptor:
+                with mock.patch.dict(os.environ, {state.LIFECYCLE_LOCK_ENV: str(descriptor.fileno())}):
+                    with self.assertRaisesRegex(state.Refusal, "not the lifecycle lock"):
+                        state.inherited_lifecycle_lock()
+
+    def test_unsafe_lifecycle_lock_or_directory_refuses_before_journal(self):
+        self.fixture(set())
+        directory = self.root / "run/nvdriver-lifecycle"
+        outside = self.root / "outside-lifecycle-lock"
+        for kind in ("lock-mode", "lock-symlink", "lock-hardlink", "directory-mode"):
+            with self.subTest(kind=kind):
+                if directory.exists():
+                    shutil.rmtree(directory)
+                outside.unlink(missing_ok=True)
+                directory.mkdir(mode=0o700)
+                lock = directory / "lock"
+                lock.write_text("")
+                lock.chmod(0o600)
+                if kind == "lock-mode":
+                    lock.chmod(0o666)
+                elif kind == "lock-symlink":
+                    outside.write_text("")
+                    outside.chmod(0o600)
+                    lock.unlink()
+                    lock.symlink_to(outside)
+                elif kind == "lock-hardlink":
+                    os.link(lock, outside)
+                else:
+                    directory.chmod(0o755)
+                result = self.run_reload()
+                self.assertEqual(result.returncode, 2, result)
+                self.assertFalse(self.journal.parent.exists())
+                self.assertEqual(self.events, [])
+
+    def test_lifecycle_worker_excludes_reload_and_retains_lock_after_cancellation(self):
+        self.fixture(set())
+        self.lifecycle_fixture(worker=True)
+        stdout, stderr = self.root / "lifecycle.stdout", self.root / "lifecycle.stderr"
+        release = self.root / "release-lifecycle"
+        with stdout.open("w") as output, stderr.open("w") as errors:
+            process = subprocess.Popen(self.lifecycle_command(), cwd=self.root, env=self.environment(),
+                                       stdout=output, stderr=errors, start_new_session=True)
+            try:
+                ready = self.root / "lifecycle-worker-ready"
+                deadline = time.monotonic() + 5
+                while not ready.exists() and time.monotonic() < deadline:
+                    time.sleep(0.01)
+                self.assertTrue(ready.exists(), stdout.read_text() + stderr.read_text())
+                worker = int(ready.read_text())
+                self.assertFalse(self.journal.exists())
+                refused = self.run_reload()
+                self.assertEqual(refused.returncode, 2, refused)
+                self.assertIn("lifecycle", refused.stderr)
+                self.assertFalse(self.journal.parent.exists(), "global lock must precede journal acquisition")
+                os.kill(process.pid, signal.SIGTERM)
+                self.assertEqual(process.wait(timeout=3), 128 + signal.SIGTERM)
+                os.kill(worker, 0)
+                with (self.root / "run/nvdriver-lifecycle/lock").open("r+") as lock:
+                    with self.assertRaises(BlockingIOError):
+                        fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
+                refused = subprocess.run(self.lifecycle_command("uninstall"), cwd=self.root,
+                                         env=self.environment(), text=True, capture_output=True, timeout=5)
+                self.assertEqual(refused.returncode, 2, refused)
+                self.assertIn("lifecycle", refused.stderr)
+                release.touch()
+                deadline = time.monotonic() + 5
+                released = False
+                while time.monotonic() < deadline:
+                    if (self.root / "lifecycle-worker-done").exists():
+                        with (self.root / "run/nvdriver-lifecycle/lock").open("r+") as lock:
+                            try:
+                                fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
+                            except BlockingIOError:
+                                pass
+                            else:
+                                released = True
+                                break
+                    time.sleep(0.01)
+                self.assertTrue(released, "worker must finish and independently release its lock")
+            finally:
+                release.touch()
+                group = self.root / "body-process-group"
+                if group.exists():
+                    try:
+                        os.killpg(int(group.read_text()), signal.SIGKILL)
+                    except ProcessLookupError:
+                        pass
+                try:
+                    os.killpg(process.pid, signal.SIGKILL)
+                except ProcessLookupError:
+                    pass
+                process.wait(timeout=5)
+        self.lifecycle_fixture()
+        result = subprocess.run(self.lifecycle_command("uninstall", "--set", "UNLOAD", "0"), cwd=self.root,
+                                env=self.environment(), text=True, capture_output=True, timeout=5)
+        self.assertEqual(result.returncode, 0, result)
+        self.assertEqual(json.loads((self.root / "lifecycle-observed.json").read_text())["env"]["UNLOAD"], "0")
 
     def test_current_managed_service_allows_reload(self):
         self.fixture({"nvidiactl", "nvidia1"})
@@ -1572,13 +1801,14 @@ class ReloadAliasSelectionTests(unittest.TestCase):
                 plan = json.loads(saved)
                 self.assertFalse(plan["cleanup_pending"])
                 self.assertEqual(plan["receipts"][1].split(":"), self.restricted_receipt)
-                with (self.journal.parent / "lock").open("r+") as lock:
-                    with self.assertRaises(BlockingIOError):
-                        fcntl.flock(lock.fileno(), fcntl.LOCK_EX | fcntl.LOCK_NB)
+                for path in (self.journal.parent / "lock", self.root / "run/nvdriver-lifecycle/lock"):
+                    with path.open("r+") as lock:
+                        with self.assertRaises(BlockingIOError):
+                            fcntl.flock(lock.fileno(), fcntl.LOCK_EX | fcntl.LOCK_NB)
                 before = (self.root / "commands.jsonl").read_bytes()
                 refused = self.run_reload()
                 self.assertNotEqual(refused.returncode, 0, refused)
-                self.assertIn("another reload transaction", refused.stderr)
+                self.assertIn("transaction is still running", refused.stderr)
                 self.assertEqual((self.root / "commands.jsonl").read_bytes(), before)
                 self.assertEqual(self.journal.read_bytes(), saved)
                 self.assert_caps(None)
@@ -1650,6 +1880,8 @@ class ReloadAliasSelectionTests(unittest.TestCase):
         state.OWNER_UID = os.geteuid()
         state.STATE_DIR = nodes.root / "run/nvdriver-dev-reload-caps"
         state.STATE_DIR.mkdir(parents=True, mode=0o700)
+        state.LIFECYCLE_DIR = nodes.root / "run/nvdriver-lifecycle"
+        state.LIFECYCLE_DIR.mkdir(mode=0o700)
         state.DEV_DIR = nodes.root / "dev"
         state.INSTALLED_HELPER = nodes.root / "usr/local/sbin/nvdriver-bind-dev-nodes"
         state.MANAGED_UNIT = nodes.root / "etc/systemd/system/nvdriver-devnodes.service"
@@ -1657,9 +1889,12 @@ class ReloadAliasSelectionTests(unittest.TestCase):
             "etc/systemd/system", "run/systemd/system", "usr/lib/systemd/system", "lib/systemd/system"))
         state.BOOT_ID = nodes.root / "boot-id"
         state.BOOT_ID.write_text("00000000-1111-2222-3333-444444444444\n")
+        lifecycle_lock = os.open(state.LIFECYCLE_DIR / "lock", os.O_RDWR | os.O_CREAT | os.O_EXCL, 0o600)
+        fcntl.flock(lifecycle_lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
         lock = os.open(state.STATE_DIR / "lock", os.O_RDWR | os.O_CREAT | os.O_EXCL, 0o600)
         fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
         nodes.env[state.LOCK_ENV] = str(lock)
+        nodes.env[state.LIFECYCLE_LOCK_ENV] = str(lifecycle_lock)
         previous_directory = Path.cwd()
         try:
             with mock.patch.dict(os.environ, nodes.env, clear=True):
@@ -1686,6 +1921,7 @@ class ReloadAliasSelectionTests(unittest.TestCase):
         finally:
             os.chdir(previous_directory)
             os.close(lock)
+            os.close(lifecycle_lock)
 
     def test_failed_core_unload_recreates_caps_for_the_loaded_driver(self):
         self.fixture({"nvidiactl", "nvidia1", "nvidia-modeset"},
@@ -1805,6 +2041,35 @@ class ReloadAliasSelectionTests(unittest.TestCase):
         self.assertFalse(self.journal.exists())
         self.assertEqual(self.node_identity(), original)
         self.assert_no_teardown()
+
+    def test_failed_persistence_service_is_saved_as_inactive(self):
+        self.fixture({"nvidiactl", "nvidia1"}, persistence_active_state="failed", post_health_failure=True)
+        (self.root / "service-active").unlink()
+        result = self.run_reload()
+        self.assertNotEqual(result.returncode, 0, result)
+        self.assertTrue(self.journal.is_file(), result)
+        self.assertFalse(json.loads(self.journal.read_text())["original"]["persistence_active"])
+        self.assertIn(["nvidia_rs"], self.calls("rmmod"))
+        self.assert_snapshot_restored()
+        self.retry_config(post_health_failure=False)
+        result = self.run_reload()
+        self.assertEqual(result.returncode, 0, result)
+        self.assertFalse(self.journal.exists())
+        self.assertFalse((self.root / "service-active").exists())
+        self.assertFalse(any(call[0] == "start" for call in self.calls("systemctl")))
+
+    def test_transitional_or_unsupported_persistence_state_still_refuses(self):
+        self.fixture({"nvidia1"})
+        original = self.node_identity()
+        for load_state, active_state in (("loaded", "activating"), ("loaded", "deactivating"),
+                                         ("loaded", "reloading"), ("error", "inactive")):
+            with self.subTest(load=load_state, active=active_state):
+                self.retry_config(persistence_load_state=load_state, persistence_active_state=active_state)
+                result = self.run_reload()
+                self.assertEqual(result.returncode, 2, result)
+                self.assertFalse(self.journal.exists())
+                self.assertEqual(self.node_identity(), original)
+                self.assert_no_teardown()
 
     def test_absent_persistence_service_allows_fresh_holder_journal_retirement(self):
         self.fixture({"nvidia1"}, holder_before_display=True, persistence_load_state="not-found")

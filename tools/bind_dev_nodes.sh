@@ -150,26 +150,27 @@ read_provision_lock() {
 }
 
 create_provision_lock() (
-    local directory="$1" expected_dir="$2" temporary observed
+    local directory="$1" expected_dir="$2" observed
     cd -P -- "$directory" || return 1
     observed=$(stat -Lc '%d:%i' -- .) || return 1
     [ "$observed" = "$expected_dir" ] || return 1
     read_provision_directory "$directory" || return 1
     [ "$PROVISION_DIR_ID" = "$expected_dir" ] || return 1
-    # mktemp requests mode 0600 at creation. An inherited default ACL can
-    # override umask for a shell redirection that instead requests 0666.
-    temporary=$(umask 077; mktemp -- .lock.XXXXXXXX) || return 1
-    trap 'rm -f -- "$temporary"' EXIT
-    read_provision_lock "$temporary" || return 1
+    # Atomic exclusive creation leaves one adoptable link even if this process
+    # dies immediately afterwards. Explicit mode0600 also bounds default ACLs.
+    python3 - <<'PY' || return "$?"
+import os
+
+os.umask(0o077)
+try:
+    fd = os.open("lock", os.O_WRONLY | os.O_CREAT | os.O_EXCL | os.O_NOFOLLOW | os.O_CLOEXEC, 0o600)
+except FileExistsError:
+    pass
+else:
+    os.close(fd)
+PY
     read_provision_directory "$directory" || return 1
     [ "$PROVISION_DIR_ID" = "$expected_dir" ] || return 1
-    # Publish without replacing a concurrently created lock. A concurrent
-    # winner must pass the same validation before it can be opened or locked.
-    if ! ln -T -- "$temporary" ./lock; then
-        [ -e ./lock ] || [ -L ./lock ] || return 1
-    fi
-    rm -- "$temporary" || return 1
-    trap - EXIT
 )
 
 guard_provisioning() {
@@ -246,24 +247,24 @@ bind_one() {
         return 1
     fi
     local src_dev
-    src_dev=$(stat -Lc '%t:%T:%d:%i' "$src")
+    src_dev=$(stat -Lc '%t:%T:%d:%i' "$src") || return "$?"
     if is_mounted "$dst"; then
         local dst_dev
         dst_dev=$(stat -Lc '%t:%T:%d:%i' "$dst" 2>/dev/null || true)
         if [ "$dst_dev" = "$src_dev" ]; then
             return 0
         fi
-        umount "$dst"
+        umount "$dst" || return "$?"
     else
         [ "$?" -eq 1 ] || return 2
     fi
     if [ -L "$dst" ]; then
         # CDI discovery requires a real bind mount for a selected alias.
-        rm -f "$dst"
+        rm -f "$dst" || return "$?"
     fi
     local created_stub=0
     if [ ! -e "$dst" ]; then
-        touch "$dst"
+        touch "$dst" || return "$?"
         created_stub=1
     fi
     if ! mount --bind "$src" "$dst"; then
@@ -275,18 +276,26 @@ bind_one() {
 }
 
 unbind_one() {
-    local dst="$1"
-    unmount_if_mounted "$dst"
+    local dst="$1" stub_id rc
+    UNBIND_STUB_ID=""
+    unmount_if_mounted "$dst" || return "$?"
     # Clean up empty regular-file stub created by bind_one even if already unmounted
     # (never delete real char device nodes, symlinks, or non-empty files).
     if [ ! -L "$dst" ] && [ -f "$dst" ] && [ ! -s "$dst" ]; then
-        rm -f "$dst"
+        stub_id=$(stat -c '%d:%i' -- "$dst") || return "$?"
+        if rm -f "$dst"; then :; else
+            rc=$?
+            # Only this still-identifiable failed removal can authorize using
+            # an existing empty target during full-unbind rollback.
+            UNBIND_STUB_ID="$stub_id"
+            return "$rc"
+        fi
     fi
 }
 
 check_binding_environment() {
     if { [ -d /sys/module/nvidia ] && [ ! -L /sys/module/nvidia ]; } \
-        || [ -d /sys/module/nvidia_uvm ] || [ -d /sys/module/nvidia_drm ]; then
+        || { [ -d /sys/module/nvidia_uvm ] && [ ! /sys/module/nvidia_uvm -ef /sys/module/nvidia_rs ]; } || [ -d /sys/module/nvidia_drm ]; then
         echo "ABORT: stock NVIDIA kernel module (nvidia/nvidia_uvm/nvidia_drm) is loaded; refusing to overwrite /dev/nvidia*." >&2
         return 1
     fi
@@ -565,7 +574,7 @@ preflight_unbind_caps() {
 }
 
 unbind_caps() (
-    local caps_dir=/dev/nvidia-caps caps_major live_major minor cap_node want_dev receipt
+    local caps_dir=/dev/nvidia-caps caps_major live_major minor cap_node want_dev receipt rc
     preflight_unbind_caps || return 1
     [ "$CAPS_UNBIND_PRESENT" -ne 0 ] || return 0
     caps_major="$CAPS_UNBIND_MAJOR"
@@ -590,7 +599,11 @@ unbind_caps() (
         # Rechecks bound races; they do not make unlink atomic with inspection.
         # A killed rm may have completed unlink without returning success.
         # Preserve its status so the journal keeps that uncertainty fenced.
-        rm -- "$cap_node" <&- || return "$?"
+        if rm -- "$cap_node" <&-; then :; else
+            rc=$?
+            printf 'ABORT: removal of %s/nvidia-cap%s failed (exit %s); only completed receipts authorize restoration.\n' "$caps_dir" "$minor" "$rc" >&2
+            return "$rc"
+        fi
         if ! printf '%s\n' "$receipt"; then
             echo "ABORT: capability node was removed but its receipt could not be delivered." >&2
             return 128
@@ -919,6 +932,160 @@ report_remaining_caps() (
     return "$remaining"
 )
 
+# Full unbind owns both transaction locks. Preserve only the mounted canonical
+# aliases whose live source identity can be reproduced without guessing.
+snapshot_unbind_aliases() {
+    local dst alias src source_id target_id rc
+    for dst in /dev/nvidiactl /dev/nvidia-uvm /dev/nvidia-modeset /dev/nvidia[0-9]*; do
+        [ -e "$dst" ] || [ -L "$dst" ] || continue
+        alias="${dst##*/}"
+        [[ "$alias" =~ ^nvidia(ctl|-uvm|-modeset|0|[1-9][0-9]{0,9})$ ]] || continue
+        FULL_UNBIND_PATHS+=("$dst")
+        if is_mounted "$dst"; then
+            src=$(alias_source "$alias") || return 1
+            if [ ! -c "$src" ] || [ ! -c "$dst" ]; then
+                echo "ABORT: mounted alias $dst has no recoverable current driver source." >&2
+                return 1
+            fi
+            source_id=$(stat -Lc '%t:%T:%d:%i' -- "$src") || return 1
+            target_id=$(stat -Lc '%t:%T:%d:%i' -- "$dst") || return 1
+            if [ "$source_id" != "$target_id" ]; then
+                echo "ABORT: mounted alias $dst does not match its current driver source." >&2
+                return 1
+            fi
+            FULL_UNBIND_MOUNTED+=("$alias")
+            FULL_UNBIND_SOURCE_IDS["$alias"]="$source_id"
+        else
+            rc=$?
+            [ "$rc" -eq 1 ] || return "$rc"
+        fi
+    done
+}
+
+restore_unbind_aliases() (
+    local alias src dst expected observed stub_id rc restore_status=0
+    SELECTIVE=1
+    for alias in "${FULL_UNBIND_MOUNTED[@]}"; do
+        src=$(alias_source "$alias") || { restore_status=1; continue; }
+        dst="/dev/$alias"
+        expected="${FULL_UNBIND_SOURCE_IDS[$alias]}"
+        if [ ! -c "$src" ] || ! observed=$(stat -Lc '%t:%T:%d:%i' -- "$src") ||
+           [ "$observed" != "$expected" ]; then
+            echo "ABORT: cannot restore $dst because its original source changed." >&2
+            restore_status=1
+            continue
+        fi
+        if is_mounted "$dst"; then
+            if ! observed=$(stat -Lc '%t:%T:%d:%i' -- "$dst") || [ "$observed" != "$expected" ]; then
+                echo "ABORT: refusing to replace an unexpected mount at $dst during rollback." >&2
+                restore_status=1
+            fi
+            continue
+        else
+            rc=$?
+            if [ "$rc" -ne 1 ]; then restore_status=1; continue; fi
+        fi
+        if [ -L "$dst" ]; then
+            echo "ABORT: refusing to replace a new link at $dst during rollback." >&2
+            restore_status=1
+            continue
+        fi
+        if [ -e "$dst" ]; then
+            stub_id="${FULL_UNBIND_STUB_IDS[$alias]:-}"
+            if [ -z "$stub_id" ] || [ ! -f "$dst" ] || [ -s "$dst" ] ||
+               ! observed=$(stat -c '%d:%i' -- "$dst") || [ "$observed" != "$stub_id" ]; then
+                echo "ABORT: refusing to cover an unexpected path at $dst during rollback." >&2
+                restore_status=1
+                continue
+            fi
+        fi
+        if ! bind_one "$src" "$dst"; then
+            echo "ABORT: failed to restore original mounted alias $dst." >&2
+            restore_status=1
+            continue
+        fi
+        if ! is_mounted "$dst" || ! observed=$(stat -Lc '%t:%T:%d:%i' -- "$dst") ||
+           [ "$observed" != "$expected" ]; then
+            echo "ABORT: restored alias $dst does not match its original source." >&2
+            restore_status=1
+        fi
+    done
+    return "$restore_status"
+)
+
+restore_unbind_caps() (
+    local receipt receipt_dir
+    local -a receipts=()
+    local -A seen=()
+    [ -n "$1" ] || return 0
+    CAPS_RECEIPT_DIR=""
+    while IFS= read -r receipt; do
+        parse_caps_receipt "$receipt" || return 1
+        [ -z "${seen[$RECEIPT_MINOR]:-}" ] || return 1
+        seen["$RECEIPT_MINOR"]=1
+        receipt_dir="$RECEIPT_DIR_DEV:$RECEIPT_DIR_INO"
+        [ -z "$CAPS_RECEIPT_DIR" ] || [ "$CAPS_RECEIPT_DIR" = "$receipt_dir" ] || return 1
+        CAPS_RECEIPT_DIR="$receipt_dir"
+        receipts+=("$receipt")
+    done <<< "$1"
+    restore_caps "${receipts[@]}"
+)
+
+full_unbind() (
+    local dst alias src expected observed rc status=0 caps_receipts=""
+    local -a FULL_UNBIND_PATHS=() FULL_UNBIND_MOUNTED=()
+    local -A FULL_UNBIND_SOURCE_IDS=() FULL_UNBIND_STUB_IDS=()
+    if [ -e /dev/nvidia-caps ] || [ -L /dev/nvidia-caps ]; then
+        check_binding_environment || return 1
+    fi
+    (preflight_unbind_caps) || return 1
+    snapshot_unbind_aliases || return 1
+    # A caps failure must not first remove working aliases. Roll back only the
+    # confirmed removal receipts; an uncertain unlink never grants defaults.
+    caps_receipts=$(unbind_caps) || status=$?
+    if [ "$status" -eq 0 ]; then
+        for dst in "${FULL_UNBIND_PATHS[@]}"; do
+            alias="${dst##*/}"
+            expected="${FULL_UNBIND_SOURCE_IDS[$alias]:-}"
+            if is_mounted "$dst"; then
+                src=$(alias_source "$alias") || { status=1; break; }
+                if [ -z "$expected" ] || [ ! -c "$src" ] ||
+                   ! observed=$(stat -Lc '%t:%T:%d:%i' -- "$src") || [ "$observed" != "$expected" ] ||
+                   ! observed=$(stat -Lc '%t:%T:%d:%i' -- "$dst") || [ "$observed" != "$expected" ]; then
+                    echo "ABORT: alias $dst changed before retirement." >&2
+                    status=1
+                    break
+                fi
+            else
+                rc=$?
+                if [ "$rc" -ne 1 ] || [ -n "$expected" ]; then
+                    echo "ABORT: alias $dst lost its original mount before retirement." >&2
+                    status=1
+                    break
+                fi
+            fi
+            if unbind_one "$dst"; then :; else
+                status=$?
+                if [ -n "$UNBIND_STUB_ID" ]; then
+                    FULL_UNBIND_STUB_IDS["$alias"]="$UNBIND_STUB_ID"
+                fi
+                echo "ABORT: failed to retire alias $dst; restoring the original mounted set." >&2
+                break
+            fi
+        done
+        if [ "$status" -eq 0 ]; then report_remaining_caps || status=$?; fi
+    else
+        echo "ABORT: capability cleanup failed; original aliases remain mounted." >&2
+    fi
+    if [ "$status" -ne 0 ]; then
+        restore_unbind_aliases || echo "ABORT: original mounted aliases could not all be restored." >&2
+        if ! restore_unbind_caps "$caps_receipts"; then
+            printf 'ABORT: capability rollback is incomplete; retain these confirmed removal receipts:\n%s\n' "$caps_receipts" >&2
+        fi
+    fi
+    return "$status"
+)
+
 case "$MODE" in
     --bind)
         check_binding_environment || exit 1
@@ -1001,28 +1168,13 @@ case "$MODE" in
     --unbind)
         if [ "$SELECTIVE" -eq 0 ]; then
             guard_provisioning || exit 1
-            # Check caps ownership/layout before changing aliases, then repeat
-            # the preflight in the deletion pass. These locks serialize the
-            # participating tools, not unrelated privileged namespace writers.
-            if [ -e /dev/nvidia-caps ] || [ -L /dev/nvidia-caps ]; then
-                check_binding_environment || exit 1
-            fi
-            (preflight_unbind_caps) || exit 1
-        fi
-        for dst in /dev/nvidiactl /dev/nvidia-uvm /dev/nvidia-modeset /dev/nvidia[0-9]*; do
-            [ -e "$dst" ] || continue
-            selected "${dst##*/}" || continue
-            unbind_one "$dst"
-        done
-        if [ "$SELECTIVE" -eq 0 ] && { [ -e /dev/nvidia-caps ] || [ -L /dev/nvidia-caps ]; }; then
-            caps_status=0
-            if check_binding_environment; then
-                unbind_caps >/dev/null || caps_status=1
-            else
-                caps_status=1
-            fi
-            report_remaining_caps || caps_status=1
-            [ "$caps_status" -eq 0 ] || exit 1
+            full_unbind || exit "$?"
+        else
+            for dst in /dev/nvidiactl /dev/nvidia-uvm /dev/nvidia-modeset /dev/nvidia[0-9]*; do
+                [ -e "$dst" ] || continue
+                selected "${dst##*/}" || continue
+                unbind_one "$dst"
+            done
         fi
         ;;
 esac

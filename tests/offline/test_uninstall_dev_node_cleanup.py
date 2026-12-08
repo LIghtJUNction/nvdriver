@@ -7,6 +7,7 @@ uses a boundary stub; recovery preflight also runs the actual helper in its
 isolated node fixture.
 """
 
+import fcntl
 import json
 import os
 from pathlib import Path
@@ -14,6 +15,7 @@ import shutil
 import subprocess
 import sys
 import tempfile
+import time
 import unittest
 
 
@@ -21,7 +23,13 @@ SOURCE = Path(os.environ.get(
     "NV_UNINSTALL_SCRIPT", str(Path(__file__).resolve().parents[2] / "uninstall.sh"),
 ))
 
+CAPS_SOURCE = Path(os.environ.get(
+    "NV_RELOAD_CAPS_HELPER", str(SOURCE.parent / "tools/dev_reload_caps.py"),
+))
+
+
 COMMAND_STUB = r'''
+import fcntl
 import json
 import os
 from pathlib import Path
@@ -33,6 +41,35 @@ config = json.loads((root / "config.json").read_text())
 name, args = Path(sys.argv[0]).name, sys.argv[1:]
 
 def record(command, arguments):
+    protected = command in {"helper", "recovery-check", "rmmod", "modprobe", "install",
+                            "depmod", "tee", "udevadm", "umount", "dev-mode", "rm", "rmdir"}
+    protected = protected or (command == "systemctl" and arguments[0] in {
+        "stop", "start", "disable", "daemon-reload", "enable",
+    })
+    if protected:
+        value = os.environ.get("NV_RS_LIFECYCLE_LOCK_FD", "")
+        if not value.isdecimal():
+            raise RuntimeError("host mutation has no inherited lifecycle descriptor")
+        inherited = os.fstat(int(value))
+        lock = root / "run/nvdriver-lifecycle/lock"
+        expected = lock.stat()
+        if (inherited.st_dev, inherited.st_ino) != (expected.st_dev, expected.st_ino):
+            raise RuntimeError("host mutation inherited the wrong lifecycle descriptor")
+        with lock.open("r+") as stream:
+            try:
+                fcntl.flock(stream, fcntl.LOCK_EX | fcntl.LOCK_NB)
+            except BlockingIOError:
+                pass
+            else:
+                raise RuntimeError("host mutation outlived lifecycle exclusion")
+        if config.get("pause_before") == command:
+            import time
+            (root / "mutation-paused").write_text(command)
+            deadline = time.monotonic() + 12
+            while not (root / "release-mutation").exists():
+                if time.monotonic() >= deadline:
+                    raise RuntimeError("fixture mutation release timed out")
+                time.sleep(0.02)
     with (root / "commands.jsonl").open("a") as stream:
         stream.write(json.dumps({"command": command, "args": arguments}) + "\n")
 
@@ -50,17 +87,24 @@ def store_mounts(value):
 
 def run():
     global name, args
-    privileged = name == "sudo"
-    if privileged:
+    is_sudo = name == "sudo"
+    privileged = is_sudo or bool(os.environ.get("NV_RS_LIFECYCLE_LOCK_FD"))
+    if is_sudo:
         while args and args[0] in ("-n", "--"):
             args.pop(0)
         if not args:
             raise RuntimeError("empty sudo invocation")
         name, args = args[0], args[1:]
+        if name == "python3":
+            if len(args) < 3 or inside(args[0]) != root / "tools/dev_reload_caps.py" or args[1:3] != ["lifecycle", "uninstall"]:
+                raise RuntimeError("unexpected lifecycle invocation")
+            os.execv(sys.executable, [sys.executable, *args])
         if name not in {"bash", "systemctl", "umount", "rmmod", "rm", "rmdir",
                         "depmod", "tee", "udevadm", "fuser"}:
             raise RuntimeError("unexpected privileged command: " + name)
     if name == "bash":
+        if len(args) == 2 and inside(args[0]) == root / "uninstall.sh" and args[1] == "--nv-rs-lifecycle-locked":
+            os.execv(os.environ["NV_FIXTURE_REAL_BASH"], [os.environ["NV_FIXTURE_REAL_BASH"], *args])
         if not privileged or len(args) != 2 or inside(args[0]) != root / "tools/bind_dev_nodes.sh" or args[1] not in ("--check-recovery", "--unbind"):
             raise RuntimeError("unexpected helper invocation")
         if args[1] == "--check-recovery":
@@ -69,7 +113,8 @@ def run():
             if runner:
                 import subprocess
                 result = subprocess.run([sys.executable, str(inside(runner))], text=True,
-                                        capture_output=True, timeout=12)
+                                        capture_output=True, timeout=12,
+                                        pass_fds=(int(os.environ["NV_RS_LIFECYCLE_LOCK_FD"]),))
                 sys.stdout.write(result.stdout)
                 sys.stderr.write(result.stderr)
                 return result.returncode
@@ -273,6 +318,7 @@ class UninstallDeviceNodeCleanupTests(unittest.TestCase):
         self.repo_helper = self.root / "tools/bind_dev_nodes.sh"
         self.repo_helper.write_text("#!/bin/sh\n# sudo dispatches the fixture helper API.\n")
         (self.root / "dev/null").touch()
+        (self.root / "proc/modules").write_text("nvidia_rs 1 0 - Live 0\n")
         for alias in ("nvidia0", "nvidiactl"):
             (self.root / "dev" / alias).touch()
         (self.root / "mounts.json").write_text(json.dumps(["nvidia0"]))
@@ -289,11 +335,14 @@ class UninstallDeviceNodeCleanupTests(unittest.TestCase):
         for prefix in ("dev", "sys", "proc", "etc", "lib", "usr", "var"):
             source = source.replace("/" + prefix + "/", str(self.root / prefix) + "/")
         self.script = self.root / "uninstall.sh"
+        import re
+        source = re.sub(r'\[ -c "(\$[^"\n]+)" \]', r'is-char "\1"', source)
         self.script.write_text(source)
         stub = self.root / "command_stub.py"
         stub.write_text("#!" + sys.executable + "\n" + COMMAND_STUB)
         stub.chmod(0o700)
-        for name in ("sudo", "systemctl", "lsmod", "mountpoint", "udevadm", "stat", "is-char"):
+        for name in ("sudo", "systemctl", "lsmod", "mountpoint", "udevadm", "stat", "is-char",
+                     "bash", "umount", "rmmod", "rm", "rmdir", "depmod", "tee", "fuser"):
             (self.root / "bin" / name).symlink_to(stub)
         for name in ("dirname", "grep"):
             executable = shutil.which(name)
@@ -309,15 +358,28 @@ class UninstallDeviceNodeCleanupTests(unittest.TestCase):
   fi
 }
 ''')
+        (self.root / "bin/python3").symlink_to(sys.executable)
+        (self.root / "run").mkdir(exist_ok=True)
+        companion = CAPS_SOURCE.read_text()
+        companion = companion.replace("OWNER_UID = 0", "OWNER_UID = " + str(os.geteuid()))
+        companion = companion.replace('SYSTEM_PATH = "/usr/sbin:/usr/bin:/sbin:/bin"',
+                                      "SYSTEM_PATH = " + repr(str(self.root / "bin")))
+        for prefix in ("run", "dev", "sys", "proc", "etc", "lib", "usr", "var"):
+            companion = companion.replace("/" + prefix + "/", str(self.root / prefix) + "/")
+        (self.root / "tools/dev_reload_caps.py").write_text(companion)
         self.config = {"load_state": "loaded"}
 
-    def invoke(self, **overrides):
-        (self.root / "config.json").write_text(json.dumps(self.config))
-        environment = {
+    def environment(self, **overrides):
+        return {
             "PATH": str(self.root / "bin"), "LC_ALL": "C", "PYTHONNOUSERSITE": "1",
+            "NV_FIXTURE_REAL_BASH": self.bash,
             "NV_UNINSTALL_FIXTURE_ROOT": str(self.root), "BASH_ENV": str(self.bash_env), **overrides,
         }
-        result = subprocess.run([self.bash, str(self.script)], cwd=self.root, env=environment,
+
+    def invoke(self, *, arguments=(), **overrides):
+        (self.root / "config.json").write_text(json.dumps(self.config))
+        environment = self.environment(**overrides)
+        result = subprocess.run([self.bash, str(self.script), *arguments], cwd=self.root, env=environment,
                                 text=True, capture_output=True, timeout=15)
         log = self.root / "commands.jsonl"
         self.events = [json.loads(line) for line in log.read_text().splitlines()] if log.exists() else []
@@ -373,6 +435,56 @@ class UninstallDeviceNodeCleanupTests(unittest.TestCase):
                 self.assertEqual(before, {path: path.lstat().st_ino for path in self.caps})
                 self.assertFalse(self.calls("systemctl") + self.calls("helper") + self.calls("umount"))
                 self.assertIn("reload recovery checks failed", result.stderr)
+
+    def test_busy_lifecycle_refuses_before_service_or_device_changes(self):
+        directory = self.root / "run/nvdriver-lifecycle"
+        directory.mkdir(mode=0o700)
+        lock = directory / "lock"
+        lock.touch(mode=0o600)
+        with lock.open("r+") as stream:
+            fcntl.flock(stream, fcntl.LOCK_EX | fcntl.LOCK_NB)
+            for unload in ("0", "1"):
+                with self.subTest(unload=unload):
+                    result = self.invoke(UNLOAD=unload)
+                    self.assert_recovery_preserved(result)
+                    self.assertIn("another lifecycle or reload transaction", result.stderr)
+                    self.assertFalse(self.calls("systemctl") + self.calls("helper") + self.calls("recovery-check"))
+                    self.assertTrue((self.root / "persistence-active").exists())
+
+    def test_internal_phase_flag_requires_an_inherited_lifecycle_lock(self):
+        result = self.invoke(arguments=("--nv-rs-lifecycle-locked",),
+                             NV_RS_LIFECYCLE_LOCK_FD="99")
+        self.assert_recovery_preserved(result)
+        self.assertFalse(self.calls("systemctl") + self.calls("helper") + self.calls("recovery-check"))
+        self.assertTrue((self.root / "persistence-active").exists())
+
+    def test_lifecycle_still_excludes_reload_after_device_cleanup(self):
+        self.config["pause_before"] = "rm"
+        (self.root / "config.json").write_text(json.dumps(self.config))
+        environment = self.environment(UNLOAD="0")
+        process = subprocess.Popen([self.bash, str(self.script)], cwd=self.root, env=environment,
+                                   text=True, stdout=subprocess.PIPE, stderr=subprocess.PIPE)
+        try:
+            deadline = time.monotonic() + 8
+            while not (self.root / "mutation-paused").exists():
+                if process.poll() is not None or time.monotonic() >= deadline:
+                    self.fail("uninstaller did not reach module-file retirement")
+                time.sleep(0.02)
+            self.assertFalse(any(cap.exists() for cap in self.caps))
+            self.assertTrue(self.module_file.exists())
+            before = (self.root / "commands.jsonl").read_bytes()
+            retry = subprocess.run([sys.executable, str(self.root / "tools/dev_reload_caps.py"),
+                                    "run", "0000:01:00.0", "", "--", "--check"],
+                                   cwd=self.root, env=environment, text=True, capture_output=True, timeout=5)
+            self.assertEqual(retry.returncode, 2, retry)
+            self.assertIn("another lifecycle or reload transaction", retry.stderr)
+            self.assertEqual((self.root / "commands.jsonl").read_bytes(), before)
+        finally:
+            (self.root / "release-mutation").touch()
+            stdout, stderr = process.communicate(timeout=15)
+        self.assertEqual(process.returncode, 0, (stdout, stderr))
+        self.assertIn("nvdriver uninstalled.", stdout)
+        self.assertTrue((self.root / "sys/module/nvidia_rs").exists())
 
     def test_recovery_refusal_cannot_be_bypassed_by_stock_rollback(self):
         self.prepare_stock_rollback()
@@ -537,6 +649,7 @@ class UninstallDeviceNodeCleanupTests(unittest.TestCase):
         self.assertFalse(self.calls("helper") + self.calls("umount"))
         self.assertEqual(before, {path: path.lstat().st_ino for path in before})
         self.assertTrue((self.root / "sys/module/nvidia").exists())
+        self.assertTrue((self.root / "persistence-active").exists())
         self.assertEqual([event["args"] for event in self.calls("rmmod")], [["nvidia_rs"]])
         self.assert_unrelated_preserved()
 
@@ -555,6 +668,7 @@ class UninstallDeviceNodeCleanupTests(unittest.TestCase):
         self.assertFalse(self.unit.exists() or self.installed_helper.exists())
         self.assertFalse((self.root / "etc/modprobe.d/nvdriver.conf").exists())
         self.assertTrue((self.root / "sys/module/nvidia").exists())
+        self.assertTrue((self.root / "persistence-active").exists())
         self.assertTrue(all("--nofollow" in event["args"] for event in self.calls("mountpoint")))
         self.assert_unrelated_preserved()
 
