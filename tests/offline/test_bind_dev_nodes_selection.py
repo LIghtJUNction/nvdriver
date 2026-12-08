@@ -1065,6 +1065,29 @@ class AliasSelectionTests(unittest.TestCase):
         self.assertEqual(self.fake_chars(), before)
         self.assertTrue(all(Path(path).exists() for path in before))
 
+    def test_unbind_caps_mounted_regular_file_aborts_before_any_removal(self):
+        self.create_fake_char("nvidia-cap1", 240, 1)
+        self.create_fake_char("nvidia-cap4323", 240, 4323)
+        target = self.root / "dev/nvidia-caps/nvidia-cap2"
+        target.write_text("foreign regular file")
+        (self.root / "mounts.json").write_text(json.dumps({target.name: str(target)}))
+        before = self.fake_chars()
+        result = self.invoke("--unbind-caps")
+        self.assertNotEqual(result.returncode, 0, result.stderr)
+        self.assertEqual(result.stdout, "")
+        self.assertFalse(self.device_calls("rm") + self.calls("umount"))
+        self.assertEqual(self.fake_chars(), before)
+        self.assertEqual(target.read_text(), "foreign regular file")
+
+    def test_unbind_caps_unmounted_regular_file_is_preserved(self):
+        self.create_fake_char("nvidia-cap1", 240, 1)
+        target = self.root / "dev/nvidia-caps/nvidia-cap2"
+        target.write_text("foreign regular file")
+        result = self.invoke("--unbind-caps")
+        self.assertEqual(result.returncode, 0, result.stderr)
+        self.assertEqual(target.read_text(), "foreign regular file")
+        self.assertFalse(self.calls("umount"))
+
     def test_unbind_caps_inspection_failure_aborts_before_any_removal(self):
         for minor in (1, 2, 4323):
             self.create_fake_char(f"nvidia-cap{minor}", 240, minor)
