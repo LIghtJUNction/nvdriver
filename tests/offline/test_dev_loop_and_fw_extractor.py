@@ -45,7 +45,7 @@ class TestDevLoopScripts(unittest.TestCase):
             )
             self.assertEqual(proc.returncode, 2, f"expected exit 2 for BDF={bad_bdf!r}")
 
-    def test_dev_reload_keeps_builtin_uvm_discovery(self):
+    def exercise_reload(self, settle_status=0):
         with tempfile.TemporaryDirectory() as td:
             root = Path(td)
             tools = root / "tools"
@@ -59,7 +59,7 @@ class TestDevLoopScripts(unittest.TestCase):
             params.mkdir(parents=True)
             (params / "uvm_sysfs_compat").write_text("Y\n")
             (root / "driver.ko").touch()
-            (tools / "dev_health.sh").write_text("exit 0\n")
+            (tools / "dev_health.sh").write_text('printf "health:%s\\n" "$1"\n')
             source = (REPO / "tools/dev_reload.sh").read_text()
             for name in ("sys", "proc", "dev"):
                 source = source.replace(f"/{name}/", f"{root}/{name}/")
@@ -69,6 +69,7 @@ class TestDevLoopScripts(unittest.TestCase):
                 "sudo": 'case "$1" in\n'
                 'rmmod) rm -r "$TEST_ROOT/sys/module/$2" ;;\n'
                 'insmod|bash) printf "%s\\n" "$*" ;;\n'
+                'udevadm) exit "$TEST_SETTLE_STATUS" ;;\n'
                 'esac\n',
                 "mountpoint": '[ "$2" = "$TEST_ROOT/dev/nvidia-uvm" ]\n',
                 "systemctl": "exit 1\n",
@@ -79,16 +80,30 @@ class TestDevLoopScripts(unittest.TestCase):
                 command.write_text("#!/bin/sh\n" + body)
                 command.chmod(0o755)
             env = dict(os.environ, PATH=f"{bin_dir}:{os.defpath}", TEST_ROOT=td,
-                       NV_RS_DEV_RELOAD_BDF=bdf)
+                       NV_RS_DEV_RELOAD_BDF=bdf, TEST_SETTLE_STATUS=str(settle_status))
             proc = subprocess.run(
                 ["sh", str(script), "driver.ko", "uvm_sysfs_compat=0"],
                 env=env, capture_output=True, text=True, timeout=5,
             )
-            self.assertEqual(proc.returncode, 0, proc.stderr)
-            insmod = next(line for line in proc.stdout.splitlines() if line.startswith("insmod "))
-            self.assertEqual([arg for arg in insmod.split() if arg.startswith("uvm_sysfs_compat=")],
-                             ["uvm_sysfs_compat=1", "uvm_sysfs_compat=0"])
-            self.assertIn("bash tools/bind_dev_nodes.sh --bind", proc.stdout)
+            return proc
+
+    def test_dev_reload_keeps_builtin_uvm_discovery(self):
+        proc = self.exercise_reload()
+        self.assertEqual(proc.returncode, 0, proc.stderr)
+        insmod = next(line for line in proc.stdout.splitlines() if line.startswith("insmod "))
+        self.assertEqual([arg for arg in insmod.split() if arg.startswith("uvm_sysfs_compat=")],
+                         ["uvm_sysfs_compat=1", "uvm_sysfs_compat=0"])
+        self.assertIn("bash tools/bind_dev_nodes.sh --bind", proc.stdout)
+        self.assertIn("health:post", proc.stdout)
+
+    def test_dev_reload_stops_when_udev_settle_fails(self):
+        for status in (1, 124):
+            with self.subTest(status=status):
+                proc = self.exercise_reload(settle_status=status)
+                self.assertNotEqual(proc.returncode, 0)
+                self.assertIn("udev settle failed", proc.stderr)
+                self.assertNotIn("bash tools/bind_dev_nodes.sh --bind", proc.stdout)
+                self.assertNotIn("health:post", proc.stdout)
 
 
 class TestBindDevNodesArguments(unittest.TestCase):
