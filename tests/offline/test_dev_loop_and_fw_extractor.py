@@ -106,6 +106,47 @@ class TestDevLoopScripts(unittest.TestCase):
                 self.assertNotIn("health:post", proc.stdout)
 
 
+    def test_capture_restore_finalizes_live_core_without_hiding_reload_failure(self):
+        for reload_rc, state, trigger_rc in (
+            (0, "live", 0), (1, "live", 0), (7, "live", 9),
+            (0, "live", 9), (2, None, 0), (1, "coming", 0), (1, "going", 0),
+        ):
+            with self.subTest(reload=reload_rc, state=state, trigger=trigger_rc):
+                with tempfile.TemporaryDirectory() as td:
+                    root = Path(td)
+                    (root / "tools/ioctl_capture").mkdir(parents=True)
+                    (root / "bin").mkdir()
+                    (root / "dev").mkdir()
+                    if state is not None:
+                        module = root / "sys/module/nvidia_rs"
+                        module.mkdir(parents=True)
+                        (module / "initstate").write_text(state + "\n")
+                    source = (REPO / "tools/ioctl_capture/capture_stock.sh").read_text()
+                    for name in ("sys", "proc", "dev"):
+                        source = source.replace(f"/{name}/", f"{root}/{name}/")
+                    script = root / "tools/ioctl_capture/capture_stock.sh"
+                    script.write_text(source)
+                    (root / "tools/dev_reload.sh").write_text(f"exit {reload_rc}\n")
+                    for name, body in {
+                        "sync": "exit 0\n",
+                        "sudo": 'case "$1" in\n'
+                        'udevadm) printf "misc-replay\\n"; exit "$TRIGGER_STATUS" ;;\n'
+                        'sh|rm) exit 0 ;;\n'
+                        '*) exit 97 ;;\nesac\n',
+                    }.items():
+                        path = root / "bin" / name
+                        path.write_text("#!/bin/sh\n" + body)
+                        path.chmod(0o755)
+                    env = dict(os.environ, PATH=f"{root / 'bin'}:{os.defpath}",
+                               NV_RS_CAPTURE_BDF="0000:01:00.0",
+                               TRIGGER_STATUS=str(trigger_rc))
+                    proc = subprocess.run(["sh", str(script), "restore"], env=env,
+                                          capture_output=True, text=True, timeout=5)
+                    self.assertEqual(proc.returncode, reload_rc or trigger_rc, proc.stderr)
+                    self.assertEqual("misc-replay" in proc.stdout,
+                                     reload_rc == 0 or state == "live")
+
+
 class TestBindDevNodesArguments(unittest.TestCase):
     def run_script(self, args, uvm_entry=None):
         bash = shutil.which("bash")
