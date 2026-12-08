@@ -45,7 +45,9 @@ class TestDevLoopScripts(unittest.TestCase):
             )
             self.assertEqual(proc.returncode, 2, f"expected exit 2 for BDF={bad_bdf!r}")
 
-    def test_dev_reload_keeps_builtin_uvm_discovery(self):
+    def exercise_reload(self, persisted=False, bind_status=0, health_status=0,
+                        start_status=0, verify_status=0, insmod_status=0,
+                        fresh=False, display_status=None):
         with tempfile.TemporaryDirectory() as td:
             root = Path(td)
             tools = root / "tools"
@@ -56,10 +58,16 @@ class TestDevLoopScripts(unittest.TestCase):
             bdf = "0000:01:00.0"
             (root / "sys/bus/pci/devices" / bdf).mkdir(parents=True)
             params = root / "sys/module/nvidia_rs/parameters"
-            params.mkdir(parents=True)
-            (params / "uvm_sysfs_compat").write_text("Y\n")
+            if not fresh:
+                params.mkdir(parents=True)
+                (params / "uvm_sysfs_compat").write_text("Y\n")
+            if display_status is not None:
+                (root / "sys/module/nvidia_rs_modeset").mkdir(parents=True)
+                (root / "nvidia_rs_modeset.ko").touch()
             (root / "driver.ko").touch()
-            (tools / "dev_health.sh").write_text("exit 0\n")
+            (tools / "dev_health.sh").write_text(
+                'printf "health:%s\\n" "$1" >> "$TEST_ROOT/services.log"\n'
+                '[ "$1" != post ] || exit "$TEST_HEALTH_STATUS"\n')
             source = (REPO / "tools/dev_reload.sh").read_text()
             for name in ("sys", "proc", "dev"):
                 source = source.replace(f"/{name}/", f"{root}/{name}/")
@@ -68,10 +76,19 @@ class TestDevLoopScripts(unittest.TestCase):
             commands = {
                 "sudo": 'case "$1" in\n'
                 'rmmod) rm -r "$TEST_ROOT/sys/module/$2" ;;\n'
-                'insmod|bash) printf "%s\\n" "$*" ;;\n'
+                'insmod) printf "%s\\n" "$*"; case "$2" in\n'
+                '*nvidia_rs_modeset.ko) exit "$TEST_DISPLAY_STATUS" ;; esac\n'
+                'exit "$TEST_INSMOD_STATUS" ;;\n'
+                'bash) printf "%s\\n" "$*"; [ "$3" != --bind ] || exit "$TEST_BIND_STATUS" ;;\n'
+                'systemctl) shift; exec systemctl "$@" ;;\n'
                 'esac\n',
                 "mountpoint": '[ "$2" = "$TEST_ROOT/dev/nvidia-uvm" ]\n',
-                "systemctl": "exit 1\n",
+                "systemctl": 'printf "service:%s\\n" "$*" >> "$TEST_ROOT/services.log"\n'
+                'case "$1" in\n'
+                'is-active) if [ -e "$TEST_ROOT/restarted" ]; then exit "$TEST_VERIFY_STATUS"; fi\n'
+                '  [ "$TEST_PERSISTED" = 1 ] ;;\n'
+                'start) touch "$TEST_ROOT/restarted"; exit "$TEST_START_STATUS" ;;\n'
+                'stop) exit 0 ;;\nesac\n',
                 "ls": "exit 0\n",
             }
             for name, body in commands.items():
@@ -79,16 +96,55 @@ class TestDevLoopScripts(unittest.TestCase):
                 command.write_text("#!/bin/sh\n" + body)
                 command.chmod(0o755)
             env = dict(os.environ, PATH=f"{bin_dir}:{os.defpath}", TEST_ROOT=td,
-                       NV_RS_DEV_RELOAD_BDF=bdf)
+                       NV_RS_DEV_RELOAD_BDF=bdf, TEST_PERSISTED=str(int(persisted)),
+                       TEST_BIND_STATUS=str(bind_status), TEST_HEALTH_STATUS=str(health_status),
+                       TEST_START_STATUS=str(start_status), TEST_VERIFY_STATUS=str(verify_status),
+                       TEST_INSMOD_STATUS=str(insmod_status),
+                       TEST_DISPLAY_STATUS=str(display_status or 0))
             proc = subprocess.run(
                 ["sh", str(script), "driver.ko", "uvm_sysfs_compat=0"],
                 env=env, capture_output=True, text=True, timeout=5,
             )
-            self.assertEqual(proc.returncode, 0, proc.stderr)
-            insmod = next(line for line in proc.stdout.splitlines() if line.startswith("insmod "))
-            self.assertEqual([arg for arg in insmod.split() if arg.startswith("uvm_sysfs_compat=")],
-                             ["uvm_sysfs_compat=1", "uvm_sysfs_compat=0"])
-            self.assertIn("bash tools/bind_dev_nodes.sh --bind", proc.stdout)
+            return proc, (root / "services.log").read_text()
+
+    def test_dev_reload_keeps_builtin_uvm_discovery(self):
+        proc, calls = self.exercise_reload()
+        self.assertEqual(proc.returncode, 0, proc.stderr)
+        self.assertNotIn("start nvidia-persistenced", calls)
+        insmod = next(line for line in proc.stdout.splitlines() if line.startswith("insmod "))
+        self.assertEqual([arg for arg in insmod.split() if arg.startswith("uvm_sysfs_compat=")],
+                         ["uvm_sysfs_compat=1", "uvm_sysfs_compat=0"])
+        self.assertIn("bash tools/bind_dev_nodes.sh --bind", proc.stdout)
+
+    def test_restores_original_persistence_after_core_load(self):
+        for options, expected in (
+            ({}, 0), ({"bind_status": 1}, 1), ({"display_status": 1}, 1),
+            ({"health_status": 7}, 7),
+            ({"start_status": 1}, 1), ({"verify_status": 1}, 1),
+            ({"bind_status": 1, "start_status": 1}, 1),
+        ):
+            with self.subTest(options=options):
+                proc, calls = self.exercise_reload(persisted=True, **options)
+                self.assertEqual(proc.returncode, expected, proc.stderr)
+                self.assertEqual(calls.count("start nvidia-persistenced"), 1, calls)
+                if not options.get("start_status"):
+                    self.assertEqual(calls.count("is-active --quiet nvidia-persistenced"), 2)
+                if not any(options.get(key) for key in ("bind_status", "display_status", "start_status", "verify_status")):
+                    self.assertLess(calls.index("start nvidia-persistenced"), calls.index("health:post"))
+                else:
+                    self.assertNotIn("health:post", calls)
+                if options.get("start_status") or options.get("verify_status"):
+                    self.assertIn("failed to restore nvidia-persistenced", proc.stderr)
+
+    def test_fresh_load_does_not_restart_persistence(self):
+        proc, calls = self.exercise_reload(fresh=True)
+        self.assertEqual(proc.returncode, 0, proc.stderr)
+        self.assertNotIn("start nvidia-persistenced", calls)
+
+    def test_does_not_start_persistence_when_new_core_insertion_fails(self):
+        proc, calls = self.exercise_reload(persisted=True, insmod_status=1)
+        self.assertNotEqual(proc.returncode, 0)
+        self.assertNotIn("start nvidia-persistenced", calls)
 
 
 class TestBindDevNodesArguments(unittest.TestCase):

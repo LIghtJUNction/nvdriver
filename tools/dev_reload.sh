@@ -107,8 +107,8 @@ rmmod_wait() {
 }
 
 REBIND=0
+PERSISTED=0
 if [ -e /sys/module/nvidia_rs ]; then
-    PERSISTED=0
     systemctl is-active --quiet nvidia-persistenced 2>/dev/null && PERSISTED=1
     sudo systemctl stop nvidia-persistenced 2>/dev/null
     H=$(holders)
@@ -169,6 +169,24 @@ if [ -e /sys/module/nvidia_rs ]; then
 fi
 
 sudo insmod "$KO" "$@" || { echo "insmod failed"; sudo journalctl -k --no-pager --since "$STAMP" | tail -30; exit 1; }
+# Once the replacement core is loaded, every later exit restores the original
+# persistence-service intent, even if display, alias or health checks fail.
+restore_persistence() {
+    [ "$PERSISTED" -ne 0 ] || return 0
+    PERSISTED=0
+    if ! sudo systemctl start nvidia-persistenced 2>/dev/null ||
+       ! systemctl is-active --quiet nvidia-persistenced 2>/dev/null; then
+        echo "failed to restore nvidia-persistenced after core reload" >&2
+        return 1
+    fi
+}
+restore_persistence_on_exit() {
+    reload_rc=$?
+    trap - 0
+    restore_persistence || { [ "$reload_rc" -ne 0 ] || reload_rc=1; }
+    exit "$reload_rc"
+}
+trap restore_persistence_on_exit 0
 if [ "$RELOAD_MODESET" -ne 0 ]; then
     # shellcheck disable=SC2086
     sudo insmod "$MODESET_KO" $MODESET_ARGS || { echo "insmod $MODESET_KO failed"; sudo journalctl -k --no-pager --since "$STAMP" | tail -30; exit 1; }
@@ -187,4 +205,7 @@ if [ -e /dev/nvidia-modeset ]; then
 else
     ls -l /dev/nvidiactl /dev/nvidia0 /dev/nvidia-uvm 2>&1
 fi
+# Restore before probing; a failed/timed-out probe must not reopen GPU nodes.
+restore_persistence || exit 1
+trap - 0
 sh tools/dev_health.sh post
