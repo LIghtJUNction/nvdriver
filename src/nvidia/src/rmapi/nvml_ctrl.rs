@@ -1654,12 +1654,23 @@ pub const GP100_PCIE_16GB_PWR_LIMITS: PwrLimits = PwrLimits {
     max_mw: 250_000,
 };
 
-/// Returns the power policy envelope for `[arch, imp, rev]` and the PCI device/vendor word.
-/// The envelope is the board's: only the Tesla P100 PCIe 16 GB (10de:15f8) differs from
-/// [`pwr_limits_for_arch`]; other GP100 boards (not observed) keep it.
+/// Tesla V100 PCIe 16 GB (`10de:1db4`) and 32 GB (`10de:1db6`) fallback board envelope:
+/// min 100 W, default and max 250 W, matching stock 580.178.04 VBIOS `PWR_POLICY` [O].
+/// Used when VBIOS `PWR_POLICY` has not been captured (offline tests or without PROM read).
+pub const GV100_PCIE_PWR_LIMITS: PwrLimits = PwrLimits {
+    min_mw: 100_000,
+    default_mw: 250_000,
+    max_mw: 250_000,
+};
+
+/// Returns the fallback power policy envelope for `[arch, imp, rev]` and the PCI
+/// device/vendor word when VBIOS `PWR_POLICY` limits have not been loaded.
 pub const fn pwr_limits_for_board(arch: [u32; 3], pci_device_id: u32) -> PwrLimits {
-    if arch[0] == 0x130 && arch[1] == 0 && pci_device_id >> 16 == 0x15f8 {
+    let dev = pci_device_id >> 16;
+    if arch[0] == 0x130 && arch[1] == 0 && dev == 0x15f8 {
         GP100_PCIE_16GB_PWR_LIMITS
+    } else if arch[0] == 0x140 && arch[1] == 0 && matches!(dev, 0x1db4 | 0x1db6) {
+        GV100_PCIE_PWR_LIMITS
     } else {
         pwr_limits_for_arch(arch)
     }

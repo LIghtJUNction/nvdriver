@@ -10438,6 +10438,58 @@ fn gsp_rm_power_limit_set_is_not_accepted_locally() {
     assert_eq!(gv100.facts().power_limit_mw, 200_000);
 }
 
+#[test]
+fn gv100_pcie_fallback_and_vbios_pwr_limits_override() {
+    for pci in [0x1db4_10de, 0x1db6_10de] {
+        let pcie = GpuFacts::new(0x1400_00a1, pci, 0x1249_10de, 0xa1);
+        assert_eq!(pcie.power_limit_mw, 250_000);
+        assert_eq!(pcie.pwr_limits().min_mw, 100_000);
+        assert_eq!(pcie.pwr_limits().default_mw, 250_000);
+        assert_eq!(pcie.pwr_limits().max_mw, 250_000);
+    }
+
+    let mut sxm2 = GpuFacts::new(0x1400_00a1, 0x1db5_10de, 0x1249_10de, 0xa1);
+    assert_eq!(sxm2.power_limit_mw, 300_000);
+    sxm2.set_vbios_pwr_limits(
+        crate::rmapi::nvml_ctrl::PwrLimits {
+            min_mw: 100_000,
+            default_mw: 250_000,
+            max_mw: 250_000,
+        },
+        false,
+    );
+    assert_eq!(sxm2.power_limit_mw, 250_000);
+    assert_eq!(sxm2.pwr_limits().max_mw, 250_000);
+
+    // An explicit operator limit equal to the previous default is preserved when valid.
+    sxm2.set_vbios_pwr_limits(
+        crate::rmapi::nvml_ctrl::PwrLimits {
+            min_mw: 100_000,
+            default_mw: 225_000,
+            max_mw: 260_000,
+        },
+        true,
+    );
+    assert_eq!(sxm2.power_limit_mw, 250_000);
+
+    // Malformed bounds (min > max) are ignored without panicking.
+    sxm2.set_vbios_pwr_limits(
+        crate::rmapi::nvml_ctrl::PwrLimits {
+            min_mw: 300_000,
+            default_mw: 250_000,
+            max_mw: 200_000,
+        },
+        false,
+    );
+    assert_eq!(sxm2.power_limit_mw, 250_000);
+    assert_eq!(sxm2.pwr_limits().max_mw, 260_000);
+
+    // Clearing VBIOS limits falls back to the board envelope while preserving an explicit cap.
+    sxm2.clear_vbios_pwr_limits(true);
+    assert_eq!(sxm2.power_limit_mw, 250_000);
+    assert_eq!(sxm2.pwr_limits().max_mw, 300_000);
+}
+
 /// Runs `cmd` on a fresh subdevice of a GPU with the given `PMC_BOOT_0` and PCI device id,
 /// with a caller-filled parameter block, and returns `(status, reply)`.
 fn subdevice_control_on(boot0: u32, device_id: u16, cmd: u32, params: Vec<u8>) -> (u32, Vec<u8>) {

@@ -2732,6 +2732,9 @@ struct PowerLimitSlot {
     gpu_id: AtomicU32,
     limit_mw: AtomicU32,
     activity_epoch: AtomicU32,
+    vbios_min_mw: AtomicU32,
+    vbios_default_mw: AtomicU32,
+    vbios_max_mw: AtomicU32,
 }
 
 impl PowerLimitSlot {
@@ -2740,6 +2743,9 @@ impl PowerLimitSlot {
             gpu_id: AtomicU32::new(0),
             limit_mw: AtomicU32::new(0),
             activity_epoch: AtomicU32::new(0),
+            vbios_min_mw: AtomicU32::new(0),
+            vbios_default_mw: AtomicU32::new(0),
+            vbios_max_mw: AtomicU32::new(0),
         }
     }
 }
@@ -2751,20 +2757,25 @@ fn power_limit_slot(gpu_id: u32, allocate: bool) -> Option<&'static PowerLimitSl
     if gpu_id == 0 {
         return None;
     }
+    // Pass 1: always search the entire table for an existing entry before claiming an
+    // empty slot, so a released slot earlier in the table cannot shadow a live GPU.
     for slot in &GPU_POWER_LIMITS {
-        let cur = slot.gpu_id.load(Ordering::Acquire);
-        if cur == gpu_id {
+        if slot.gpu_id.load(Ordering::Acquire) == gpu_id {
             return Some(slot);
         }
-        if cur == 0 && allocate {
-            if slot
-                .gpu_id
-                .compare_exchange(0, gpu_id, Ordering::AcqRel, Ordering::Acquire)
-                .is_ok()
-                || slot.gpu_id.load(Ordering::Acquire) == gpu_id
-            {
-                return Some(slot);
-            }
+    }
+    if !allocate {
+        return None;
+    }
+    // Pass 2: claim the first free slot.
+    for slot in &GPU_POWER_LIMITS {
+        if slot
+            .gpu_id
+            .compare_exchange(0, gpu_id, Ordering::AcqRel, Ordering::Acquire)
+            .is_ok()
+            || slot.gpu_id.load(Ordering::Acquire) == gpu_id
+        {
+            return Some(slot);
         }
     }
     None
@@ -2782,6 +2793,162 @@ pub(crate) fn gpu_power_limit_mw(gpu_id: u32) -> u32 {
     power_limit_slot(gpu_id, false)
         .map(|slot| slot.limit_mw.load(Ordering::Acquire))
         .unwrap_or(0)
+}
+
+/// Records VBIOS `PWR_POLICY` TGP limits `(min_mw, default_mw, max_mw)` for `gpu_id`
+/// and publishes `default_mw` to hwmon/rmapi when no user power limit has been set yet.
+#[cfg_attr(nv_rs_edu_guest, allow(dead_code))]
+#[inline]
+pub(crate) fn set_gpu_vbios_power_limits(
+    gpu_id: u32,
+    min_mw: u32,
+    default_mw: u32,
+    max_mw: u32,
+) {
+    if let Some(slot) = power_limit_slot(gpu_id, true) {
+        // Publish `min`/`default` before `max` (Release) so readers loading `max` first
+        // with Acquire observe a consistent triplet.
+        slot.vbios_min_mw.store(min_mw, Ordering::Relaxed);
+        slot.vbios_default_mw.store(default_mw, Ordering::Relaxed);
+        slot.vbios_max_mw.store(max_mw, Ordering::Release);
+        let cur_user = slot.limit_mw.load(Ordering::Acquire);
+        let publish_mw = if cur_user == 0 {
+            Some(default_mw)
+        } else {
+            let clamped = cur_user.clamp(min_mw, max_mw);
+            if clamped != cur_user {
+                slot.limit_mw.store(clamped, Ordering::Release);
+                Some(clamped)
+            } else {
+                None
+            }
+        };
+        if let Some(cap_mw) = publish_mw {
+            unsafe extern "C" {
+                fn nv_rs_rmapi_set_power_cap_mw(gpu_id: u32, power_cap_mw: u32);
+                fn nv_rs_hwmon_set_limits(
+                    gpu_id: u32,
+                    power_cap_mw: u32,
+                    temp_max_c: u32,
+                    temp_crit_c: u32,
+                );
+            }
+            unsafe {
+                nv_rs_rmapi_set_power_cap_mw(gpu_id, cap_mw);
+                nv_rs_hwmon_set_limits(gpu_id, cap_mw, 0, 0);
+            }
+        }
+    }
+}
+
+#[inline]
+fn gpu_vbios_power_limits(gpu_id: u32) -> Option<nv_rs_core::rmapi::nvml_ctrl::PwrLimits> {
+    let slot = power_limit_slot(gpu_id, false)?;
+    let max_mw = slot.vbios_max_mw.load(Ordering::Acquire);
+    if max_mw == 0 {
+        return None;
+    }
+    let min_mw = slot.vbios_min_mw.load(Ordering::Relaxed);
+    let default_mw = slot.vbios_default_mw.load(Ordering::Relaxed);
+    if min_mw > 0 && min_mw <= default_mw && default_mw <= max_mw {
+        Some(nv_rs_core::rmapi::nvml_ctrl::PwrLimits {
+            min_mw,
+            default_mw,
+            max_mw,
+        })
+    } else {
+        None
+    }
+}
+
+/// Clears cached VBIOS `PWR_POLICY` limits for `gpu_id` without allocating a new slot,
+/// and reconciles the published cap with the board fallback envelope (publishing
+/// `fallback.default_mw` when no user override is set, or clamping an active override)
+/// so RMAPI, `PowerCapGovernor`, and hwmon stay in sync.
+#[cfg_attr(nv_rs_edu_guest, allow(dead_code))]
+#[inline]
+pub(crate) fn clear_gpu_vbios_power_limits(gpu_id: u32, arch: [u32; 3], pci_device_id: u32) {
+    let fallback = nv_rs_core::rmapi::nvml_ctrl::pwr_limits_for_board(arch, pci_device_id);
+    let publish_mw = if let Some(slot) = power_limit_slot(gpu_id, false) {
+        let had_vbios = slot.vbios_max_mw.swap(0, Ordering::AcqRel) != 0;
+        slot.vbios_min_mw.store(0, Ordering::Relaxed);
+        slot.vbios_default_mw.store(0, Ordering::Relaxed);
+        let cur_user = slot.limit_mw.load(Ordering::Acquire);
+        if cur_user == 0 {
+            had_vbios.then_some(fallback.default_mw)
+        } else {
+            let clamped = cur_user.clamp(fallback.min_mw, fallback.max_mw);
+            if clamped != cur_user {
+                slot.limit_mw.store(clamped, Ordering::Release);
+                Some(clamped)
+            } else {
+                None
+            }
+        }
+    } else {
+        None
+    };
+    if let Some(cap_mw) = publish_mw {
+        unsafe extern "C" {
+            fn nv_rs_rmapi_set_power_cap_mw(gpu_id: u32, power_cap_mw: u32);
+            fn nv_rs_hwmon_set_limits(
+                gpu_id: u32,
+                power_cap_mw: u32,
+                temp_max_c: u32,
+                temp_crit_c: u32,
+            );
+        }
+        unsafe {
+            nv_rs_rmapi_set_power_cap_mw(gpu_id, cap_mw);
+            nv_rs_hwmon_set_limits(gpu_id, cap_mw, 0, 0);
+        }
+    }
+}
+
+/// Resets and releases an existing `PowerLimitSlot` on GPU removal without allocating a
+/// slot for a GPU that never had one.
+#[inline]
+fn reset_gpu_power_limit_slot(gpu_id: u32) {
+    if let Some(slot) = power_limit_slot(gpu_id, false) {
+        slot.vbios_max_mw.store(0, Ordering::Release);
+        slot.vbios_min_mw.store(0, Ordering::Relaxed);
+        slot.vbios_default_mw.store(0, Ordering::Relaxed);
+        slot.limit_mw.store(0, Ordering::Relaxed);
+        slot.activity_epoch.store(0, Ordering::Relaxed);
+        slot.gpu_id.store(0, Ordering::Release);
+    }
+}
+
+/// Effective power cap in mW to publish in telemetry updates: nonzero user `-pl` override
+/// when set, otherwise the captured VBIOS `PWR_POLICY` default or board fallback default.
+/// Preserves `limit_mw == 0` as the no-override sentinel.
+#[inline]
+pub(crate) fn gpu_reported_power_cap_mw(
+    gpu_id: u32,
+    arch: [u32; 3],
+    pci_device_id: u32,
+) -> u32 {
+    let user_lim = gpu_power_limit_mw(gpu_id);
+    if user_lim != 0 {
+        user_lim
+    } else {
+        gpu_default_power_limit_mw(gpu_id, arch, pci_device_id)
+    }
+}
+
+/// Effective default power cap in mW for `PowerCapGovernor`: VBIOS `PWR_POLICY` rated
+/// limit when available, otherwise the board-derived fallback (`pwr_limits_for_board`).
+#[inline]
+pub(crate) fn gpu_default_power_limit_mw(
+    gpu_id: u32,
+    arch: [u32; 3],
+    pci_device_id: u32,
+) -> u32 {
+    gpu_vbios_power_limits(gpu_id)
+        .map(|l| l.default_mw)
+        .unwrap_or_else(|| {
+            nv_rs_core::rmapi::nvml_ctrl::pwr_limits_for_board(arch, pci_device_id).default_mw
+        })
 }
 
 #[inline]
@@ -3107,6 +3274,7 @@ pub unsafe extern "C" fn nv_rs_rmapi_gpu_remove(
         (&mut *node).detach_with(&mut KernelOs, gpu_id);
         // and the control files' attachments of it, which a GPU added later at this address would inherit
         (&mut *node).forget_attachments(gpu_id);
+        reset_gpu_power_limit_slot(gpu_id);
         match (&mut *node).gpus.remove(gpu_id) {
             Ok(()) => 0,
             Err(error) => error,
@@ -4109,6 +4277,25 @@ pub unsafe extern "C" fn nv_rs_rmapi_execute(
                 } else if let Some(target_gpu) =
                     (&*node).escape_target_gpu_id(escape, top, params_slice)
                 {
+                    if matches!(
+                        cmd,
+                        0x2080_a618
+                            | 0x2080_a619
+                            | 0x2080_a61a
+                            | 0x2080_a61d
+                            | 0x2080_a61f
+                            | 0x2080_e61d
+                            | 0x2080_e61e
+                    ) {
+                        let has_user_override = gpu_power_limit_mw(target_gpu) != 0;
+                        if let Some(f) = (&mut *node).gpus.facts_mut(target_gpu) {
+                            if let Some(limits) = gpu_vbios_power_limits(target_gpu) {
+                                f.set_vbios_pwr_limits(limits, has_user_override);
+                            } else {
+                                f.clear_vbios_pwr_limits(has_user_override);
+                            }
+                        }
+                    }
                     if !crate::ga10x::is_ga10x(target_gpu)
                         && !crate::gsp_bringup::has_session_for(target_gpu)
                     {
