@@ -96,7 +96,8 @@ def save_capability_owner(minor, owner=None):
 def verify_inherited_locks():
     for variable, directory in (
             ("NV_RS_LIFECYCLE_LOCK_FD", "nvdriver-lifecycle"),
-            ("NV_RS_DEV_RELOAD_CAPS_LOCK_FD", "nvdriver-dev-reload-caps")):
+            ("NV_RS_DEV_RELOAD_CAPS_LOCK_FD", "nvdriver-dev-reload-caps"),
+            ("NV_RS_DEV_RELOAD_LOCK_FD", "nvidia-rs-dev-reload")):
         value = os.environ.get(variable)
         if value is None:
             raise SystemExit("fixture command lost inherited " + variable)
@@ -119,7 +120,8 @@ if name == "sudo":
     while args and args[0] in ("-n", "--"):
         args.pop(0)
     keep = tuple(int(os.environ[name]) for name in (
-        "NV_RS_LIFECYCLE_LOCK_FD", "NV_RS_DEV_RELOAD_CAPS_LOCK_FD") if name in os.environ)
+        "NV_RS_LIFECYCLE_LOCK_FD", "NV_RS_DEV_RELOAD_CAPS_LOCK_FD",
+        "NV_RS_DEV_RELOAD_LOCK_FD") if name in os.environ)
     sys.exit(subprocess.run(args, check=False, pass_fds=keep).returncode)
 elif name == "python3":
     if not args or Path(args[0]).resolve() != root / "tools/dev_reload_caps.py":
@@ -129,6 +131,7 @@ elif name == "python3":
     spec.loader.exec_module(helper)
     helper.OWNER_UID = os.geteuid()
     helper.STATE_DIR = root / "run/nvdriver-dev-reload-caps"
+    helper.LEGACY_DIR = root / "run/nvidia-rs-dev-reload"
     helper.LIFECYCLE_DIR = root / "run/nvdriver-lifecycle"
     helper.BOOT_ID = root / "proc/sys/kernel/random/boot_id"
     helper.DEV_DIR = root / "dev"
@@ -563,7 +566,8 @@ class ReloadAliasSelectionTests(unittest.TestCase):
         while time.monotonic() < deadline:
             if done.exists():
                 available = True
-                for path in (self.journal.parent / "lock", self.root / "run/nvdriver-lifecycle/lock"):
+                for path in (self.journal.parent / "lock", self.root / "run/nvdriver-lifecycle/lock",
+                             self.root / "run/nvidia-rs-dev-reload/lock"):
                     with path.open("r+") as lock:
                         try:
                             fcntl.flock(lock.fileno(), fcntl.LOCK_EX | fcntl.LOCK_NB)
@@ -642,6 +646,7 @@ if "--worker" in sys.argv:
         spec.loader.exec_module(state)
         state.OWNER_UID = os.geteuid()
         state.STATE_DIR = self.journal.parent
+        state.LEGACY_DIR = self.root / "run/nvidia-rs-dev-reload"
         state.LIFECYCLE_DIR = self.root / "run/nvdriver-lifecycle"
         state.BOOT_ID = self.root / "proc/sys/kernel/random/boot_id"
         state.DEV_DIR = self.root / "dev"
@@ -660,10 +665,14 @@ if "--worker" in sys.argv:
         state.STATE_DIR.mkdir(mode=0o700, exist_ok=True)
         fd = os.open(state.STATE_DIR / "lock", os.O_RDWR | os.O_CREAT | os.O_NOFOLLOW, 0o600)
         fcntl.flock(fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
+        legacy_dfd, legacy_fd = state.acquire_named_lock(state.LEGACY_DIR, "legacy reload", "busy")
         try:
-            with mock.patch.dict(os.environ, {state.LOCK_ENV: str(fd), state.LIFECYCLE_LOCK_ENV: str(lifecycle_fd)}):
+            with mock.patch.dict(os.environ, {state.LOCK_ENV: str(fd), state.LIFECYCLE_LOCK_ENV: str(lifecycle_fd),
+                                              state.LEGACY_LOCK_ENV: str(legacy_fd)}):
                 yield state
         finally:
+            os.close(legacy_fd)
+            os.close(legacy_dfd)
             os.close(fd)
             os.close(lifecycle_fd)
 
@@ -1801,6 +1810,45 @@ if "--worker" in sys.argv:
                 self.assertEqual(self.events, [])
                 self.assertEqual(outside.read_bytes(), saved)
 
+    def test_legacy_journal_refuses_before_teardown(self):
+        self.fixture(set())
+        legacy = self.root / "run/nvidia-rs-dev-reload"
+        legacy.mkdir(mode=0o700)
+        journal = legacy / "journal.json"
+        journal.write_text("original legacy recovery")
+        result = self.run_reload()
+        self.assertNotEqual(result.returncode, 0, result)
+        self.assertIn("legacy recovery journal", result.stderr)
+        self.assertEqual(self.events, [])
+        self.assertEqual(journal.read_text(), "original legacy recovery")
+        self.assertFalse(self.journal.exists())
+
+    def test_legacy_lock_refuses_before_teardown(self):
+        self.fixture(set())
+        legacy = self.root / "run/nvidia-rs-dev-reload"
+        legacy.mkdir(mode=0o700)
+        fd = os.open(legacy / "lock", os.O_RDWR | os.O_CREAT | os.O_EXCL, 0o600)
+        try:
+            fcntl.flock(fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
+            result = self.run_reload()
+            self.assertNotEqual(result.returncode, 0, result)
+            self.assertIn("legacy reload transaction is still running", result.stderr)
+            self.assertEqual(self.events, [])
+            self.assertFalse(self.journal.exists())
+        finally:
+            os.close(fd)
+
+    def test_legacy_dangling_journal_refuses_before_teardown(self):
+        self.fixture(set())
+        legacy = self.root / "run/nvidia-rs-dev-reload"
+        legacy.mkdir(mode=0o700)
+        (legacy / "journal.json").symlink_to(legacy / "absent")
+        result = self.run_reload()
+        self.assertNotEqual(result.returncode, 0, result)
+        self.assertIn("legacy recovery journal", result.stderr)
+        self.assertEqual(self.events, [])
+        self.assertFalse(self.journal.exists())
+
     def test_unsafe_capability_lock_and_directory_refuse_before_commands(self):
         self.fixture(set())
         self.journal.parent.mkdir(mode=0o700)
@@ -1864,7 +1912,8 @@ if "--worker" in sys.argv:
                 plan = json.loads(saved)
                 self.assertFalse(plan["cleanup_pending"])
                 self.assertEqual(plan["receipts"][1].split(":"), self.restricted_receipt)
-                for path in (self.journal.parent / "lock", self.root / "run/nvdriver-lifecycle/lock"):
+                for path in (self.journal.parent / "lock", self.root / "run/nvdriver-lifecycle/lock",
+                             self.root / "run/nvidia-rs-dev-reload/lock"):
                     with path.open("r+") as lock:
                         with self.assertRaises(BlockingIOError):
                             fcntl.flock(lock.fileno(), fcntl.LOCK_EX | fcntl.LOCK_NB)
@@ -1942,6 +1991,7 @@ if "--worker" in sys.argv:
         state = load_module("reload_real_caps_state", state_source)
         state.OWNER_UID = os.geteuid()
         state.STATE_DIR = nodes.root / "run/nvdriver-dev-reload-caps"
+        state.LEGACY_DIR = nodes.root / "run/nvidia-rs-dev-reload"
         state.STATE_DIR.mkdir(parents=True, mode=0o700)
         state.LIFECYCLE_DIR = nodes.root / "run/nvdriver-lifecycle"
         state.LIFECYCLE_DIR.mkdir(mode=0o700)
@@ -1956,6 +2006,8 @@ if "--worker" in sys.argv:
         fcntl.flock(lifecycle_lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
         lock = os.open(state.STATE_DIR / "lock", os.O_RDWR | os.O_CREAT | os.O_EXCL, 0o600)
         fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
+        legacy_dfd, legacy_fd = state.acquire_named_lock(state.LEGACY_DIR, "legacy reload", "busy")
+        nodes.env[state.LEGACY_LOCK_ENV] = str(legacy_fd)
         nodes.env[state.LOCK_ENV] = str(lock)
         nodes.env[state.LIFECYCLE_LOCK_ENV] = str(lifecycle_lock)
         previous_directory = Path.cwd()
@@ -1983,6 +2035,8 @@ if "--worker" in sys.argv:
                 self.assertEqual((nodes.root / "commands.jsonl").read_bytes(), commands)
         finally:
             os.chdir(previous_directory)
+            os.close(legacy_fd)
+            os.close(legacy_dfd)
             os.close(lock)
             os.close(lifecycle_lock)
 

@@ -27,6 +27,8 @@ BOOT_ID = Path("/proc/sys/kernel/random/boot_id")
 DEV_DIR = Path("/dev/")
 SYSTEM_PATH = "/usr/sbin:/usr/bin:/sbin:/bin"
 LOCK_ENV = "NV_RS_DEV_RELOAD_CAPS_LOCK_FD"
+LEGACY_DIR = Path("/run/nvidia-rs-dev-reload")
+LEGACY_LOCK_ENV = "NV_RS_DEV_RELOAD_LOCK_FD"
 LIFECYCLE_DIR = Path("/run/nvdriver-lifecycle")
 LIFECYCLE_LOCK_ENV = "NV_RS_LIFECYCLE_LOCK_FD"
 LIFECYCLE_SETTINGS = {
@@ -106,44 +108,47 @@ def directory(create=False):
     return secure_directory(STATE_DIR, create)
 
 
-def inherited_lifecycle_lock():
+def inherited_named_lock(path, variable, label):
     require_root()
-    value = os.environ.get(LIFECYCLE_LOCK_ENV, "")
+    value = os.environ.get(variable, "")
     if not re.fullmatch(r"[0-9]{1,9}", value) or int(value) < 3:
-        raise Refusal("missing inherited lifecycle lock")
+        raise Refusal(f"missing inherited {label} lock")
     fd = int(value)
     current = os.fstat(fd)
     check_stat(current, stat.S_ISREG, 0o600)
-    dfd = secure_directory(LIFECYCLE_DIR)
+    dfd = secure_directory(path)
     try:
         expected = os.stat("lock", dir_fd=dfd, follow_symlinks=False)
         check_stat(expected, stat.S_ISREG, 0o600)
         if (current.st_dev, current.st_ino) != (expected.st_dev, expected.st_ino):
-            raise Refusal("inherited descriptor is not the lifecycle lock")
+            raise Refusal(f"inherited descriptor is not the {label} lock")
+        # Never unlock an inherited open-file description.
         fcntl.flock(fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
     finally:
         os.close(dfd)
     return fd
 
 
-def acquire_lifecycle_lock():
-    # Install/uninstall/reload all acquire this first. Device-node helpers keep
-    # their separate locks, so supervised systemd children cannot deadlock here.
-    dfd = secure_directory(LIFECYCLE_DIR, create=True)
+def inherited_lifecycle_lock():
+    return inherited_named_lock(LIFECYCLE_DIR, LIFECYCLE_LOCK_ENV, "lifecycle")
+
+
+def acquire_named_lock(path, label, busy_message):
+    dfd = secure_directory(path, create=True)
     fd = None
     try:
         fd = os.open("lock", os.O_RDWR | os.O_CREAT | os.O_NOFOLLOW | os.O_CLOEXEC,
                      0o600, dir_fd=dfd)
-        check_stat(os.fstat(fd), stat.S_ISREG, 0o600)
+        current = os.fstat(fd)
+        check_stat(current, stat.S_ISREG, 0o600)
         expected = os.stat("lock", dir_fd=dfd, follow_symlinks=False)
         check_stat(expected, stat.S_ISREG, 0o600)
-        current = os.fstat(fd)
         if (current.st_dev, current.st_ino) != (expected.st_dev, expected.st_ino):
-            raise Refusal("lifecycle lock changed while opening it")
+            raise Refusal(f"{label} lock changed while opening it")
         try:
             fcntl.flock(fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
         except BlockingIOError:
-            raise Refusal("another lifecycle or reload transaction is still running")
+            raise Refusal(busy_message)
         return dfd, fd
     except BaseException:
         if fd is not None:
@@ -152,32 +157,23 @@ def acquire_lifecycle_lock():
         raise
 
 
+def acquire_lifecycle_lock():
+    # Install/uninstall/reload all acquire this first.
+    return acquire_named_lock(LIFECYCLE_DIR, "lifecycle",
+                              "another lifecycle or reload transaction is still running")
+
+
 def inherited_lock():
-    require_root()
     inherited_lifecycle_lock()
-    value = os.environ.get(LOCK_ENV, "")
-    if not re.fullmatch(r"[0-9]{1,9}", value) or int(value) < 3:
-        raise Refusal("missing inherited reload lock")
-    fd = int(value)
-    current = os.fstat(fd)
-    check_stat(current, stat.S_ISREG, 0o600)
-    directory_fd = directory()
-    try:
-        expected = os.stat("lock", dir_fd=directory_fd, follow_symlinks=False)
-        check_stat(expected, stat.S_ISREG, 0o600)
-        if (current.st_dev, current.st_ino) != (expected.st_dev, expected.st_ino):
-            raise Refusal("inherited descriptor is not the reload lock")
-        # A child shares its supervisor's open-file description. Never unlock it.
-        fcntl.flock(fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
-    finally:
-        os.close(directory_fd)
-    return fd
+    fd = inherited_named_lock(STATE_DIR, LOCK_ENV, "reload")
+    legacy_fd = inherited_named_lock(LEGACY_DIR, LEGACY_LOCK_ENV, "legacy reload")
+    return fd, legacy_fd
 
 
 def command(argv, *, capture=False, check=True):
     lifecycle_fd = inherited_lifecycle_lock()
-    fd = inherited_lock()
-    result = subprocess.run(argv, pass_fds=(lifecycle_fd, fd), text=True,
+    fd, legacy_fd = inherited_lock()
+    result = subprocess.run(argv, pass_fds=(lifecycle_fd, fd, legacy_fd), text=True,
                             stdout=subprocess.PIPE if capture else None,
                             stderr=subprocess.PIPE if capture else None)
     if check and result.returncode:
@@ -595,7 +591,7 @@ def run_supervised_command(arguments, env, descriptors, cwd, *, umask=-1):
     commands = None
     try:
         # sudo normally closes inherited descriptors. This private exec-only
-        # shim preserves both locks in already-root descendants. Lifecycle-only
+        # shim preserves transaction locks in already-root descendants. Lifecycle-only
         # callers hold no device-node lock, so their helper/ExecStop can take it.
         commands = Path(tempfile.mkdtemp(prefix="commands-", dir=LIFECYCLE_DIR))
         shim = commands / "sudo"
@@ -647,19 +643,22 @@ def supervise(args):
         raise Refusal("invalid reload BDF")
     os.umask(0o077)
     lifecycle_dfd, lifecycle_fd = acquire_lifecycle_lock()
-    dfd = None
-    fd = None
+    dfd = fd = legacy_dfd = legacy_fd = None
     try:
-        dfd = directory(create=True)
-        fd = os.open("lock", os.O_RDWR | os.O_CREAT | os.O_NOFOLLOW | os.O_CLOEXEC,
-                     0o600, dir_fd=dfd)
-        check_stat(os.fstat(fd), stat.S_ISREG, 0o600)
+        dfd, fd = acquire_named_lock(STATE_DIR, "reload", "another reload transaction is still running")
+        # Match the full-provisioning helper's lock order. An older journal
+        # cannot be replayed by this supervisor, even if no worker owns its lock.
+        legacy_dfd, legacy_fd = acquire_named_lock(
+            LEGACY_DIR, "legacy reload", "another legacy reload transaction is still running")
         try:
-            fcntl.flock(fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
-        except BlockingIOError:
-            raise Refusal("another reload transaction is still running")
+            os.stat("journal.json", dir_fd=legacy_dfd, follow_symlinks=False)
+        except FileNotFoundError:
+            pass
+        else:
+            raise Refusal("legacy recovery journal exists; complete legacy recovery before reload")
         env = supervised_environment()
         env[LOCK_ENV] = str(fd)
+        env[LEGACY_LOCK_ENV] = str(legacy_fd)
         env[LIFECYCLE_LOCK_ENV] = str(lifecycle_fd)
         env["NV_RS_DEV_RELOAD_BDF"] = args.bdf
         if args.cuda_libdir:
@@ -671,8 +670,12 @@ def supervise(args):
             arguments = arguments[1:]
         script = Path(__file__).resolve().with_name("dev_reload.sh")
         return run_supervised_command(["sh", str(script), "--nv-rs-caps-locked", *arguments],
-                                      env, (lifecycle_fd, fd), script.parent.parent)
+                                      env, (lifecycle_fd, fd, legacy_fd), script.parent.parent)
     finally:
+        if legacy_fd is not None:
+            os.close(legacy_fd)
+        if legacy_dfd is not None:
+            os.close(legacy_dfd)
         if fd is not None:
             os.close(fd)
         if dfd is not None:
