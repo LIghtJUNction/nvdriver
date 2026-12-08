@@ -35,6 +35,7 @@ SOURCE = Path(__file__).resolve().parents[1] / "tools" / "dev_reload.sh"
 # One executable serves the fake privileged commands. Every filesystem mutation
 # below names a fixed fixture path or first verifies containment in the fixture.
 FIXTURE = r'''
+import fcntl
 import importlib.util
 import json
 import os
@@ -70,9 +71,33 @@ def inside(path):
     return result
 
 def children(argv, **kwargs):
-    inherited = os.environ.get("NV_RS_DEV_RELOAD_LOCK_FD")
-    keep = (int(inherited),) if inherited is not None else ()
+    keep = tuple(int(os.environ[name]) for name in
+                 ("NV_RS_LIFECYCLE_LOCK_FD", "NV_RS_DEV_RELOAD_LOCK_FD")
+                 if name in os.environ)
     return subprocess.run(argv, check=False, pass_fds=keep, **kwargs).returncode
+
+def check_inherited_locks():
+    # Every command reached from a locked reload must retain both real open
+    # file descriptions. An independent open must still be unable to lock it.
+    for name, directory in (("NV_RS_LIFECYCLE_LOCK_FD", "nvdriver-lifecycle"),
+                            ("NV_RS_DEV_RELOAD_LOCK_FD", "nvidia-rs-dev-reload")):
+        value = os.environ.get(name)
+        if value is None:
+            if name == "NV_RS_LIFECYCLE_LOCK_FD" and "NV_RS_DEV_RELOAD_LOCK_FD" in os.environ:
+                raise RuntimeError("reload command lost the lifecycle lock")
+            continue
+        info = os.fstat(int(value))
+        path = root / "run" / directory / "lock"
+        expected = path.stat(follow_symlinks=False)
+        if (info.st_dev, info.st_ino) != (expected.st_dev, expected.st_ino):
+            raise RuntimeError("command inherited the wrong lock")
+        with path.open("rb") as probe:
+            try:
+                fcntl.flock(probe.fileno(), fcntl.LOCK_EX | fcntl.LOCK_NB)
+            except BlockingIOError:
+                pass
+            else:
+                raise RuntimeError("command inherited an unlocked descriptor")
 
 def before_mutation():
     # The actual journal must already exist before any service/module change.
@@ -111,6 +136,7 @@ def caps_arguments(args):
         stream.write(json.dumps(args) + "\n")
 
 def run(name, args):
+    check_inherited_locks()
     if name == "sudo":
         while args[:1] in (["-n"], ["--"]):
             args = args[1:]
@@ -126,6 +152,7 @@ def run(name, args):
         # Production code stays byte-for-byte unchanged. Only privilege identity
         # and filesystem/PATH roots are relocated in this isolated process.
         helper.OWNER_UID = os.geteuid()
+        helper.LIFECYCLE_DIR = root / "run/nvdriver-lifecycle"
         helper.STATE_DIR = root / "run/nvidia-rs-dev-reload"
         helper.BOOT_ID = root / "proc/sys/kernel/random/boot_id"
         helper.DEV_DIR = root / "dev"
@@ -178,6 +205,11 @@ def run(name, args):
         inside(args[-1])
         return children([str(root / "bin/cat"), *args])
     if name == "bash":
+        if len(args) == 2 and args[1] == "--nv-rs-lifecycle-locked" and \
+           inside(args[0]) in (root / "install.sh", root / "uninstall.sh"):
+            # Lifecycle tests use tiny fixture-only POSIX scripts at the two
+            # fixed host entry paths; no real installer can reach this branch.
+            return children([str(root / "bin/sh"), *args], cwd=root)
         if len(args) < 2 or args[0] != "tools/bind_dev_nodes.sh" or args[1] not in {"--bind", "--unbind", "--reconcile-caps", "--unbind-caps", "--restore-caps"}:
             return refuse("bash arguments " + repr(args))
         if args[1] in {"--restore-caps", "--reconcile-caps"}:
@@ -292,6 +324,19 @@ def run(name, args):
         print("fixture kernel log")
         return 0
     if name == "fixture-step":
+        if len(args) == 2 and args[0] == "host" and args[1] in {"install", "uninstall"}:
+            if "NV_RS_LIFECYCLE_LOCK_FD" not in os.environ:
+                return refuse("host mutation without lifecycle lock")
+            if "NV_RS_DEV_RELOAD_LOCK_FD" in os.environ:
+                return refuse("host supervisor must not hold a reload journal lock")
+            record("host_" + args[1])
+            (root / "host-ready").touch()
+            if case == "block_host_ignore_term":
+                signal.signal(signal.SIGTERM, signal.SIG_IGN)
+                while not (root / "release-host").exists():
+                    time.sleep(0.02)
+            (root / "host-exited").touch()
+            return 0
         if args == ["health", "pre"]:
             record("health_pre")
             return 1 if case == "health_failure" else 0
@@ -732,6 +777,18 @@ class ReloadGateTests(unittest.TestCase):
         result, events = self.run_case("missing_service")
         self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
         self.assertEqual(events, ["health_pre", "health_pre_unbind", "caps_unbind", "prepare", "prepare_complete", "alias_unbind", "unbind", "rmmod"])
+
+    def test_original_failed_persistence_is_inactive_and_never_restarted(self) -> None:
+        for case, expected_status in (("success", 0), ("holder_inspection_failure", 1)):
+            with self.subTest(case=case):
+                (self.root / "service-state").write_text("failed\n")
+                result, events = self.run_case(case, unload_only=False)
+                self.assertEqual(result.returncode, expected_status, result.stdout + result.stderr)
+                self.assertIn("service_stop", events)
+                self.assertNotIn("service_start", events)
+                self.assertFalse(json.loads((self.root / "first-origin.json").read_text())["persistence_active"])
+                self.assertEqual((self.root / "service-state").read_text(), "inactive\n")
+                self.assertFalse(self.journal.exists())
 
     def test_installed_service_stop_failure_preserves_driver(self) -> None:
         result, events = self.run_case("service_stop_failure")
@@ -1393,6 +1450,8 @@ class ReloadGateTests(unittest.TestCase):
         state_source = Path(os.environ.get("NV_RELOAD_STATE_HELPER", SOURCE.with_name("dev_reload_state.py")))
         state = load_module("reload_real_caps_state", state_source)
         state.OWNER_UID = os.geteuid()
+        state.LIFECYCLE_DIR = nodes.root / "run/nvdriver-lifecycle"
+        state.LIFECYCLE_DIR.mkdir(parents=True, mode=0o700)
         state.STATE_DIR = nodes.root / "run/nvidia-rs-dev-reload"
         state.STATE_DIR.mkdir(parents=True, mode=0o700)
         state.DEV_DIR = nodes.root / "dev"
@@ -1403,8 +1462,11 @@ class ReloadGateTests(unittest.TestCase):
             "etc/systemd/system", "run/systemd/system", "usr/lib/systemd/system", "lib/systemd/system",
         ))
         state.BOOT_ID.write_text("00000000-1111-2222-3333-444444444444\n")
+        lifecycle = os.open(state.LIFECYCLE_DIR / "lock", os.O_RDWR | os.O_CREAT | os.O_EXCL, 0o600)
+        fcntl.flock(lifecycle, fcntl.LOCK_EX | fcntl.LOCK_NB)
         lock = os.open(state.STATE_DIR / "lock", os.O_RDWR | os.O_CREAT | os.O_EXCL, 0o600)
         fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
+        nodes.env["NV_RS_LIFECYCLE_LOCK_FD"] = str(lifecycle)
         nodes.env[state.LOCK_ENV] = str(lock)
         previous_directory = Path.cwd()
         try:
@@ -1430,6 +1492,7 @@ class ReloadGateTests(unittest.TestCase):
         finally:
             os.chdir(previous_directory)
             os.close(lock)
+            os.close(lifecycle)
 
     def test_invalid_capability_cleanup_output_never_authorizes_defaults(self) -> None:
         self.create_restricted_cap()
@@ -1867,9 +1930,11 @@ class ReloadGateTests(unittest.TestCase):
         return process, group
 
     def assert_lock_held(self) -> None:
-        with (self.journal.parent / "lock").open("r+") as lock:
-            with self.assertRaises(BlockingIOError):
-                fcntl.flock(lock.fileno(), fcntl.LOCK_EX | fcntl.LOCK_NB)
+        for path in (self.root / "run/nvdriver-lifecycle/lock", self.journal.parent / "lock"):
+            with self.subTest(lock=path.name, directory=path.parent.name):
+                with path.open("rb") as lock:
+                    with self.assertRaises(BlockingIOError):
+                        fcntl.flock(lock.fileno(), fcntl.LOCK_EX | fcntl.LOCK_NB)
 
     def wait_for_lock_release(self, *, done: Path | None = None) -> None:
         # A killed worker may remain as a zombie. Readiness is its completion
@@ -1877,17 +1942,17 @@ class ReloadGateTests(unittest.TestCase):
         # liveness or the supervisor's already-completed exit status.
         deadline = time.monotonic() + 5
         while True:
-            available = False
-            with (self.journal.parent / "lock").open("r+") as lock:
-                try:
-                    fcntl.flock(lock.fileno(), fcntl.LOCK_EX | fcntl.LOCK_NB)
-                    available = True
-                except BlockingIOError:
-                    pass
+            available = True
+            for path in (self.root / "run/nvdriver-lifecycle/lock", self.journal.parent / "lock"):
+                with path.open("rb") as lock:
+                    try:
+                        fcntl.flock(lock.fileno(), fcntl.LOCK_EX | fcntl.LOCK_NB)
+                    except BlockingIOError:
+                        available = False
             if available and (done is None or done.exists()):
                 return
             if time.monotonic() > deadline:
-                self.fail("worker did not complete and release the reload lock")
+                self.fail("worker did not complete and release both lifecycle and reload locks")
             time.sleep(0.02)
 
     def test_global_lock_blocks_another_bdf_until_the_first_transaction_exits(self) -> None:
@@ -1899,7 +1964,7 @@ class ReloadGateTests(unittest.TestCase):
         second = subprocess.run([str(self.root / "bin/sh"), "tools/dev_reload.sh", "--unload-only"],
                                 cwd=self.root, env=env, text=True, capture_output=True, timeout=5)
         self.assertEqual(second.returncode, 2, second.stdout + second.stderr)
-        self.assertIn("another reload transaction", second.stderr)
+        self.assertIn("another lifecycle or reload transaction", second.stderr)
         self.assertEqual(self.events(), [])
         self.assert_lock_held()
         (self.root / "release-block").touch()
@@ -1939,7 +2004,7 @@ class ReloadGateTests(unittest.TestCase):
             self.assert_lock_held()
             result, events = self.run_case("success", unload_only=False)
             self.assertEqual(result.returncode, 2, result.stdout + result.stderr)
-            self.assertIn("another reload transaction", result.stderr)
+            self.assertIn("another lifecycle or reload transaction", result.stderr)
             self.assertEqual(events, [])
             self.assert_lock_held()
         finally:
@@ -1967,7 +2032,7 @@ class ReloadGateTests(unittest.TestCase):
             self.assert_lock_held()
             result, events = self.run_case("success", unload_only=False)
             self.assertEqual(result.returncode, 2, result.stdout + result.stderr)
-            self.assertIn("another reload transaction", result.stderr)
+            self.assertIn("another lifecycle or reload transaction", result.stderr)
             self.assertEqual(events, [])
             self.assertEqual(self.journal.read_bytes(), saved)
             self.assertEqual((self.root / "service-state").read_text(), "inactive\n")
@@ -1987,6 +2052,148 @@ class ReloadGateTests(unittest.TestCase):
             cwd=self.root, env=self.environment("success"), text=True,
             capture_output=True, timeout=5,
         )
+
+    def write_lifecycle_scripts(self) -> None:
+        for kind in ("install", "uninstall"):
+            (self.root / (kind + ".sh")).write_text(
+                '#!/bin/sh\n'
+                '[ "$#" -eq 1 ] && [ "$1" = --nv-rs-lifecycle-locked ] || exit 97\n'
+                'python3 tools/dev_reload_state.py check-lifecycle-lock || exit "$?"\n'
+                f'fixture-step host {kind}\n'
+            )
+
+    def lifecycle_command(self, kind: str, *settings: str) -> subprocess.CompletedProcess[str]:
+        return subprocess.run(
+            [str(self.root / "bin/python3"), "tools/dev_reload_state.py", "lifecycle", kind, *settings],
+            cwd=self.root, env=self.environment("success"), text=True,
+            capture_output=True, timeout=5,
+        )
+
+    def test_lifecycle_exclusion_is_acquired_before_the_reload_journal(self) -> None:
+        state = self.load_state_module()
+        state.OWNER_UID = os.geteuid()
+        state.LIFECYCLE_DIR = self.root / "run/nvdriver-lifecycle"
+        self.write_lifecycle_scripts()
+        dfd, fd = state.acquire_lifecycle_lock()
+        try:
+            result, events = self.run_case("success")
+            self.assertEqual(result.returncode, 2, result.stdout + result.stderr)
+            self.assertIn("another lifecycle or reload transaction", result.stderr)
+            self.assertEqual(events, [])
+            self.assertFalse(self.journal.parent.exists())
+            for kind in ("install", "uninstall"):
+                result = self.lifecycle_command(kind)
+                self.assertEqual(result.returncode, 2, result.stdout + result.stderr)
+                self.assertIn("another lifecycle or reload transaction", result.stderr)
+            self.assertEqual(self.events(), [])
+            self.assertFalse((self.root / "host-ready").exists())
+        finally:
+            os.close(fd)
+            os.close(dfd)
+        result, events = self.run_case("check", "--check")
+        self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
+        self.assertFalse(self.journal.exists())
+        self.assertEqual(events, ["health_pre", "health_pre_unbind"])
+
+    def test_killed_host_supervisor_leaves_reload_excluded_until_its_worker_exits(self) -> None:
+        self.write_lifecycle_scripts()
+        # Exercise the real Bash parent/worker lifetime. Only the fixed scripts
+        # and every command they call are isolated fixture code.
+        bash = shutil.which("bash")
+        self.assertIsNotNone(bash)
+        (self.root / "bin/bash").unlink()
+        (self.root / "bin/bash").symlink_to(bash)
+        output = (self.root / "host-output").open("w")
+        self.addCleanup(output.close)
+        process = subprocess.Popen(
+            [str(self.root / "bin/python3"), "tools/dev_reload_state.py", "lifecycle", "install"],
+            cwd=self.root, env=self.environment("block_host_ignore_term"),
+            stdout=output, stderr=subprocess.STDOUT, start_new_session=True,
+        )
+        def cleanup_host():
+            (self.root / "release-host").touch()
+            if process.poll() is None:
+                process.kill()
+                process.wait(timeout=5)
+        self.addCleanup(cleanup_host)
+        deadline = time.monotonic() + 5
+        while not (self.root / "host-ready").exists():
+            if process.poll() is not None or time.monotonic() > deadline:
+                self.fail("host transaction did not start: " + (self.root / "host-output").read_text())
+            time.sleep(0.02)
+        self.assertEqual(stat.S_IMODE((self.root / "host-ready").stat().st_mode), 0o644)
+        self.assertEqual(stat.S_IMODE((self.root / "run/nvdriver-lifecycle").stat().st_mode), 0o700)
+        self.assertEqual(stat.S_IMODE((self.root / "run/nvdriver-lifecycle/lock").stat().st_mode), 0o600)
+        self.assertEqual(self.events(), ["host_install"])
+        (self.root / "events.jsonl").unlink()
+        process.kill()
+        self.assertEqual(process.wait(timeout=3), -signal.SIGKILL)
+        try:
+            result, events = self.run_case("success")
+            self.assertEqual(result.returncode, 2, result.stdout + result.stderr)
+            self.assertIn("another lifecycle or reload transaction", result.stderr)
+            self.assertEqual(events, [])
+            self.assertFalse(self.journal.parent.exists())
+            with (self.root / "run/nvdriver-lifecycle/lock").open("rb") as lock:
+                with self.assertRaises(BlockingIOError):
+                    fcntl.flock(lock.fileno(), fcntl.LOCK_EX | fcntl.LOCK_NB)
+            result = self.lifecycle_command("uninstall")
+            self.assertEqual(result.returncode, 2, result.stdout + result.stderr)
+            self.assertEqual(self.events(), [])
+        finally:
+            (self.root / "release-host").touch()
+        deadline = time.monotonic() + 5
+        while True:
+            available = False
+            with (self.root / "run/nvdriver-lifecycle/lock").open("rb") as lock:
+                try:
+                    fcntl.flock(lock.fileno(), fcntl.LOCK_EX | fcntl.LOCK_NB)
+                    available = True
+                except BlockingIOError:
+                    pass
+            if available and (self.root / "host-exited").exists():
+                break
+            if time.monotonic() > deadline:
+                self.fail("host worker did not release the inherited lifecycle lock")
+            time.sleep(0.02)
+        result, events = self.run_case("check", "--check")
+        self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
+        self.assertEqual(events, ["health_pre", "health_pre_unbind"])
+
+    def test_abandon_missing_obeys_an_independent_host_lifecycle_lock(self) -> None:
+        saved, _ = self.pending_reload()
+        (self.driver / BDF).unlink()
+        shutil.rmtree(self.device)
+        state = self.load_state_module()
+        state.OWNER_UID = os.geteuid()
+        state.LIFECYCLE_DIR = self.root / "run/nvdriver-lifecycle"
+        dfd, fd = state.acquire_lifecycle_lock()
+        try:
+            result = self.state_command("abandon-missing")
+            self.assertEqual(result.returncode, 2, result.stdout + result.stderr)
+            self.assertIn("another lifecycle or reload transaction", result.stderr)
+            self.assertEqual(self.journal.read_bytes(), saved)
+        finally:
+            os.close(fd)
+            os.close(dfd)
+        result = self.state_command("abandon-missing")
+        self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
+        self.assertFalse(self.journal.exists())
+
+    def test_journal_descriptor_alone_cannot_authorize_a_state_command(self) -> None:
+        from unittest import mock
+        state = self.load_state_module()
+        state.OWNER_UID = os.geteuid()
+        state.STATE_DIR = self.journal.parent
+        state.LIFECYCLE_DIR = self.root / "run/nvdriver-lifecycle"
+        state.STATE_DIR.mkdir(mode=0o700)
+        lock = os.open(state.STATE_DIR / "lock", os.O_RDWR | os.O_CREAT | os.O_EXCL, 0o600)
+        self.addCleanup(os.close, lock)
+        fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
+        with mock.patch.dict(os.environ, {state.LOCK_ENV: str(lock)}, clear=True):
+            with self.assertRaisesRegex(state.Refusal, "missing inherited lifecycle lock"):
+                state.inherited_lock()
+        self.assertFalse(state.LIFECYCLE_DIR.exists())
 
     def test_abandon_missing_refuses_a_present_saved_gpu(self) -> None:
         saved, _ = self.pending_reload()
@@ -2020,7 +2227,7 @@ class ReloadGateTests(unittest.TestCase):
         process, _ = self.start_blocked()
         result = self.state_command("abandon-missing")
         self.assertEqual(result.returncode, 2, result.stdout + result.stderr)
-        self.assertIn("another reload transaction", result.stderr)
+        self.assertIn("another lifecycle or reload transaction", result.stderr)
         process.terminate()
         self.assertEqual(process.wait(timeout=5), 128 + signal.SIGTERM)
         self.wait_for_lock_release()
@@ -2050,6 +2257,7 @@ class ReloadGateTests(unittest.TestCase):
         self.assertFalse((self.root / "dev/nvidia-uvm").exists())
 
     def test_killed_supervisor_does_not_unlock_a_surviving_command(self) -> None:
+        self.write_lifecycle_scripts()
         process, group = self.start_blocked()
         saved = self.journal.read_bytes()
         process.kill()
@@ -2057,9 +2265,14 @@ class ReloadGateTests(unittest.TestCase):
         self.assert_lock_held()
         result, events = self.run_case("success")
         self.assertEqual(result.returncode, 2, result.stdout + result.stderr)
-        self.assertIn("another reload transaction", result.stderr)
+        self.assertIn("another lifecycle or reload transaction", result.stderr)
         self.assertEqual(events, [])
         self.assert_lock_held()
+        for kind in ("install", "uninstall"):
+            result = self.lifecycle_command(kind)
+            self.assertEqual(result.returncode, 2, result.stdout + result.stderr)
+            self.assertIn("another lifecycle or reload transaction", result.stderr)
+        self.assertFalse((self.root / "host-ready").exists())
         os.killpg(group, signal.SIGTERM)
         self.wait_for_lock_release()
         self.assertEqual(self.journal.read_bytes(), saved)
@@ -2156,7 +2369,9 @@ class ReloadGateTests(unittest.TestCase):
                     unit.write_bytes(unit.read_bytes() + b"# unknown installed contract\n")
                 result, events = self.run_case(case, unload_only=False)
                 self.assertEqual(result.returncode, 2, result.stdout + result.stderr)
-                self.assertIn("mask the inactive", result.stderr)
+                self.assertIn("back up and move its local", result.stderr)
+                self.assertIn("Keep it masked throughout recovery", result.stderr)
+                self.assertIn("restore the backed-up unit", result.stderr)
                 self.assertEqual(events, ["health_pre", "health_pre_unbind"])
                 self.assertFalse(self.journal.exists())
                 self.assert_bound(events)
@@ -2165,9 +2380,14 @@ class ReloadGateTests(unittest.TestCase):
         from unittest import mock
         state = self.load_state_module()
         state.OWNER_UID = os.geteuid()
+        state.LIFECYCLE_DIR = self.root / "run/nvdriver-lifecycle"
+        state.LIFECYCLE_DIR.mkdir(mode=0o700)
         state.STATE_DIR = self.journal.parent
         state.BOOT_ID = self.root / "proc/sys/kernel/random/boot_id"
         state.STATE_DIR.mkdir(mode=0o700)
+        lifecycle = os.open(state.LIFECYCLE_DIR / "lock", os.O_RDWR | os.O_CREAT | os.O_EXCL, 0o600)
+        fcntl.flock(lifecycle, fcntl.LOCK_EX | fcntl.LOCK_NB)
+        self.addCleanup(os.close, lifecycle)
         lock = os.open(state.STATE_DIR / "lock", os.O_RDWR | os.O_CREAT | os.O_EXCL, 0o600)
         fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
         self.addCleanup(os.close, lock)
@@ -2191,7 +2411,7 @@ class ReloadGateTests(unittest.TestCase):
         }
         with mock.patch.object(state, "command", return_value=subprocess.CompletedProcess(
                 ["uname", "-r"], 0, stdout=kernel + "\n")) as uname, \
-             mock.patch.dict(os.environ, {state.LOCK_ENV: str(lock)}):
+             mock.patch.dict(os.environ, {state.LOCK_ENV: str(lock), "NV_RS_LIFECYCLE_LOCK_FD": str(lifecycle)}):
             state.write_plan(data, bdf)
             before = self.journal.stat().st_size
             data["capabilities"]["receipts"] = [

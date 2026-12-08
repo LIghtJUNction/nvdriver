@@ -23,7 +23,8 @@ if ! printf '%s\n' "$NV_RS_DEV_RELOAD_BDF" | grep -qxE '[0-9a-f]{4,8}:[0-9a-f]{2
 fi
 # Reject a missing device before requesting privilege or starting a transaction.
 [ -d "/sys/bus/pci/devices/$NV_RS_DEV_RELOAD_BDF" ] || { echo "refusing: PCI device $NV_RS_DEV_RELOAD_BDF does not exist" >&2; exit 2; }
-# One root supervisor holds the global lock across every child command.
+# The root supervisor acquires the install/uninstall lifecycle lock first,
+# then the recovery-journal lock, and passes both through every child command.
 state() { python3 tools/dev_reload_state.py "$@"; }
 if [ "${1:-}" = --nv-rs-locked ]; then
     shift
@@ -410,7 +411,7 @@ fi
 if [ "$CAPS_PENDING" -ne 0 ]; then
     echo "Capability cleanup was interrupted; keeping its receipts fenced and the recovery journal unchanged." >&2
     [ "$CHECK_ONLY" -eq 0 ] || exit 2
-    # A fresh supervisor acquired the lock before this shell started. Every
+    # A fresh supervisor acquired both locks before this shell started. Every
     # inherited worker from the preceding attempt must have exited first.
     # Restore only against the still-bound, live, admitted original GPU.
     if [ "$LOADED" -eq 1 ] && [ "$bound_at_start" -ne 0 ] && [ -e "$TARGET" ] &&

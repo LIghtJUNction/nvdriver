@@ -9,6 +9,17 @@
 set -euo pipefail
 cd "$(dirname "$(readlink -f "$0")")"
 
+# Build as the original caller. Only the root supervisor can enter the host
+# mutation phase: an environment flag alone cannot bypass its lifecycle lock.
+INSTALL_LOCKED=0
+if [ "${1:-}" = "--nv-rs-lifecycle-locked" ] && [ "$#" -eq 1 ]; then
+  python3 tools/dev_reload_caps.py check-lifecycle-lock
+  INSTALL_LOCKED=1
+elif [ "$#" -ne 0 ]; then
+  echo "Usage: ./install.sh (configure options through environment variables)." >&2
+  exit 2
+fi
+
 RUNNING_KREL=$(uname -r)
 KREL=${KREL:-$RUNNING_KREL}
 if [[ "$KREL" != "$RUNNING_KREL" ]]; then
@@ -132,8 +143,10 @@ install_volta_forever() {
   rm -f "$vf_script"
 }
 
-echo "== build =="
-make modules
+if [ "$INSTALL_LOCKED" = "0" ]; then
+  echo "== build =="
+  make modules
+fi
 KO_FILES=(kernel-open/nvidia_rs.ko)
 HAS_MODESET_KO=0
 HAS_DRM_KO=0
@@ -145,15 +158,26 @@ done
 if [ -f kernel-open/nvidia_rs_modeset.ko ]; then HAS_MODESET_KO=1; fi
 if [ -f kernel-open/nvidia_rs_drm.ko ]; then HAS_DRM_KO=1; fi
 if [ "$BUILD_BRIDGES" = "1" ]; then
-  make uvm-bridge
-  make modeset-bridge
+  if [ "$INSTALL_LOCKED" = "0" ]; then
+    make uvm-bridge
+    make modeset-bridge
+  fi
   KO_FILES+=(
     kernel-open/uvm_bridge/nvidia_rs_uvm_bridge.ko
     kernel-open/modeset_bridge/nvidia_rs_modeset_bridge.ko
   )
 fi
 
-if sb_enabled; then
+# The supervised phase reopens the built artifacts after any sudo handoff.
+# A missing result must still refuse before unloading the running driver.
+for ko in "${KO_FILES[@]}"; do
+  if [ ! -f "$ko" ] || [ ! -r "$ko" ]; then
+    echo "ABORT: built module $ko is missing or unreadable; rebuild before installation." >&2
+    exit 1
+  fi
+done
+
+if [ "$INSTALL_LOCKED" = "0" ] && sb_enabled; then
   echo "== Secure Boot is enabled: signing =="
   if [ ! -r "$MOK_PRIV" ] && ! sudo test -r "$MOK_PRIV"; then
     echo "ABORT: Secure Boot is on and no MOK private key at $MOK_PRIV." >&2
@@ -170,6 +194,48 @@ if sb_enabled; then
     sudo "$SIGN_FILE" sha256 "$MOK_PRIV" "$MOK_DER" "$ko"
     modinfo -F signer "$ko" | grep -q . || { echo "ABORT: signing $ko failed" >&2; exit 1; }
   done
+fi
+
+# Firmware extraction writes only checkout output, so it stays with the build
+# user. The remaining phase holds the lifecycle lock through verification and
+# persistence recovery, regardless of device-node binding preferences.
+# Auto-extract packed pre-GSP firmware (GV100 / Maxwell / Pascal) from the local
+# 580.178.04 nv-kernel.o_binary when present, so first-open bring-up works out of the box.
+if [ "$INSTALL_LOCKED" = "0" ] && [ "$EXTRACT_FIRMWARE" = "1" ] && [ -f tools/extract_gv100_firmware.py ]; then
+  if [ ! -f target/firmware/nvidia-rs/580.178.04/gv100.fw ]; then
+    for cand in \
+      /usr/src/nvidia-srv-580.178.04/nvidia/nv-kernel.o_binary \
+      /usr/src/nvidia-580.178.04/nvidia/nv-kernel.o_binary \
+      /usr/src/nvidia*/nvidia/nv-kernel.o_binary; do
+      if [ -r "$cand" ]; then
+        echo "Extracting pre-GSP firmware packs (GV100 + Maxwell/Pascal) from $cand ..."
+        python3 tools/extract_gv100_firmware.py --rm-object "$cand" --family all || \
+          echo "WARN: firmware extraction from $cand did not match 580.178.04 digest; continuing." >&2
+        break
+      fi
+    done
+  fi
+fi
+
+if [ "$INSTALL_LOCKED" = "0" ]; then
+  sudo -- python3 tools/dev_reload_caps.py lifecycle install \
+    --set KREL "$KREL" \
+    --set STANDALONE_DESKTOP "$STANDALONE_DESKTOP" \
+    --set LOAD_DESKTOP_KMS "$LOAD_DESKTOP_KMS" \
+    --set BUILD_BRIDGES "$BUILD_BRIDGES" \
+    --set BIND_DEV_NODES "$BIND_DEV_NODES" \
+    --set CONFIGURE_MODPROBE "$CONFIGURE_MODPROBE" \
+    --set CONFIGURE_UDEV "$CONFIGURE_UDEV" \
+    --set UNLOAD_STOCK "$UNLOAD_STOCK" \
+    --set EXTRACT_FIRMWARE "$EXTRACT_FIRMWARE" \
+    --set MODPROBE_ARGS "$MODPROBE_ARGS"
+  install_volta_forever
+  exit 0
+fi
+
+if ! sudo bash tools/bind_dev_nodes.sh --check-recovery; then
+  echo "ABORT: reload recovery checks failed; installation stopped before service, device, module or host configuration changes. Resolve the reported error and retry ./install.sh." >&2
+  exit 1
 fi
 
 if [ "$BIND_DEV_NODES" = "1" ]; then
@@ -234,23 +300,6 @@ if grep -q '^nvidia_rs ' <<<"$module_list"; then
 fi
 
 echo "== install =="
-# Auto-extract packed pre-GSP firmware (GV100 / Maxwell / Pascal) from the local
-# 580.178.04 nv-kernel.o_binary when present, so first-open bring-up works out of the box.
-if [ "$EXTRACT_FIRMWARE" = "1" ] && [ -f tools/extract_gv100_firmware.py ]; then
-  if [ ! -f target/firmware/nvidia-rs/580.178.04/gv100.fw ]; then
-    for cand in \
-      /usr/src/nvidia-srv-580.178.04/nvidia/nv-kernel.o_binary \
-      /usr/src/nvidia-580.178.04/nvidia/nv-kernel.o_binary \
-      /usr/src/nvidia*/nvidia/nv-kernel.o_binary; do
-      if [ -r "$cand" ]; then
-        echo "Extracting pre-GSP firmware packs (GV100 + Maxwell/Pascal) from $cand ..."
-        python3 tools/extract_gv100_firmware.py --rm-object "$cand" --family all || \
-          echo "WARN: firmware extraction from $cand did not match 580.178.04 digest; continuing." >&2
-        break
-      fi
-    done
-  fi
-fi
 # Install any extracted ROM/firmware packs (tools/extract_gv100_firmware.py writes
 # under target/firmware) so first-open PMU/SEC2 bring-up finds them.
 if [ -d target/firmware/nvidia-rs ]; then
@@ -441,5 +490,3 @@ if [ "$DEVICE_BIND_STATUS" -ne 0 ]; then
 fi
 [ "$VERIFY_STATUS" -eq 0 ] || exit "$VERIFY_STATUS"
 echo "nvdriver installed and verified."
-
-install_volta_forever

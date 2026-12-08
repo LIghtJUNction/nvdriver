@@ -11,6 +11,17 @@ set -euo pipefail
 UNLOAD=${UNLOAD:-1}
 REMOVE_FIRMWARE=${REMOVE_FIRMWARE:-0}
 
+SOURCE_DIR=$(cd -- "$(dirname -- "${BASH_SOURCE[0]}")" && pwd)
+if [ "${1:-}" = "--nv-rs-lifecycle-locked" ] && [ "$#" -eq 1 ]; then
+  python3 "$SOURCE_DIR/tools/dev_reload_caps.py" check-lifecycle-lock
+elif [ "$#" -eq 0 ]; then
+  exec sudo -- python3 "$SOURCE_DIR/tools/dev_reload_caps.py" lifecycle uninstall \
+    --set UNLOAD "$UNLOAD" --set REMOVE_FIRMWARE "$REMOVE_FIRMWARE"
+else
+  echo "Usage: ./uninstall.sh (set UNLOAD=0 or REMOVE_FIRMWARE=1 if needed)." >&2
+  exit 2
+fi
+
 have_systemd() { command -v systemctl >/dev/null 2>&1; }
 
 check_reload_recovery() {
@@ -168,9 +179,9 @@ cleanup_dev_nodes() {
   fi
 }
 
-# Check even stock-driver and core-absent rollback paths before stopping a
-# service or removing recovery tools. Full unbind checks again and holds the
-# same coordination locks while it changes device paths.
+# The lifecycle supervisor remains locked through the final file removal.
+# Check journals and older reload workers even on stock-driver/core-absent
+# rollback paths before stopping services or removing recovery tools.
 if ! check_reload_recovery; then
   echo "ABORT: reload recovery checks failed; uninstall stopped before service or device changes. Resolve the reported error and retry ./uninstall.sh." >&2
   exit 1
