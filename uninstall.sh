@@ -39,13 +39,29 @@ if [ "$UNLOAD" = "1" ]; then
   fi
   # bind mounts the service did not own (e.g. from install.sh's own --bind)
   for f in /dev/nvidia[0-9]* /dev/nvidiactl /dev/nvidia-uvm /dev/nvidia-modeset; do
-    if mountpoint -q "$f" 2>/dev/null; then
+    # This fallback also runs without an installed helper, so resolve its source here.
+    case "${f##*/}" in
+      nvidiactl) source=/dev/nvidia-rs-rmapi-ctl ;;
+      nvidia-uvm) source=/dev/nvidia-rs-uvm ;;
+      nvidia-modeset) source=/dev/nvidia-rs-modeset ;;
+      nvidia*)
+        index=${f#/dev/nvidia}
+        [[ "$index" =~ ^(0|[1-9][0-9]*)$ ]] || continue
+        source="/dev/nvidia-rs-rmapi-gpu$index" ;;
+    esac
+    [ ! -L "$f" ] || continue
+    if mountpoint --nofollow -q -- "$f" 2>/dev/null; then
+      if [ -L "$source" ] || [ ! -c "$source" ] || [ ! -c "$f" ] ||
+          [ ! "$source" -ef "$f" ]; then
+        echo "WARN: preserving unrelated or unverified mount at $f." >&2
+        continue
+      fi
       sudo umount "$f" 2>/dev/null || true
     fi
     # Remove regular-file placeholders created by bind_dev_nodes.sh (including
     # those already unmounted by nvdriver-devnodes.service); preserve real char
     # devices, symlinks, and anything still mounted.
-    if ! mountpoint -q "$f" 2>/dev/null && [ -f "$f" ] && [ ! -c "$f" ] && [ ! -L "$f" ]; then
+    if ! mountpoint --nofollow -q -- "$f" 2>/dev/null && [ -f "$f" ] && [ ! -c "$f" ] && [ ! -L "$f" ]; then
       sudo rm -f -- "$f"
     fi
   done

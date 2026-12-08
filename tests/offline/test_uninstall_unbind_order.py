@@ -23,7 +23,7 @@ lsmod() {
     cat /work/modules
 }
 systemctl() { return 0; }
-mountpoint() { return 1; }
+mountpoint() { [ "$ALIAS_CASE" != none ] && [ "${@: -1}" = /dev/nvidia0 ]; }
 dkms() { return 0; }
 sudo() {
     case "$1" in
@@ -51,6 +51,7 @@ sudo() {
         rmmod)
             printf 'rmmod:%s\n' "$2" >> /work/events
             [ "$FAIL_RMMOD" != "$2" ] ;;
+        umount) printf 'alias-umount:%s\n' "${@: -1}" >> /work/events ;;
         rmdir) return 0 ;;
         udevadm) return 0 ;;
         *) printf 'unexpected:%s\n' "$*" >> /work/events; return 98 ;;
@@ -79,7 +80,8 @@ class UninstallUnbindOrder(unittest.TestCase):
                  unload='1', fail_unbind='0', fail_rmmod='', dangling=False,
                  fuser_busy='0', fail_bind='0', fuser_missing='0', fuser_late='0',
                  stop_persistenced=None, fail_initial_lsmod='0', compat_chardev=None,
-                 fuser_stock_rm='0', stock_state='Live', stock_bound=True):
+                 fuser_stock_rm='0', stock_state='Live', stock_bound=True,
+                 alias_case='none'):
         with tempfile.TemporaryDirectory() as td:
             work = Path(td)
             driver = work / 'sys/bus/pci/drivers/nvidia_rs'
@@ -103,7 +105,13 @@ class UninstallUnbindOrder(unittest.TestCase):
             (work / 'modules').write_text(''.join(f'{m} 4096 2\n' for m in modules))
             (work / 'hooks.sh').write_text(HOOKS)
             (work / 'events').touch()
-            shutil.copyfile(ROOT / 'uninstall.sh', work / 'uninstall.sh')
+            source = (ROOT / 'uninstall.sh').read_text()
+            if alias_case == 'same-rdev':
+                # Unprivileged namespaces cannot create a second character inode.
+                # Use equal-rdev regular stand-ins for this inode-only case; the
+                # other cases exercise the real character-device predicates.
+                source = source.replace(' -c ', ' -f ')
+            (work / 'uninstall.sh').write_text(source)
             command = [shutil.which('bwrap'), '--unshare-all', '--die-with-parent',
                        '--cap-drop', 'ALL', '--ro-bind', '/usr', '/usr',
                        *[a for d in INSTALL_DIRS for a in ('--tmpfs', d)],
@@ -124,7 +132,22 @@ class UninstallUnbindOrder(unittest.TestCase):
                        '--setenv', 'FAIL_BIND', fail_bind,
                        '--setenv', 'FUSER_MISSING', fuser_missing,
                        '--setenv', 'FUSER_LATE', fuser_late,
-                       '/bin/bash', '/work/uninstall.sh']
+                       '--setenv', 'ALIAS_CASE', alias_case]
+            if alias_case != 'none':
+                if alias_case not in ('missing-source', 'source-symlink', 'same-rdev'):
+                    command += ['--dev-bind', '/dev/null', '/dev/nvidia-rs-rmapi-gpu0']
+                if alias_case in ('owned', 'foreign', 'missing-source', 'source-symlink'):
+                    node = '/dev/zero' if alias_case == 'foreign' else '/dev/null'
+                    command += ['--dev-bind', node, '/dev/nvidia0']
+            setup = {
+                'same-rdev': 'touch /dev/nvidia0 /dev/nvidia-rs-rmapi-gpu0; '
+                             '[ ! /dev/nvidia0 -ef /dev/nvidia-rs-rmapi-gpu0 ] || exit 90; '
+                             '[ "$(stat -c %t:%T /dev/nvidia0)" = '
+                             '"$(stat -c %t:%T /dev/nvidia-rs-rmapi-gpu0)" ] || exit 91; ',
+                'source-symlink': 'ln -s /dev/nvidia0 /dev/nvidia-rs-rmapi-gpu0; ',
+                'target-symlink': 'ln -s /dev/nvidia-rs-rmapi-gpu0 /dev/nvidia0; ',
+            }.get(alias_case, '')
+            command += ['/bin/bash', '-c', setup + 'exec /bin/bash /work/uninstall.sh']
             proc = subprocess.run(command, capture_output=True, text=True, timeout=15)
             events = (work / 'events').read_text().splitlines()
             self.assertEqual(proc.returncode, 0, proc.stderr)
@@ -132,8 +155,19 @@ class UninstallUnbindOrder(unittest.TestCase):
             if stop_persistenced is not None:
                 stops = events.count('service:systemctl stop nvidia-persistenced')
                 self.assertEqual(stops, int(stop_persistenced), events)
+            alias_unmounts = [e for e in events if e.startswith('alias-umount:')]
+            self.assertEqual(alias_unmounts,
+                             ['alias-umount:/dev/nvidia0'] if alias_case == 'owned' else [], events)
             operations = [e for e in events if e.startswith(('unbind:', 'bind:', 'rmmod:'))]
             return operations, proc.stderr
+
+    def test_manual_cleanup_only_unmounts_the_owned_inode(self):
+        for alias_case in ('owned', 'foreign', 'same-rdev', 'missing-source',
+                           'source-symlink', 'target-symlink'):
+            with self.subTest(alias_case=alias_case):
+                _, stderr = self.exercise(modules=[], devices=(), alias_case=alias_case)
+                if alias_case not in ('owned', 'target-symlink'):
+                    self.assertIn('preserving unrelated or unverified mount', stderr)
 
     def test_every_bound_gpu_is_unbound_before_core_removal(self):
         ops, _ = self.exercise()
