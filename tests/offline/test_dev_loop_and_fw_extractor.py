@@ -96,13 +96,13 @@ class TestDevLoopScripts(unittest.TestCase):
         self.assertIn("bash tools/bind_dev_nodes.sh --bind", proc.stdout)
         self.assertIn("health:post", proc.stdout)
 
-    def test_dev_reload_stops_when_udev_settle_fails(self):
+    def test_dev_reload_reports_settle_failure_after_alias_restore(self):
         for status in (1, 124):
             with self.subTest(status=status):
                 proc = self.exercise_reload(settle_status=status)
                 self.assertNotEqual(proc.returncode, 0)
                 self.assertIn("udev settle failed", proc.stderr)
-                self.assertNotIn("bash tools/bind_dev_nodes.sh --bind", proc.stdout)
+                self.assertIn("bash tools/bind_dev_nodes.sh --bind", proc.stdout)
                 self.assertNotIn("health:post", proc.stdout)
 
 
