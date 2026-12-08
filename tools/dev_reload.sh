@@ -174,6 +174,11 @@ sudo insmod "$KO" "$@" || { echo "insmod failed"; sudo journalctl -k --no-pager 
 restore_persistence() {
     [ "$PERSISTED" -ne 0 ] || return 0
     PERSISTED=0
+    # A daemon start can open GPU nodes, so recheck passive host safety first.
+    if ! sh tools/dev_health.sh pre; then
+        echo "unsafe host after core reload; not restarting nvidia-persistenced" >&2
+        return 1
+    fi
     if ! sudo systemctl start nvidia-persistenced 2>/dev/null ||
        ! systemctl is-active --quiet nvidia-persistenced 2>/dev/null; then
         echo "failed to restore nvidia-persistenced after core reload" >&2

@@ -47,7 +47,7 @@ class TestDevLoopScripts(unittest.TestCase):
 
     def exercise_reload(self, persisted=False, bind_status=0, health_status=0,
                         start_status=0, verify_status=0, insmod_status=0,
-                        fresh=False, display_status=None):
+                        fresh=False, display_status=None, restore_health_status=0):
         with tempfile.TemporaryDirectory() as td:
             root = Path(td)
             tools = root / "tools"
@@ -67,6 +67,7 @@ class TestDevLoopScripts(unittest.TestCase):
             (root / "driver.ko").touch()
             (tools / "dev_health.sh").write_text(
                 'printf "health:%s\\n" "$1" >> "$TEST_ROOT/services.log"\n'
+                'if [ "$1" = pre ] && [ -e "$TEST_ROOT/inserted" ]; then exit "$TEST_RESTORE_HEALTH_STATUS"; fi\n'
                 '[ "$1" != post ] || exit "$TEST_HEALTH_STATUS"\n')
             source = (REPO / "tools/dev_reload.sh").read_text()
             for name in ("sys", "proc", "dev"):
@@ -78,7 +79,7 @@ class TestDevLoopScripts(unittest.TestCase):
                 'rmmod) rm -r "$TEST_ROOT/sys/module/$2" ;;\n'
                 'insmod) printf "%s\\n" "$*"; case "$2" in\n'
                 '*nvidia_rs_modeset.ko) exit "$TEST_DISPLAY_STATUS" ;; esac\n'
-                'exit "$TEST_INSMOD_STATUS" ;;\n'
+                '[ "$TEST_INSMOD_STATUS" -ne 0 ] || touch "$TEST_ROOT/inserted"; exit "$TEST_INSMOD_STATUS" ;;\n'
                 'bash) printf "%s\\n" "$*"; [ "$3" != --bind ] || exit "$TEST_BIND_STATUS" ;;\n'
                 'systemctl) shift; exec systemctl "$@" ;;\n'
                 'esac\n',
@@ -100,7 +101,8 @@ class TestDevLoopScripts(unittest.TestCase):
                        TEST_BIND_STATUS=str(bind_status), TEST_HEALTH_STATUS=str(health_status),
                        TEST_START_STATUS=str(start_status), TEST_VERIFY_STATUS=str(verify_status),
                        TEST_INSMOD_STATUS=str(insmod_status),
-                       TEST_DISPLAY_STATUS=str(display_status or 0))
+                       TEST_DISPLAY_STATUS=str(display_status or 0),
+                       TEST_RESTORE_HEALTH_STATUS=str(restore_health_status))
             proc = subprocess.run(
                 ["sh", str(script), "driver.ko", "uvm_sysfs_compat=0"],
                 env=env, capture_output=True, text=True, timeout=5,
@@ -135,6 +137,15 @@ class TestDevLoopScripts(unittest.TestCase):
                     self.assertNotIn("health:post", calls)
                 if options.get("start_status") or options.get("verify_status"):
                     self.assertIn("failed to restore nvidia-persistenced", proc.stderr)
+
+    def test_unsafe_replacement_does_not_restart_persistence(self):
+        for options in ({}, {"bind_status": 1}, {"display_status": 1}):
+            with self.subTest(options=options):
+                proc, calls = self.exercise_reload(persisted=True, restore_health_status=1, **options)
+                self.assertNotEqual(proc.returncode, 0)
+                self.assertEqual(calls.count("health:pre"), 2, calls)
+                self.assertNotIn("start nvidia-persistenced", calls)
+                self.assertNotIn("health:post", calls)
 
     def test_fresh_load_does_not_restart_persistence(self):
         proc, calls = self.exercise_reload(fresh=True)
