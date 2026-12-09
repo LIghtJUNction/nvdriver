@@ -25,7 +25,7 @@ lsmod() {
 systemctl() { return 0; }
 mountpoint() {
     case "$ALIAS_CASE" in
-        custom-owned|custom-foreign|custom-same-rdev) [ "${@: -1}" = /dev/nvidia0-backup ] || return 1 ;;
+        custom-owned|custom-foreign|custom-same-rdev|custom-missing-source) [ "${@: -1}" = /dev/nvidia0-backup ] || return 1 ;;
         none) return 1 ;;
         *) [ "${@: -1}" = /dev/nvidia0 ] || return 1 ;;
     esac
@@ -112,12 +112,18 @@ class UninstallUnbindOrder(unittest.TestCase):
                  stop_persistenced=None, fail_initial_lsmod='0', compat_chardev=None,
                  fuser_stock_rm='0', stock_state='Live', stock_bound=True,
                  alias_case='none', check_placeholders=False, expected_rc=0,
-                 fuser_match_node='', fuser_same_rdev=False):
+                 fuser_match_node='', fuser_same_rdev=False,
+                 missing_private_source=False, custom_registry_name='zero'):
         with tempfile.TemporaryDirectory() as td:
             work = Path(td)
             driver = work / 'sys/bus/pci/drivers/nvidia_rs'
             driver.mkdir(parents=True)
             (work / 'etc').mkdir()
+            if custom_registry_name is not None:
+                rdev = os.stat('/dev/zero').st_rdev
+                registry = work / f'sys/dev/char/{os.major(rdev)}:{os.minor(rdev)}'
+                registry.mkdir(parents=True)
+                (registry / 'uevent').write_text(f'DEVNAME={custom_registry_name}\n')
             (work / 'proc-modules').write_text(
                 f'nvidia 4096 0 - {stock_state} 0x0\n' if 'nvidia' in modules else '')
             if 'nvidia' in modules and stock_bound:
@@ -180,15 +186,17 @@ class UninstallUnbindOrder(unittest.TestCase):
             if fuser_match_node:
                 # Private fixture devices; never open a host GPU node.
                 command += ['--dev-bind', '/dev/zero', '/dev/nvidia0-backup',
-                            '--dev-bind', '/dev/null', '/dev/nvidiactl',
-                            '--dev-bind', '/dev/null', '/dev/nvidia-rs-rmapi-gpu0']
+                            '--dev-bind', '/dev/null', '/dev/nvidiactl']
+                if not missing_private_source:
+                    command += ['--dev-bind', '/dev/null', '/dev/nvidia-rs-rmapi-gpu0']
             if alias_case != 'none':
-                if alias_case not in ('missing-source', 'source-symlink', 'same-rdev', 'custom-same-rdev'):
+                if alias_case not in ('missing-source', 'source-symlink', 'same-rdev',
+                                      'custom-same-rdev', 'custom-missing-source'):
                     command += ['--dev-bind', '/dev/null', '/dev/nvidia-rs-rmapi-gpu0']
                 if alias_case in ('owned', 'owned-busy', 'owned-stack', 'foreign', 'missing-source', 'source-symlink'):
                     node = '/dev/zero' if alias_case == 'foreign' else '/dev/null'
                     command += ['--dev-bind', node, '/dev/nvidia0']
-                if alias_case in ('custom-owned', 'custom-foreign'):
+                if alias_case in ('custom-owned', 'custom-foreign', 'custom-missing-source'):
                     node = '/dev/null' if alias_case == 'custom-owned' else '/dev/zero'
                     command += ['--dev-bind', node, '/dev/nvidia0-backup']
             setup = {
@@ -260,6 +268,13 @@ class UninstallUnbindOrder(unittest.TestCase):
     def test_custom_foreign_mount_is_preserved(self):
         ops, _ = self.exercise(modules=[CORE], devices=(), alias_case='custom-foreign')
         self.assertEqual(ops, ['rmmod:nvidia_rs'])
+
+    def test_custom_mount_without_private_path_blocks_teardown(self):
+        for name in ('nvidia-rs-rmapi-gpu0', None):
+            with self.subTest(registration=name):
+                _, stderr = self.exercise(modules=[CORE], alias_case='custom-missing-source',
+                                          custom_registry_name=name, expected_rc=1)
+                self.assertIn('custom nvdriver mount', stderr)
 
     def test_cleanup_removes_only_empty_regular_placeholders(self):
         self.exercise(modules=[], devices=(), check_placeholders=True)
@@ -369,6 +384,17 @@ class UninstallUnbindOrder(unittest.TestCase):
                                             fuser_same_rdev=True)
                 self.assertEqual(ops, [])
                 self.assertIn('has open clients', stderr)
+
+    def test_custom_holder_without_private_path_blocks_unbind(self):
+        for modules, compat in (([CORE], None), ([CORE, 'nvidia'], 'N')):
+            for name in ('nvidia-rs-rmapi-gpu0', None):
+                with self.subTest(modules=modules, registration=name):
+                    ops, stderr = self.exercise(
+                        modules=modules, compat_chardev=compat,
+                        fuser_match_node='/dev/nvidia0-backup',
+                        missing_private_source=True, custom_registry_name=name)
+                    self.assertEqual(ops, [])
+                    self.assertIn('has open clients', stderr)
 
     def test_canonical_control_alias_is_still_a_client(self):
         ops, stderr = self.exercise(modules=[CORE], devices=(),

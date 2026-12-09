@@ -29,14 +29,24 @@ stock_rm_live() {
 # A device number is evidence for a conservative refusal/client scan, not
 # authorization to unmount a path. Treat a failed inspection as uncertain.
 possibly_private_gpu() {
-  local alias_rdev candidate candidate_rdev
+  local alias_rdev candidate candidate_rdev device_key devname
   alias_rdev=$(stat -L --format='%t:%T' -- "$1") || return 0
   for candidate in /dev/nvidia-rs-rmapi-gpu[0-9]*; do
     [ ! -L "$candidate" ] && [ -c "$candidate" ] || continue
     candidate_rdev=$(stat --format='%t:%T' -- "$candidate") || return 0
     [ "$candidate_rdev" != "$alias_rdev" ] || return 0
   done
-  return 1
+  # The original pathname can disappear while a custom device inode survives.
+  # Consult the kernel's current registration, not just the /dev inventory.
+  # A missing or NVIDIA registration is not evidence of an unrelated device.
+  [[ "$alias_rdev" =~ ^[0-9a-fA-F]+:[0-9a-fA-F]+$ ]] || return 0
+  printf -v device_key '%d:%d' "0x${alias_rdev%:*}" "0x${alias_rdev#*:}" || return 0
+  devname=$(grep -m1 '^DEVNAME=' "/sys/dev/char/$device_key/uevent" 2>/dev/null) || return 0
+  case "$devname" in
+    DEVNAME=|DEVNAME=nvidia*) return 0 ;;
+    DEVNAME=*) return 1 ;;
+    *) return 0 ;;
+  esac
 }
 
 if [ "$UNLOAD" = "1" ]; then
@@ -62,11 +72,11 @@ if [ "$UNLOAD" = "1" ]; then
         index=${f#/dev/nvidia}
         if ! [[ "$index" =~ ^(0|[1-9][0-9]*)$ ]]; then
           # A custom numeric alias may be a real GPU bind mount. Never
-          # unmount a user-defined path automatically; refuse verified ones.
+          # unmount a user-defined path automatically; refuse possible nvdriver mounts.
           if [ ! -L "$f" ] && [ -c "$f" ] &&
               mountpoint --nofollow -q -- "$f" 2>/dev/null &&
               possibly_private_gpu "$f"; then
-            echo "ERROR: custom nvdriver mount at $f; detach it before retrying." >&2
+            echo "ERROR: custom nvdriver mount or unverified device at $f; detach it before retrying." >&2
             cleanup_failed=1
           fi
           continue
