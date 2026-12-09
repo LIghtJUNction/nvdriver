@@ -51,6 +51,8 @@ step clippy cargo clippy --workspace --all-targets -- -D warnings
 step test cargo test --workspace
 step test_uninstall_unbind_order python3 tests/offline/test_uninstall_unbind_order.py
 step gsp_firmware_store python3 tests/offline/test_gsp_firmware_store.py
+step test_bind_dev_nodes python3 tests/offline/test_dev_loop_and_fw_extractor.py TestBindDevNodesArguments
+step test_unbind_canonical_aliases python3 tests/offline/test_bind_dev_nodes_selection.py AliasSelectionTests.test_unbind_ignores_noncanonical_gpu_names
 step test_r580_userspace_receipt python3 tools/test_prepare_r580_userspace_receipt.py
 step nvdriverctl python3 tools/test_nvdriverctl.py
 step dev_reload_gate python3 tools/test_dev_reload_gate.py

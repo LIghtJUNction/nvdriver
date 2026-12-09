@@ -2167,6 +2167,29 @@ printf() {
                 self.assertFalse(self.caps_mutations())
                 self.assertFalse(directory.exists())
 
+    def test_unbind_ignores_noncanonical_gpu_names(self):
+        result = self.run_helper("nvidia0")
+        self.assertEqual(result.returncode, 0, result.stderr)
+        self.cap.unlink()
+        (self.root / "dev/nvidia-caps").rmdir()
+        dev = self.root / "dev"
+        (dev / "nvidia12").touch()
+        foreign = [dev / name for name in ("nvidia0-backup", "nvidia1old",
+                   "nvidia01", "nvidia00", "nvidia12.bak")]
+        for path in foreign:
+            path.touch()
+        original = {path: path.stat().st_ino for path in foreign}
+        (self.root / "commands.jsonl").unlink()
+        result = self.invoke("--unbind")
+        self.assertEqual(result.returncode, 0, result.stderr)
+        self.assertFalse((dev / "nvidia0").exists())
+        self.assertFalse((dev / "nvidia12").exists())
+        self.assertEqual(self.mounted(), {})
+        self.assertEqual({path: path.stat().st_ino for path in foreign}, original)
+        for command in ("umount", "rm"):
+            for row in self.device_calls(command):
+                self.assertTrue(all(str(path) not in row[1:] for path in foreign))
+
     def test_full_unbind_absent_caps_still_removes_aliases_without_device_table(self):
         result = self.run_helper("nvidia0")
         self.assertEqual(result.returncode, 0, result.stderr)
