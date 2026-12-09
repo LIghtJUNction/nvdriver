@@ -25,7 +25,7 @@ lsmod() {
 systemctl() { return 0; }
 mountpoint() {
     case "$ALIAS_CASE" in
-        custom-owned|custom-foreign) [ "${@: -1}" = /dev/nvidia0-backup ] || return 1 ;;
+        custom-owned|custom-foreign|custom-same-rdev) [ "${@: -1}" = /dev/nvidia0-backup ] || return 1 ;;
         none) return 1 ;;
         *) [ "${@: -1}" = /dev/nvidia0 ] || return 1 ;;
     esac
@@ -127,7 +127,7 @@ class UninstallUnbindOrder(unittest.TestCase):
             (work / 'hooks.sh').write_text(HOOKS)
             (work / 'events').touch()
             source = (ROOT / 'uninstall.sh').read_text()
-            if alias_case == 'same-rdev':
+            if alias_case in ('same-rdev', 'custom-same-rdev'):
                 # Unprivileged namespaces cannot create a second character inode.
                 # Use equal-rdev regular stand-ins for this inode-only case; the
                 # other cases exercise the real character-device predicates.
@@ -171,7 +171,7 @@ class UninstallUnbindOrder(unittest.TestCase):
                 command += ['--dev-bind', '/dev/zero', '/dev/nvidia0-backup',
                             '--dev-bind', '/dev/null', '/dev/nvidiactl']
             if alias_case != 'none':
-                if alias_case not in ('missing-source', 'source-symlink', 'same-rdev'):
+                if alias_case not in ('missing-source', 'source-symlink', 'same-rdev', 'custom-same-rdev'):
                     command += ['--dev-bind', '/dev/null', '/dev/nvidia-rs-rmapi-gpu0']
                 if alias_case in ('owned', 'owned-busy', 'owned-stack', 'foreign', 'missing-source', 'source-symlink'):
                     node = '/dev/zero' if alias_case == 'foreign' else '/dev/null'
@@ -184,6 +184,10 @@ class UninstallUnbindOrder(unittest.TestCase):
                              '[ ! /dev/nvidia0 -ef /dev/nvidia-rs-rmapi-gpu0 ] || exit 90; '
                              '[ "$(stat -c %t:%T /dev/nvidia0)" = '
                              '"$(stat -c %t:%T /dev/nvidia-rs-rmapi-gpu0)" ] || exit 91; ',
+                'custom-same-rdev': 'touch /dev/nvidia0-backup /dev/nvidia-rs-rmapi-gpu0; '
+                                    '[ ! /dev/nvidia0-backup -ef /dev/nvidia-rs-rmapi-gpu0 ] || exit 90; '
+                                    '[ "$(stat -c %t:%T /dev/nvidia0-backup)" = '
+                                    '"$(stat -c %t:%T /dev/nvidia-rs-rmapi-gpu0)" ] || exit 91; ',
                 'source-symlink': 'ln -s /dev/nvidia0 /dev/nvidia-rs-rmapi-gpu0; ',
                 'target-symlink': 'ln -s /dev/nvidia-rs-rmapi-gpu0 /dev/nvidia0; ',
             }.get(alias_case, '')
@@ -233,6 +237,10 @@ class UninstallUnbindOrder(unittest.TestCase):
 
     def test_custom_owned_mount_blocks_teardown(self):
         _, stderr = self.exercise(modules=[CORE], alias_case='custom-owned', expected_rc=1)
+        self.assertIn('custom nvdriver mount', stderr)
+
+    def test_custom_same_device_number_blocks_teardown(self):
+        _, stderr = self.exercise(modules=[CORE], alias_case='custom-same-rdev', expected_rc=1)
         self.assertIn('custom nvdriver mount', stderr)
 
     def test_custom_foreign_mount_is_preserved(self):

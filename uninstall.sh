@@ -52,8 +52,16 @@ if [ "$UNLOAD" = "1" ]; then
           # unmount a user-defined path automatically; refuse verified ones.
           if [ ! -L "$f" ] && [ -c "$f" ] &&
               mountpoint --nofollow -q -- "$f" 2>/dev/null; then
+            if ! alias_rdev=$(stat --format='%t:%T' -- "$f"); then
+              echo "ERROR: cannot inspect custom device mount at $f." >&2
+              cleanup_failed=1
+              continue
+            fi
             for candidate in /dev/nvidia-rs-rmapi-gpu[0-9]*; do
-              if [ ! -L "$candidate" ] && [ -c "$candidate" ] && [ "$candidate" -ef "$f" ]; then
+              [ ! -L "$candidate" ] && [ -c "$candidate" ] || continue
+              # Device-number equality warrants refusal, never permission to unmount.
+              if ! candidate_rdev=$(stat --format='%t:%T' -- "$candidate") ||
+                  [ "$candidate_rdev" = "$alias_rdev" ]; then
                 echo "ERROR: custom nvdriver mount at $f; detach it before retrying." >&2
                 cleanup_failed=1
                 break
