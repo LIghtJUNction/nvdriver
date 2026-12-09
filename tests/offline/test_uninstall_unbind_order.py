@@ -103,6 +103,12 @@ sudo() {
             require_lock || return
             printf 'rmmod:%s\n' "$2" >> /work/events
             [ "$FAIL_RMMOD" != "$2" ] ;;
+        rm)
+            require_lock || return
+            case "$*" in
+                "rm -f -- /dev/nvidia"[012]) command /usr/bin/rm "${@:2}" ;;
+                *) refuse "$*" ;;
+            esac ;;
         rmdir)
             require_lock || return
             [ "$*" = 'rmdir /etc/systemd/system/nvidia-cdi-refresh.service.d' ] ||
@@ -127,7 +133,7 @@ case "$command" in
         fi
         sudo bash "$@" ;;
     lsmod|systemctl|mountpoint|dkms|sudo) "$command" "$@" ;;
-    fuser|tee|rmmod|rmdir|udevadm) sudo "$command" "$@" ;;
+    fuser|tee|rmmod|rm|rmdir|udevadm) sudo "$command" "$@" ;;
     *) refuse "$command $*" ;;
 esac
 '''
@@ -155,7 +161,7 @@ class UninstallUnbindOrder(unittest.TestCase):
                  fuser_busy='0', fail_bind='0', fuser_missing='0', fuser_late='0',
                  stop_persistenced=None, fail_initial_lsmod='0', compat_chardev=None,
                  fuser_stock_rm='0', stock_state='Live', stock_bound=True,
-                 fail_recovery='0', expected_returncode=0):
+                 fail_recovery='0', expected_returncode=0, check_placeholders=False):
         with tempfile.TemporaryDirectory() as td:
             work = Path(td)
             driver = work / 'sys/bus/pci/drivers/nvidia_rs'
@@ -204,13 +210,24 @@ class UninstallUnbindOrder(unittest.TestCase):
             stub.write_text(COMMAND_WRAPPER)
             stub.chmod(0o700)
             for name in ('sudo', 'bash', 'lsmod', 'systemctl', 'mountpoint', 'dkms',
-                         'fuser', 'tee', 'rmmod', 'rmdir', 'udevadm'):
+                         'fuser', 'tee', 'rmmod', 'rm', 'rmdir', 'udevadm'):
                 (work / 'bin' / name).symlink_to('/work/command-wrapper')
             for name in ('dirname', 'grep', 'cat', 'awk', 'touch', 'python3'):
                 executable = Path('/usr/bin') / name
                 if not executable.is_file():
                     self.skipTest('missing sandbox read utility: ' + name)
                 (work / 'bin' / name).symlink_to(executable)
+            entrypoint = '/work/uninstall.sh'
+            if check_placeholders:
+                (work / 'placeholder-case.sh').write_text(
+                    'printf "keep me\n" > /dev/nvidia0\n'
+                    ': > /dev/nvidia1\n'
+                    '/usr/bin/ln -s nvidia0 /dev/nvidia2\n'
+                    '/bin/bash /work/uninstall.sh || exit $?\n'
+                    '[ "$(cat /dev/nvidia0)" = "keep me" ] || exit 90\n'
+                    '[ ! -e /dev/nvidia1 ] || exit 91\n'
+                    '[ -L /dev/nvidia2 ] || exit 92\n')
+                entrypoint = '/work/placeholder-case.sh'
             command = [shutil.which('bwrap'), '--unshare-all', '--die-with-parent',
                        '--cap-drop', 'ALL', '--ro-bind', '/usr', '/usr',
                        *[a for d in INSTALL_DIRS for a in ('--tmpfs', d)],
@@ -232,7 +249,7 @@ class UninstallUnbindOrder(unittest.TestCase):
                        '--setenv', 'FAIL_BIND', fail_bind,
                        '--setenv', 'FUSER_MISSING', fuser_missing,
                        '--setenv', 'FUSER_LATE', fuser_late,
-                       '/bin/bash', '/work/uninstall.sh']
+                       '/bin/bash', entrypoint]
             proc = subprocess.run(command, capture_output=True, text=True, timeout=15)
             events = (work / 'events').read_text().splitlines()
             self.assertEqual(proc.returncode, expected_returncode, proc.stderr)
@@ -243,6 +260,9 @@ class UninstallUnbindOrder(unittest.TestCase):
                 self.assertEqual(stops, int(stop_persistenced), events)
             operations = [e for e in events if e.startswith(('unbind:', 'bind:', 'rmmod:'))]
             return operations, proc.stderr
+
+    def test_cleanup_removes_only_empty_regular_placeholders(self):
+        self.exercise(modules=[], devices=(), check_placeholders=True)
 
     def test_unresolved_recovery_stops_before_services_or_pci_changes(self):
         ops, stderr = self.exercise(fail_recovery='1', expected_returncode=1,

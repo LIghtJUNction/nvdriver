@@ -49,6 +49,7 @@ optional_step() {
 step fmt cargo fmt --all -- --check
 step clippy cargo clippy --workspace --all-targets -- -D warnings
 step test cargo test --workspace
+step test_uninstall_unbind_order python3 tests/offline/test_uninstall_unbind_order.py
 step gsp_firmware_store python3 tests/offline/test_gsp_firmware_store.py
 step test_r580_userspace_receipt python3 tools/test_prepare_r580_userspace_receipt.py
 step nvdriverctl python3 tools/test_nvdriverctl.py
