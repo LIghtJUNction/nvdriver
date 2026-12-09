@@ -85,10 +85,14 @@ def step_of(rec, *, keep_payload=False):
     elif kind in ("ctl", "gpu") and int(rec["request"], 16) >> 8 & 0xFF == 0x46:
         if nr == 0x2A:
             step = {"kind": "control", "cmd": u32(top, 8), "size": u32(top, 24), "status": u32(top, 28)}
-            if step["cmd"] == INFOROM_OBJECT_VERSION and step["size"] == 5:
-                param_input = bytes.fromhex(rec.get("pin", ""))
-                if len(param_input) == 5:
-                    step["inforom_object"] = param_input[:3].hex()
+            if is_inforom_object(step):
+                # Older or truncated captures may have no complete input buffer.
+                try:
+                    raw_input = bytes.fromhex(rec.get("pin", ""))
+                except (TypeError, ValueError):
+                    raw_input = b""
+                if len(raw_input) == 5:
+                    step["inforom_object"] = raw_input[:3].hex()
         elif nr == 0x2B:
             sz_off, st_off = (32, 40) if len(top) >= 48 else (24, 28)
             step = {"kind": "alloc", "class": u32(top, 12), "size": u32(top, sz_off), "status": u32(top, st_off)}
@@ -98,6 +102,7 @@ def step_of(rec, *, keep_payload=False):
             step = {"kind": "ioctl", "node": kind, "nr": nr, "status": "ok"}
     else:
         step = {"kind": "ioctl", "node": kind, "nr": nr, "status": "ok"}
+    # Linux ioctl success does not imply UVM's embedded RM status is successful.
     if kind == "uvm" and rec["rc"] >= 0 and "rm_status" in rec:
         step["rm_status"] = rec["rm_status"]
     if dur_ns is not None:
@@ -107,12 +112,22 @@ def step_of(rec, *, keep_payload=False):
     return step
 
 
+def is_inforom_object(step):
+    return (step["kind"] == "control" and step.get("cmd") == INFOROM_OBJECT_VERSION
+            and step.get("size") == 5)
+
+
+def has_inforom_selector(step):
+    selector = step.get("inforom_object")
+    return isinstance(selector, str) and re.fullmatch(r"[0-9a-f]{6}", selector) is not None
+
+
 def key(step, use_inforom_object=False, *, include_size=True):
     k = [step["kind"]]
     for f in ("node", "nr", "cmd", "class", "size"):
         if f in step and (f != "size" or include_size):
             k.append(f"{f}={step[f]:#x}" if isinstance(step[f], int) and f in ("cmd", "class") else f"{f}={step[f]}")
-    if use_inforom_object and "inforom_object" in step:
+    if use_inforom_object and is_inforom_object(step) and has_inforom_selector(step):
         k.append(f"inforom_object={step['inforom_object']}")
     return " ".join(k)
 
@@ -290,13 +305,13 @@ def _percentile(sorted_vals, pct):
 def analyze_workload(name, gold, cand, *, masks=None, diff_payload=False):
     """Diff two workloads and return `(issues, metrics)`."""
     masks = masks or {"controls": {}, "allocs": {}}
-    # Older goldens and header-only captures lack the selector. Fall back for
-    # this workload so an unrecorded selector does not turn a match into a diff.
+    # Preserve legacy alignment and divergence labels if either trace lacks
+    # complete selectors for any of its InfoROM object queries.
     use_inforom_object = all(
-        "inforom_object" in s
+        has_inforom_selector(step)
         for steps in (gold, cand)
-        for s in steps
-        if s.get("cmd") == INFOROM_OBJECT_VERSION and s.get("size") == 5
+        for step in steps
+        if is_inforom_object(step)
     )
     gk = [key(s, use_inforom_object) for s in gold]
     ck = [key(s, use_inforom_object) for s in cand]
@@ -318,7 +333,9 @@ def analyze_workload(name, gold, cand, *, masks=None, diff_payload=False):
         if op == "equal":
             for gs, cs, label in zip(gold[g0:g1], cand[c0:c1], gk[g0:g1]):
                 matched_steps += 1
-                rm_status_matches = "rm_status" not in gs or gs["rm_status"] == cs.get("rm_status")
+                rm_status_matches = (gs.get("node") != "uvm" or gs["status"] != "ok"
+                                     or cs["status"] != "ok" or "rm_status" not in gs
+                                     or gs["rm_status"] == cs.get("rm_status"))
                 if gs["status"] == cs["status"] and rm_status_matches:
                     status_matches += 1
                 elif gs["status"] == 0 and cs["status"] == 0x56:
