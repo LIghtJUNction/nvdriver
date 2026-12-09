@@ -89,7 +89,9 @@ run)
     esac
     # Apply the explicit library path to the workload, not the timeout supervisor.
     if [ -n "${NV_CAPTURE_LIBRARY_PATH:-}" ]; then
-        set -- env "LD_LIBRARY_PATH=$NV_CAPTURE_LIBRARY_PATH" "$@"
+        # Pass the path as data and exec the exact argv; env would parse a
+        # workload executable containing "=" as another assignment.
+        set -- bash -p -c 'export LD_LIBRARY_PATH="$1"; shift; exec -- "$@"' _ "$NV_CAPTURE_LIBRARY_PATH" "$@"
     fi
     ${CAPTURE_SUDO:-} env NV_CAPTURE_OUT="$(pwd)/$out" LD_PRELOAD="$(pwd)/$SHIM_DIR/nv_ioctl_capture.so" timeout -k 5 -- "$timeout_s" "$@" \
         > "captures/$name.stdout" 2> "captures/$name.stderr"
