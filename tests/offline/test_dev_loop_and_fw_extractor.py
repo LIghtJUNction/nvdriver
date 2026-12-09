@@ -47,7 +47,8 @@ class TestDevLoopScripts(unittest.TestCase):
 
     def exercise_reload(self, persisted=False, bind_status=0, health_status=0,
                         start_status=0, verify_status=0, insmod_status=0,
-                        fresh=False, display_status=None, restore_health_status=0):
+                        fresh=False, display_status=None, restore_health_status=0,
+                        start_timeout=False):
         with tempfile.TemporaryDirectory() as td:
             root = Path(td)
             tools = root / "tools"
@@ -81,7 +82,7 @@ class TestDevLoopScripts(unittest.TestCase):
                 '*nvidia_rs_modeset.ko) exit "$TEST_DISPLAY_STATUS" ;; esac\n'
                 '[ "$TEST_INSMOD_STATUS" -ne 0 ] || touch "$TEST_ROOT/inserted"; exit "$TEST_INSMOD_STATUS" ;;\n'
                 'bash) printf "%s\\n" "$*"; [ "$3" != --bind ] || exit "$TEST_BIND_STATUS" ;;\n'
-                'systemctl) shift; exec systemctl "$@" ;;\n'
+                'systemctl|timeout) exec "$@" ;;\n'
                 'esac\n',
                 "mountpoint": '[ "$2" = "$TEST_ROOT/dev/nvidia-uvm" ]\n',
                 "systemctl": 'printf "service:%s\\n" "$*" >> "$TEST_ROOT/services.log"\n'
@@ -90,6 +91,11 @@ class TestDevLoopScripts(unittest.TestCase):
                 '  [ "$TEST_PERSISTED" = 1 ] ;;\n'
                 'start) touch "$TEST_ROOT/restarted"; exit "$TEST_START_STATUS" ;;\n'
                 'stop) exit 0 ;;\nesac\n',
+                "timeout": 'printf "timeout:%s %s\\n" "$1" "$2" >> "$TEST_ROOT/services.log"\n'
+                '[ "$*" = "--kill-after=5s 30s systemctl start nvidia-persistenced" ] || exit 2\n'
+                'shift 2\n'
+                'if [ "$TEST_START_TIMEOUT" = 1 ]; then exit 124; fi\n'
+                'exec "$@"\n',
                 "ls": "exit 0\n",
             }
             for name, body in commands.items():
@@ -102,7 +108,8 @@ class TestDevLoopScripts(unittest.TestCase):
                        TEST_START_STATUS=str(start_status), TEST_VERIFY_STATUS=str(verify_status),
                        TEST_INSMOD_STATUS=str(insmod_status),
                        TEST_DISPLAY_STATUS=str(display_status or 0),
-                       TEST_RESTORE_HEALTH_STATUS=str(restore_health_status))
+                       TEST_RESTORE_HEALTH_STATUS=str(restore_health_status),
+                       TEST_START_TIMEOUT=str(int(start_timeout)))
             proc = subprocess.run(
                 ["sh", str(script), "driver.ko", "uvm_sysfs_compat=0"],
                 env=env, capture_output=True, text=True, timeout=5,
@@ -146,6 +153,16 @@ class TestDevLoopScripts(unittest.TestCase):
                 self.assertEqual(calls.count("health:pre"), 2, calls)
                 self.assertNotIn("start nvidia-persistenced", calls)
                 self.assertNotIn("health:post", calls)
+
+    def test_persistence_start_timeout_stops_reload_without_gpu_probe(self):
+        for options in ({}, {"bind_status": 1}, {"display_status": 1}):
+            with self.subTest(options=options):
+                proc, calls = self.exercise_reload(persisted=True, start_timeout=True, **options)
+                self.assertEqual(proc.returncode, 1, proc.stderr)
+                self.assertEqual(calls.count("timeout:--kill-after=5s 30s"), 1, calls)
+                self.assertEqual(calls.count("is-active --quiet nvidia-persistenced"), 1, calls)
+                self.assertNotIn("health:post", calls)
+                self.assertIn("systemd job may still be running", proc.stderr)
 
     def test_fresh_load_does_not_restart_persistence(self):
         proc, calls = self.exercise_reload(fresh=True)

@@ -179,7 +179,15 @@ restore_persistence() {
         echo "unsafe host after core reload; not restarting nvidia-persistenced" >&2
         return 1
     fi
-    if ! sudo systemctl start nvidia-persistenced 2>/dev/null ||
+    # Bound the client wait. A timed-out systemd job may still be active;
+    # fail closed without probing GPU nodes or retrying the start.
+    sudo timeout --kill-after=5s 30s systemctl start nvidia-persistenced 2>/dev/null
+    start_rc=$?
+    if [ "$start_rc" -eq 124 ] || [ "$start_rc" -eq 137 ]; then
+        echo "persistence start timed out; systemd job may still be running; not probing GPU" >&2
+        return 1
+    fi
+    if [ "$start_rc" -ne 0 ] ||
        ! systemctl is-active --quiet nvidia-persistenced 2>/dev/null; then
         echo "failed to restore nvidia-persistenced after core reload" >&2
         return 1
