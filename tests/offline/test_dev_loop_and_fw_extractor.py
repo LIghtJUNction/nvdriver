@@ -314,7 +314,7 @@ class TestBindDevNodesArguments(unittest.TestCase):
 
 class TestSelectedDeviceAliases(unittest.TestCase):
     def exercise(self, args, mounted=(), missing=(), foreign=(), caps=False,
-                 symlink_sources=(), mount_error=0, unmount_error=False):
+                 symlink_sources=(), mount_error=0, unmount_error=False, vanish_after_ctl=False):
         with tempfile.TemporaryDirectory() as td:
             root = Path(td)
             for name in ("dev", "sys", "proc", "bin"):
@@ -354,11 +354,14 @@ class TestSelectedDeviceAliases(unittest.TestCase):
                     '  case " $TEST_MOUNTS " in *" ${path##*/} "*) exit 0;; *) exit 32;; esac\n'
                     'fi\n'
                     'if [ "${0##*/}" = umount ] && [ "$TEST_UNMOUNT_ERROR" = 1 ]; then exit 1; fi\n'
+                    'if [ "$TEST_VANISH" = 1 ] && [ "$0" = "$TEST_ROOT/bin/mount" ]; then\n'
+                    '  case "$*" in */dev/nvidiactl) rm -f "$TEST_ROOT/dev/nvidia-rs-rmapi-gpu12" "$TEST_ROOT/dev/nvidia-rs-modeset";; esac\n'
+                    'fi\n'
                 )
                 command.chmod(0o755)
             env = dict(os.environ, PATH=f"{root}/bin:{os.defpath}", TEST_ROOT=td,
                        TEST_MOUNTS=" ".join(mounted), TEST_MOUNT_ERROR=str(mount_error),
-                       TEST_UNMOUNT_ERROR=str(int(unmount_error)))
+                       TEST_UNMOUNT_ERROR=str(int(unmount_error)), TEST_VANISH=str(int(vanish_after_ctl)))
             proc = subprocess.run(["bash", str(script), *args], env=env,
                                   capture_output=True, text=True, timeout=5)
             log = root / "calls"
@@ -414,6 +417,17 @@ class TestSelectedDeviceAliases(unittest.TestCase):
         self.assertIn("cannot restore selected alias nvidiactl", proc.stderr)
         self.assertTrue(any(line.startswith("mount --bind ") and line.endswith("/dev/nvidia12")
                             for line in calls), calls)
+
+    def test_selected_source_disappearing_after_preflight_is_failure(self):
+        for alias in ("nvidia12", "nvidia-modeset"):
+            with self.subTest(alias=alias):
+                proc, calls = self.exercise(["--bind", "--only", "nvidiactl", alias],
+                                            vanish_after_ctl=True)
+                self.assertNotEqual(proc.returncode, 0, calls)
+                self.assertTrue(any(line.startswith("mount --bind ") and
+                                    line.endswith("/dev/nvidiactl") for line in calls), calls)
+                self.assertFalse(any(line.startswith("mount --bind ") and
+                                     line.endswith("/dev/" + alias) for line in calls), calls)
 
     def test_selection_preserves_capability_provisioning(self):
         proc, calls = self.exercise(["--bind", "--only", "nvidia12"], caps=True)

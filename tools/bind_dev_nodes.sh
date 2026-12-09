@@ -153,10 +153,21 @@ case "$MODE" in
         elif selected nvidiactl; then
             bind_one /dev/nvidia-rs-rmapi-ctl /dev/nvidiactl || record_alias_failure
         fi
+        # Enumerate requested GPU sources even if one disappears after preflight.
+        gpu_sources=(/dev/nvidia-rs-rmapi-gpu[0-9]*)
+        if [ "$SELECTIVE" -eq 1 ]; then
+            gpu_sources=()
+            for alias in "${!SELECTED[@]}"; do
+                case "$alias" in nvidia[0-9]*) gpu_sources+=("$(alias_source "$alias")") ;; esac
+            done
+        fi
         if grep -qE '^\s*195\s+(nvidia-ctl|nvidiactl)$' /proc/devices 2>/dev/null &&
            grep -qE '^\s*195\s+(nvidia-gpu|nvidia)$' /proc/devices 2>/dev/null; then
-            for src in /dev/nvidia-rs-rmapi-gpu[0-9]*; do
-                [ -c "$src" ] || continue
+            for src in "${gpu_sources[@]}"; do
+                if [ ! -c "$src" ]; then
+                    [ "$SELECTIVE" -eq 0 ] || record_alias_failure
+                    continue
+                fi
                 idx="${src#/dev/nvidia-rs-rmapi-gpu}"
                 selected "nvidia${idx}" || continue
                 hex_idx=$(printf '%x' "$idx")
@@ -170,8 +181,11 @@ case "$MODE" in
                 fi
             done
         else
-            for src in /dev/nvidia-rs-rmapi-gpu[0-9]*; do
-                [ -c "$src" ] || continue
+            for src in "${gpu_sources[@]}"; do
+                if [ ! -c "$src" ]; then
+                    [ "$SELECTIVE" -eq 0 ] || record_alias_failure
+                    continue
+                fi
                 idx="${src#/dev/nvidia-rs-rmapi-gpu}"
                 selected "nvidia${idx}" || continue
                 bind_one "$src" "/dev/nvidia${idx}" || record_alias_failure
@@ -180,8 +194,12 @@ case "$MODE" in
         if selected nvidia-uvm; then
             bind_one /dev/nvidia-rs-uvm /dev/nvidia-uvm || record_alias_failure
         fi
-        if selected nvidia-modeset && [ -c /dev/nvidia-rs-modeset ] && [ ! -d /sys/module/nvidia_modeset ]; then
-            bind_one /dev/nvidia-rs-modeset /dev/nvidia-modeset || record_alias_failure
+        if selected nvidia-modeset; then
+            if [ -c /dev/nvidia-rs-modeset ] && [ ! -d /sys/module/nvidia_modeset ]; then
+                bind_one /dev/nvidia-rs-modeset /dev/nvidia-modeset || record_alias_failure
+            elif [ "$SELECTIVE" -eq 1 ]; then
+                record_alias_failure
+            fi
         fi
         caps_major=$(awk '/^Character devices:/{c=1;next} /^Block devices:/{c=0} c && $2 == "nvidia-caps" { print $1; exit }' /proc/devices 2>/dev/null || true)
         if [ -n "$caps_major" ]; then
