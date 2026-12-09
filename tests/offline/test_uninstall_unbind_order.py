@@ -51,7 +51,8 @@ sudo() {
         rmmod)
             printf 'rmmod:%s\n' "$2" >> /work/events
             [ "$FAIL_RMMOD" != "$2" ] ;;
-        umount) printf 'alias-umount:%s\n' "${@: -1}" >> /work/events ;;
+        umount) printf 'alias-umount:%s\n' "${@: -1}" >> /work/events;
+            [ "$ALIAS_CASE" != owned-busy ] ;;
         rm)
             case "$*" in
                 "rm -f -- /dev/nvidia"[012]) command "$@" ;;
@@ -86,7 +87,7 @@ class UninstallUnbindOrder(unittest.TestCase):
                  fuser_busy='0', fail_bind='0', fuser_missing='0', fuser_late='0',
                  stop_persistenced=None, fail_initial_lsmod='0', compat_chardev=None,
                  fuser_stock_rm='0', stock_state='Live', stock_bound=True,
-                 alias_case='none', check_placeholders=False):
+                 alias_case='none', check_placeholders=False, expected_rc=0):
         with tempfile.TemporaryDirectory() as td:
             work = Path(td)
             driver = work / 'sys/bus/pci/drivers/nvidia_rs'
@@ -152,7 +153,7 @@ class UninstallUnbindOrder(unittest.TestCase):
             if alias_case != 'none':
                 if alias_case not in ('missing-source', 'source-symlink', 'same-rdev'):
                     command += ['--dev-bind', '/dev/null', '/dev/nvidia-rs-rmapi-gpu0']
-                if alias_case in ('owned', 'foreign', 'missing-source', 'source-symlink'):
+                if alias_case in ('owned', 'owned-busy', 'foreign', 'missing-source', 'source-symlink'):
                     node = '/dev/zero' if alias_case == 'foreign' else '/dev/null'
                     command += ['--dev-bind', node, '/dev/nvidia0']
             setup = {
@@ -166,24 +167,39 @@ class UninstallUnbindOrder(unittest.TestCase):
             command += ['/bin/bash', '-c', setup + 'exec /bin/bash ' + entrypoint]
             proc = subprocess.run(command, capture_output=True, text=True, timeout=15)
             events = (work / 'events').read_text().splitlines()
-            self.assertEqual(proc.returncode, 0, proc.stderr)
+            self.assertEqual(proc.returncode, expected_rc, proc.stderr)
             self.assertFalse([e for e in events if e.startswith('unexpected:')], events)
             if stop_persistenced is not None:
                 stops = events.count('service:systemctl stop nvidia-persistenced')
                 self.assertEqual(stops, int(stop_persistenced), events)
             alias_unmounts = [e for e in events if e.startswith('alias-umount:')]
             self.assertEqual(alias_unmounts,
-                             ['alias-umount:/dev/nvidia0'] if alias_case == 'owned' else [], events)
+                             ['alias-umount:/dev/nvidia0'] if alias_case in ('owned', 'owned-busy') else [], events)
             operations = [e for e in events if e.startswith(('unbind:', 'bind:', 'rmmod:'))]
+            if expected_rc:
+                self.assertEqual(operations, [], events)
+                self.assertNotIn('== remove modules ==', proc.stdout)
+                self.assertNotIn('== remove host configuration ==', proc.stdout)
+                self.assertNotIn('nvdriver uninstalled', proc.stdout)
             return operations, proc.stderr
 
     def test_manual_cleanup_only_unmounts_the_owned_inode(self):
         for alias_case in ('owned', 'foreign', 'same-rdev', 'missing-source',
                            'source-symlink', 'target-symlink'):
             with self.subTest(alias_case=alias_case):
-                _, stderr = self.exercise(modules=[], devices=(), alias_case=alias_case)
+                unresolved = alias_case not in ('owned', 'target-symlink')
+                _, stderr = self.exercise(modules=[], devices=(), alias_case=alias_case,
+                                          expected_rc=int(unresolved))
                 if alias_case not in ('owned', 'target-symlink'):
                     self.assertIn('preserving unrelated or unverified mount', stderr)
+
+    def test_unresolved_manual_alias_blocks_device_handoff(self):
+        for alias_case in ('missing-source', 'foreign', 'same-rdev', 'owned-busy'):
+            with self.subTest(alias_case=alias_case):
+                _, stderr = self.exercise(modules=[CORE], alias_case=alias_case,
+                                          fuser_busy='1', expected_rc=1)
+                self.assertIn('manual alias cleanup incomplete', stderr)
+                self.assertNotIn('has open clients', stderr)
 
     def test_cleanup_removes_only_empty_regular_placeholders(self):
         self.exercise(modules=[], devices=(), check_placeholders=True)

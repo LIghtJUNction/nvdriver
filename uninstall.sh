@@ -38,6 +38,7 @@ if [ "$UNLOAD" = "1" ]; then
     sudo systemctl stop nvdriver-devnodes.service 2>/dev/null || true
   fi
   # bind mounts the service did not own (e.g. from install.sh's own --bind)
+  cleanup_failed=0
   for f in /dev/nvidia[0-9]* /dev/nvidiactl /dev/nvidia-uvm /dev/nvidia-modeset; do
     # This fallback also runs without an installed helper, so resolve its source here.
     case "${f##*/}" in
@@ -54,9 +55,14 @@ if [ "$UNLOAD" = "1" ]; then
       if [ -L "$source" ] || [ ! -c "$source" ] || [ ! -c "$f" ] ||
           [ ! "$source" -ef "$f" ]; then
         echo "WARN: preserving unrelated or unverified mount at $f." >&2
+        cleanup_failed=1
         continue
       fi
-      sudo umount "$f" 2>/dev/null || true
+      if ! sudo umount "$f" 2>/dev/null; then
+        echo "ERROR: could not unmount verified alias $f." >&2
+        cleanup_failed=1
+        continue
+      fi
     fi
     # Remove regular-file placeholders created by bind_dev_nodes.sh (including
     # those already unmounted by nvdriver-devnodes.service); preserve real char
@@ -65,6 +71,10 @@ if [ "$UNLOAD" = "1" ]; then
       sudo rm -f -- "$f"
     fi
   done
+  if [ "$cleanup_failed" -ne 0 ]; then
+    echo "ERROR: manual alias cleanup incomplete; resolve the preserved mounts before retrying uninstall. Driver modules and configuration have not been removed." >&2
+    exit 1
+  fi
   for m in nvidia_rs_drm nvidia_rs_modeset nvidia_rs_peermem nvidia_rs_modeset_bridge nvidia_rs_uvm_bridge nvidia_rs; do
     # A short-circuiting grep can give lsmod SIGPIPE under pipefail.
     module_list=$(lsmod)
