@@ -47,7 +47,21 @@ if [ "$UNLOAD" = "1" ]; then
       nvidia-modeset) source=/dev/nvidia-rs-modeset ;;
       nvidia*)
         index=${f#/dev/nvidia}
-        [[ "$index" =~ ^(0|[1-9][0-9]*)$ ]] || continue
+        if ! [[ "$index" =~ ^(0|[1-9][0-9]*)$ ]]; then
+          # A custom numeric alias may be a real GPU bind mount. Never
+          # unmount a user-defined path automatically; refuse verified ones.
+          if [ ! -L "$f" ] && [ -c "$f" ] &&
+              mountpoint --nofollow -q -- "$f" 2>/dev/null; then
+            for candidate in /dev/nvidia-rs-rmapi-gpu[0-9]*; do
+              if [ ! -L "$candidate" ] && [ -c "$candidate" ] && [ "$candidate" -ef "$f" ]; then
+                echo "ERROR: custom nvdriver mount at $f; detach it before retrying." >&2
+                cleanup_failed=1
+                break
+              fi
+            done
+          fi
+          continue
+        fi
         source="/dev/nvidia-rs-rmapi-gpu$index" ;;
     esac
     [ ! -L "$f" ] || continue

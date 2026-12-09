@@ -24,7 +24,11 @@ lsmod() {
 }
 systemctl() { return 0; }
 mountpoint() {
-    [ "$ALIAS_CASE" != none ] && [ "${@: -1}" = /dev/nvidia0 ] || return 1
+    case "$ALIAS_CASE" in
+        custom-owned|custom-foreign) [ "${@: -1}" = /dev/nvidia0-backup ] || return 1 ;;
+        none) return 1 ;;
+        *) [ "${@: -1}" = /dev/nvidia0 ] || return 1 ;;
+    esac
     # Successful unmount removes the top layer, unless a lower mount remains.
     [ "$ALIAS_CASE" = owned-stack ] || [ ! -e /work/alias-detached ]
 }
@@ -172,6 +176,9 @@ class UninstallUnbindOrder(unittest.TestCase):
                 if alias_case in ('owned', 'owned-busy', 'owned-stack', 'foreign', 'missing-source', 'source-symlink'):
                     node = '/dev/zero' if alias_case == 'foreign' else '/dev/null'
                     command += ['--dev-bind', node, '/dev/nvidia0']
+                if alias_case in ('custom-owned', 'custom-foreign'):
+                    node = '/dev/null' if alias_case == 'custom-owned' else '/dev/zero'
+                    command += ['--dev-bind', node, '/dev/nvidia0-backup']
             setup = {
                 'same-rdev': 'touch /dev/nvidia0 /dev/nvidia-rs-rmapi-gpu0; '
                              '[ ! /dev/nvidia0 -ef /dev/nvidia-rs-rmapi-gpu0 ] || exit 90; '
@@ -223,6 +230,14 @@ class UninstallUnbindOrder(unittest.TestCase):
         self.assertIn('still mounted after verified unmount', stderr)
         self.assertIn('manual alias cleanup incomplete', stderr)
         self.assertNotIn('has open clients', stderr)
+
+    def test_custom_owned_mount_blocks_teardown(self):
+        _, stderr = self.exercise(modules=[CORE], alias_case='custom-owned', expected_rc=1)
+        self.assertIn('custom nvdriver mount', stderr)
+
+    def test_custom_foreign_mount_is_preserved(self):
+        ops, _ = self.exercise(modules=[CORE], devices=(), alias_case='custom-foreign')
+        self.assertEqual(ops, ['rmmod:nvidia_rs'])
 
     def test_cleanup_removes_only_empty_regular_placeholders(self):
         self.exercise(modules=[], devices=(), check_placeholders=True)
