@@ -46,13 +46,15 @@ class RebootScriptOfflineTests(unittest.TestCase):
     def test_emergency_reboot_confirm_abort_restores_sysrq(self) -> None:
         with tempfile.TemporaryDirectory() as tmp:
             td = Path(tmp)
-            fake_proc = td / "proc"
+            fake_proc = td / "proc-fixture"
             (fake_proc / "sys/kernel").mkdir(parents=True)
             (fake_proc / "1").mkdir()
+            (fake_proc / "321").mkdir()
             (fake_proc / "sys/kernel/tainted").write_text("0\n")
-            (fake_proc / "uptime").write_text("1.0 1.0\n")
-            (fake_proc / "1/stat").write_text("1 (fixture) S\n")
-            (fake_proc / "1/stack").write_text("")
+            (fake_proc / "uptime").write_text("12.34 56.78\n")
+            (fake_proc / "1/stat").write_text("1 (fixture-init) S\n")
+            (fake_proc / "1/stack").write_text("fixture PID 1 stack\n")
+            (fake_proc / "321/stat").write_text("321 (fixture-blocked) D 0\n")
             fake_sysrq = fake_proc / "sys/kernel/sysrq"
             fake_trigger = fake_proc / "sysrq-trigger"
             fake_bin = td / "bin"
@@ -103,6 +105,7 @@ class RebootScriptOfflineTests(unittest.TestCase):
                     f"ROOT={shlex.quote(str(td))}",
                 )
             )
+            self.assertNotIn("/proc/", script)
             copy = td / "emergency_reboot_copy.sh"
             copy.write_text(script)
             env = dict(os.environ, PATH=f"{fake_bin}:{os.environ.get('PATH', '')}")
@@ -145,6 +148,15 @@ class RebootScriptOfflineTests(unittest.TestCase):
                 self.assertNotIn("b", fake_trigger.read_text())
                 with self.assertRaises(ProcessLookupError):
                     os.kill(sleep_pid, 0)
+
+            states = list((td / "reports").glob("emergency-*/state.txt"))
+            self.assertTrue(states)
+            for state in states:
+                captured = state.read_text()
+                self.assertIn("tainted: 0", captured)
+                self.assertIn("uptime: 12.34 56.78", captured)
+                self.assertIn("321 (fixture-blocked) D 0", captured)
+                self.assertIn("fixture PID 1 stack", captured)
 
             sleep_stub.unlink()
             # Also verify SIGINT while kernel.sysrq is temporarily set to 1 (during capture)
