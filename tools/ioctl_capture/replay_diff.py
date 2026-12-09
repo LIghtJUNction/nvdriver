@@ -82,6 +82,9 @@ def step_of(rec, *, keep_payload=False):
             step = {"kind": "ioctl", "node": kind, "nr": nr, "status": "ok"}
     else:
         step = {"kind": "ioctl", "node": kind, "nr": nr, "status": "ok"}
+    # Linux ioctl success does not imply UVM's embedded RM status is successful.
+    if kind == "uvm" and rec["rc"] >= 0 and "rm_status" in rec:
+        step["rm_status"] = rec["rm_status"]
     if dur_ns is not None:
         step["dur_ns"] = int(dur_ns)
     if keep_payload and "pout" in rec and step["kind"] in ("control", "alloc"):
@@ -209,7 +212,12 @@ def analyze_workload(name, gold, cand, *, masks=None, diff_payload=False):
             for gs, cs in zip(gold[g0:g1], cand[c0:c1]):
                 matched_steps += 1
                 if gs["status"] == cs["status"]:
-                    status_matches += 1
+                    if (gs.get("node") == "uvm" and gs["status"] == "ok"
+                            and "rm_status" in gs and gs["rm_status"] != cs.get("rm_status")):
+                        issues.append(f"{name}: {key(gs)}: stock UVM rm_status={gs['rm_status']} "
+                                      f"ours rm_status={cs.get('rm_status', 'unrecorded')}")
+                    else:
+                        status_matches += 1
                 elif gs["status"] == 0 and cs["status"] == 0x56:
                     not_supported_fallbacks += 1
                 if gs["status"] != cs["status"] or gs.get("size") != cs.get("size"):
