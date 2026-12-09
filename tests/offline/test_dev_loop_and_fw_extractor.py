@@ -429,12 +429,15 @@ class TestSelectedDeviceAliases(unittest.TestCase):
                 self.assertFalse(any(line.startswith("mount --bind ") and
                                      line.endswith("/dev/" + alias) for line in calls), calls)
 
-    def test_selection_preserves_capability_provisioning(self):
-        proc, calls = self.exercise(["--bind", "--only", "nvidia12"], caps=True)
-        self.assertEqual(proc.returncode, 0, proc.stderr)
-        created = [line for line in calls if line.startswith("mknod ")]
-        self.assertEqual(len(created), 3, calls)
-        self.assertTrue(all("/dev/nvidia-caps/nvidia-cap" in line for line in created), calls)
+    def test_selection_preserves_legacy_capability_provisioning(self):
+        for aliases, count in (([], 0), (["nvidia12"], 0), (["nvidia-modeset"], 0),
+                               (["nvidiactl"], 3), (["nvidia-uvm"], 3)):
+            with self.subTest(aliases=aliases):
+                proc, calls = self.exercise(["--bind", "--only", *aliases], caps=True)
+                self.assertEqual(proc.returncode, 0, proc.stderr)
+                created = [line for line in calls if line.startswith("mknod ")]
+                self.assertEqual(len(created), count, calls)
+                self.assertTrue(all("/dev/nvidia-caps/nvidia-cap" in line for line in created), calls)
 
     def test_empty_selection_leaves_standard_aliases_untouched(self):
         for mode in ("--bind", "--unbind"):

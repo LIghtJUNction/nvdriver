@@ -10,7 +10,7 @@ usage() {
     echo "Usage: $0 [--bind|--unbind]"
     echo "       $0 --bind|--unbind --only [ALIAS...]"
     echo "       $0 --list-bound | -h | --help"
-    echo "Default: --bind. --only filters standard aliases; caps handling is unchanged."
+    echo "Default: --bind. --only binds caps only when control or UVM is selected."
     echo "ALIAS: nvidiactl, nvidia-uvm, nvidia-modeset or nvidiaN."
 }
 
@@ -202,7 +202,7 @@ case "$MODE" in
             fi
         fi
         caps_major=$(awk '/^Character devices:/{c=1;next} /^Block devices:/{c=0} c && $2 == "nvidia-caps" { print $1; exit }' /proc/devices 2>/dev/null || true)
-        if [ -n "$caps_major" ]; then
+        if [ -n "$caps_major" ] && { selected nvidiactl || selected nvidia-uvm; }; then
             mkdir -p -m 755 /dev/nvidia-caps
             for minor in 1 2 4323; do
                 cap_node="/dev/nvidia-caps/nvidia-cap${minor}"
