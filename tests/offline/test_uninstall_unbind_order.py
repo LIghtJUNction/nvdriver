@@ -23,7 +23,11 @@ lsmod() {
     cat /work/modules
 }
 systemctl() { return 0; }
-mountpoint() { [ "$ALIAS_CASE" != none ] && [ "${@: -1}" = /dev/nvidia0 ]; }
+mountpoint() {
+    [ "$ALIAS_CASE" != none ] && [ "${@: -1}" = /dev/nvidia0 ] || return 1
+    # Successful unmount removes the top layer, unless a lower mount remains.
+    [ "$ALIAS_CASE" = owned-stack ] || [ ! -e /work/alias-detached ]
+}
 dkms() { return 0; }
 sudo() {
     case "$1" in
@@ -57,7 +61,8 @@ sudo() {
             printf 'rmmod:%s\n' "$2" >> /work/events
             [ "$FAIL_RMMOD" != "$2" ] ;;
         umount) printf 'alias-umount:%s\n' "${@: -1}" >> /work/events;
-            [ "$ALIAS_CASE" != owned-busy ] ;;
+            [ "$ALIAS_CASE" != owned-busy ] || return 1
+            touch /work/alias-detached ;;
         rm)
             case "$*" in
                 "rm -f -- /dev/nvidia"[012]) command "$@" ;;
@@ -164,7 +169,7 @@ class UninstallUnbindOrder(unittest.TestCase):
             if alias_case != 'none':
                 if alias_case not in ('missing-source', 'source-symlink', 'same-rdev'):
                     command += ['--dev-bind', '/dev/null', '/dev/nvidia-rs-rmapi-gpu0']
-                if alias_case in ('owned', 'owned-busy', 'foreign', 'missing-source', 'source-symlink'):
+                if alias_case in ('owned', 'owned-busy', 'owned-stack', 'foreign', 'missing-source', 'source-symlink'):
                     node = '/dev/zero' if alias_case == 'foreign' else '/dev/null'
                     command += ['--dev-bind', node, '/dev/nvidia0']
             setup = {
@@ -185,7 +190,7 @@ class UninstallUnbindOrder(unittest.TestCase):
                 self.assertEqual(stops, int(stop_persistenced), events)
             alias_unmounts = [e for e in events if e.startswith('alias-umount:')]
             self.assertEqual(alias_unmounts,
-                             ['alias-umount:/dev/nvidia0'] if alias_case in ('owned', 'owned-busy') else [], events)
+                             ['alias-umount:/dev/nvidia0'] if alias_case in ('owned', 'owned-busy', 'owned-stack') else [], events)
             operations = [e for e in events if e.startswith(('unbind:', 'bind:', 'rmmod:'))]
             if expected_rc:
                 self.assertEqual(operations, [], events)
@@ -211,6 +216,13 @@ class UninstallUnbindOrder(unittest.TestCase):
                                           fuser_busy='1', expected_rc=1)
                 self.assertIn('manual alias cleanup incomplete', stderr)
                 self.assertNotIn('has open clients', stderr)
+
+    def test_remaining_lower_mount_blocks_device_handoff(self):
+        _, stderr = self.exercise(modules=[CORE], alias_case='owned-stack',
+                                  fuser_busy='1', expected_rc=1)
+        self.assertIn('still mounted after verified unmount', stderr)
+        self.assertIn('manual alias cleanup incomplete', stderr)
+        self.assertNotIn('has open clients', stderr)
 
     def test_cleanup_removes_only_empty_regular_placeholders(self):
         self.exercise(modules=[], devices=(), check_placeholders=True)

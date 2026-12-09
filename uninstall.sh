@@ -63,6 +63,12 @@ if [ "$UNLOAD" = "1" ]; then
         cleanup_failed=1
         continue
       fi
+      # A successful unmount can expose another (unverified) mount layer.
+      if mountpoint --nofollow -q -- "$f" 2>/dev/null; then
+        echo "ERROR: $f is still mounted after verified unmount." >&2
+        cleanup_failed=1
+        continue
+      fi
     fi
     # Remove regular-file placeholders created by bind_dev_nodes.sh (including
     # those already unmounted by nvdriver-devnodes.service); preserve real char
