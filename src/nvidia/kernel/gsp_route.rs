@@ -54,6 +54,34 @@ unsafe extern "C" {
         gpu_id: u32,
         sample: *const nv_rs_core::gpu::hwmon_telemetry::HwmonSample,
     );
+    #[cfg(not(test))]
+    fn nv_rs_unlock_nvenc_sessions() -> bool;
+    #[cfg(not(test))]
+    fn nv_rs_disable_cuda_p2() -> bool;
+}
+
+#[inline]
+fn unlock_nvenc_sessions() -> bool {
+    #[cfg(not(test))]
+    unsafe {
+        nv_rs_unlock_nvenc_sessions()
+    }
+    #[cfg(test)]
+    {
+        true
+    }
+}
+
+#[inline]
+fn disable_cuda_p2() -> bool {
+    #[cfg(not(test))]
+    unsafe {
+        nv_rs_disable_cuda_p2()
+    }
+    #[cfg(test)]
+    {
+        false
+    }
 }
 
 const CLASS_ROOT: u32 = 0;
@@ -554,12 +582,55 @@ fn record(g: &mut Ga10xGpu, m: Mirror) -> Result<(), u32> {
     Err(ST_NO_MEMORY)
 }
 
-/// Drops `object` of `client` on `gpu` and every mirror below it (repeated passes: no temporaries); their kernel-side
-/// state goes too when `release` (GSP-RM confirmed the free).
+#[inline]
+fn drop_mirror_slot(
+    gpu_nice: &mut nv_rs_core::gpu_nice::GpuNiceTable,
+    g: Option<&mut Ga10xGpu>,
+    release_fw: bool,
+    slot: usize,
+    client: u32,
+    e: Mirror,
+) {
+    clear_mirror_slot(slot);
+    if e.class == 0xa06c || is_gsp_channel_class(e.class) || e.class == 0x2080 {
+        gpu_nice.remove_object(client, e.object);
+    }
+    if let Some(g) = g {
+        if e.class == 0x2080 {
+            g.clear_nvenc_overflow_object(client, e.object);
+        }
+        if release_fw {
+            objs::obj_free(g, client, e.object);
+        }
+    }
+}
+
+#[inline]
+fn try_unlock_nvenc_acquire(
+    g: &mut Ga10xGpu,
+    class: u32,
+    client: u32,
+    object: u32,
+    cmd: u32,
+    params: &[u8],
+) -> bool {
+    cmd == 0x2080_8163
+        && class == 0x2080
+        && params.len() == 4
+        && rd(params, 0) == 0
+        && unlock_nvenc_sessions()
+        && g.acquire_nvenc_overflow(client, object)
+}
+
+/// Drops `object` of `client` on `gpu` and every mirror below it (repeated passes: no temporaries).
+/// Host-side NVENC overflow entries for dropped `0x2080` mirrors are always cleared when `g` is
+/// present; firmware-owned kernel-side state goes via `objs::obj_free` only when `release_fw` is
+/// `true` (GSP-RM confirmed the free).
 #[inline(never)]
 fn drop_subtree(
     gpu_nice: &mut nv_rs_core::gpu_nice::GpuNiceTable,
     g: Option<&mut Ga10xGpu>,
+    release_fw: bool,
     gpu: u32,
     client: u32,
     object: u32,
@@ -574,13 +645,7 @@ fn drop_subtree(
             && e.object == object
             && e.class != CLASS_ROOT
         {
-            clear_mirror_slot(i);
-            if e.class == 0xa06c || is_gsp_channel_class(e.class) || e.class == 0x2080 {
-                gpu_nice.remove_object(client, object);
-            }
-            if let Some(g) = g.as_deref_mut() {
-                objs::obj_free(g, client, object);
-            }
+            drop_mirror_slot(gpu_nice, g.as_deref_mut(), release_fw, i, client, e);
         }
     }
     loop {
@@ -594,13 +659,7 @@ fn drop_subtree(
             let parent_present = (e.parent == client && find_root(gpu, client).is_some())
                 || find(client, e.parent).is_some_and(|p| p.gpu == gpu);
             if !parent_present {
-                clear_mirror_slot(i);
-                if e.class == 0xa06c || is_gsp_channel_class(e.class) || e.class == 0x2080 {
-                    gpu_nice.remove_object(client, e.object);
-                }
-                if let Some(g) = g.as_deref_mut() {
-                    objs::obj_free(g, client, e.object);
-                }
+                drop_mirror_slot(gpu_nice, g.as_deref_mut(), release_fw, i, client, e);
                 changed = true;
             }
         }
@@ -1070,10 +1129,30 @@ pub(crate) fn pre(
         return None;
     }
     let g = ga10x::get(m.gpu)?;
+    // Opt-in: ignore CUDA Force-P2 memory downclock (`NV0080_CTRL_CMD_PERF_CUDA_LIMIT_SET_CONTROL`,
+    // `0x0080_1909`) so GDDR6/GDDR6X cards stay at full P0 memory clocks during CUDA compute.
+    if cmd == 0x0080_1909 && m.class == 0x80 && params.len() == 1 && disable_cuda_p2() {
+        wr(top, 28, 0);
+        return Some(0);
+    }
+    // Consume any host-tracked NVENC overflow lock (`0x2080_8164`, kind 0) before forwarding
+    // release to GSP-RM so GSP-RM's slot count stays balanced.
+    if cmd == 0x2080_8164
+        && m.class == 0x2080
+        && params.len() == 4
+        && rd(params, 0) == 0
+        && g.release_nvenc_overflow(client, object)
+    {
+        wr(top, 28, 0);
+        return Some(0);
+    }
     // the host-only controls below (`gsp_host_side_control`) stay on nvdriver's host Node on the GMCAPI path too:
     // 0x2080_8165 has bit 15 set, so the GSS-legacy rule of `pass_through_gmc` would otherwise send it to GSP-RM
     if g.gmc() && !nv_rs_core::rmapi::server::gsp_host_side_control(cmd) {
-        if let Some(st) = pass_through_gmc(g, m.class, client, object, cmd, params) {
+        if let Some(mut st) = pass_through_gmc(g, m.class, client, object, cmd, params) {
+            if st == 0x69 && try_unlock_nvenc_acquire(g, m.class, client, object, cmd, params) {
+                st = 0;
+            }
             wr(top, 28, st);
             return Some(0);
         }
@@ -2032,6 +2111,23 @@ pub(crate) fn pre(
         }
     }
     let r = g.rm_control_with_copyback_staged(client, object, cmd, params);
+    // Remove artificial GeForce 8-session concurrent NVENC limit (`0x2080_8163`, kind 0) when
+    // GSP-RM rejects session 9+ with `0x69`, preserving staged fallback for all other outcomes.
+    // On `0x69`, GSP-RM does not copy the 4-byte input param back (`copied == false`), so return
+    // `NV_OK` directly rather than passing `(0, false)` into `route_control_copyback`.
+    if matches!(r, Ok((0x69, _)))
+        && try_unlock_nvenc_acquire(g, m.class, client, object, cmd, params)
+    {
+        trace(
+            b"control -> GSP-RM (object, command, size, status)\0",
+            object,
+            cmd,
+            params.len() as u32,
+            0,
+        );
+        wr(top, 28, 0);
+        return Some(0);
+    }
     trace(
         b"control -> GSP-RM (object, command, size, status)\0",
         object,
@@ -2909,13 +3005,14 @@ pub(crate) fn post(
                             // GSP-RM may still use it, so that stays (a leak, not a reuse)
                             drop_subtree(
                                 &mut node.gpu_nice,
-                                if r == Ok(0) { Some(g) } else { None },
+                                Some(g),
+                                r == Ok(0),
                                 m.gpu,
                                 root,
                                 object,
                             );
                         }
-                        None => drop_subtree(&mut node.gpu_nice, None, m.gpu, root, object),
+                        None => drop_subtree(&mut node.gpu_nice, None, false, m.gpu, root, object),
                     }
                 } else {
                     ga10x::each_active(|g| {
@@ -3044,7 +3141,14 @@ fn post_dup_object(
         && objs::vas_dup(g, src_client, src_handle, dst_client, dst_handle).is_err()
     {
         let _ = g.rm_free(dst_client, dst_parent, dst_handle);
-        drop_subtree(&mut node.gpu_nice, None, src_m.gpu, dst_client, dst_handle);
+        drop_subtree(
+            &mut node.gpu_nice,
+            Some(g),
+            false,
+            src_m.gpu,
+            dst_client,
+            dst_handle,
+        );
         node.drop_failed_alloc(os, owner, dst_client, dst_handle);
         return Some(ST_NO_MEMORY);
     }
@@ -4747,7 +4851,7 @@ fn post_alloc(
                 if k.map(|(st, _)| st) != Ok(0) {
                     // both go: GSP-RM's object and the mirror
                     let _ = g.rm_free(client, parent, object);
-                    drop_subtree(&mut node.gpu_nice, Some(g), par.gpu, client, object);
+                    drop_subtree(&mut node.gpu_nice, Some(g), true, par.gpu, client, object);
                     return Some(status(k.map(|(st, _)| st)).max(ST_INVALID_STATE));
                 }
                 if let Ok((0, root)) = k {
@@ -5122,7 +5226,7 @@ fn free_memory_users(
             if r != Ok(0) {
                 return Some(status(r));
             }
-            drop_subtree(gpu_nice, Some(&mut *g), gpu, client, chan);
+            drop_subtree(gpu_nice, Some(&mut *g), true, gpu, client, chan);
             objs::obj_free(g, client, chan);
         }
     }
@@ -6122,6 +6226,7 @@ fn free_client(gpu_nice: &mut nv_rs_core::gpu_nice::GpuNiceTable, client: u32) {
     };
     for gpu in roots.into_iter().flatten() {
         if let Some(g) = ga10x::get(gpu) {
+            g.clear_nvenc_overflow_client(client);
             disp_instmem_unbind_client(g, client);
             purge_modeset_client(client);
             let r = g.rm_free(client, 0, client);
@@ -6341,7 +6446,8 @@ pub(crate) fn sync_gpu(node: &mut Node, gpu: u32) {
         );
         drop_subtree(
             &mut node.gpu_nice,
-            if r == Ok(0) { Some(&mut *g) } else { None },
+            Some(&mut *g),
+            r == Ok(0),
             gpu,
             m.client,
             m.object,
