@@ -26,6 +26,19 @@ stock_rm_live() {
   return 1
 }
 
+# A device number is evidence for a conservative refusal/client scan, not
+# authorization to unmount a path. Treat a failed inspection as uncertain.
+possibly_private_gpu() {
+  local alias_rdev candidate candidate_rdev
+  alias_rdev=$(stat -L --format='%t:%T' -- "$1") || return 0
+  for candidate in /dev/nvidia-rs-rmapi-gpu[0-9]*; do
+    [ ! -L "$candidate" ] && [ -c "$candidate" ] || continue
+    candidate_rdev=$(stat --format='%t:%T' -- "$candidate") || return 0
+    [ "$candidate_rdev" != "$alias_rdev" ] || return 0
+  done
+  return 1
+}
+
 if [ "$UNLOAD" = "1" ]; then
   echo "== unload =="
   if have_systemd; then
@@ -51,22 +64,10 @@ if [ "$UNLOAD" = "1" ]; then
           # A custom numeric alias may be a real GPU bind mount. Never
           # unmount a user-defined path automatically; refuse verified ones.
           if [ ! -L "$f" ] && [ -c "$f" ] &&
-              mountpoint --nofollow -q -- "$f" 2>/dev/null; then
-            if ! alias_rdev=$(stat --format='%t:%T' -- "$f"); then
-              echo "ERROR: cannot inspect custom device mount at $f." >&2
-              cleanup_failed=1
-              continue
-            fi
-            for candidate in /dev/nvidia-rs-rmapi-gpu[0-9]*; do
-              [ ! -L "$candidate" ] && [ -c "$candidate" ] || continue
-              # Device-number equality warrants refusal, never permission to unmount.
-              if ! candidate_rdev=$(stat --format='%t:%T' -- "$candidate") ||
-                  [ "$candidate_rdev" = "$alias_rdev" ]; then
-                echo "ERROR: custom nvdriver mount at $f; detach it before retrying." >&2
-                cleanup_failed=1
-                break
-              fi
-            done
+              mountpoint --nofollow -q -- "$f" 2>/dev/null &&
+              possibly_private_gpu "$f"; then
+            echo "ERROR: custom nvdriver mount at $f; detach it before retrying." >&2
+            cleanup_failed=1
           fi
           continue
         fi
@@ -116,12 +117,16 @@ if [ "$UNLOAD" = "1" ]; then
           continue
         fi
         client_nodes=()
+        custom_gpu_nodes=()
         for node in /dev/nvidia*; do
-          # Preserve numeric lookalikes, but do not attribute their users to
-          # nvdriver solely because their names start with a GPU index.
+          # A custom character node can expose the same GPU with another
+          # inode. Pass its actual path to fuser, even with stock RM live.
           case "${node##*/}" in
             nvidia[0-9]*)
-              [[ "${node#/dev/nvidia}" =~ ^(0|[1-9][0-9]*)$ ]] || continue ;;
+              if ! [[ "${node#/dev/nvidia}" =~ ^(0|[1-9][0-9]*)$ ]]; then
+                [ -c "$node" ] && possibly_private_gpu "$node" || continue
+                custom_gpu_nodes+=("$node")
+              fi ;;
           esac
           client_nodes+=("$node")
         done
@@ -131,7 +136,7 @@ if [ "$UNLOAD" = "1" ]; then
         if stock_rm_live &&
             read -r compat_major 2>/dev/null < /sys/module/nvidia_rs/parameters/compat_chardev_major &&
             [ "$compat_major" = N ]; then
-          client_nodes=(/dev/nvidia-rs* /dev/nvidia-uvm* /dev/nvidia-modeset)
+          client_nodes=(/dev/nvidia-rs* /dev/nvidia-uvm* /dev/nvidia-modeset "${custom_gpu_nodes[@]}")
         fi
         # A process with a device node open is a real client: leave its GPUs bound.
         if [ "${#client_nodes[@]}" -gt 0 ] && sudo fuser -s "${client_nodes[@]}" 2>/dev/null; then

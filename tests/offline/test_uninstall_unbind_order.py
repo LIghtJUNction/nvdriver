@@ -32,6 +32,16 @@ mountpoint() {
     # Successful unmount removes the top layer, unless a lower mount remains.
     [ "$ALIAS_CASE" = owned-stack ] || [ ! -e /work/alias-detached ]
 }
+# Simulate a distinct character inode with the same GPU device number,
+# without creating a real GPU node or requiring CAP_MKNOD.
+stat() {
+    if [ "$FUSER_SAME_RDEV" = 1 ] && [ "${@: -1}" = /dev/nvidia0-backup ] &&
+        [[ "$*" == *%t:%T* ]]; then
+        command stat --format='%t:%T' -- /dev/nvidia-rs-rmapi-gpu0
+    else
+        command stat "$@"
+    fi
+}
 dkms() { return 0; }
 sudo() {
     case "$1" in
@@ -102,7 +112,7 @@ class UninstallUnbindOrder(unittest.TestCase):
                  stop_persistenced=None, fail_initial_lsmod='0', compat_chardev=None,
                  fuser_stock_rm='0', stock_state='Live', stock_bound=True,
                  alias_case='none', check_placeholders=False, expected_rc=0,
-                 fuser_match_node=''):
+                 fuser_match_node='', fuser_same_rdev=False):
         with tempfile.TemporaryDirectory() as td:
             work = Path(td)
             driver = work / 'sys/bus/pci/drivers/nvidia_rs'
@@ -165,11 +175,13 @@ class UninstallUnbindOrder(unittest.TestCase):
                        '--setenv', 'FUSER_MISSING', fuser_missing,
                        '--setenv', 'FUSER_LATE', fuser_late,
                        '--setenv', 'ALIAS_CASE', alias_case,
-                       '--setenv', 'FUSER_MATCH_NODE', fuser_match_node]
+                       '--setenv', 'FUSER_MATCH_NODE', fuser_match_node,
+                       '--setenv', 'FUSER_SAME_RDEV', str(int(fuser_same_rdev))]
             if fuser_match_node:
                 # Private fixture devices; never open a host GPU node.
                 command += ['--dev-bind', '/dev/zero', '/dev/nvidia0-backup',
-                            '--dev-bind', '/dev/null', '/dev/nvidiactl']
+                            '--dev-bind', '/dev/null', '/dev/nvidiactl',
+                            '--dev-bind', '/dev/null', '/dev/nvidia-rs-rmapi-gpu0']
             if alias_case != 'none':
                 if alias_case not in ('missing-source', 'source-symlink', 'same-rdev', 'custom-same-rdev'):
                     command += ['--dev-bind', '/dev/null', '/dev/nvidia-rs-rmapi-gpu0']
@@ -191,6 +203,8 @@ class UninstallUnbindOrder(unittest.TestCase):
                 'source-symlink': 'ln -s /dev/nvidia0 /dev/nvidia-rs-rmapi-gpu0; ',
                 'target-symlink': 'ln -s /dev/nvidia-rs-rmapi-gpu0 /dev/nvidia0; ',
             }.get(alias_case, '')
+            if fuser_same_rdev:
+                setup += '[ ! /dev/nvidia0-backup -ef /dev/nvidia-rs-rmapi-gpu0 ] || exit 90; '
             command += ['/bin/bash', '-c', setup + 'exec /bin/bash ' + entrypoint]
             proc = subprocess.run(command, capture_output=True, text=True, timeout=15)
             events = (work / 'events').read_text().splitlines()
@@ -346,6 +360,15 @@ class UninstallUnbindOrder(unittest.TestCase):
                                     fuser_match_node='/dev/nvidia0-backup')
         self.assertEqual(ops, ['rmmod:nvidia_rs'])
         self.assertNotIn('has open clients', stderr)
+
+    def test_custom_gpu_holder_blocks_unbind_even_with_stock_live(self):
+        for modules, compat in (([CORE], None), ([CORE, 'nvidia'], 'N')):
+            with self.subTest(modules=modules):
+                ops, stderr = self.exercise(modules=modules, compat_chardev=compat,
+                                            fuser_match_node='/dev/nvidia0-backup',
+                                            fuser_same_rdev=True)
+                self.assertEqual(ops, [])
+                self.assertIn('has open clients', stderr)
 
     def test_canonical_control_alias_is_still_a_client(self):
         ops, stderr = self.exercise(modules=[CORE], devices=(),
