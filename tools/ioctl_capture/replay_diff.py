@@ -28,6 +28,8 @@ NODE = {
     "nvidia-uvm": "uvm", "nvidia-rs-uvm": "uvm",
     "nvidia-uvm-tools": "uvmtools",
 }
+# GET_INFOROM_OBJECT_VERSION: objectType[3], major, minor.
+INFOROM_OBJECT_VERSION = 0x2080014B
 GPU_NODE_RE = re.compile(r"^(?:nvidia|nvidia-rs-rmapi-gpu)\d+$")
 DEFAULT_MASKS_PATH = Path(__file__).resolve().parent / "field_masks.json"
 
@@ -73,6 +75,14 @@ def step_of(rec, *, keep_payload=False):
     elif kind in ("ctl", "gpu") and int(rec["request"], 16) >> 8 & 0xFF == 0x46:
         if nr == 0x2A:
             step = {"kind": "control", "cmd": u32(top, 8), "size": u32(top, 24), "status": u32(top, 28)}
+            if is_inforom_object(step):
+                # Older or truncated captures may have no complete input buffer.
+                try:
+                    raw_input = bytes.fromhex(rec.get("pin", ""))
+                except (TypeError, ValueError):
+                    raw_input = b""
+                if len(raw_input) == 5:
+                    step["inforom_object"] = raw_input[:3].hex()
         elif nr == 0x2B:
             sz_off, st_off = (32, 40) if len(top) >= 48 else (24, 28)
             step = {"kind": "alloc", "class": u32(top, 12), "size": u32(top, sz_off), "status": u32(top, st_off)}
@@ -89,11 +99,23 @@ def step_of(rec, *, keep_payload=False):
     return step
 
 
-def key(step):
+def is_inforom_object(step):
+    return (step["kind"] == "control" and step.get("cmd") == INFOROM_OBJECT_VERSION
+            and step.get("size") == 5)
+
+
+def has_inforom_selector(step):
+    selector = step.get("inforom_object")
+    return isinstance(selector, str) and re.fullmatch(r"[0-9a-f]{6}", selector) is not None
+
+
+def key(step, use_inforom_object=False):
     k = [step["kind"]]
     for f in ("node", "nr", "cmd", "class"):
         if f in step:
             k.append(f"{f}={step[f]:#x}" if isinstance(step[f], int) and f in ("cmd", "class") else f"{f}={step[f]}")
+    if use_inforom_object and is_inforom_object(step):
+        k.append(f"inforom_object={step['inforom_object']}")
     return " ".join(k)
 
 
@@ -112,8 +134,8 @@ def cmd_golden(a):
     print(a.output, {k: len(v) for k, v in workloads.items()})
 
 
-def sig(step):
-    return key(step) + f" status={step['status']}"
+def sig(step, use_inforom_object=False):
+    return key(step, use_inforom_object) + f" status={step['status']}"
 
 
 def _mask_rule_for(step, masks):
@@ -188,8 +210,16 @@ def _percentile(sorted_vals, pct):
 def analyze_workload(name, gold, cand, *, masks=None, diff_payload=False):
     """Diff two workloads and return `(issues, metrics)`."""
     masks = masks or {"controls": {}, "allocs": {}}
-    gk = [key(s) for s in gold]
-    ck = [key(s) for s in cand]
+    # Preserve legacy alignment and divergence labels if either trace lacks
+    # complete selectors for any of its InfoROM object queries.
+    use_inforom_object = all(
+        has_inforom_selector(step)
+        for steps in (gold, cand)
+        for step in steps
+        if is_inforom_object(step)
+    )
+    gk = [key(s, use_inforom_object) for s in gold]
+    ck = [key(s, use_inforom_object) for s in cand]
     sm = difflib.SequenceMatcher(None, gk, ck, autojunk=False)
     issues = []
     payload_issues = []
@@ -206,19 +236,19 @@ def analyze_workload(name, gold, cand, *, masks=None, diff_payload=False):
 
     for op, g0, g1, c0, c1 in sm.get_opcodes():
         if op == "equal":
-            for gs, cs in zip(gold[g0:g1], cand[c0:c1]):
+            for gs, cs, label in zip(gold[g0:g1], cand[c0:c1], gk[g0:g1]):
                 matched_steps += 1
                 if gs["status"] == cs["status"]:
                     status_matches += 1
                 elif gs["status"] == 0 and cs["status"] == 0x56:
                     not_supported_fallbacks += 1
                 if gs["status"] != cs["status"] or gs.get("size") != cs.get("size"):
-                    issues.append(f"{name}: {key(gs)}: stock status={gs['status']} size={gs.get('size')} "
+                    issues.append(f"{name}: {label}: stock status={gs['status']} size={gs.get('size')} "
                                   f"ours status={cs['status']} size={cs.get('size')}")
                 elif diff_payload:
                     if gs.get("status") == 0 and cs.get("status") == 0 and gs.get("pout") and not cs.get("pout"):
                         payload_checked_steps += 1
-                        issue = f"{name}: {key(gs)}: missing candidate payload"
+                        issue = f"{name}: {label}: missing candidate payload"
                         payload_issues.append(issue)
                         payload_mismatches.append({
                             "issue": issue,
@@ -235,7 +265,7 @@ def analyze_workload(name, gold, cand, *, masks=None, diff_payload=False):
                         if not s_diffs:
                             payload_exact_matches += 1
                         else:
-                            issue = f"{name}: {key(gs)}: payload mismatch"
+                            issue = f"{name}: {label}: payload mismatch"
                             payload_issues.append(issue)
                             payload_mismatches.append({
                                 "issue": issue,
@@ -247,9 +277,9 @@ def analyze_workload(name, gold, cand, *, masks=None, diff_payload=False):
                         volatile_payload_steps += 1
         else:
             for gs in gold[g0:g1]:
-                issues.append(f"{name}: missing in ours: {sig(gs)}")
+                issues.append(f"{name}: missing in ours: {sig(gs, use_inforom_object)}")
             for cs in cand[c0:c1]:
-                issues.append(f"{name}: extra in ours: {sig(cs)}")
+                issues.append(f"{name}: extra in ours: {sig(cs, use_inforom_object)}")
 
     gold_durs = sorted(s["dur_ns"] for s in gold if "dur_ns" in s)
     cand_durs = sorted(s["dur_ns"] for s in cand if "dur_ns" in s)
