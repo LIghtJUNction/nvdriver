@@ -87,7 +87,16 @@ if [ "$UNLOAD" = "1" ]; then
           echo "WARN: fuser is missing or cannot see open files, so open clients cannot be checked; $m stays loaded and its GPUs stay bound until the next boot (install psmisc and run ./uninstall.sh again)." >&2
           continue
         fi
-        client_nodes=(/dev/nvidia*)
+        client_nodes=()
+        for node in /dev/nvidia*; do
+          # Preserve numeric lookalikes, but do not attribute their users to
+          # nvdriver solely because their names start with a GPU index.
+          case "${node##*/}" in
+            nvidia[0-9]*)
+              [[ "${node#/dev/nvidia}" =~ ^(0|[1-9][0-9]*)$ ]] || continue ;;
+          esac
+          client_nodes+=("$node")
+        done
         # Once stock is live and bound it owns the regular and control RM
         # ranges. Before then, nvdriver may own major 195 even with compat off.
         # Keep checking conventional UVM and modeset names in either case.
@@ -97,7 +106,7 @@ if [ "$UNLOAD" = "1" ]; then
           client_nodes=(/dev/nvidia-rs* /dev/nvidia-uvm* /dev/nvidia-modeset)
         fi
         # A process with a device node open is a real client: leave its GPUs bound.
-        if sudo fuser -s "${client_nodes[@]}" 2>/dev/null; then
+        if [ "${#client_nodes[@]}" -gt 0 ] && sudo fuser -s "${client_nodes[@]}" 2>/dev/null; then
           echo "WARN: $m has open clients and stays loaded until the next boot (sudo fuser -v /dev/nvidia*)." >&2
           continue
         fi
@@ -112,7 +121,7 @@ if [ "$UNLOAD" = "1" ]; then
         done
         # The check above and the unbind are separate steps, so a program can open a GPU node
         # between them; the unbind then removes that GPU under it. Name that loss.
-        if [ ${#unbound[@]} -gt 0 ] && sudo fuser -s "${client_nodes[@]}" 2>/dev/null; then
+        if [ ${#unbound[@]} -gt 0 ] && [ "${#client_nodes[@]}" -gt 0 ] && sudo fuser -s "${client_nodes[@]}" 2>/dev/null; then
           echo "WARN: a program opened a GPU node during uninstall and has lost its GPU (sudo fuser -v /dev/nvidia*); restart it after the module is reloaded." >&2
         fi
         if ! sudo rmmod "$m" 2>/dev/null; then

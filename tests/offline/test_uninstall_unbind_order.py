@@ -35,6 +35,11 @@ sudo() {
                     case "$node" in /dev/nvidiactl|'/dev/nvidia*') return 0 ;; esac
                 done
                 return 1
+            elif [ -n "$FUSER_MATCH_NODE" ]; then
+                for node in "${@:3}"; do
+                    [ "$node" != "$FUSER_MATCH_NODE" ] || return 0
+                done
+                return 1
             elif [ "$FUSER_LATE" = 1 ]; then grep -q '^unbind:' /work/events
             else [ "$FUSER_BUSY" = 1 ]; fi ;;
         tee)
@@ -87,7 +92,8 @@ class UninstallUnbindOrder(unittest.TestCase):
                  fuser_busy='0', fail_bind='0', fuser_missing='0', fuser_late='0',
                  stop_persistenced=None, fail_initial_lsmod='0', compat_chardev=None,
                  fuser_stock_rm='0', stock_state='Live', stock_bound=True,
-                 alias_case='none', check_placeholders=False, expected_rc=0):
+                 alias_case='none', check_placeholders=False, expected_rc=0,
+                 fuser_match_node=''):
         with tempfile.TemporaryDirectory() as td:
             work = Path(td)
             driver = work / 'sys/bus/pci/drivers/nvidia_rs'
@@ -149,7 +155,12 @@ class UninstallUnbindOrder(unittest.TestCase):
                        '--setenv', 'FAIL_BIND', fail_bind,
                        '--setenv', 'FUSER_MISSING', fuser_missing,
                        '--setenv', 'FUSER_LATE', fuser_late,
-                       '--setenv', 'ALIAS_CASE', alias_case]
+                       '--setenv', 'ALIAS_CASE', alias_case,
+                       '--setenv', 'FUSER_MATCH_NODE', fuser_match_node]
+            if fuser_match_node:
+                # Private fixture devices; never open a host GPU node.
+                command += ['--dev-bind', '/dev/zero', '/dev/nvidia0-backup',
+                            '--dev-bind', '/dev/null', '/dev/nvidiactl']
             if alias_case != 'none':
                 if alias_case not in ('missing-source', 'source-symlink', 'same-rdev'):
                     command += ['--dev-bind', '/dev/null', '/dev/nvidia-rs-rmapi-gpu0']
@@ -294,6 +305,18 @@ class UninstallUnbindOrder(unittest.TestCase):
         _, stderr = self.exercise(modules=[CORE], fail_rmmod=CORE, fail_bind='1')
         for bdf in ('0000:01:00.0', '0000:02:00.0'):
             self.assertIn(f'echo {bdf} | sudo tee /sys/bus/pci/drivers/nvidia_rs/bind', stderr)
+
+    def test_noncanonical_numeric_alias_is_not_a_client(self):
+        ops, stderr = self.exercise(modules=[CORE], devices=(),
+                                    fuser_match_node='/dev/nvidia0-backup')
+        self.assertEqual(ops, ['rmmod:nvidia_rs'])
+        self.assertNotIn('has open clients', stderr)
+
+    def test_canonical_control_alias_is_still_a_client(self):
+        ops, stderr = self.exercise(modules=[CORE], devices=(),
+                                    fuser_match_node='/dev/nvidiactl')
+        self.assertEqual(ops, [])
+        self.assertIn('has open clients', stderr)
 
     def test_open_clients_leave_gpus_bound_and_core_loaded(self):
         ops, stderr = self.exercise(modules=[CORE], fuser_busy='1')
