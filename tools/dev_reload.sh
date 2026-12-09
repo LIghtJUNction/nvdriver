@@ -12,6 +12,8 @@
 # For Ada, obtain firmware shutdown and DMA retirement confirmation before PCI unbind.
 # runtime_engines defaults to 1 (modprobe.d is not read); pci_target is fixed
 # to the selected BDF.
+# Exit 3 is reserved for failed udev settling after replacement and device restoration.
+# The recovery journal remains available; the post probe is not run.
 set -u
 cd "$(dirname "$0")/.." || exit 2
 # Opt-in: the reload unbinds a GPU from nvidia_rs, so it must be told which single device it may touch.
@@ -33,6 +35,10 @@ else
     exec sudo -n -- python3 tools/dev_reload_state.py run \
         "$NV_RS_DEV_RELOAD_BDF" "${NV_RS_CUDA_LIBDIR:-}" -- "$@"
 fi
+# Child commands can themselves return 3; never authorize capture replay
+# on such an unrelated failure.
+SETTLE_REPLAY_READY=0
+trap 'rc=$?; if [ "$rc" -eq 3 ] && [ "$SETTLE_REPLAY_READY" -eq 0 ]; then exit 1; fi' 0
 DRIVER=/sys/bus/pci/drivers/nvidia_rs
 TARGET="$DRIVER/$NV_RS_DEV_RELOAD_BDF"
 
@@ -613,8 +619,18 @@ if [ "$RELOAD_DRM" -ne 0 ]; then
         exit "$result"
     }
 fi
-sudo udevadm settle || { restore_saved_devices; exit 1; }
+UDEV_FAILED=0
+if ! sudo udevadm settle; then
+    echo "udev settle failed" >&2
+    UDEV_FAILED=1
+fi
 restore_saved_devices || exit "$?"
+if [ "$UDEV_FAILED" -ne 0 ]; then
+    # Do not start persistence or probe a GPU before device readiness.
+    # Keep the original recovery plan for the next invocation.
+    SETTLE_REPLAY_READY=1
+    exit 3
+fi
 if [ "$PERSISTED" -ne 0 ]; then
     sudo -n timeout --foreground -k 5 30 systemctl start nvidia-persistenced || exit "$?"
 fi

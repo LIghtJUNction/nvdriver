@@ -172,8 +172,22 @@ restore)
     done
     # nvidia-modprobe made real nodes (major != nvidia_rs's misc 10) that would shadow our symlinks.
     sudo rm -f /dev/nvidia-uvm /dev/nvidia-uvm-tools /dev/nvidia0 /dev/nvidiactl
-    sh tools/dev_reload.sh rm_api=620 gsp_abi=620 "$@" || exit "$?"
-    sudo udevadm trigger --action=add --subsystem-match=misc
+    reload_rc=0
+    sh tools/dev_reload.sh rm_api=620 gsp_abi=620 "$@" || reload_rc=$?
+    if [ "$reload_rc" -ne 0 ] &&
+       { [ "$reload_rc" -ne 3 ] ||
+         [ "$(cat /sys/module/nvidia_rs/initstate 2>/dev/null)" != live ]; }; then
+        exit "$reload_rc"
+    fi
+    # Only the dedicated settle status authorizes passive safety checking
+    # and replay of device events after this replacement.
+    if [ "$reload_rc" -eq 3 ]; then
+        sh tools/dev_health.sh pre || exit "$reload_rc"
+    fi
+    trigger_rc=0
+    sudo udevadm trigger --action=add --subsystem-match=misc || trigger_rc=$?
+    [ "$reload_rc" -eq 0 ] || exit "$reload_rc"
+    exit "$trigger_rc"
     ;;
 *)
     echo "usage: $0 swap | run NAME -- CMD... | restore"; exit 2 ;;

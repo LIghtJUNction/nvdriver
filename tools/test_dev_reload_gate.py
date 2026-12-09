@@ -305,7 +305,7 @@ def run(name, args):
         path.unlink()
         return 0
     if name == "udevadm" and args == ["settle"]:
-        return 6 if case == "udev_failure" else 0
+        return 6 if case in {"udev_failure", "udev_and_alias_failure"} else 0
     if name == "modinfo":
         if args[:1] == ["-n"]:
             image = root / "installed" / (args[1] + ".ko.zst")
@@ -512,7 +512,7 @@ def run(name, args):
                 if path.is_symlink():
                     path.unlink()
                 path.write_text("fixture alias\n")
-            return 7 if case == "alias_bind_failure" else 0
+            return 7 if case in {"alias_bind_failure", "udev_and_alias_failure"} else 0
         return refuse("fixture step " + repr(args))
     if name == "sh":
         if args == ["-s"]:
@@ -588,6 +588,8 @@ def run(name, args):
         record("insmod_" + module)
         if module == "nvidia_rs" and case == "native_major_restore":
             (root / "native-major-active").touch()
+        if case == "core_insmod_exit3" and module == "nvidia_rs":
+            return 3
         if case == "rollback_failure" or (case == "core_insmod_failure" and module == "nvidia_rs"):
             return 9
         if case in {"modeset_insmod_failure", "caps_invalid_receipt_modeset_failure"} and module == "nvidia_rs_modeset":
@@ -1721,7 +1723,10 @@ class ReloadGateTests(unittest.TestCase):
     def test_udev_failure_preserves_capability_metadata_for_retry(self) -> None:
         self.create_restricted_cap()
         result, events = self.run_case("udev_failure", unload_only=False)
-        self.assertNotEqual(result.returncode, 0)
+        self.assertEqual(result.returncode, 3, result.stdout + result.stderr)
+        self.assertIn("udev settle failed", result.stderr)
+        self.assertNotIn("health_post", events)
+        self.assertNotIn("service_start", events)
         self.assertTrue((self.root / "dev/nvidiactl").exists())
         self.assertIn("caps_reconcile", events)
         self.assert_restricted_cap()
@@ -1729,6 +1734,20 @@ class ReloadGateTests(unittest.TestCase):
         result, _ = self.run_case("success", unload_only=False)
         self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
         self.assert_restricted_cap()
+
+    def test_failed_settle_with_failed_alias_restore_is_not_replay_ready(self) -> None:
+        result, events = self.run_case("udev_and_alias_failure", unload_only=False)
+        self.assertNotIn(result.returncode, (0, 3), result.stdout + result.stderr)
+        self.assertIn("alias_bind", events)
+        self.assertNotIn("health_post", events)
+        self.assertTrue(self.journal.exists())
+
+    def test_unrelated_child_exit3_is_not_replay_ready(self) -> None:
+        result, events = self.run_case("core_insmod_exit3", unload_only=False)
+        self.assertEqual(result.returncode, 1, result.stdout + result.stderr)
+        self.assertIn("insmod_nvidia_rs", events)
+        self.assertNotIn("health_post", events)
+        self.assertTrue(self.journal.exists())
 
     def test_single_gpu_or_uvm_alias_is_restored_without_adding_other_aliases(self) -> None:
         for alias in ("nvidia0", "nvidia-uvm"):

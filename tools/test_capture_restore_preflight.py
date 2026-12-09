@@ -32,7 +32,19 @@ if name == "modinfo":
         sys.exit(1)
     print(os.environ["NV_RESTORE_FIXTURE_PARAMETERS"])
     sys.exit(0)
-if name in ("health", "reload", "sudo", "sync"):
+if name == "reload":
+    status = int(os.environ.get("NV_RESTORE_FIXTURE_RELOAD", "0"))
+    state = os.environ.get("NV_RESTORE_FIXTURE_CORE", "")
+    if state:
+        core = root / "sys/module/nvidia_rs"
+        core.mkdir(exist_ok=True)
+        (core / "initstate").write_text(state + "\n")
+    sys.exit(status)
+if name == "health":
+    sys.exit(int(os.environ.get("NV_RESTORE_FIXTURE_HEALTH", "0")))
+if name == "sudo" and args[:1] == ["udevadm"]:
+    sys.exit(int(os.environ.get("NV_RESTORE_FIXTURE_TRIGGER", "0")))
+if name in ("sudo", "sync"):
     sys.exit(0)
 if name == "sleep":
     time.sleep(0.01)
@@ -73,11 +85,13 @@ class RestorePreflightTests(unittest.TestCase):
         (pci / "class").write_text("0x030200\n")
         (self.root / "proc/driver/nvidia/version").write_text("fixture stock version\n")
 
-    def run_case(self, action, parameters="rm_api:client ABI\n", metadata_error=False, extra=()):
+    def run_case(self, action, parameters="rm_api:client ABI\n", metadata_error=False, extra=(), fixture_env=None):
         env = {"PATH": str(self.root / "bin"), "LC_ALL": "C", "PYTHONNOUSERSITE": "1",
                "NV_RESTORE_FIXTURE_ROOT": str(self.root),
                "NV_RESTORE_FIXTURE_PARAMETERS": parameters,
                "NV_RS_DEV_RELOAD_BDF": "0000:01:00.0", "STOCK_SRC": str(self.root / "stock")}
+        if fixture_env:
+            env.update(fixture_env)
         if metadata_error:
             env["NV_RESTORE_FIXTURE_METADATA_ERROR"] = "1"
         result = subprocess.run([str(self.root / "bin/sh"), "tools/ioctl_capture/capture_stock.sh", action, *extra],
@@ -128,6 +142,32 @@ class RestorePreflightTests(unittest.TestCase):
         reload_call = ["reload", "rm_api=620", "gsp_abi=620", "experimental_r620_ada=1"]
         self.assertIn(reload_call, events)
         self.assertLess(next(i for i, row in enumerate(events) if row[0] == "modinfo"), events.index(reload_call))
+
+    def test_restore_replays_only_after_success_or_safe_failed_settle(self):
+        for reload_rc, state, trigger_rc, health_rc in (
+            (0, "live", 0, 0), (3, "live", 0, 0), (3, "live", 9, 0),
+            (0, "live", 9, 0), (2, "", 0, 0), (1, "live", 0, 0),
+            (7, "live", 0, 0), (3, "", 0, 0), (3, "coming", 0, 0),
+            (3, "going", 0, 0), (3, "live", 0, 1),
+        ):
+            with self.subTest(reload=reload_rc, state=state, trigger=trigger_rc, health=health_rc):
+                fixture = RestorePreflightTests()
+                fixture.setUp()
+                try:
+                    result, events = fixture.run_case(
+                        "restore", parameters="experimental_r620_ada:explicit experiment (bool)\n",
+                        fixture_env={"NV_RESTORE_FIXTURE_RELOAD": str(reload_rc),
+                                     "NV_RESTORE_FIXTURE_CORE": state,
+                                     "NV_RESTORE_FIXTURE_TRIGGER": str(trigger_rc),
+                                     "NV_RESTORE_FIXTURE_HEALTH": str(health_rc)})
+                    self.assertEqual(result.returncode, reload_rc or trigger_rc, result.stderr)
+                    replay = ["sudo", "udevadm", "trigger", "--action=add", "--subsystem-match=misc"]
+                    self.assertEqual(replay in events,
+                                     reload_rc == 0 or (reload_rc == 3 and state == "live" and health_rc == 0))
+                    self.assertEqual(["health", "pre"] in events, reload_rc == 3 and state == "live")
+                    self.assertNotIn(["health", "post"], events)
+                finally:
+                    fixture.doCleanups()
 
     def test_legacy_swap_preserves_existing_driver_transition_sequence(self):
         result, events = self.run_case("swap", parameters="experimental_r620_ada:explicit experiment (bool)\n")
