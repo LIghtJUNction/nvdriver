@@ -14,6 +14,7 @@
 # arguments, with or without a leading module path. An enabled UVM sysfs alias is carried over.
 # A wedged GSP-RM makes unbind/rmmod wait forever; the script then reports it and leaves
 # the stuck command behind.
+# Exit 3 specifically reports failed udev settling after replacement and alias restoration.
 set -u
 cd "$(dirname "$0")/.." || exit 2
 # Opt-in: the reload unbinds a GPU from nvidia_rs, so it must be told which single device it may touch.
@@ -141,7 +142,11 @@ if [ -e /sys/module/nvidia_rs ]; then
         exit 1
     fi
     if [ "$RELOAD_DRM" -ne 0 ]; then
-        if ! rmmod_wait nvidia_rs_drm; then
+        rmmod_rc=0
+        rmmod_wait nvidia_rs_drm || rmmod_rc=$?
+        if [ "$rmmod_rc" -ne 0 ]; then
+            # A timed-out worker may still unregister devices; do not race it.
+            [ "$rmmod_rc" -ne 124 ] || exit 1
             [ -z "$SAVED_ALIASES" ] || apply_saved_aliases --bind
             [ "$PERSISTED" -eq 0 ] || sudo systemctl start nvidia-persistenced 2>/dev/null
             exit 1
@@ -151,7 +156,8 @@ if [ -e /sys/module/nvidia_rs ]; then
         rmmod_rc=0
         rmmod_wait nvidia_rs_modeset || rmmod_rc=$?
         if [ "$rmmod_rc" -ne 0 ]; then
-            if [ "$rmmod_rc" -ne 124 ] && [ "$RELOAD_DRM" -ne 0 ] && [ -e /sys/module/nvidia_rs_modeset ]; then
+            [ "$rmmod_rc" -ne 124 ] || exit 1
+            if [ "$RELOAD_DRM" -ne 0 ] && [ -e /sys/module/nvidia_rs_modeset ]; then
                 # shellcheck disable=SC2086
                 sudo insmod "$DRM_KO" $DRM_ARGS || echo "failed to restore $DRM_KO after nvidia_rs_modeset rmmod failure" >&2
             fi
@@ -190,10 +196,16 @@ if [ "$RELOAD_DRM" -ne 0 ]; then
     # shellcheck disable=SC2086
     sudo insmod "$DRM_KO" $DRM_ARGS || { echo "insmod $DRM_KO failed"; sudo journalctl -k --no-pager --since "$STAMP" | tail -30; exit 1; }
 fi
-sudo udevadm settle
+UDEV_FAILED=0
+if ! sudo udevadm settle; then
+    echo "udev settle failed" >&2
+    UDEV_FAILED=1
+fi
+# Restore requested aliases before reporting a settle failure.
 if [ -n "$SAVED_ALIASES" ]; then
     apply_saved_aliases --bind || { echo "failed to rebind /dev/nvidia* node aliases" >&2; exit 1; }
 fi
+[ "$UDEV_FAILED" -eq 0 ] || exit 3
 sudo journalctl -k --no-pager --since "$STAMP" -g 'nvidia_rs' | grep -v 'TRACE' | tail -40
 if [ -e /dev/nvidia-modeset ]; then
     ls -l /dev/nvidiactl /dev/nvidia0 /dev/nvidia-uvm /dev/nvidia-modeset 2>&1
