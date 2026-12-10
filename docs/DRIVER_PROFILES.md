@@ -130,6 +130,9 @@ Then: `python3 tools/driver_profile.py generate --check` (also run by `make chec
 Rust files do not match its data and report, e.g. after a `report` or `add` that stopped before `generate` ended),
 `cargo test --workspace`, `make modules`, and the full gate `sh tools/validate_all.sh` (every step, the `live` one
 included: AGENTS.md section 1.4). The offline gate `prepare` runs (`validate_all.sh --offline`) does not replace it.
+The offline gate includes EDU guest boots: install BusyBox (the initramfs builder prefers
+`busybox.static` when available) and ensure `qemu-system-x86_64` is on PATH before running
+`prepare`. The package names depend on the distribution.
 Only then a trial on the card: `bash tools/ada_single_gpu_trial.sh prepare` on the stock driver of the release, then
 `sudo GSP_RM=<release> bash tools/ada_single_gpu_trial.sh run` (one AD10x GPU; the script's header says what it does
 and needs before it touches the card). With the default `NO_REBOOT=0` the script restarts the machine through sysrq
