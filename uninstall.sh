@@ -49,14 +49,21 @@ possibly_private_gpu() {
   esac
 }
 
-# mountpoint returns 32 for a confirmed non-mount; other failures are uncertain.
+# util-linux before 2.37 returned 1 for both errors and non-mounts.
 alias_mount_state() {
-  local rc
-  if mountpoint --nofollow -q -- "$1" 2>/dev/null; then
+  local rc message target
+  if message=$(LC_ALL=C mountpoint --nofollow -- "$1" 2>/dev/null); then
     echo mounted
   else
     rc=$?
     if [ "$rc" -eq 32 ]; then
+      echo unmounted
+    # Require the legacy non-mount result and a successful independent lookup.
+    # These aliases are direct children of /dev, so only /dev or / can contain them.
+    elif [ "$rc" -eq 1 ] && [ "$message" = "$1 is not a mountpoint" ] &&
+        [ -e "$1" ] && [ ! -L "$1" ] &&
+        target=$(findmnt -nrf -o TARGET --target "$1" 2>/dev/null) &&
+        { [ "$target" = /dev ] || [ "$target" = / ]; }; then
       echo unmounted
     else
       echo "ERROR: cannot inspect mount state at $1 (status $rc)." >&2

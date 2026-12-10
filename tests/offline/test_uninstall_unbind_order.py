@@ -25,6 +25,7 @@ lsmod() {
 systemctl() { return 0; }
 mountpoint() {
     case "$ALIAS_CASE" in
+        legacy-*) printf '%s is not a mountpoint\n' "${@: -1}"; return 1 ;;
         custom-owned|custom-foreign|custom-same-rdev|custom-missing-source|custom-inspect-error)
             [ "${@: -1}" = /dev/nvidia0-backup ] || return 32 ;;
         none) return 32 ;;
@@ -40,6 +41,13 @@ mountpoint() {
     esac
     # Successful unmount removes the top layer, unless a lower mount remains.
     [ "$ALIAS_CASE" = owned-stack ] || [ ! -e /work/alias-detached ] || return 32
+}
+findmnt() {
+    case "$ALIAS_CASE" in
+        legacy-conflict) printf '%s\n' "${@: -1}" ;;
+        legacy-findmnt-error) return 1 ;;
+        *) command findmnt "$@" ;;
+    esac
 }
 # Simulate a distinct character inode with the same GPU device number,
 # without creating a real GPU node or requiring CAP_MKNOD.
@@ -208,7 +216,8 @@ class UninstallUnbindOrder(unittest.TestCase):
                 if alias_case in ('custom-owned', 'custom-foreign', 'custom-missing-source', 'custom-inspect-error'):
                     node = '/dev/null' if alias_case == 'custom-owned' else '/dev/zero'
                     command += ['--dev-bind', node, '/dev/nvidia0-backup']
-            if alias_case in ('inspect-error', 'inspect-error-before-rm'):
+            if alias_case in ('inspect-error', 'inspect-error-before-rm',
+                              'legacy-conflict', 'legacy-findmnt-error'):
                 (work / 'inspect-case.sh').write_text(
                     ': > /dev/nvidia0\n'
                     'bash /work/uninstall.sh\n'
@@ -274,9 +283,12 @@ class UninstallUnbindOrder(unittest.TestCase):
         self.assertIn('manual alias cleanup incomplete', stderr)
         self.assertNotIn('has open clients', stderr)
 
+    def test_legacy_mountpoint_accepts_confirmed_unmounted_placeholders(self):
+        self.exercise(modules=[], devices=(), alias_case='legacy-unmounted', check_placeholders=True)
+
     def test_mount_inspection_error_blocks_teardown(self):
         for alias_case in ('inspect-error', 'inspect-error-before-rm', 'custom-inspect-error',
-                           'owned-inspect-error-after'):
+                           'owned-inspect-error-after', 'legacy-conflict', 'legacy-findmnt-error'):
             with self.subTest(alias_case=alias_case):
                 _, stderr = self.exercise(modules=[CORE], alias_case=alias_case, expected_rc=1)
                 self.assertIn('cannot inspect mount state', stderr)
