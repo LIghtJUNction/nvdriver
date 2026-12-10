@@ -1,5 +1,13 @@
 ROOT := $(abspath ../..)
 include $(ROOT)/utils.mk
+# An empty RUSTC puts --edition at the start of the expanded recipe.
+# GNU make interprets the leading dash as "ignore errors". Check even
+# when existing artifacts are up to date, but allow compiler-free clean.
+ifneq ($(MAKECMDGOALS),clean)
+ifeq ($(shell command -v $(call nv_rs_shell_quote,$(firstword $(RUSTC))) 2>/dev/null),)
+$(error rustc not found (set RUSTC to an executable compiler or add rustc to PATH))
+endif
+endif
 NM ?= nm
 RUST_COMMON := $(filter-out --crate-type=lib --emit=obj,$(RUST_KERNEL_FLAGS)) -C embed-bitcode=yes $(RUST_KERNEL_EXTRA_FLAGS)
 OUT := $(ROOT)/kernel-open/nvidia
