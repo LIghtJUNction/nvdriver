@@ -50,6 +50,7 @@ step fmt cargo fmt --all -- --check
 step clippy cargo clippy --workspace --all-targets -- -D warnings
 step test cargo test --workspace
 step test_uninstall_unbind_order python3 tests/offline/test_uninstall_unbind_order.py
+step board_reference python3 tests/offline/test_board_reference.py
 step gsp_firmware_store python3 tests/offline/test_gsp_firmware_store.py
 step test_bind_dev_nodes python3 tests/offline/test_dev_loop_and_fw_extractor.py TestBindDevNodesArguments
 step test_unbind_canonical_aliases python3 tests/offline/test_bind_dev_nodes_selection.py AliasSelectionTests.test_unbind_ignores_noncanonical_gpu_names
