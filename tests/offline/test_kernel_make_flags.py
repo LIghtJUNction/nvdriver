@@ -1,4 +1,4 @@
-"""Verify incremental rebuilds using the production Rust library recipe."""
+"""Verify incremental builds and compiler failures using the production Makefile."""
 
 import os
 from pathlib import Path
@@ -15,7 +15,7 @@ class KernelMakeFlagsTests(unittest.TestCase):
     def setUp(self):
         tmp = tempfile.TemporaryDirectory()
         self.addCleanup(tmp.cleanup)
-        root = self.root = Path(tmp.name)
+        self.root = root = Path(tmp.name)
         for name in ("utils.mk", "src/nvidia/Makefile", "tools/timer-timeout-build-product.py",
                      "src/common/abi/src/lib.rs"):
             destination = root / name
@@ -23,12 +23,20 @@ class KernelMakeFlagsTests(unittest.TestCase):
             shutil.copyfile(ROOT / name, destination)
         for name in ("src/nvidia/src", "src/nvidia/kernel", "kernel-open/nvidia", "headers"):
             (root / name).mkdir(parents=True)
-        library = self.library = root / "kernel-open/nvidia/libnv_rs_abi.rlib"
-        compiler = self.compiler = root / "record-arguments"
-        compiler.write_text('#!/bin/sh\nfor output do :; done\nprintf "%s\\n" "$@" > "$output"\n')
-        compiler.chmod(0o755)
-        self.env = dict(os.environ, LC_ALL="C", RUSTC=str(compiler), NV_RS_ARCH="x86_64", KERNEL_OUTPUT=str(root / "headers"))
-
+        self.library = root / "kernel-open/nvidia/libnv_rs_abi.rlib"
+        self.compiler = root / "record arguments"
+        self.log = root / "compiler.log"
+        # An empty version response keeps the configuration key stable when
+        # the fixture compiler disappears, so the cached case stays cached.
+        self.compiler.write_text(
+            '#!/bin/sh\n[ "$1" != -vV ] || exit 0\n'
+            'printf "compile\\n" >> "$COMPILER_LOG"\n'
+            'for output do :; done\nprintf "%s\\n" "$@" > "$output"\n'
+        )
+        self.compiler.chmod(0o755)
+        self.env = dict(os.environ, LC_ALL="C", RUSTC=str(self.compiler),
+                        COMPILER_LOG=str(self.log), NV_RS_ARCH="x86_64",
+                        KERNEL_OUTPUT=str(root / "headers"))
         for name in ("MAKEFLAGS", "MFLAGS", "MAKEOVERRIDES"):
             self.env.pop(name, None)
 
@@ -36,16 +44,32 @@ class KernelMakeFlagsTests(unittest.TestCase):
         return subprocess.run(["make", "-C", str(self.root / "src/nvidia"), *map(str, args)],
                               env=self.env, capture_output=True, text=True, check=check)
 
+    def compile_count(self):
+        return self.log.read_text().count("compile\n")
+
     def test_changing_ibt_rebuilds_an_existing_rust_library_once(self):
         self.make(self.library, "NV_RS_KERNEL_IBT=0")
         self.assertNotIn("cf-protection=branch", self.library.read_text().splitlines())
         self.make(self.library, "NV_RS_KERNEL_IBT=1")
         self.assertIn("cf-protection=branch", self.library.read_text().splitlines())
-        self.assertNotIn("--crate-name", self.make(self.library, "NV_RS_KERNEL_IBT=1").stdout)
+        before = self.compile_count()
+        self.make(self.library, "NV_RS_KERNEL_IBT=1")
+        self.assertEqual(self.compile_count(), before)
+
+    def test_executable_path_with_spaces(self):
+        self.make(self.library, f"RUSTC={self.compiler}")
+        before = self.compile_count()
+        self.make(self.library, f"RUSTC={self.compiler}")
+        self.assertEqual(self.compile_count(), before)
+        self.make("-B", self.library, f"RUSTC={self.compiler}")
+        self.assertGreater(self.compile_count(), before)
 
     def test_missing_compiler_fails_even_with_cached_library(self):
         self.make(self.library, "NV_RS_KERNEL_IBT=0")
-        for compiler in ("", str(self.root / "missing-rustc")):
+        before = self.compile_count()
+        original = self.library.read_bytes()
+        self.compiler.unlink()
+        for compiler in ("", str(self.compiler)):
             for force in ([], ["-B"]):
                 with self.subTest(compiler=compiler, force=force):
                     proc = self.make(*force, self.library, f"RUSTC={compiler}",
@@ -53,6 +77,14 @@ class KernelMakeFlagsTests(unittest.TestCase):
                     self.assertNotEqual(proc.returncode, 0, proc.stdout + proc.stderr)
                     self.assertIn("rustc not found", proc.stderr)
                     self.assertNotIn("(ignored)", proc.stderr)
+                    self.assertEqual(self.library.read_bytes(), original)
+                    self.assertEqual(self.compile_count(), before)
+
+    def test_non_executable_compiler_is_rejected(self):
+        self.compiler.chmod(0o644)
+        proc = self.make(self.library, check=False)
+        self.assertNotEqual(proc.returncode, 0)
+        self.assertIn("rustc not found", proc.stderr)
 
     def test_clean_does_not_require_compiler(self):
         self.make(self.library)
@@ -61,11 +93,13 @@ class KernelMakeFlagsTests(unittest.TestCase):
 
     def test_nonzero_compiler_exit_is_fatal(self):
         self.make(self.library)
-        self.compiler.write_text("#!/bin/sh\nexit 23\n")
+        original = self.library.read_bytes()
+        self.compiler.write_text("#!/bin/sh\n[ \"$1\" != -vV ] || exit 0\nexit 23\n")
         proc = self.make("-B", self.library, check=False)
         self.assertNotEqual(proc.returncode, 0)
         self.assertIn("Error 23", proc.stderr)
         self.assertNotIn("(ignored)", proc.stderr)
+        self.assertEqual(self.library.read_bytes(), original)
 
 
 if __name__ == "__main__":
