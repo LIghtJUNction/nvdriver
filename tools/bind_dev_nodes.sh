@@ -304,7 +304,9 @@ check_binding_environment() {
             fi
         fi
     done
-    # Presence markers own no devices; a loaded stock UVM module does.
+    # nvidia_rs can expose /sys/module/nvidia as a symlink for standard or
+    # compat major 195. Both bind and full unbind check the actual providers:
+    # neither that symlink nor a presence-only module owns stock devices.
     stock_uvm=0
     if [ -d /sys/module/nvidia_uvm ]; then
         if ! stock_uvm=$(awk '

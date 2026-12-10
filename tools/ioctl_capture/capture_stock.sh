@@ -4,7 +4,8 @@
 #   sh tools/ioctl_capture/capture_stock.sh swap      # unload nvidia_rs, load stock nvidia + nvidia-uvm
 #   sh tools/ioctl_capture/capture_stock.sh run NAME -- CMD...   # record CMD into captures/NAME.jsonl
 #   sh tools/ioctl_capture/capture_stock.sh restore   # unload stock, reload nvidia_rs via dev_reload.sh
-# NV_CAPTURE_LIBRARY_PATH optionally sets the workload's LD_LIBRARY_PATH after sudo.
+# NV_CAPTURE_LIBRARY_PATH overrides the workload library path after CAPTURE_SUDO.
+# Use only trusted library directories, especially for privileged captures.
 #
 # Needs the stock modules built for the running kernel (STOCK_SRC, default
 # ../nvidia-open-620.73.04/kernel-open) and the user's explicit approval for the swap.
@@ -130,11 +131,13 @@ run)
         echo "invalid CAPTURE_TIMEOUT=$timeout_s (expected positive integer seconds)" >&2
         exit 2 ;;
     esac
-    set -- timeout -k 5 -- "$timeout_s" "$@"
+    # Apply the explicit library path to the workload, not the timeout supervisor.
     if [ -n "${NV_CAPTURE_LIBRARY_PATH:-}" ]; then
-        set -- "LD_LIBRARY_PATH=$NV_CAPTURE_LIBRARY_PATH" "$@"
+        # Pass the path as data and exec the exact argv; env would parse a
+        # workload executable containing "=" as another assignment.
+        set -- bash -p -c 'export LD_LIBRARY_PATH="$1"; shift; exec -- "$@"' _ "$NV_CAPTURE_LIBRARY_PATH" "$@"
     fi
-    ${CAPTURE_SUDO:-} env NV_CAPTURE_OUT="$(pwd)/$out" NV_CAPTURE_UVM_ABI="$capture_abi" LD_PRELOAD="$(pwd)/$SHIM_DIR/nv_ioctl_capture.so" "$@" \
+    ${CAPTURE_SUDO:-} env NV_CAPTURE_OUT="$(pwd)/$out" NV_CAPTURE_UVM_ABI="$capture_abi" LD_PRELOAD="$(pwd)/$SHIM_DIR/nv_ioctl_capture.so" timeout -k 5 -- "$timeout_s" "$@" \
         > "captures/$name.stdout" 2> "captures/$name.stderr"
     rc=$?
     records=$(wc -l < "$out")

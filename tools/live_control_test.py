@@ -57,17 +57,80 @@ def _read_optional_text(path, default):
         return default
 
 
+def _firmware_suffixes():
+    # Compressed forms the kernel's firmware loader reads, as in nv_rs_firmware_installed
+    # (kernel-open/nvidia/ga10x_adapter.c). Returns (supported, unknown): without a readable
+    # kernel config, whether .zst/.xz load is unknown rather than assumed either way.
+    release = os.uname().release
+    config = ''
+    try:
+        import gzip
+        config = gzip.open('/proc/config.gz', 'rt').read()
+    except OSError:
+        config = _read_optional_text(pathlib.Path(f'/boot/config-{release}'), '')
+    if not config:
+        return [''], ['.zst', '.xz']
+    major, minor = (int(x) for x in release.split('.')[:2])
+    suffixes = ['']
+    if 'CONFIG_FW_LOADER_COMPRESS_ZSTD=y' in config:
+        suffixes.append('.zst')
+    if 'CONFIG_FW_LOADER_COMPRESS_XZ=y' in config or (
+            'CONFIG_FW_LOADER_COMPRESS=y' in config and (major, minor) < (5, 19)):
+        suffixes.append('.xz')
+    return suffixes, []
+
+
+def _gsp_firmware_installed(version):
+    # Same directories and order as nv_rs_firmware_installed: firmware_class.path when set, then
+    # /lib/firmware/updates/<release>, /lib/firmware/updates, /lib/firmware/<release>, /lib/firmware.
+    # True or False when known; None when only images of unknown loader support are present.
+    release = os.uname().release
+    custom = _read_optional_text(pathlib.Path('/sys/module/firmware_class/parameters/path'), '').rstrip('\n/')
+    roots = ([custom] if custom else []) + [f'/lib/firmware/updates/{release}', '/lib/firmware/updates',
+                                            f'/lib/firmware/{release}', '/lib/firmware']
+    names = [f'{ns}/{version}/gsp_{chip}.bin' for ns in ('nvidia', 'nvdriver') for chip in ('ga10x', 'tu10x')]
+    supported, unknown = _firmware_suffixes()
+
+    def present(suffixes):
+        return any(os.path.isfile(f'{root}/{name}{suffix}') for name in names for root in roots for suffix in suffixes)
+
+    if present(supported):
+        return True
+    return None if present(unknown) else False
+
+
 def version_settings():
     p = pathlib.Path('/sys/module/nvidia_rs/parameters')
-    dv = _read_optional_text(p / 'driver_version', '580.178.04')
-    if dv in ('', '(null)', 'auto'):
-        # Mirror default_auto_driver_version: the enabled GA10x GSP-RM path
-        # uses R580 regardless of the separate gsp_abi setting.
-        ga10x_gsp = _read_optional_text(p / 'ga10x_gsp', 'Y').lower() in ('y', '1', 'true')
-        abi = _read_optional_text(p / 'gsp_abi', '620')
-        version = b'580.178.04' if ga10x_gsp or abi == '580' else b'620.73.04'
-        return version, dv == 'auto'
-    return dv.encode(), False
+    dv = _read_optional_text(p / 'driver_version', '')
+    if dv not in ('', '(null)', 'auto'):
+        return dv.encode(), False
+    # Explicit profiles have a fixed interface. The legacy client default
+    # follows rm_api independently of the GSP wire protocol (gsp_abi).
+    profile = _read_optional_text(p / 'ga10x_gsp_rm', '580')
+    if profile not in ('', '580', 'auto') and _read_optional_text(
+            p / 'ga10x_gsp', 'Y').lower() in ('y', '1', 'true'):
+        source = _read_optional_text(R / 'src/nvidia/src/profile.rs', '')
+        for line in reversed(source.splitlines()):
+            if line.startswith('pub mod v') and line.endswith(';'):
+                release = line[9:-1].replace('_', '.')
+                if profile in (release, release.split('.')[0]):
+                    return release.encode(), False
+    abi = _read_optional_text(p / 'rm_api', '580')
+    return (b'620.73.04' if abi == '620' else b'580.178.04'), dv == 'auto'
+
+
+def expected_default_versions(version, auto):
+    # The configured legacy version is visible before the first GPU boot.
+    # Auto mode may then report the installed R580 fallback instead.
+    if not auto or version != b'580.178.04':
+        return (version,)
+    p = pathlib.Path('/sys/module/nvidia_rs/parameters')
+    if _read_optional_text(p / 'ga10x_gsp', 'Y').lower() not in ('y', '1', 'true'):
+        return (version,)
+    if (_gsp_firmware_installed('580.178.04') is not True
+            and _gsp_firmware_installed('580.196.07') is not False):
+        return (version, b'580.196.07')
+    return (version,)
 
 
 def is_strict_mode():
@@ -100,7 +163,11 @@ def main():
     try:
         fd = os.open('/dev/nvidia-rsctl', os.O_RDWR)
         other = os.open('/dev/nvidia-rsctl', os.O_RDWR)
-        check_version(checks, 'version query', fd, exp_ver, query=True)
+        candidates = expected_default_versions(exp_ver, auto_version)
+        query = version_request()
+        call(fd, CHECK_VERSION_STR, query)
+        exp_ver = bytes(query[VERSION_STRING_OFFSET:]).split(b'\0', 1)[0]
+        check(checks, 'version query', exp_ver in candidates)
         bad = version_request(b'bad')
         expect_errno(
             checks, 'mismatched version EINVAL',
@@ -110,6 +177,8 @@ def main():
         check(checks, 'mismatch still copies correct version', corrected_version == exp_ver)
         r580 = exp_ver.startswith(b'580.')
         same_abi = b'580.196.07' if r580 else b'620.70.06'
+        if same_abi == exp_ver:
+            same_abi = b'580.178.04' if r580 else b'620.73.04'
         other_abi = b'620.73.04' if r580 else b'580.178.04'
         bad_abi = version_request(other_abi)
         expect_errno(

@@ -632,6 +632,11 @@ if [ "$UDEV_FAILED" -ne 0 ]; then
     exit 3
 fi
 if [ "$PERSISTED" -ne 0 ]; then
+    sh tools/dev_health.sh pre || exit "$?"
+    if ! core_state=$(cat /sys/module/nvidia_rs/initstate 2>/dev/null) || [ "$core_state" != live ]; then
+        echo "nvidia_rs is not live; keeping the recovery journal" >&2
+        exit 1
+    fi
     sudo -n timeout --foreground -k 5 30 systemctl start nvidia-persistenced || exit "$?"
 fi
 sudo journalctl -k --no-pager --since "$STAMP" -g 'nvidia_rs' | grep -v 'TRACE' | tail -40

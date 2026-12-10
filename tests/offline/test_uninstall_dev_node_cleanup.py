@@ -825,6 +825,9 @@ class UninstallDeviceNodeCleanupTests(unittest.TestCase):
     def test_manual_alias_inspection_or_unmount_error_stops_before_file_removal(self):
         self.remove_install_markers()
         shutil.rmtree(self.root / "sys/module/nvidia_rs")
+        # The unmount failure must reach umount with a verified source inode.
+        (self.root / "dev/nvidia-rs-rmapi-gpu0").hardlink_to(self.root / "dev/nvidia0")
+        self.config["rdev"] = {"dev/nvidia0": "a:7d", "dev/nvidia-rs-rmapi-gpu0": "a:7d"}
         for error in ("mountpoint_error", "umount_error"):
             with self.subTest(error=error):
                 self.config[error] = "nvidia0"
@@ -833,10 +836,13 @@ class UninstallDeviceNodeCleanupTests(unittest.TestCase):
                 self.assert_recovery_preserved(result, markers=False, core=False)
                 self.assertTrue((self.root / "dev/nvidia0").exists())
                 self.assertFalse(self.calls("helper"))
+                self.assertEqual(bool(self.calls("umount")), error == "umount_error")
 
     def test_manual_alias_cleanup_preserves_nonempty_files_and_links(self):
         self.remove_install_markers()
         shutil.rmtree(self.root / "sys/module/nvidia_rs")
+        # No driver source remains. Only an unmounted placeholder can be removed.
+        (self.root / "mounts.json").write_text("[]")
         owned = self.root / "dev/nvidia0"
         nonempty = self.root / "dev/nvidia1"
         nonempty.write_text("another owner\n")
