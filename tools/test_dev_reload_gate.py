@@ -204,7 +204,20 @@ def run(name, args):
     if name == "cat":
         inside(args[-1])
         return children([str(root / "bin/cat"), *args])
+    if name == "fixture-step" and args == ["alias", "--list-bound"]:
+        return run("bash", ["tools/bind_dev_nodes.sh", "--list-bound"])
     if name == "bash":
+        if args == ["tools/bind_dev_nodes.sh", "--list-bound"]:
+            if case == "foreign_alias":
+                return 1
+            for path in sorted((root / "dev").iterdir()):
+                if aliases.fullmatch(path.name):
+                    rc = run("mountpoint", ["--nofollow", "-q", "--", str(path)])
+                    if rc == 0:
+                        print(path.name)
+                    elif rc != 32:
+                        return rc
+            return 0
         if len(args) == 2 and args[1] == "--nv-rs-lifecycle-locked" and \
            inside(args[0]) in (root / "install.sh", root / "uninstall.sh"):
             # Lifecycle tests use tiny fixture-only POSIX scripts at the two
@@ -1029,7 +1042,7 @@ class ReloadGateTests(unittest.TestCase):
     def test_check_rejects_health_service_and_alias_inspection_failures(self) -> None:
         for case in ("health_pre_unbind_failure", "service_query_failure",
                      "service_activity_failure", "service_transient", "masked_active",
-                     "mountpoint_error"):
+                     "mountpoint_error", "foreign_alias"):
             with self.subTest(case=case):
                 result, events = self.run_case(case, "--check")
                 self.assertNotEqual(result.returncode, 0, result.stdout + result.stderr)

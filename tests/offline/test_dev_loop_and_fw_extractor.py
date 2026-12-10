@@ -232,7 +232,7 @@ class TestBindDevNodesArguments(unittest.TestCase):
             ["--bind", "--only", "nvidia0", "nvidia0"],
             ["--unbind", "--only", "nvidiactl", "--help"],
             ["--reconcile-caps", "extra"], ["--reconcile-caps", "--only", "nvidia0"],
-            ["--bind", "--only", "--reconcile-caps"],
+            ["--bind", "--only", "--reconcile-caps"], ["--list-bound", "--only"],
         ):
             with self.subTest(args=args):
                 proc, calls = self.run_script(args)
@@ -268,6 +268,106 @@ class TestBindDevNodesArguments(unittest.TestCase):
                 proc, calls = self.run_script(["--bind"], uvm_entry=entry)
                 self.assertIn("stock NVIDIA", proc.stderr)
                 self.assertEqual(calls, "")
+
+
+class TestSelectedDeviceAliases(unittest.TestCase):
+    def exercise(self, args, mounted=(), missing=(), foreign=(), caps=False,
+                 symlink_sources=(), mount_error=0, unmount_error=False, vanish_after_ctl=False):
+        with tempfile.TemporaryDirectory() as td:
+            root = Path(td)
+            for name in ("dev", "sys", "proc", "bin"):
+                (root / name).mkdir()
+            (root / "proc/devices").write_text("Character devices:\n246 nvidia-caps\n" if caps else "")
+            sources = {"nvidiactl": "nvidia-rs-rmapi-ctl", "nvidia12": "nvidia-rs-rmapi-gpu12",
+                       "nvidia-uvm": "nvidia-rs-uvm", "nvidia-modeset": "nvidia-rs-modeset"}
+            for alias, src in sources.items():
+                if alias not in missing:
+                    (root / "dev" / src).write_text("source")
+                dest = root / "dev" / alias
+                if alias in mounted and alias not in foreign:
+                    dest.hardlink_to(root / "dev" / src)
+                else:
+                    dest.write_text("unrelated")
+                if alias in symlink_sources:
+                    source_path = root / "dev" / src
+                    actual = source_path.with_name(src + ".real")
+                    source_path.rename(actual)
+                    source_path.symlink_to(actual.name)
+            (root / "dev/nvidia0-backup").write_text("unrelated")
+            source = (REPO / "tools/bind_dev_nodes.sh").read_text()
+            for name in ("dev", "sys", "proc"):
+                source = source.replace(f"/{name}/", f"{root}/{name}/")
+            # Regular files stand in for devices; actual inode comparisons remain unchanged.
+            source = source.replace(" -c ", " -f ")
+            script = root / "bind.sh"
+            script.write_text(source)
+            for name in ("mountpoint", "mount", "umount", "mknod"):
+                command = root / "bin" / name
+                command.write_text(
+                    "#!/bin/sh\n"
+                    'printf "%s\\n" "${0##*/} $*" >> "$TEST_ROOT/calls"\n'
+                    'if [ "${0##*/}" = mountpoint ]; then\n'
+                    '  [ "$TEST_MOUNT_ERROR" -eq 0 ] || exit "$TEST_MOUNT_ERROR"\n'
+                    '  for path do :; done\n'
+                    '  case " $TEST_MOUNTS " in *" ${path##*/} "*) exit 0;; *) exit 32;; esac\n'
+                    'fi\n'
+                    'if [ "${0##*/}" = umount ] && [ "$TEST_UNMOUNT_ERROR" = 1 ]; then exit 1; fi\n'
+                    'if [ "$TEST_VANISH" = 1 ] && [ "$0" = "$TEST_ROOT/bin/mount" ]; then\n'
+                    '  case "$*" in */dev/nvidiactl) rm -f "$TEST_ROOT/dev/nvidia-rs-rmapi-gpu12" "$TEST_ROOT/dev/nvidia-rs-modeset";; esac\n'
+                    'fi\n'
+                )
+                command.chmod(0o755)
+            env = dict(os.environ, PATH=f"{root}/bin:{os.defpath}", TEST_ROOT=td,
+                       TEST_MOUNTS=" ".join(mounted), TEST_MOUNT_ERROR=str(mount_error),
+                       TEST_UNMOUNT_ERROR=str(int(unmount_error)), TEST_VANISH=str(int(vanish_after_ctl)))
+            proc = subprocess.run(["bash", str(script), *args], env=env,
+                                  capture_output=True, text=True, timeout=5)
+            log = root / "calls"
+            return proc, log.read_text().splitlines() if log.exists() else []
+
+    def test_snapshot_ignores_unmounted_and_noncanonical_names(self):
+        proc, calls = self.exercise(["--list-bound"], mounted=("nvidia12", "nvidia-modeset", "nvidia0-backup"))
+        self.assertEqual(proc.returncode, 0, proc.stderr)
+        self.assertEqual(set(proc.stdout.split()), {"nvidia12", "nvidia-modeset"})
+        self.assertTrue(all(line.startswith("mountpoint ") for line in calls))
+
+    def test_snapshot_refuses_foreign_mount_before_mutation(self):
+        proc, calls = self.exercise(["--list-bound"], mounted=("nvidia12",), foreign=("nvidia12",))
+        self.assertNotEqual(proc.returncode, 0)
+        self.assertIn("does not match its current driver source", proc.stderr)
+        self.assertTrue(all(line.startswith("mountpoint ") for line in calls))
+
+    def test_snapshot_refuses_symlinked_source_even_with_matching_inode(self):
+        proc, calls = self.exercise(["--list-bound"], mounted=("nvidia12",), symlink_sources=("nvidia12",))
+        self.assertNotEqual(proc.returncode, 0)
+        self.assertIn("refusing unrelated mount", proc.stderr)
+        self.assertTrue(all(line.startswith("mountpoint ") for line in calls))
+
+    def test_snapshot_reports_mountpoint_errors_without_mutation(self):
+        for status in (1, 126):
+            with self.subTest(status=status):
+                proc, calls = self.exercise(["--list-bound"], mount_error=status)
+                self.assertNotEqual(proc.returncode, 0)
+                self.assertIn(f"(exit {status})", proc.stderr)
+                self.assertTrue(all(line.startswith("mountpoint ") for line in calls))
+
+    def test_selective_unbind_stops_at_first_failure(self):
+        proc, calls = self.exercise(["--unbind", "--only", "nvidiactl", "nvidia-uvm"],
+                                    mounted=("nvidiactl", "nvidia-uvm"), unmount_error=True)
+        self.assertNotEqual(proc.returncode, 0)
+        self.assertTrue(any(line.startswith("umount ") and line.endswith("/dev/nvidiactl") for line in calls))
+        self.assertNotIn("/dev/nvidia-uvm", "\n".join(calls))
+
+    def test_selected_source_disappearing_after_preflight_is_failure(self):
+        for alias in ("nvidia12", "nvidia-modeset"):
+            with self.subTest(alias=alias):
+                proc, calls = self.exercise(["--bind", "--only", "nvidiactl", alias],
+                                            vanish_after_ctl=True)
+                self.assertNotEqual(proc.returncode, 0, calls)
+                self.assertTrue(any(line.startswith("mount --bind ") and
+                                    line.endswith("/dev/nvidiactl") for line in calls), calls)
+                self.assertFalse(any(line.startswith("mount --bind ") and
+                                     line.endswith("/dev/" + alias) for line in calls), calls)
 
 
 class TestExtractGv100Firmware(unittest.TestCase):

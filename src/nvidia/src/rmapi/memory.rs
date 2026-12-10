@@ -486,12 +486,8 @@ pub struct Extent {
     pub last: u64,
 }
 
-fn sort_extents_by_base(extents: &mut [Extent]) {
-    heap_sort_by_key(extents, |extent| extent.base);
-}
-
 /// In-place O(N log N) heapsort without recursion or allocation.
-fn heap_sort_by_key<T, K: Ord>(items: &mut [T], key: impl Fn(&T) -> K) {
+pub(crate) fn heapsort_by_key<T, K: Ord>(items: &mut [T], key: impl Fn(&T) -> K) {
     let n = items.len();
     if n < 2 {
         return;
@@ -526,6 +522,10 @@ fn heap_sort_by_key<T, K: Ord>(items: &mut [T], key: impl Fn(&T) -> K) {
         items.swap(0, end);
         sift_down(items, 0, end);
     }
+}
+
+fn sort_extents_by_base(extents: &mut [Extent]) {
+    heapsort_by_key(extents, |extent| extent.base);
 }
 
 /// In-place O(N) merge of adjacent, overlapping, or duplicate sorted `Extent`s.
@@ -776,45 +776,6 @@ fn free_scatter_chain<A: RmAlloc>(scatters: &mut Slab<ScatterSegment, 0, A>, mut
             .get_mut(idx)
             .and_then(Option::take)
             .map_or(0, |seg| seg.next);
-    }
-}
-
-/// In-place O(N log N) heapsort of `u32` IDs (zero recursion, zero extra stack,
-/// zero `memcpy`/`memmove`).
-fn sort_u32(ids: &mut [u32]) {
-    let n = ids.len();
-    if n < 2 {
-        return;
-    }
-    let sift_down = |a: &mut [u32], mut root: usize, end: usize| loop {
-        let left = root * 2 + 1;
-        if left >= end {
-            break;
-        }
-        let mut largest = root;
-        if a[left] > a[largest] {
-            largest = left;
-        }
-        let right = left + 1;
-        if right < end && a[right] > a[largest] {
-            largest = right;
-        }
-        if largest == root {
-            break;
-        }
-        a.swap(root, largest);
-        root = largest;
-    };
-    let mut start = n / 2;
-    while start > 0 {
-        start -= 1;
-        sift_down(ids, start, n);
-    }
-    let mut end = n;
-    while end > 1 {
-        end -= 1;
-        ids.swap(0, end);
-        sift_down(ids, 0, end);
     }
 }
 
@@ -3061,7 +3022,7 @@ impl<A: RmAlloc> Table<A> {
                 )?;
             }
         }
-        sort_u32(self.scatter_id_scratch.as_mut_slice());
+        heapsort_by_key(self.scatter_id_scratch.as_mut_slice(), |&id| id);
         let mut prev_id = 0u32;
         let mut shared_scatter = false;
         for &id in self.scatter_id_scratch.as_slice() {
@@ -4072,7 +4033,7 @@ impl<A: RmAlloc> Table<A> {
                 return Err(status::INSUFFICIENT_RESOURCES);
             }
         }
-        heap_sort_by_key(self.video_backing_scratch.as_mut_slice(), |key| *key);
+        heapsort_by_key(self.video_backing_scratch.as_mut_slice(), |key| *key);
         let sorted = self.video_backing_scratch.as_slice();
         for object in self.objects.iter().flatten() {
             let Some(key) = video_key(object) else {

@@ -201,6 +201,7 @@ static struct pci_dev *to_pci_dev(struct device *dev) { return container_of(dev,
 static u32 pci_domain_nr(struct pci_bus *value) { return value->domain; }
 static bool nv_rs_ga10x_gsp_enabled(void) { return ga10x_enabled; }
 static const char *nv_rs_client_version(void) { return reported_version; }
+static bool nv_rs_rmapi_driver_version_supported(void) { return true; }
 static bool nv_rs_runtime_engines(void) { return runtime_enabled; }
 static unsigned int imajor(struct inode *inode) { return inode->major; }
 static unsigned int iminor(struct inode *inode) { return inode->minor; }

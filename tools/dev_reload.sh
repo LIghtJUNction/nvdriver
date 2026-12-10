@@ -401,7 +401,11 @@ case "$service_state" in
         ;;
     *) echo "refusing: cannot resolve persistence service load state: $service_state" >&2; exit 2 ;;
 esac
-CURRENT_ALIASES=$(state aliases) || exit "$?"
+# The supervisor holds both locks. Check source identity before teardown.
+CURRENT_ALIASES=$(bash tools/bind_dev_nodes.sh --list-bound) || {
+    echo "cannot snapshot device aliases; no reload attempted" >&2
+    exit 1
+}
 if [ "$RECOVERY" -eq 0 ]; then
     PERSISTED=$CURRENT_PERSISTED
     ALIASES=$CURRENT_ALIASES

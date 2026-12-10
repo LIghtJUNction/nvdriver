@@ -13,6 +13,7 @@ usage() {
     echo "       $0 --reconcile-caps --only-removed [RECEIPT...]"
     echo "       $0 --unbind-caps [--expect-directory DEVICE:INODE]"
     echo "       $0 --restore-caps RECEIPT..."
+    echo "       $0 --list-bound"
     echo "       $0 --check-layout"
     echo "       $0 --check-recovery"
     echo "       $0 -h|--help"
@@ -63,7 +64,7 @@ case "$MODE" in
             shift 2
         fi
         ;;
-    --check-layout|--check-recovery)
+    --check-layout|--check-recovery|--list-bound)
         [ "$#" -eq 1 ] || { usage >&2; exit 2; }
         shift
         ;;
@@ -976,6 +977,10 @@ snapshot_unbind_aliases() {
         FULL_UNBIND_PATHS+=("$dst")
         if is_mounted "$dst"; then
             src=$(alias_source "$alias") || return 1
+            if [ "$MODE" = --list-bound ] && { [ -L "$src" ] || [ -L "$dst" ]; }; then
+                echo "ABORT: refusing unrelated mount at $dst (symlink)." >&2
+                return 1
+            fi
             if [ ! -c "$src" ] || [ ! -c "$dst" ]; then
                 echo "ABORT: mounted alias $dst has no recoverable current driver source." >&2
                 return 1
@@ -1177,6 +1182,14 @@ case "$MODE" in
         else
             reconcile_caps || exit 1
         fi
+        ;;
+    --list-bound)
+        declare -a FULL_UNBIND_PATHS=() FULL_UNBIND_MOUNTED=()
+        declare -A FULL_UNBIND_SOURCE_IDS=()
+        snapshot_unbind_aliases || exit 1
+        for alias in "${FULL_UNBIND_MOUNTED[@]}"; do
+            printf '%s\n' "$alias"
+        done
         ;;
     --check-recovery)
         guard_provisioning || exit 1

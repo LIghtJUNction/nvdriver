@@ -187,6 +187,7 @@ static struct nv_rs_rmapi_gpu_node *node(void) { return &nv_rs_rmapi_gpu_nodes[0
 static int imajor(struct inode *inode) { return inode->major; }
 static int iminor(struct inode *inode) { return inode->minor; }
 static u32 pci_domain_nr(struct pci_bus *b) { return b->domain; }
+static bool nv_rs_rmapi_driver_version_supported(void) { return true; }
 static bool nv_rs_runtime_engines(void) { return runtime_enabled; }
 static int atomic_read(const atomic_t *a) { return a->value; }
 static void atomic_inc(atomic_t *a) { assert(a->value >= 0); a->value++; }

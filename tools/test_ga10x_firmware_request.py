@@ -231,6 +231,7 @@ struct State {
     live_handles: HashSet<usize>,
     events: Vec<Event>,
     copy_result: Result<(), i32>,
+    observations: Vec<usize>,
     booter_failure: Option<(u8, i32)>,
     map_failure: Option<(u8, i32)>,
     unmap_failure: Option<(u64, i32)>,
@@ -258,7 +259,7 @@ impl Default for State {
         Self {
             auto: true, version_locked: false, replies: VecDeque::new(),
             live_handles: HashSet::new(), events: Vec::new(),
-            copy_result: Ok(()), booter_failure: None,
+            copy_result: Ok(()), observations: Vec::new(), booter_failure: None,
             map_failure: None, unmap_failure: None, release_failure: None,
             write_failure: None, heap_failure: false,
             missing_booters: false, bad_booter: None,
@@ -521,6 +522,14 @@ fn old_hs(release: Release, which: u8) -> Hs {
          sigs_off: parsed.sigs_off, patched: true }
 }
 
+@RADIX3@
+impl Radix3 {
+    @RADIX3_FREE@
+}
+unsafe fn nv_rs_gsp_radix3_free(_: *mut c_void) {
+    panic!("unexpected GMC image in the R580 fixture")
+}
+
 struct Ga10xGsp {
     pci: *mut c_void,
     release: Release,
@@ -547,9 +556,8 @@ struct Ga10xGsp {
     fmc: DmaBuf,
     fmc_args: DmaBuf,
     // Inert GMC backing lets the production retirement path run in this R580 fixture.
-    ucodes_radix3: DmaBuf,
+    ucodes_radix3: Radix3,
     rm_state_monitor: DmaBuf,
-    ucodes: [DmaBuf; 48],
     radix3_dma: u64,
     elem: *mut u8,
 }
@@ -566,7 +574,7 @@ impl Ga10xGsp {
             boot: empty, sig: empty, wpr_meta: empty, libos: empty, logs: [empty; 3],
             rmargs: empty, shm: empty, shm_cpu: ptr::null_mut(), shm_bytes: 0,
             sysmem_flush: empty, fmc: empty, fmc_args: empty, radix3_dma: 0,
-            ucodes_radix3: empty, rm_state_monitor: empty, ucodes: [empty; 48],
+            ucodes_radix3: unsafe { core::mem::zeroed() }, rm_state_monitor: empty,
             elem: ptr::null_mut(),
         }
     }
@@ -592,6 +600,18 @@ impl Ga10xGsp {
     @HS_PATCH@
     @HS_SELECT@
     @HS_AND_DMA@
+
+    fn begin_provenance(&mut self) {}
+    fn observe_staged(&self, role: u32, handle: *mut c_void) {
+        STATE.with(|cell| {
+            let mut state = cell.borrow_mut();
+            assert_eq!(role, 0);
+            assert!(state.live_handles.contains(&(handle as usize)));
+            assert!(state.copy_result.is_ok());
+            assert!(matches!(state.events.last(), Some(Event::Copy(..))));
+            state.observations.push(handle as usize);
+        });
+    }
 
     fn gsprm_copy(&mut self, file: &[u8]) -> Result<(), i32> {
         STATE.with(|cell| {
@@ -963,6 +983,7 @@ fn primary_success_uses_one_request_and_existing_booters() {
             let mut gpu = Ga10xGsp::new(release, Family::Ga10x);
             assert_eq!(gpu.gsprm_load(), Ok(()));
             assert_eq!(events(), vec![Event::Request(path.into()), Event::Copy(release, b"selected-firmware".to_vec()), Event::Release(1)]);
+            STATE.with(|cell| assert_eq!(cell.borrow().observations, [1]));
             assert_eq!(gpu.release, release);
             assert!(gpu.booter_load.patched && gpu.booter_unload.patched);
         }
@@ -979,6 +1000,7 @@ fn auto_missing_firmware_selects_other_r580_with_matching_booters() {
         let mut gpu = Ga10xGsp::new(first, Family::Ga10x);
         assert_eq!(gpu.gsprm_load(), Ok(()));
         assert_eq!(gpu.release, other);
+        STATE.with(|cell| assert_eq!(cell.borrow().observations, [2]));
         assert_eq!(events(), vec![
             Event::Request(first_path.into()), Event::Release(1),
             Event::Request(other_path.into()),
@@ -1055,6 +1077,7 @@ fn copy_errors_do_not_trigger_a_new_firmware_request() {
         STATE.with(|cell| cell.borrow_mut().copy_result = Err(-22));
         let mut gpu = Ga10xGsp::new(Release::V580_178_04, Family::Ga10x);
         assert_eq!(gpu.gsprm_load(), Err(-22));
+        STATE.with(|cell| assert!(cell.borrow().observations.is_empty()));
         assert_eq!(request_paths().len(), if fallback { 2 } else { 1 });
         assert_eq!(events().last(), Some(&Event::Release(if fallback { 2 } else { 1 })));
     }
@@ -1362,6 +1385,8 @@ def make_harness(source: str, image: str, core: str, pci: str, le: str, firmware
         "@PROBE_POLICY@": extract_item(image, r"^pub enum FirmwareRetryPolicy\b"),
         "@PROBE_FUNCTION@": extract_item(image, r"^pub fn probe_firmware\b"),
         "@REQUEST_CSTR@": extract_item(firmware, r"^pub\(crate\) unsafe fn request_cstr\("),
+        "@RADIX3@": extract_item(source, r"^pub\(crate\) struct Radix3\b"),
+        "@RADIX3_FREE@": extract_item(source, r"^[ \t]*fn free\(&mut self\)"),
         "@DMA_BUF@": extract_item(source, r"^pub\(crate\) struct DmaBuf\b"),
         "@DMA_ALLOC@": extract_item(source, r"^[ \t]*pub fn alloc_into\("),
         "@DMA_TRY_FREE@": extract_item(source, r"^[ \t]*pub fn try_free\(&mut self, dma:"),

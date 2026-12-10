@@ -28,6 +28,9 @@ def mask(source: str) -> str:
             if end < 0:
                 raise ValueError('unterminated comment')
             i = end + 2
+        elif source.startswith("&'static", i):
+            i += len("&'static")
+            continue
         elif source[i] in "\"'":
             quote = source[i]
             i += 1
@@ -130,6 +133,20 @@ C_FIXTURE = r'''
 #include <string.h>
 
 typedef uint32_t u32;
+typedef int spinlock_t;
+#define atomic_set(counter, n) ((counter)->value = (n))
+#define completion_done(completion) ((completion)->done != 0)
+#define nv_rs_pci_is_suspended(pci) false
+#define nv_rs_pci_is_pm_resume_caller(pci) false
+#define nv_rs_pci_is_pm_resuming_current(pci) false
+#define nv_rs_pci_pm_resume_set_rt_task(pci, task) assert(false)
+#define nv_rs_gpu_pm_is_runtime_suspended(gpu) false
+#define nv_rs_gpu_pm_is_suspended(gpu) false
+#define dev_err dev_warn
+#define complete_all complete
+#define reinit_completion init_completion
+#define wake_up_all wake_up
+#define nv_rs_gpu_pm_has_resume_failed(gpu) false
 typedef struct { int value; } atomic_t;
 typedef struct { int value; } wait_queue_head_t;
 struct mutex { bool held; };
@@ -240,7 +257,7 @@ static void put_task_struct(struct task_struct *task) { assert(task->refs > 0); 
 static int wake_up_process(struct task_struct *task)
 {
     int result = task->fn(task->data);
-    assert(result == 0 && task->refs > 0);
+    assert(result == first_open_result && task->refs > 0);
     task->refs--; /* The mock scheduler releases its exited worker reference. */
     return 1;
 }
@@ -443,9 +460,21 @@ int main(void)
 RUST_FIXTURE = r'''
 use core::ffi::c_void;
 use core::ptr;
-use core::sync::atomic::{AtomicBool, AtomicI32, AtomicPtr, AtomicU32, AtomicU64, Ordering};
+use core::sync::atomic::{AtomicBool, AtomicI32, AtomicPtr, AtomicU32, AtomicU64, AtomicUsize, Ordering};
 use std::sync::Mutex;
 const EBUSY: i32 = -16;
+const EIO: i32 = -5;
+unsafe fn nv_rs_acpi_invalidate_gpu(_: u32) { assert!(LOCKED.load(Ordering::SeqCst)); }
+mod rmapi_node {
+    pub unsafe fn on_ga10x_dma_quiesced(_: u32) {
+        assert!(super::LOCKED.load(super::Ordering::SeqCst));
+    }
+}
+mod uvm_interface_ffi {
+    pub fn notify_backing_retirement() {
+        assert!(super::LOCKED.load(super::Ordering::SeqCst));
+    }
+}
 static LOCKED: AtomicBool = AtomicBool::new(false);
 static TEARDOWN_ERROR: AtomicI32 = AtomicI32::new(0);
 static RUSD_UNLINK_ERROR: AtomicI32 = AtomicI32::new(0);
@@ -497,12 +526,11 @@ impl Drop for Ga10xGpu {
         EVENTS.lock().unwrap().push(("drop", self.gpu_id));
     }
 }
-struct Heap<T>(Box<T>);
+struct Heap<T> { _value: Box<T> }
 impl<T> Heap<T> {
     unsafe fn from_raw(value: *mut T) -> Option<Self> {
-        if value.is_null() { None } else { Some(Self(unsafe { Box::from_raw(value) })) }
+        if value.is_null() { None } else { Some(Self { _value: unsafe { Box::from_raw(value) } }) }
     }
-    fn get(&mut self) -> &mut T { &mut self.0 }
 }
 unsafe fn nv_rs_rmapi_node_lock() {
     assert!(!LOCKED.swap(true, Ordering::SeqCst));
@@ -521,6 +549,9 @@ mod gsp_route {
     }
 }
 mod ga10x_gsp {
+    pub fn retry_ga100_hbm_baseline_restore(_: *mut core::ffi::c_void, _: u32) -> bool {
+        panic!("fixture has no pending HBM restore")
+    }
     pub fn note(pci: *mut core::ffi::c_void, _what: &'static [u8], gpu: u64, b: u64, c: u64, d: u64) {
         assert!(super::LOCKED.load(super::Ordering::SeqCst));
         assert_eq!(pci, super::fake_pci(gpu as u32));
@@ -570,6 +601,21 @@ fn install_gmc(index: usize, gpu_id: u32, state: u32, dsn: u64, rearm_on_clean_s
     })), Ordering::Relaxed);
     SLOTS[index].state.store(state, Ordering::Release);
     ROUTES.lock().unwrap().push(gpu_id);
+}
+#[test]
+fn prepare_reload_keeps_the_owner_until_retirement() {
+    reset();
+    install(0, 7, ACTIVE);
+    let pointer = SLOTS[0].gpu.load(Ordering::Acquire);
+    TEARDOWN_ERROR.store(-16, Ordering::SeqCst);
+    unsafe { nv_rs_rmapi_node_lock() };
+    assert_eq!(prepare_reload(7), Err(-16));
+    unsafe { nv_rs_rmapi_node_unlock() };
+    assert!(nv_rs_ga10x_runtime_stop_pending(7));
+    assert_eq!(SLOTS[0].gpu.load(Ordering::Acquire), pointer);
+    TEARDOWN_ERROR.store(0, Ordering::SeqCst);
+    assert_eq!(nv_rs_ga10x_retry_runtime_stop(7, -16), 0);
+    assert!(!nv_rs_ga10x_runtime_stop_pending(7));
 }
 #[test]
 fn query_matches_only_ending_for_target_gpu() {
@@ -687,7 +733,7 @@ fn successful_gmc_owner_rearms_only_after_teardown_and_preserves_other_gpu() {
 
     TEARDOWN_ERROR.store(-16, Ordering::SeqCst);
     unsafe { nv_rs_rmapi_node_lock() };
-    assert_eq!(end(7), Err(-16));
+    assert_eq!(end(7, false), Err(-16));
     unsafe { nv_rs_rmapi_node_unlock() };
     assert_eq!(SLOTS[0].gpu.load(Ordering::Acquire), pointer);
     assert!(nv_rs_ga10x_runtime_stop_pending(7));
@@ -808,14 +854,19 @@ fn confirmed_rusd_unlink_does_not_replace_the_firmware_stop_gate() {
 
 def generate_rust(rust_source: str) -> str:
     rust_definitions = [definition(rust_source, f'const {name}') for name in (
-        'MAX_GPUS', 'FREE', 'BOOTING', 'ACTIVE', 'ENDING', 'GMC_TRIED_ENTRIES',
+        'FREE', 'BOOTING', 'ACTIVE', 'ENDING', 'QUARANTINED', 'BOOTING_SUSPEND_LOST', 'GMC_TRIED_ENTRIES',
     )]
-    rust_definitions += [definition(rust_source, 'struct Slot', True),
+    rust_definitions += [definition(rust_source, 'pub(crate) const MAX_GPUS'),
+                         definition(rust_source, 'struct Slot', True),
+                         'impl Slot {\n' + '\n'.join(
+                             rust_function(rust_source, method)
+                             for method in ('same_device', 'finish_teardown', 'try_pending_hbm')
+                         ) + '\n}',
                          definition(rust_source, 'const EMPTY', True),
                          definition(rust_source, 'static SLOTS'),
                          definition(rust_source, 'static GMC_TRIED_ID'),
                          definition(rust_source, 'static GMC_TRIED_DSN')]
-    rust_names = ('gmc_entry', 'gmc_tried_before', 'gmc_rearm', 'prepare_reload', 'end',
+    rust_names = ('gmc_entry', 'gmc_tried_before', 'gmc_rearm', 'prepare_reload', 'end', 'end_with_restore',
                   'nv_rs_ga10x_runtime_stop_pending', 'nv_rs_ga10x_retry_runtime_stop')
     rust_code = RUST_FIXTURE.replace('@@RUSD_UNLINK@@', rust_function(rust_source, 'rusd_unlink'))
     rust_code = rust_code.replace('@@RUST_DEFINITIONS@@', '\n'.join(rust_definitions))
@@ -832,6 +883,10 @@ def generate(c_source: str, rust_source: str) -> tuple[str, str]:
         ('int', 'nv_rs_gpu_owner_runtime_stop_impl'),
         ('int', 'nv_rs_gpu_owner_runtime_stop'),
         ('bool', 'nv_rs_gpu_owner_runtime_stop_bounded'),
+        ('bool', 'nv_rs_gpu_owner_trylock_diagnostic_open'),
+        ('void', 'nv_rs_gpu_owner_unlock_diagnostic_open'),
+        ('bool', 'nv_rs_runtime_stop_pending'),
+        ('int', 'open_gpu_locked'),
         ('int', 'open_gpu'),
     )
     c_code = C_FIXTURE.replace('@@OWNER_STRUCT@@', definition(c_source, 'struct nv_rs_gpu_owner', True))
