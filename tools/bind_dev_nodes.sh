@@ -88,6 +88,12 @@ bind_one() {
     fi
 }
 
+# Stock nvidia.ko is loaded. nvidia_rs presents /sys/module/nvidia as a symlink to itself whenever it owns
+# the major-195 nodes (standard or compat_chardev_major registration), so a symlink is not stock.
+stock_nvidia_loaded() {
+    [ -d /sys/module/nvidia ] && [ ! -L /sys/module/nvidia ]
+}
+
 unbind_one() {
     local dst="$1"
     if mountpoint -q "$dst" 2>/dev/null; then
@@ -119,7 +125,7 @@ case "$MODE" in
         done
         exit 0 ;;
     --bind)
-        if { [ -d /sys/module/nvidia ] && [ ! -L /sys/module/nvidia ]; } \
+        if stock_nvidia_loaded \
             || { [ -d /sys/module/nvidia_uvm ] && [ ! /sys/module/nvidia_uvm -ef /sys/module/nvidia_rs ]; } \
             || [ -d /sys/module/nvidia_drm ]; then
             echo "ABORT: stock NVIDIA kernel module (nvidia/nvidia_uvm/nvidia_drm) is loaded; refusing to overwrite /dev/nvidia*." >&2
@@ -237,7 +243,7 @@ case "$MODE" in
             # Do not remove further aliases or caps after a teardown failure.
             unbind_one "$dst" || exit 1
         done
-        if [ ! -d /sys/module/nvidia ] && [ -d /dev/nvidia-caps ]; then
+        if ! stock_nvidia_loaded && [ -d /dev/nvidia-caps ]; then
             for cap_node in /dev/nvidia-caps/nvidia-cap1 /dev/nvidia-caps/nvidia-cap2 /dev/nvidia-caps/nvidia-cap4323; do
                 [ -c "$cap_node" ] && rm -f "$cap_node"
             done

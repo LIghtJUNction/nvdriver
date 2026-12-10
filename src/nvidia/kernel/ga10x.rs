@@ -303,6 +303,8 @@ pub(crate) struct Ga10xGpu {
     hwmon_pwr_policy_idx: u8,
     hwmon_temp_max_mc: i32,
     hwmon_temp_crit_mc: i32,
+    hwmon_volt_rail_mask: u32,
+    hwmon_volt_rail_idx: u8,
     /// Power monitor channel mask (`0x2080_a612` `+0x008`) and TGP policy index (`0x2080_a618` `+0x028`).
     pub pwr_channel_mask: u32,
     pub pwr_tgp_policy_idx: u8,
@@ -433,6 +435,14 @@ impl Ga10xGpu {
             _ => None,
         };
         if let Some(domains) = domains {
+            for (tag, d) in [
+                (&b"GSP clock VBIOS bounds gpc (min_khz, max_khz, index)\0"[..], domains.gpc),
+                (&b"GSP clock VBIOS bounds mclk (min_khz, max_khz, index)\0"[..], domains.mclk),
+            ] {
+                if let Some(d) = d {
+                    ga10x_gsp::note(self.pci, tag, d.min_khz as u32 as u64, d.max_khz as u32 as u64, u64::from(d.index), 0);
+                }
+            }
             co::prepare_get_control(&domains, buf);
             if matches!(
                 self.rm_control_with_copyback(client, subdev, co::CMD_CLK_DOMAINS_GET_CONTROL, buf),
@@ -1149,6 +1159,33 @@ impl Ga10xGpu {
                 progress = true;
             }
         }
+        if self.hwmon_disc.volt_rail_state == ht::PROBE_PENDING {
+            match self.scratch_subdev_control_status(
+                ht::CMD_VOLT_RAILS_GET_INFO,
+                ht::LEN_VOLT_RAILS_GET_INFO,
+                |_| {},
+            ) {
+                Ok(rsp) => {
+                    if let Some((mask, idx)) = ht::parse_volt_rails_info(rsp) {
+                        self.hwmon_volt_rail_mask = mask;
+                        self.hwmon_volt_rail_idx = idx;
+                        self.hwmon_disc.volt_rail_state = ht::PROBE_READY;
+                    } else {
+                        self.hwmon_disc.volt_rail_state = ht::PROBE_UNSUPPORTED;
+                    }
+                    progress = true;
+                }
+                Err(SubdevCtrlErr::RmPermanent) => {
+                    self.hwmon_disc.volt_rail_state = ht::PROBE_UNSUPPORTED;
+                    progress = true;
+                }
+                Err(SubdevCtrlErr::RmTransient) => {}
+                Err(SubdevCtrlErr::Transport) => {
+                    self.hwmon_disc.finish_probe(progress);
+                    return false;
+                }
+            }
+        }
         self.hwmon_disc.finish_probe(progress);
         true
     }
@@ -1165,6 +1202,21 @@ impl Ga10xGpu {
     pub(crate) fn primary_hwmon_therm_ch(&self) -> Option<u8> {
         (self.hwmon_disc.therm_ch_state == nv_rs_core::gpu::hwmon_telemetry::PROBE_READY)
             .then_some(self.hwmon_therm_ch)
+    }
+
+    /// Records the primary GPU voltage rail mask and logic rail index discovered from `0x2080_b201`.
+    pub(crate) fn record_hwmon_volt_rail(&mut self, mask: u32, idx: u8) {
+        if mask != 0 && idx < 32 {
+            self.hwmon_volt_rail_mask = mask;
+            self.hwmon_volt_rail_idx = idx;
+            self.hwmon_disc.volt_rail_state = nv_rs_core::gpu::hwmon_telemetry::PROBE_READY;
+        }
+    }
+
+    /// Returns the discovered primary GPU logic voltage rail index, if known.
+    pub(crate) fn primary_hwmon_volt_rail(&self) -> Option<u8> {
+        (self.hwmon_disc.volt_rail_state == nv_rs_core::gpu::hwmon_telemetry::PROBE_READY)
+            .then_some(self.hwmon_volt_rail_idx)
     }
 
     /// Queries live temperature, power, power cap, clocks, utilization, and P-state from GSP-RM.
@@ -1307,6 +1359,26 @@ impl Ga10xGpu {
             }
             Err(SubdevCtrlErr::Transport) => return s,
             Err(_) => {}
+        }
+        if self.hwmon_disc.volt_rail_state == ht::PROBE_READY && self.hwmon_volt_rail_mask != 0 {
+            let mask = self.hwmon_volt_rail_mask;
+            let idx = self.hwmon_volt_rail_idx;
+            match self.scratch_subdev_control_status(
+                ht::CMD_VOLT_RAILS_GET_STATUS,
+                ht::LEN_VOLT_RAILS_GET_STATUS,
+                |buf| {
+                    let _ = ht::encode_volt_rails_status_req(buf, mask);
+                },
+            ) {
+                Ok(rsp) => {
+                    if let Some(mv) = ht::decode_volt_rails_status_mv(rsp, Some(idx)) {
+                        s.volt_mv = mv;
+                        s.valid_mask |= ht::VALID_VOLT;
+                    }
+                }
+                Err(SubdevCtrlErr::Transport) => return s,
+                Err(_) => {}
+            }
         }
         s
     }
@@ -1496,8 +1568,8 @@ impl Ga10xGpu {
         );
         Ok(())
     }
-    /// Turing and GB20x: `NV2080_CTRL_CMD_CE_UPDATE_CLASS_DB` (0x20802a06, `stubbedCeMask` u32) on GSP-RM's internal
-    /// subdevice, as NVIDIA's kernel side does when it loads its copy engines (`kceStateLoad_GP100` ->
+    /// Turing, GA100 and GB20x: `NV2080_CTRL_CMD_CE_UPDATE_CLASS_DB` (0x20802a06, `stubbedCeMask` u32) on GSP-RM's
+    /// internal subdevice, as NVIDIA's kernel side does when it loads its copy engines (`kceStateLoad_GP100` ->
     /// `kceTopLevelPceLceMappingsUpdate_IMPL` -> `kceUpdateClassDB_KERNEL`, `kernel_ce.c:618`): the copy engines
     /// without a physical engine are not exposed. A refusal leaves every copy engine of `engineCaps` exposed.
     #[inline(never)]
@@ -1517,6 +1589,57 @@ impl Ga10xGpu {
             u64::from(self.mem.info.engine_caps[0]),
         );
     }
+    /// GA100: the PCE-LCE map NVIDIA's kernel side sends GSP-RM at load (`kceTopLevelPceLceMappingsUpdate_IMPL`,
+    /// kernel_ce.c:708; [`fw::ga100_pce_lce_map`]), so GSP-RM exposes the copy engines stock exposes (LCE 0-4,
+    /// 3 async) and not its boot map (7 async LCEs of one PCE each).
+    /// The class DB sync after it gives the stubbed mask. A failure keeps the boot map.
+    #[inline(never)]
+    fn ce_pce_lce_update(&mut self) {
+        let (c, s) = (self.mem.info.client, self.mem.info.subdevice);
+        let Ok(mut pb) = crate::ga10x_mem::params(fw::CE_HUB_PCE_V2_BYTES + fw::CE_PCE_LCE_V2_BYTES) else {
+            return;
+        };
+        let mut n = [0u8; 4];
+        let hubs = match self.rm_control_with_copyback(c, s, fw::HSHUB_GET_NUM_UNITS, &mut n) {
+            Ok((0, true)) => u32::from_le_bytes(n),
+            _ => 0,
+        };
+        // stock takes the root port speed (in a VM the hypervisor's word at config 0xe8, 0 = Gen4); the GPU's own
+        // link speed (NV_XVE_LINK_CONTROL_STATUS 19:16 in the BAR0 config mirror, ga100 dev_nv_xve.h) is its
+        // fallback, used here
+        let gen4 = (self.mem.regs.rd(0x8_8088) >> 16) & 0xf >= 4;
+        let b = pb.get();
+        let (hub, upd) = b.split_at_mut(fw::CE_HUB_PCE_V2_BYTES);
+        let r = match self.rm_control_with_copyback(c, s, fw::CE_GET_HUB_PCE_MASK_V2, hub) {
+            Ok((0, true)) => match fw::ga100_pce_lce_map(hub, hubs, gen4, upd) {
+                Ok(_) => self.rm_control(c, s, fw::CE_UPDATE_PCE_LCE_V2, upd),
+                Err(_) => Err(EINVAL),
+            },
+            Ok((0, false)) => Err(EINVAL),
+            Ok((status, _)) => Ok(status),
+            Err(e) => Err(e),
+        };
+        let w = |o: &[u8], off: usize| u64::from(fw::rd32(o, off).unwrap_or(0));
+        // the map as nibbles: PCE 0..15; then PCE 16, 17, each GRCE as SHARED << 4 | SHARED_LCE (8 bits each),
+        // numHshubs at 48 and Gen4 at 63
+        let grce = |v: u64| (v & 0xf) | (v >> 30 & 1) << 4;
+        let mut lo = 0u64;
+        for i in 0..16 {
+            lo |= (w(upd, 4 * i) & 0xf) << (4 * i);
+        }
+        let hi = w(upd, 0x40) & 0xf
+            | (w(upd, 0x44) & 0xf) << 4
+            | grce(w(upd, 0x80)) << 8
+            | grce(w(upd, 0x84)) << 16;
+        ga10x_gsp::note(
+            self.pci,
+            b"CE PCE-LCE map sent (status|error, fbhub|hub0, PCE 0-15, PCE 16 17 GRCE)\0",
+            u64::from(r.unwrap_or(u32::MAX)) | (r.err().unwrap_or(0) as u32 as u64) << 32,
+            w(hub, 0x80) | w(hub, 0) << 32,
+            lo,
+            hi | u64::from(hubs & 0xff) << 48 | u64::from(gen4) << 63,
+        );
+    }
     #[inline(never)]
     fn boot_rm(&mut self) -> Result<(), i32> {
         let info = self.static_info()?;
@@ -1524,11 +1647,16 @@ impl Ga10xGpu {
         if unsafe { nv_rs_ga10x_pci_info(self.pci, &mut pci) } != 0 {
             return Err(ENODEV);
         }
-        self.mem.init(self.pci, info, pci.bar[1], pci.bar_len[1])?;
+        let ga100 = self.boot_id().profile().is_some_and(|p| {
+            p.family == nv_rs_core::gpu::chip_arch::ArchFamily::Ampere && p.boot42_impl == 0
+        });
+        self.mem.init(self.pci, info, pci.bar[1], pci.bar_len[1], ga100)?;
         let arch = self.boot_id().arch_family();
         self.mem.v3 =
             arch.map(|f| f.mmu_format()) == Some(nv_rs_core::gpu::chip_arch::MmuFormat::Ver3);
-        self.mem.ce_class_db = matches!(
+        // GA100 too: after the PCE-LCE update GSP-RM's stubbed mask decides its copy engines, as on stock
+        self.mem.ce_class_db = ga100
+            || matches!(
             arch,
             Some(
                 nv_rs_core::gpu::chip_arch::ArchFamily::Turing
@@ -1604,6 +1732,9 @@ impl Ga10xGpu {
             );
         } else {
             self.init_telemetry();
+        }
+        if ga100 {
+            self.ce_pce_lce_update();
         }
         if self.mem.ce_class_db {
             self.ce_class_db();
