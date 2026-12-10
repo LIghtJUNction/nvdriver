@@ -180,6 +180,12 @@ restore_persistence() {
         echo "unsafe host after core reload; not restarting nvidia-persistenced" >&2
         return 1
     fi
+    # The pre-load check allows a missing core. Restoration requires a live one.
+    if ! core_state=$(cat /sys/module/nvidia_rs/initstate 2>/dev/null) ||
+       [ "$core_state" != live ]; then
+        echo "nvidia_rs is not live; not restarting nvidia-persistenced" >&2
+        return 1
+    fi
     # Bound the client wait. A timed-out systemd job may still be active;
     # fail closed without probing GPU nodes or retrying the start.
     sudo timeout --kill-after=5s 30s systemctl start nvidia-persistenced 2>/dev/null
