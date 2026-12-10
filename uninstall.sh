@@ -49,6 +49,22 @@ possibly_private_gpu() {
   esac
 }
 
+# mountpoint returns 32 for a confirmed non-mount; other failures are uncertain.
+alias_mount_state() {
+  local rc
+  if mountpoint --nofollow -q -- "$1" 2>/dev/null; then
+    echo mounted
+  else
+    rc=$?
+    if [ "$rc" -eq 32 ]; then
+      echo unmounted
+    else
+      echo "ERROR: cannot inspect mount state at $1 (status $rc)." >&2
+      return 1
+    fi
+  fi
+}
+
 if [ "$UNLOAD" = "1" ]; then
   echo "== unload =="
   if have_systemd; then
@@ -63,6 +79,7 @@ if [ "$UNLOAD" = "1" ]; then
   # bind mounts the service did not own (e.g. from install.sh's own --bind)
   cleanup_failed=0
   for f in /dev/nvidia[0-9]* /dev/nvidiactl /dev/nvidia-uvm /dev/nvidia-modeset; do
+    [ ! -L "$f" ] && [ -e "$f" ] || continue
     # This fallback also runs without an installed helper, so resolve its source here.
     case "${f##*/}" in
       nvidiactl) source=/dev/nvidia-rs-rmapi-ctl ;;
@@ -73,18 +90,23 @@ if [ "$UNLOAD" = "1" ]; then
         if ! [[ "$index" =~ ^(0|[1-9][0-9]*)$ ]]; then
           # A custom numeric alias may be a real GPU bind mount. Never
           # unmount a user-defined path automatically; refuse possible nvdriver mounts.
-          if [ ! -L "$f" ] && [ -c "$f" ] &&
-              mountpoint --nofollow -q -- "$f" 2>/dev/null &&
-              possibly_private_gpu "$f"; then
-            echo "ERROR: custom nvdriver mount or unverified device at $f; detach it before retrying." >&2
-            cleanup_failed=1
+          if [ -c "$f" ]; then
+            if ! mounted=$(alias_mount_state "$f"); then
+              cleanup_failed=1
+            elif [ "$mounted" = mounted ] && possibly_private_gpu "$f"; then
+              echo "ERROR: custom nvdriver mount or unverified device at $f; detach it before retrying." >&2
+              cleanup_failed=1
+            fi
           fi
           continue
         fi
         source="/dev/nvidia-rs-rmapi-gpu$index" ;;
     esac
-    [ ! -L "$f" ] || continue
-    if mountpoint --nofollow -q -- "$f" 2>/dev/null; then
+    if ! mounted=$(alias_mount_state "$f"); then
+      cleanup_failed=1
+      continue
+    fi
+    if [ "$mounted" = mounted ]; then
       if [ -L "$source" ] || [ ! -c "$source" ] || [ ! -c "$f" ] ||
           [ ! "$source" -ef "$f" ]; then
         echo "WARN: preserving unrelated or unverified mount at $f." >&2
@@ -97,7 +119,14 @@ if [ "$UNLOAD" = "1" ]; then
         continue
       fi
       # A successful unmount can expose another (unverified) mount layer.
-      if mountpoint --nofollow -q -- "$f" 2>/dev/null; then
+      if [ ! -e "$f" ] && [ ! -L "$f" ]; then
+        continue
+      fi
+      if ! mounted=$(alias_mount_state "$f"); then
+        cleanup_failed=1
+        continue
+      fi
+      if [ "$mounted" = mounted ]; then
         echo "ERROR: $f is still mounted after verified unmount." >&2
         cleanup_failed=1
         continue
@@ -106,8 +135,15 @@ if [ "$UNLOAD" = "1" ]; then
     # Remove regular-file placeholders created by bind_dev_nodes.sh (including
     # those already unmounted by nvdriver-devnodes.service); preserve real char
     # devices, non-empty files, symlinks, and anything still mounted.
-    if ! mountpoint --nofollow -q -- "$f" 2>/dev/null && [ -f "$f" ] && [ ! -c "$f" ] && [ ! -L "$f" ] && [ ! -s "$f" ]; then
-      sudo rm -f -- "$f"
+    if [ -f "$f" ] && [ ! -c "$f" ] && [ ! -L "$f" ] && [ ! -s "$f" ]; then
+      if ! mounted=$(alias_mount_state "$f"); then
+        cleanup_failed=1
+      elif [ "$mounted" = unmounted ]; then
+        sudo rm -f -- "$f"
+      else
+        echo "ERROR: $f became mounted before placeholder cleanup." >&2
+        cleanup_failed=1
+      fi
     fi
   done
   if [ "$cleanup_failed" -ne 0 ]; then

@@ -25,12 +25,21 @@ lsmod() {
 systemctl() { return 0; }
 mountpoint() {
     case "$ALIAS_CASE" in
-        custom-owned|custom-foreign|custom-same-rdev|custom-missing-source) [ "${@: -1}" = /dev/nvidia0-backup ] || return 1 ;;
-        none) return 1 ;;
-        *) [ "${@: -1}" = /dev/nvidia0 ] || return 1 ;;
+        custom-owned|custom-foreign|custom-same-rdev|custom-missing-source|custom-inspect-error)
+            [ "${@: -1}" = /dev/nvidia0-backup ] || return 32 ;;
+        none) return 32 ;;
+        *) [ "${@: -1}" = /dev/nvidia0 ] || return 32 ;;
+    esac
+    case "$ALIAS_CASE" in
+        inspect-error|custom-inspect-error) return 1 ;;
+        inspect-error-before-rm)
+            if [ -e /work/mount-inspected ]; then return 1; fi
+            touch /work/mount-inspected
+            return 32 ;;
+        owned-inspect-error-after) [ ! -e /work/alias-detached ] || return 1 ;;
     esac
     # Successful unmount removes the top layer, unless a lower mount remains.
-    [ "$ALIAS_CASE" = owned-stack ] || [ ! -e /work/alias-detached ]
+    [ "$ALIAS_CASE" = owned-stack ] || [ ! -e /work/alias-detached ] || return 32
 }
 # Simulate a distinct character inode with the same GPU device number,
 # without creating a real GPU node or requiring CAP_MKNOD.
@@ -193,12 +202,20 @@ class UninstallUnbindOrder(unittest.TestCase):
                 if alias_case not in ('missing-source', 'source-symlink', 'same-rdev',
                                       'custom-same-rdev', 'custom-missing-source'):
                     command += ['--dev-bind', '/dev/null', '/dev/nvidia-rs-rmapi-gpu0']
-                if alias_case in ('owned', 'owned-busy', 'owned-stack', 'foreign', 'missing-source', 'source-symlink'):
+                if alias_case in ('owned', 'owned-busy', 'owned-stack', 'owned-inspect-error-after', 'foreign', 'missing-source', 'source-symlink'):
                     node = '/dev/zero' if alias_case == 'foreign' else '/dev/null'
                     command += ['--dev-bind', node, '/dev/nvidia0']
-                if alias_case in ('custom-owned', 'custom-foreign', 'custom-missing-source'):
+                if alias_case in ('custom-owned', 'custom-foreign', 'custom-missing-source', 'custom-inspect-error'):
                     node = '/dev/null' if alias_case == 'custom-owned' else '/dev/zero'
                     command += ['--dev-bind', node, '/dev/nvidia0-backup']
+            if alias_case in ('inspect-error', 'inspect-error-before-rm'):
+                (work / 'inspect-case.sh').write_text(
+                    ': > /dev/nvidia0\n'
+                    'bash /work/uninstall.sh\n'
+                    'rc=$?\n'
+                    '[ -f /dev/nvidia0 ] || exit 90\n'
+                    'exit "$rc"\n')
+                entrypoint = '/work/inspect-case.sh'
             setup = {
                 'same-rdev': 'touch /dev/nvidia0 /dev/nvidia-rs-rmapi-gpu0; '
                              '[ ! /dev/nvidia0 -ef /dev/nvidia-rs-rmapi-gpu0 ] || exit 90; '
@@ -223,7 +240,7 @@ class UninstallUnbindOrder(unittest.TestCase):
                 self.assertEqual(stops, int(stop_persistenced), events)
             alias_unmounts = [e for e in events if e.startswith('alias-umount:')]
             self.assertEqual(alias_unmounts,
-                             ['alias-umount:/dev/nvidia0'] if alias_case in ('owned', 'owned-busy', 'owned-stack') else [], events)
+                             ['alias-umount:/dev/nvidia0'] if alias_case in ('owned', 'owned-busy', 'owned-stack', 'owned-inspect-error-after') else [], events)
             operations = [e for e in events if e.startswith(('unbind:', 'bind:', 'rmmod:'))]
             if expected_rc:
                 self.assertEqual(operations, [], events)
@@ -256,6 +273,14 @@ class UninstallUnbindOrder(unittest.TestCase):
         self.assertIn('still mounted after verified unmount', stderr)
         self.assertIn('manual alias cleanup incomplete', stderr)
         self.assertNotIn('has open clients', stderr)
+
+    def test_mount_inspection_error_blocks_teardown(self):
+        for alias_case in ('inspect-error', 'inspect-error-before-rm', 'custom-inspect-error',
+                           'owned-inspect-error-after'):
+            with self.subTest(alias_case=alias_case):
+                _, stderr = self.exercise(modules=[CORE], alias_case=alias_case, expected_rc=1)
+                self.assertIn('cannot inspect mount state', stderr)
+                self.assertIn('manual alias cleanup incomplete', stderr)
 
     def test_custom_owned_mount_blocks_teardown(self):
         _, stderr = self.exercise(modules=[CORE], alias_case='custom-owned', expected_rc=1)
