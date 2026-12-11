@@ -120,14 +120,14 @@ stop_persistence() {
     command -v systemctl >/dev/null 2>&1 || return 0
     load_state=$(systemctl show -p LoadState --value nvidia-persistenced) || return 1
     case "$load_state" in
-        not-found) return 0 ;;
-        loaded|masked) ;;
+        loaded|masked|not-found) ;;
         *) return 1 ;;
     esac
+    # Removing or masking a unit file does not stop an already active daemon.
     activity=$(systemctl show -p ActiveState --value nvidia-persistenced) || return 1
     case "$activity" in
         inactive|failed) return 0 ;;
-        active) [ "$load_state" = loaded ] || return 1 ;;  # A masked unit cannot be restarted.
+        active) [ "$load_state" = loaded ] || return 1 ;;
         *) return 1 ;;
     esac
     # A timed-out stop job may still be running. Never race it with teardown or restart.

@@ -159,7 +159,7 @@ class TestDevLoopScripts(unittest.TestCase):
         self.assertIn("health:post", calls)
 
     def test_persistence_must_be_stoppable_before_teardown(self):
-        for options in ({"load_state": "masked"}, {"load_state": "error"},
+        for options in ({"load_state": "masked"}, {"load_state": "not-found"}, {"load_state": "error"},
                         {"activity": "activating"}, {"activity": "deactivating"},
                         {"stop_status": 1}, {"stop_status": 124}, {"stop_status": 137}):
             with self.subTest(options=options):
@@ -376,11 +376,12 @@ class TestDevLoopScripts(unittest.TestCase):
     def test_snapshot_failure_stops_reload_before_teardown(self):
         for status in (1, 126):
             with self.subTest(status=status):
-                proc, calls = self.exercise_reload("nvidia12", snapshot_status=status)
+                proc, calls = self.exercise_reload("nvidia12", snapshot_status=status, persisted=True)
                 self.assertNotEqual(proc.returncode, 0)
                 self.assertIn("cannot snapshot device aliases; no reload attempted", proc.stderr)
                 self.assertIn("sudo:bash tools/bind_dev_nodes.sh --list-bound", proc.stderr)
-                for action in ("sudo:systemctl stop", "sudo:rmmod", "sudo:insmod", "--unbind"):
+                self.assertNotIn("service:", calls)
+                for action in ("sudo:rmmod", "sudo:insmod", "--unbind"):
                     self.assertNotIn(action, proc.stdout + proc.stderr)
 
     def test_failed_unbind_restores_saved_aliases_without_unloading(self):
