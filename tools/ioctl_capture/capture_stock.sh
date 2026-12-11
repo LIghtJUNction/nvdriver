@@ -168,13 +168,17 @@ restore)
         fi
     fi
     restore_preflight || exit "$?"
-    sync; sudo sh -c 'echo 3 > /proc/sys/vm/drop_caches; echo 1 > /proc/sys/vm/compact_memory'
-    for m in nvidia_uvm nvidia; do
-        [ -e "/sys/module/$m" ] || continue
-        bounded 120 sudo rmmod "$m" || exit 1
-    done
-    # nvidia-modprobe made real nodes (major != nvidia_rs's misc 10) that would shadow our symlinks.
-    sudo rm -f /dev/nvidia-uvm /dev/nvidia-uvm-tools /dev/nvidia0 /dev/nvidiactl
+    # On a restore retry the replacement may already own the device aliases
+    # and compatibility modules. Leave them intact if dev_reload refuses.
+    if [ ! -e /sys/module/nvidia_rs ]; then
+        sync; sudo sh -c 'echo 3 > /proc/sys/vm/drop_caches; echo 1 > /proc/sys/vm/compact_memory'
+        for m in nvidia_uvm nvidia; do
+            [ -e "/sys/module/$m" ] || continue
+            bounded 120 sudo rmmod "$m" || exit 1
+        done
+        # nvidia-modprobe made real nodes (major != nvidia_rs's misc 10) that would shadow our symlinks.
+        sudo rm -f /dev/nvidia-uvm /dev/nvidia-uvm-tools /dev/nvidia0 /dev/nvidiactl
+    fi
     reload_rc=0
     sh tools/dev_reload.sh rm_api=620 gsp_abi=620 "$@" || reload_rc=$?
     if [ "$reload_rc" -ne 0 ] &&

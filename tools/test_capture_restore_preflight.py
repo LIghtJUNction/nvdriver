@@ -143,6 +143,17 @@ class RestorePreflightTests(unittest.TestCase):
         self.assertIn(reload_call, events)
         self.assertLess(next(i for i, row in enumerate(events) if row[0] == "modinfo"), events.index(reload_call))
 
+    def test_restore_retry_preserves_live_core_devices_on_refusal(self):
+        module = self.root / "sys/module/nvidia_rs"
+        module.mkdir()
+        (module / "initstate").write_text("live\n")
+        result, events = self.run_case(
+            "restore", parameters="experimental_r620_ada:explicit experiment (bool)\n",
+            fixture_env={"NV_RESTORE_FIXTURE_RELOAD": "1"})
+        self.assertEqual(result.returncode, 1, result.stderr)
+        self.assertIn(["reload", "rm_api=620", "gsp_abi=620"], events)
+        self.assertFalse([row for row in events if row[0] in ("sync", "sudo")], events)
+
     def test_restore_replays_only_after_success_or_safe_failed_settle(self):
         for reload_rc, state, trigger_rc, health_rc in (
             (0, "live", 0, 0), (3, "live", 0, 0), (3, "live", 9, 0),
