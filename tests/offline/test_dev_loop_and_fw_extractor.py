@@ -167,6 +167,12 @@ class TestDevLoopScripts(unittest.TestCase):
                 self.assertEqual(proc.returncode, 1, proc.stderr)
                 self.assertIn("nvidia-persistenced", proc.stderr)
                 self.assertEqual(calls.count("service:stop nvidia-persistenced"), int("stop_status" in options))
+                if "stop_status" in options:
+                    self.assertIn("nvidia-persistenced was active", proc.stderr)
+                    self.assertIn("Wait for the stop job to finish", proc.stderr)
+                    self.assertIn("restore and verify the service before retrying", proc.stderr)
+                else:
+                    self.assertNotIn("was active", proc.stderr)
                 for action in ("--unbind", "sudo:rmmod", "sudo:insmod", "service:start", "health:post"):
                     self.assertNotIn(action, proc.stdout + proc.stderr + calls)
 

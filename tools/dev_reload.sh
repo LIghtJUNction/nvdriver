@@ -131,7 +131,11 @@ stop_persistence() {
         *) return 1 ;;
     esac
     # A timed-out stop job may still be running. Never race it with teardown or restart.
-    sudo timeout --kill-after=5s 30s systemctl stop nvidia-persistenced || return 1
+    if ! sudo timeout --kill-after=5s 30s systemctl stop nvidia-persistenced; then
+        echo "nvidia-persistenced was active before reload. A retry cannot recover that state." >&2
+        echo "Wait for the stop job to finish, then restore and verify the service before retrying." >&2
+        return 1
+    fi
     PERSISTED=1
 }
 
