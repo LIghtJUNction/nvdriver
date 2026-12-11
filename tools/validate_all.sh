@@ -79,6 +79,7 @@ step test_rmapi_retained_retry python3 tools/test_rmapi_retained_retry.py
 step test_pm_runtime_admission python3 tools/test_pm_runtime_admission.py
 step test_failed_first_open python3 tools/test_nvdriver_failed_first_open.py kernel-open/nvidia/gpu_owner.c src/nvidia/kernel/ga10x.rs
 step ga10x_firmware_request python3 tools/test_ga10x_firmware_request.py src/nvidia/kernel/ga10x_gsp.rs src/nvidia/src/gpu/gsp_image.rs
+step gsp_radix3_adapter python3 tests/offline/test_gsp_radix3_adapter.py
 step ga10x_cmdq_push python3 tools/test_ga10x_cmdq_push.py src/nvidia/kernel/ga10x_gsp.rs src/nvidia/src/gpu/ga10x_gsp.rs
 step test_dev_reload python3 tests/offline/test_dev_loop_and_fw_extractor.py TestDevLoopScripts
 step test_selected_device_aliases python3 tests/offline/test_dev_loop_and_fw_extractor.py TestSelectedDeviceAliases
