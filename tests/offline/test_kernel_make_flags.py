@@ -64,6 +64,32 @@ class KernelMakeFlagsTests(unittest.TestCase):
         self.make("-B", self.library, f"RUSTC={self.compiler}")
         self.assertGreater(self.compile_count(), before)
 
+    def test_command_line_path_matches_recipe_lookup(self):
+        bindir = self.root / "compiler bin"
+        bindir.mkdir()
+        compiler = "nvdriver-test-rustc"
+        (bindir / compiler).symlink_to(self.compiler)
+        inherited = self.env["PATH"]
+        override = f"{bindir}:{inherited}"
+        args = (f"RUSTC={compiler}", "NV_RS_KERNEL_IBT=0")
+        self.make(self.library, *args, f"PATH={override}")
+        before = self.compile_count()
+        self.make(self.library, *args, f"PATH={override}")
+        self.assertEqual(self.compile_count(), before)
+        self.make("-B", self.library, *args, f"PATH={override}")
+        self.assertGreater(self.compile_count(), before)
+        before = self.compile_count()
+        original = self.library.read_bytes()
+        self.env["PATH"] = override
+        for force in ([], ["-B"]):
+            with self.subTest(force=force):
+                proc = self.make(*force, self.library, *args,
+                                 f"PATH={inherited}", check=False)
+                self.assertNotEqual(proc.returncode, 0, proc.stdout + proc.stderr)
+                self.assertIn("rustc not found", proc.stderr)
+                self.assertEqual(self.library.read_bytes(), original)
+                self.assertEqual(self.compile_count(), before)
+
     def test_missing_compiler_fails_even_with_cached_library(self):
         self.make(self.library, "NV_RS_KERNEL_IBT=0")
         before = self.compile_count()
