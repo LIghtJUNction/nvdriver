@@ -261,9 +261,13 @@ def run(name, args):
         if args == ["show", "-p", "LoadState", "--value", "nvidia-persistenced"]:
             if case == "service_query_failure":
                 return 6
-            print("not-found" if case == "missing_service" else "masked" if case == "masked_active" else "loaded")
+            print("not-found" if case in ("missing_service", "missing_active") else
+                  "masked" if case == "masked_active" else "loaded")
             return 0
         if args == ["show", "-p", "ActiveState", "--value", "nvidia-persistenced"]:
+            if case == "missing_service":
+                print("inactive")
+                return 0
             if case == "service_activity_failure":
                 return 6
             if case == "pending_admission_changed":
@@ -1041,7 +1045,7 @@ class ReloadGateTests(unittest.TestCase):
 
     def test_check_rejects_health_service_and_alias_inspection_failures(self) -> None:
         for case in ("health_pre_unbind_failure", "service_query_failure",
-                     "service_activity_failure", "service_transient", "masked_active",
+                     "service_activity_failure", "service_transient", "masked_active", "missing_active",
                      "mountpoint_error", "foreign_alias"):
             with self.subTest(case=case):
                 result, events = self.run_case(case, "--check")
@@ -1820,7 +1824,7 @@ class ReloadGateTests(unittest.TestCase):
         self.assertEqual(self.journal.read_bytes(), saved)
 
     def test_unconfirmed_or_unrestorable_service_state_precedes_journal_and_teardown(self) -> None:
-        for case in ("service_query_failure", "service_activity_failure", "service_transient", "masked_active"):
+        for case in ("service_query_failure", "service_activity_failure", "service_transient", "masked_active", "missing_active"):
             with self.subTest(case=case):
                 result, events = self.run_case(case, unload_only=False)
                 self.assertNotEqual(result.returncode, 0, result.stdout + result.stderr)

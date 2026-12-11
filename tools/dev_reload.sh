@@ -384,13 +384,13 @@ if [ "$CAPS_PENDING" -eq 0 ] && [ "$LOADED" -eq 1 ] && [ "$bound_at_start" -ne 0
 fi
 service_state=$(systemctl show -p LoadState --value nvidia-persistenced) || exit "$?"
 case "$service_state" in
-    not-found) CURRENT_PERSISTED=0 ;;
-    loaded|masked)
+    loaded|masked|not-found)
+        # A removed or masked unit file can still have a running daemon.
         service_activity=$(systemctl show -p ActiveState --value nvidia-persistenced) || exit "$?"
         case "$service_activity" in
             active)
-                [ "$service_state" != masked ] || {
-                    echo "refusing: the active persistence service is masked and cannot be restarted" >&2
+                [ "$service_state" = loaded ] || {
+                    echo "refusing: the active persistence service is $service_state and cannot be restarted" >&2
                     exit 2
                 }
                 CURRENT_PERSISTED=1
