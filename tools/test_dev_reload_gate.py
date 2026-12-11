@@ -1132,7 +1132,7 @@ class ReloadGateTests(unittest.TestCase):
     def load_original_display(self) -> dict[str, dict[str, str]]:
         self.load_display_modules()
         expected = {
-            "nvidia_rs_modeset": {"virtual_display": "1", "max_alloc_mb": "96"},
+            "nvidia_rs_modeset": {"virtual_display": "1", "modeset_sysfs_compat": "0", "max_alloc_mb": "96"},
             "nvidia_rs_drm": {"modeset": "1", "fbdev": "0", "compat_drm_name": "1"},
         }
         for module, values in expected.items():
@@ -2438,7 +2438,7 @@ class ReloadGateTests(unittest.TestCase):
         data = {
             "schema": 2, "bdf": bdf, "boot_id": boot, "kernel_release": kernel,
             "modules": {
-                "modeset": {"loaded": True, "parameters": {"virtual_display": 1, "max_alloc_mb": maximum}},
+                "modeset": {"loaded": True, "parameters": {"virtual_display": 1, "modeset_sysfs_compat": 1, "max_alloc_mb": maximum}},
                 "drm": {"loaded": True, "parameters": {"modeset": 1, "fbdev": 1, "compat_drm_name": 1}},
             },
             "aliases": sorted(f"nvidia{value}" for value in range(9999999744, 10000000000)),
@@ -2458,8 +2458,7 @@ class ReloadGateTests(unittest.TestCase):
             self.assertGreater(after, before)
             self.assertLessEqual(after, state.MAX_BYTES)
             self.assertEqual(state.read_plan(bdf, required=True), data)
-            # Current maximum is 10024 bytes, leaving 6360 bytes under the
-            # 16384-byte limit before any cleanup can need three receipts.
+            # Even a maximal plan must leave room for three cleanup receipts.
             self.assertGreaterEqual(state.MAX_BYTES - before, after - before)
             oversized_aliases = dict(data, aliases=sorted(data["aliases"] + ["nvidia9999999743"]))
             with self.assertRaisesRegex(state.Refusal, "invalid recovery alias list"):

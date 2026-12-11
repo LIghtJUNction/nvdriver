@@ -890,6 +890,22 @@ class AliasSelectionTests(unittest.TestCase):
         self.assertFalse(self.calls("mount") + self.device_calls("rm") + self.calls("mknod"))
         self.assertEqual(self.unselected(), self.original)
 
+    def test_modeset_compat_link_allows_selected_bind(self):
+        modules = self.root / "sys/module"
+        (modules / "nvidia_rs_modeset").mkdir(parents=True)
+        (modules / "nvidia_modeset").symlink_to("nvidia_rs_modeset")
+        result = self.run_helper("nvidia-modeset")
+        self.assertEqual(result.returncode, 0, result.stderr)
+        self.assertEqual(set(self.mounted()), {"nvidia-modeset"})
+
+    def test_foreign_modeset_link_refuses_selected_bind(self):
+        modules = self.root / "sys/module"
+        (modules / "other").mkdir(parents=True)
+        (modules / "nvidia_modeset").symlink_to("other")
+        result = self.run_helper("nvidia-modeset")
+        self.assertNotEqual(result.returncode, 0)
+        self.assertFalse(self.calls("mount"))
+
     def test_stock_modeset_refuses_selection_before_gpu_changes(self):
         (self.root / "sys/module/nvidia_modeset").mkdir(parents=True)
         result = self.run_helper("nvidia0", "nvidia-modeset")
@@ -952,6 +968,9 @@ class AliasSelectionTests(unittest.TestCase):
         self.assertEqual(self.ctl.lstat().st_ino, self.original[0])
 
     def test_full_bind_also_reconciles_caps(self):
+        modules = self.root / "sys/module"
+        (modules / "nvidia_rs_modeset").mkdir(parents=True)
+        (modules / "nvidia_modeset").symlink_to("nvidia_rs_modeset")
         extra, inode = self.unrelated_caps_link()
         self.write_devices(242)
         result = self.invoke("--bind")

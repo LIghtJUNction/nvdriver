@@ -5,10 +5,8 @@ from __future__ import annotations
 
 import os
 import shlex
-import shutil
 import signal
 import subprocess
-import sys
 import tempfile
 import time
 import unittest
@@ -46,6 +44,7 @@ class RebootScriptOfflineTests(unittest.TestCase):
     def test_emergency_reboot_confirm_abort_restores_sysrq(self) -> None:
         with tempfile.TemporaryDirectory() as tmp:
             td = Path(tmp)
+            # All procfs reads and writes must stay inside the fixture.
             fake_proc = td / "proc-fixture"
             (fake_proc / "sys/kernel").mkdir(parents=True)
             (fake_proc / "1").mkdir()
@@ -62,28 +61,11 @@ class RebootScriptOfflineTests(unittest.TestCase):
             (td / "reports").mkdir()
             fake_sysrq.write_text("176\n")
             fake_trigger.write_text("")
-            countdown = td / "countdown_started"
-            sleep = shutil.which("sleep")
-            self.assertIsNotNone(sleep)
-
-            def interruptible_wait(marker: Path, args: str) -> str:
-                # Publish readiness from the child that will receive the signal,
-                # then preserve the real sleep duration and process group.
-                return (
-                    f"#!{sys.executable}\n"
-                    "import os, signal, sys\n"
-                    "from pathlib import Path\n"
-                    "signal.signal(signal.SIGINT, signal.SIG_DFL)\n"
-                    f"Path({str(marker)!r}).touch()\n"
-                    f"os.execv({sleep!r}, [{sleep!r}, *{args}])\n"
-                )
-
             # Fake `id` -> 0 and fake `dmesg` -> no-op so the script runs cleanly in a temp sandbox.
             for name, body in (
                 ("id", "#!/bin/sh\necho 0\n"),
                 ("dmesg", "#!/bin/sh\necho mock-dmesg\n"),
-                ("sleep", interruptible_wait(countdown, "sys.argv[1:]")),
-                ("ipmitool", "#!/bin/sh\necho 'unexpected BMC reset' >&2\nexit 99\n"),
+                ("ipmitool", "#!/bin/sh\nexit 97\n"),
             ):
                 p = fake_bin / name
                 p.write_text(body)
@@ -96,7 +78,7 @@ class RebootScriptOfflineTests(unittest.TestCase):
                 f"#!/bin/sh\necho $$ > {shlex.quote(str(sleep_started))}\nexec /bin/sleep 15\n"
             )
             sleep_stub.chmod(0o755)
-            # Redirect every proc read/write; the BMC fallback is also a stub.
+            # Redirect diagnostic reads as well as the two SysRq writes.
             script = (
                 EMERGENCY_REBOOT.read_text()
                 .replace("/proc/", shlex.quote(str(fake_proc)) + "/")
@@ -164,7 +146,9 @@ class RebootScriptOfflineTests(unittest.TestCase):
             fake_sysrq.write_text("176\n")
             marker = td / "in_dmesg"
             (fake_bin / "dmesg").write_text(
-                interruptible_wait(marker, "['5']")
+                # Publish readiness in the process that waits. A child started
+                # after killpg could miss SIGINT and outlast the test deadline.
+                f"#!/bin/sh\n: > {shlex.quote(str(marker))}\nexec /bin/sleep 15\n"
             )
             with subprocess.Popen(
                 ["sh", str(copy), "--confirm"],

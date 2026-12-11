@@ -17,8 +17,9 @@ usage() {
 usage: replay_live.sh [--update]
        replay_live.sh --help | -h
 
-Run bounded capture and comparison workloads against the loaded driver.
---update records current divergences after a complete replay.
+Replay nvidia-smi -L, nvidia-smi and cuda-basic against the loaded driver.
+By default, compare with the stock capture and fail on new divergences.
+--update replaces the baselines with current divergences after a complete replay.
 
 Unified GA10x requires an explicit stock 580.178.04 golden:
   NV_RS_REPLAY_GOLDEN   Golden JSON path.

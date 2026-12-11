@@ -62,7 +62,7 @@ CAP_RECEIPT = re.compile(
     r"(0|[1-9][0-9]{0,19}):([1-9][0-9]{0,19})"
 )
 PARAMETERS = {
-    "modeset": {"virtual_display": 1, "max_alloc_mb": (1 << 64) - 1},
+    "modeset": {"virtual_display": 1, "modeset_sysfs_compat": 1, "max_alloc_mb": (1 << 64) - 1},
     "drm": {"modeset": 1, "fbdev": 1, "compat_drm_name": 1},
 }
 

@@ -163,8 +163,10 @@ check_display_dependencies() {
 if [ "$RECOVERY" -eq 0 ]; then
     if [ -e /sys/module/nvidia_rs_modeset ]; then
         RELOAD_MODESET=1
-        v=$(read_bool_param /sys/module/nvidia_rs_modeset/parameters/virtual_display) || exit "$?"
-        [ -z "$v" ] || MODESET_ARGS="virtual_display=$v"
+        for p in virtual_display modeset_sysfs_compat; do
+            v=$(read_bool_param "/sys/module/nvidia_rs_modeset/parameters/$p") || exit "$?"
+            [ -z "$v" ] || MODESET_ARGS="$MODESET_ARGS $p=$v"
+        done
         if [ -e /sys/module/nvidia_rs_modeset/parameters/max_alloc_mb ]; then
             v=$(cat /sys/module/nvidia_rs_modeset/parameters/max_alloc_mb) || exit "$?"
             case "$v" in ''|*[!0-9]*) echo "refusing: invalid max_alloc_mb" >&2; exit 2 ;; esac

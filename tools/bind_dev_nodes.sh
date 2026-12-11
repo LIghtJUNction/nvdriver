@@ -330,6 +330,11 @@ check_binding_environment() {
     fi
 }
 
+# The nvidia_rs_modeset compatibility link refers to the replacement module.
+stock_nvidia_modeset_loaded() {
+    [ -d /sys/module/nvidia_modeset ] && [ ! /sys/module/nvidia_modeset -ef /sys/module/nvidia_rs_modeset ]
+}
+
 alias_source() {
     case "$1" in
         nvidiactl) printf '%s\n' /dev/nvidia-rs-rmapi-ctl ;;
@@ -343,7 +348,7 @@ alias_source() {
 validate_selected_sources() {
     local alias src
     for alias in "${!SELECTED[@]}"; do
-        if [ "$alias" = nvidia-modeset ] && [ -d /sys/module/nvidia_modeset ]; then
+        if [ "$alias" = nvidia-modeset ] && stock_nvidia_modeset_loaded; then
             echo "ABORT: stock nvidia_modeset prevents restoring $alias." >&2
             return 1
         fi
@@ -1174,7 +1179,7 @@ case "$MODE" in
         if selected nvidia-uvm; then
             bind_one /dev/nvidia-rs-uvm /dev/nvidia-uvm
         fi
-        if selected nvidia-modeset && [ -c /dev/nvidia-rs-modeset ] && [ ! -d /sys/module/nvidia_modeset ]; then
+        if selected nvidia-modeset && [ -c /dev/nvidia-rs-modeset ] && ! stock_nvidia_modeset_loaded; then
             bind_one /dev/nvidia-rs-modeset /dev/nvidia-modeset
         fi
         if [ "$SELECTIVE" -eq 1 ]; then

@@ -237,7 +237,14 @@ class TestCaptureAndReplayScripts(unittest.TestCase):
             script.write_text(source.replace("/sys/module/nvidia_rs", str(tmp_root / "module-not-loaded")))
             env = dict(os.environ)
             env.pop("NV_RS_REPLAY_GOLDEN", None)
-            for arguments in (("--bogus",), ("--update", "extra")):
+            for flag in ("-h", "--help"):
+                result = subprocess.run(["sh", script, flag], env=env, capture_output=True, text=True, timeout=5)
+                self.assertEqual(result.returncode, 0, result.stderr)
+                self.assertIn("--update", result.stdout)
+                self.assertIn("baseline", result.stdout)
+                self.assertEqual(result.stderr, "")
+            self.assertFalse((tmp_root / "captures").exists())
+            for arguments in (("--bogus",), ("--update", "extra"), ("--help", "--update"), ("--update", "-h")):
                 res = subprocess.run(["sh", str(script), *arguments], env=env,
                                      capture_output=True, text=True)
                 self.assertEqual(res.returncode, 2, res.stdout + res.stderr)
