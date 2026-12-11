@@ -168,7 +168,7 @@ restore)
         fi
     fi
     restore_preflight || exit "$?"
-    # A failed DMA32 allocation can leave the module loaded. Prepare memory on retries too.
+    # Prepare memory on every restore, including retries with a loaded core.
     sync; sudo sh -c 'echo 3 > /proc/sys/vm/drop_caches; echo 1 > /proc/sys/vm/compact_memory'
     # On a restore retry the replacement may already own the device aliases
     # and compatibility modules. Leave them intact if dev_reload refuses.
