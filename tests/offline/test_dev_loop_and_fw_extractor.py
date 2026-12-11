@@ -364,7 +364,7 @@ class TestDevLoopScripts(unittest.TestCase):
                         "sync": "exit 0\n",
                         "sudo": 'case "$1" in\n'
                         'udevadm) printf "misc-replay\\n"; exit "$TRIGGER_STATUS" ;;\n'
-                        'sh) exit 0 ;;\n'
+                        'sh) printf "prepare-memory\\n"; exit 0 ;;\n'
                         'rm|rmmod) echo "cleanup:$*" ;;\n'
                         '*) exit 97 ;;\nesac\n',
                     }.items():
@@ -377,6 +377,7 @@ class TestDevLoopScripts(unittest.TestCase):
                     proc = subprocess.run(["sh", str(script), "restore"], env=env,
                                           capture_output=True, text=True, timeout=5)
                     self.assertEqual(proc.returncode, reload_rc or trigger_rc, proc.stderr)
+                    self.assertIn("prepare-memory", proc.stdout)
                     if state is None:
                         self.assertIn("cleanup:rm", proc.stdout)
                         self.assertIn(str(root / "dev/nvidia0"), proc.stdout)
