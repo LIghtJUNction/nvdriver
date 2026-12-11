@@ -253,22 +253,18 @@ def analyze_workload(name, gold, cand, *, masks=None, diff_payload=False):
         for step in steps
         if is_inforom_object(step)
     )
-    # Parameter size is part of the RM control/alloc identity. Keep existing
-    # labels for matched calls and unambiguous unmatched calls.
+    # Parameter size is part of the RM control/alloc identity.
     def alignment_key(step):
         return key(step, use_inforom_object), step.get("size")
 
     gk = [alignment_key(s) for s in gold]
     ck = [alignment_key(s) for s in cand]
-    sizes = {}
-    for label, size in (*gk, *ck):
-        sizes.setdefault(label, set()).add(size)
-
     def unmatched_sig(step):
-        label, size = alignment_key(step)
         signature = sig(step, use_inforom_object)
-        if len(sizes[label]) > 1:
-            signature += f" size={size}"
+        # An accepted divergence must keep its identity even when another
+        # size disappears, and must never accept an unrecorded size.
+        if step["kind"] in ("control", "alloc"):
+            signature += f" size={step.get('size')}"
         return signature
 
     sm = difflib.SequenceMatcher(None, gk, ck, autojunk=False)
