@@ -116,6 +116,25 @@ apply_saved_aliases() (
     sudo bash tools/bind_dev_nodes.sh "$mode" --only "$@"
 )
 
+stop_persistence() {
+    command -v systemctl >/dev/null 2>&1 || return 0
+    load_state=$(systemctl show -p LoadState --value nvidia-persistenced) || return 1
+    case "$load_state" in
+        not-found) return 0 ;;
+        loaded|masked) ;;
+        *) return 1 ;;
+    esac
+    activity=$(systemctl show -p ActiveState --value nvidia-persistenced) || return 1
+    case "$activity" in
+        inactive|failed) return 0 ;;
+        active) [ "$load_state" = loaded ] || return 1 ;;  # A masked unit cannot be restarted.
+        *) return 1 ;;
+    esac
+    # A timed-out stop job may still be running. Never race it with teardown or restart.
+    sudo timeout --kill-after=5s 30s systemctl stop nvidia-persistenced || return 1
+    PERSISTED=1
+}
+
 PERSISTED=0
 SAVED_ALIASES=
 if [ -e /sys/module/nvidia_rs ]; then
@@ -123,8 +142,10 @@ if [ -e /sys/module/nvidia_rs ]; then
         echo "cannot snapshot device aliases; no reload attempted" >&2
         exit 1
     }
-    systemctl is-active --quiet nvidia-persistenced 2>/dev/null && PERSISTED=1
-    sudo systemctl stop nvidia-persistenced 2>/dev/null
+    stop_persistence || {
+        echo "cannot safely stop nvidia-persistenced; aborting before device teardown" >&2
+        exit 1
+    }
     H=$(holders)
     if [ -n "$H" ]; then
         echo "these processes hold nvidia_rs nodes; close them first:"

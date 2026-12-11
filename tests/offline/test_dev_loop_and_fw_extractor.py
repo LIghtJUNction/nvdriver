@@ -49,7 +49,8 @@ class TestDevLoopScripts(unittest.TestCase):
                         display_failure=None, persisted=False, bind_status=0, health_status=0,
                         start_status=0, verify_status=0, insmod_status=0,
                         fresh=False, display_status=None, restore_health_status=0,
-                        start_timeout=False, settle_status=0, restore_state="live"):
+                        start_timeout=False, settle_status=0, restore_state="live",
+                        load_state="loaded", activity=None, stop_status=0):
         with tempfile.TemporaryDirectory() as td:
             root = Path(td)
             tools = root / "tools"
@@ -108,11 +109,15 @@ class TestDevLoopScripts(unittest.TestCase):
                 "mountpoint": '[ "$2" = "$TEST_ROOT/dev/nvidia-uvm" ]\n',
                 "systemctl": 'printf "service:%s\\n" "$*" >> "$TEST_ROOT/services.log"\n'
                 'case "$1" in\n'
+                'show) case "$3" in\n'
+                '  LoadState) echo "$TEST_LOAD_STATE" ;; ActiveState) echo "$TEST_ACTIVITY" ;;\n'
+                '  *) exit 97 ;; esac ;;\n'
                 'is-active) if [ -e "$TEST_ROOT/restarted" ]; then exit "$TEST_VERIFY_STATUS"; fi\n'
                 '  [ "$TEST_PERSISTED" = 1 ] ;;\n'
                 'start) touch "$TEST_ROOT/restarted"; exit "$TEST_START_STATUS" ;;\n'
-                'stop) exit 0 ;;\nesac\n',
+                'stop) exit "$TEST_STOP_STATUS" ;;\nesac\n',
                 "timeout": 'printf "timeout:%s %s\\n" "$1" "$2" >> "$TEST_ROOT/services.log"\n'
+                'if [ "$*" = "--kill-after=5s 30s systemctl stop nvidia-persistenced" ]; then shift 2; exec "$@"; fi\n'
                 '[ "$*" = "--kill-after=5s 30s systemctl start nvidia-persistenced" ] || exit 2\n'
                 'shift 2\n'
                 'if [ "$TEST_START_TIMEOUT" = 1 ]; then exit 124; fi\n'
@@ -133,7 +138,9 @@ class TestDevLoopScripts(unittest.TestCase):
                        TEST_DISPLAY_RC=str(display_failure[1]) if display_failure else "",
                        TEST_DISPLAY_STATUS=str(display_status or 0),
                        TEST_RESTORE_HEALTH_STATUS=str(restore_health_status),
-                       TEST_RESTORE_STATE=restore_state,
+                       TEST_RESTORE_STATE=restore_state, TEST_LOAD_STATE=load_state,
+                       TEST_ACTIVITY=activity or ("active" if persisted else "inactive"),
+                       TEST_STOP_STATUS=str(stop_status),
                        TEST_START_TIMEOUT=str(int(start_timeout)), TEST_SETTLE_STATUS=str(settle_status))
             proc = subprocess.run(
                 ["sh", str(script), "driver.ko", "uvm_sysfs_compat=0"],
@@ -151,6 +158,26 @@ class TestDevLoopScripts(unittest.TestCase):
         self.assertIn("bash tools/bind_dev_nodes.sh --bind", proc.stdout)
         self.assertIn("health:post", calls)
 
+    def test_persistence_must_be_stoppable_before_teardown(self):
+        for options in ({"load_state": "masked"}, {"load_state": "error"},
+                        {"activity": "activating"}, {"activity": "deactivating"},
+                        {"stop_status": 1}, {"stop_status": 124}, {"stop_status": 137}):
+            with self.subTest(options=options):
+                proc, calls = self.exercise_reload(persisted=True, **options)
+                self.assertEqual(proc.returncode, 1, proc.stderr)
+                self.assertIn("nvidia-persistenced", proc.stderr)
+                self.assertEqual(calls.count("service:stop nvidia-persistenced"), int("stop_status" in options))
+                for action in ("--unbind", "sudo:rmmod", "sudo:insmod", "service:start", "health:post"):
+                    self.assertNotIn(action, proc.stdout + proc.stderr + calls)
+
+    def test_absent_or_inactive_persistence_needs_no_service_change(self):
+        for options in ({"load_state": "not-found"}, {"load_state": "masked"}, {}, {"activity": "failed"}):
+            with self.subTest(options=options):
+                proc, calls = self.exercise_reload(**options)
+                self.assertEqual(proc.returncode, 0, proc.stderr)
+                self.assertNotIn("service:stop", calls)
+                self.assertNotIn("service:start", calls)
+
     def test_restores_original_persistence_after_core_load(self):
         for options, expected in (
             ({}, 0), ({"bind_status": 1}, 1), ({"display_status": 1}, 1),
@@ -163,7 +190,7 @@ class TestDevLoopScripts(unittest.TestCase):
                 self.assertEqual(proc.returncode, expected, proc.stderr)
                 self.assertEqual(calls.count("start nvidia-persistenced"), 1, calls)
                 if not options.get("start_status"):
-                    self.assertEqual(calls.count("is-active --quiet nvidia-persistenced"), 2)
+                    self.assertEqual(calls.count("is-active --quiet nvidia-persistenced"), 1)
                 if not any(options.get(key) for key in ("bind_status", "display_status", "start_status", "verify_status")):
                     self.assertLess(calls.index("start nvidia-persistenced"), calls.index("health:post"))
                 else:
@@ -195,8 +222,8 @@ class TestDevLoopScripts(unittest.TestCase):
             with self.subTest(options=options):
                 proc, calls = self.exercise_reload(persisted=True, start_timeout=True, **options)
                 self.assertEqual(proc.returncode, 1, proc.stderr)
-                self.assertEqual(calls.count("timeout:--kill-after=5s 30s"), 1, calls)
-                self.assertEqual(calls.count("is-active --quiet nvidia-persistenced"), 1, calls)
+                self.assertEqual(calls.count("timeout:--kill-after=5s 30s"), 2, calls)
+                self.assertEqual(calls.count("is-active --quiet nvidia-persistenced"), 0, calls)
                 self.assertNotIn("health:post", calls)
                 self.assertIn("systemd job may still be running", proc.stderr)
 
@@ -206,7 +233,7 @@ class TestDevLoopScripts(unittest.TestCase):
             with self.subTest(options=options):
                 proc, calls = self.exercise_reload(persisted=True, settle_status=1, **options)
                 self.assertEqual(proc.returncode, expected, proc.stderr)
-                self.assertEqual(calls.count("timeout:--kill-after=5s 30s"), 1, calls)
+                self.assertEqual(calls.count("timeout:--kill-after=5s 30s"), 2, calls)
                 if not options.get("start_timeout"):
                     self.assertIn("start nvidia-persistenced", calls)
                 self.assertNotIn("health:post", calls)
