@@ -200,7 +200,7 @@ class TestBindDevNodesArguments(unittest.TestCase):
             script.write_text(source)
             (root / "dev/nvidiactl").touch()
             log = root / "commands.log"
-            for name in ("mountpoint", "mount", "umount", "mknod", "rm", "rmdir",
+            for name in ("mountpoint", "mount", "umount", "mknod", "chmod", "rm", "rmdir",
                          "mkdir", "touch", "stat", "grep"):
                 command = root / "bin" / name
                 command.write_text(
@@ -270,6 +270,7 @@ class TestBindDevNodesArguments(unittest.TestCase):
                 self.assertEqual(calls, "")
 
 
+
 class TestSelectedDeviceAliases(unittest.TestCase):
     def exercise(self, args, mounted=(), missing=(), foreign=(), caps=False,
                  symlink_sources=(), mount_error=0, unmount_error=False, vanish_after_ctl=False):
@@ -301,7 +302,7 @@ class TestSelectedDeviceAliases(unittest.TestCase):
             source = source.replace(" -c ", " -f ")
             script = root / "bind.sh"
             script.write_text(source)
-            for name in ("mountpoint", "mount", "umount", "mknod"):
+            for name in ("mountpoint", "mount", "umount", "mknod", "chmod"):
                 command = root / "bin" / name
                 command.write_text(
                     "#!/bin/sh\n"

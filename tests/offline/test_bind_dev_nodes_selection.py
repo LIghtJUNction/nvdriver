@@ -1506,6 +1506,16 @@ printf() {
         self.assertEqual([Path(call[-1]).name for call in self.device_calls("ln")], ["nvidia-cap2"])
         self.assert_no_staging_left()
 
+    def test_full_bind_enforces_nvidia_caps_modes(self):
+        self.cap.unlink()
+        result = self.invoke("--bind")
+        self.assertEqual(result.returncode, 0, result.stderr)
+        expected = {"nvidia-cap1": 0o400, "nvidia-cap2": 0o444, "nvidia-cap4323": 0o400}
+        published = self.published()
+        self.assertEqual({Path(item["target"]).name: item["mode"] for item in published}, expected)
+        self.assertTrue(all(item["uid"] == item["gid"] == 0 for item in published))
+        self.assert_no_staging_left()
+
     def test_reconcile_caps_applies_policy_before_publishing_new_nodes(self):
         with Path(self.env["BASH_ENV"]).open("a") as stream:
             stream.write("\numask 077\n")

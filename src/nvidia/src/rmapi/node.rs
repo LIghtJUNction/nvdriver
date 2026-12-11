@@ -485,6 +485,12 @@ impl<const C: usize, const R: usize, A: RmAlloc> ControlNode<C, R, A> {
                 let parent = word(top, 4);
                 let src_client = word(top, 12);
                 let src_obj = word(top, 16);
+                // Keep non-copyable host-side SMC sessions (`0xc639`/`0xc640`) on the host
+                // path so both userspace and kernel-client `RM_DUP_OBJECT` apply
+                // `Server::validate_dup` (`NV_ERR_INVALID_ARGUMENT`) rather than GSP forwarding.
+                if self.server.is_non_copyable_resource(src_client, src_obj) {
+                    return None;
+                }
                 self.classes
                     .find(client, parent)
                     .or_else(|| self.classes.find(src_client, src_obj))
@@ -1139,6 +1145,22 @@ impl<const C: usize, const R: usize, A: RmAlloc> ControlNode<C, R, A> {
         let mut dst_handle = word(top, 8);
         let src_client = word(top, 12);
         let src_handle = word(top, 16);
+        // Validate destination/source authorization and `resCanCopy` (`0xc639`/`0xc640`)
+        // before the class-table capacity prechecks so non-copyable classes and auth
+        // failures preserve stock `serverCopyResource` status ordering even when tables
+        // are full (`rs_server.c:1701-1729`).
+        let dst_parent_in_classes = self.classes.find(dst_client, dst_parent).is_some();
+        let validated = match self.server.validate_dup(
+            caller,
+            dst_client,
+            dst_parent,
+            dst_parent_in_classes,
+            src_client,
+            src_handle,
+        ) {
+            Ok(validated) => validated,
+            Err(st) => return st,
+        };
         let Some(src_entry) = self.classes.find(src_client, src_handle) else {
             return status::OBJECT_NOT_FOUND;
         };
@@ -1157,14 +1179,7 @@ impl<const C: usize, const R: usize, A: RmAlloc> ControlNode<C, R, A> {
         {
             return status::INSUFFICIENT_RESOURCES;
         }
-        let obj = match self.server.dup_resource(
-            caller,
-            dst_client,
-            dst_parent,
-            &mut dst_handle,
-            src_client,
-            src_handle,
-        ) {
+        let obj = match self.server.commit_dup(validated, &mut dst_handle) {
             Ok(obj) => obj,
             Err(st) => return st,
         };
@@ -5746,6 +5761,12 @@ impl<const C: usize, const R: usize, A: RmAlloc> ControlNode<C, R, A> {
         else {
             return status::OBJECT_NOT_FOUND;
         };
+        // Stock `RmExportObject` duplicates the handle via `pRmApi->DupObject`
+        // (`rmobjexportimport.c:499-506`), so non-copyable classes (`0xc639`/`0xc640`,
+        // `resCanCopy == NV_FALSE`) fail export with `NV_ERR_INVALID_ARGUMENT`.
+        if super::server::is_non_copyable_class(class) {
+            return status::INVALID_ARGUMENT;
+        }
         let Some(entry) = self.classes.find(client, h_object) else {
             return status::OBJECT_NOT_FOUND;
         };
@@ -5934,6 +5955,15 @@ impl<const C: usize, const R: usize, A: RmAlloc> ControlNode<C, R, A> {
                 if (flags & 1) != 0 || obj_type != 1 || fd == -1 {
                     return status::INVALID_PARAMETER;
                 }
+                // Match stock `cliresCtrlCmdOsUnixExportObjectToFd_IMPL` (`os.c:2310`):
+                // reject non-copyable classes (`0xc639`/`0xc640`) before FD setup so an
+                // already-initialized export FD cannot mask `INVALID_ARGUMENT` with `STATE_IN_USE`.
+                if self
+                    .server
+                    .is_non_copyable_resource(request.client, h_object)
+                {
+                    return status::INVALID_ARGUMENT;
+                }
                 let Some(fd_owner) = os.ctl_fd_owner(fd) else {
                     return status::INVALID_PARAMETER;
                 };
@@ -6039,10 +6069,50 @@ impl<const C: usize, const R: usize, A: RmAlloc> ControlNode<C, R, A> {
                 let Some(fd_owner) = os.ctl_fd_owner(fd) else {
                     return status::INVALID_PARAMETER;
                 };
-                if self.exports.find_fd(fd_owner).is_none() {
-                    if max_objects == 0 {
-                        return status::INVALID_PARAMETER;
+                let existing_fd = self.exports.find_fd(fd_owner);
+                let fd_max = match existing_fd {
+                    Some(fd_idx) => self.exports.fds[fd_idx].map_or(0, |f| f.max_objects),
+                    None => {
+                        if max_objects == 0 {
+                            return status::INVALID_PARAMETER;
+                        }
+                        // Match stock `os.c:2429` (`_initializeExportObjectFd` precedes range
+                        // and object checks): validate `h_device` for a fresh FD now without
+                        // publishing FD state until the batch preflight succeeds.
+                        if let Err(st) = self.export_device_instance(request.client, h_device) {
+                            return st;
+                        }
+                        max_objects
                     }
+                };
+                if num_objects > 512 {
+                    return status::INVALID_PARAMETER;
+                }
+                if u32::from(index) + u32::from(num_objects) > u32::from(fd_max) {
+                    return status::OUT_OF_RANGE;
+                }
+                // Preflight every nonzero handle in batch order (matching `export_slot` and
+                // stock `os.c:2463-2502` two-phase export) before `init_export_fd` or any slot
+                // write so missing handles (`OBJECT_NOT_FOUND`) and non-copyable SMC sessions
+                // (`INVALID_ARGUMENT`) report the first failing handle's status atomically.
+                let mut i = 0u16;
+                while i < num_objects {
+                    let h_obj = word(params, 0x4c + 4 * usize::from(i));
+                    if h_obj != 0 {
+                        let Some((class, _, _)) = self.server.resource_meta(request.client, h_obj)
+                        else {
+                            return status::OBJECT_NOT_FOUND;
+                        };
+                        if super::server::is_non_copyable_class(class) {
+                            return status::INVALID_ARGUMENT;
+                        }
+                        if self.classes.find(request.client, h_obj).is_none() {
+                            return status::OBJECT_NOT_FOUND;
+                        }
+                    }
+                    i += 1;
+                }
+                if existing_fd.is_none() {
                     let st = self.init_export_fd(
                         fd_owner,
                         request.client,
@@ -6053,16 +6123,6 @@ impl<const C: usize, const R: usize, A: RmAlloc> ControlNode<C, R, A> {
                     if st != status::OK {
                         return st;
                     }
-                }
-                if num_objects > 512 {
-                    return status::INVALID_PARAMETER;
-                }
-                let Some(fd_idx) = self.exports.find_fd(fd_owner) else {
-                    return status::INVALID_PARAMETER;
-                };
-                let fd_max = self.exports.fds[fd_idx].map_or(0, |f| f.max_objects);
-                if u32::from(index) + u32::from(num_objects) > u32::from(fd_max) {
-                    return status::OUT_OF_RANGE;
                 }
                 let mut i = 0u16;
                 while i < num_objects {
