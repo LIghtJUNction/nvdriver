@@ -283,13 +283,14 @@ class ReplayPreflightTests(unittest.TestCase):
                 self.assert_no_capture(events)
 
     def test_missing_or_malformed_baseline_refused(self) -> None:
-        for options in [{"missing": True}, {"malformed": True}]:
-            with self.subTest(**options):
-                result, events = self.run_case(**options)
-                self.assertNotEqual(result.returncode, 0)
-                self.assertIn("cannot read baseline", result.stderr)
-                self.assertEqual(events, [])
-                self.assert_no_capture(events)
+        for mode in ({}, {"ga10x": "N", "update": True}):
+            for field, message in (("missing", "missing golden capture"), ("malformed", "cannot read baseline")):
+                with self.subTest(mode=mode, field=field):
+                    result, events = self.run_case(**mode, **{field: True})
+                    self.assertNotEqual(result.returncode, 0)
+                    self.assertIn(message, result.stderr)
+                    self.assertEqual(events, [])
+                    self.assert_no_capture(events)
 
     def test_r580_updates_only_its_own_comparison_baselines(self) -> None:
         result, events = self.run_case(ga10x="1", version="580.178.04", update=True)
@@ -390,15 +391,6 @@ class ReplayPreflightTests(unittest.TestCase):
                     self.assertIn("cannot read baseline", result.stderr)
                     self.assertEqual(events, [])
                     self.assert_no_capture(events)
-
-    def test_legacy_missing_or_malformed_golden_stops_before_health(self) -> None:
-        for options in ({"missing": True}, {"malformed": True}):
-            with self.subTest(**options):
-                result, events = self.run_case(ga10x="N", update=True, **options)
-                self.assertNotEqual(result.returncode, 0)
-                self.assertIn("cannot read baseline", result.stderr)
-                self.assertEqual(events, [])
-                self.assert_no_capture(events)
 
     def test_later_real_parser_failure_preserves_all_old_baseline_bytes(self) -> None:
         for workload in WORKLOADS[1:]:
@@ -569,7 +561,7 @@ class CaptureLoaderEnvironmentTests(unittest.TestCase):
                 path = root / "bin" / name
                 path.write_text(f"#!{sys.executable}\n" + CAPTURE_FIXTURE)
                 path.chmod(0o755)
-            for name in ("sh", "dirname", "mkdir", "cat", "wc", "env"):
+            for name in ("sh", "bash", "dirname", "mkdir", "cat", "wc", "env"):
                 command = shutil.which(name)
                 self.assertIsNotNone(command, f"required utility unavailable: {name}")
                 (root / "bin" / name).symlink_to(command)
@@ -627,8 +619,8 @@ class CaptureLoaderEnvironmentTests(unittest.TestCase):
         directory = "/isolated 580 userspace/lib"
         events = self.run_capture(directory)
         self.assertEqual(next(event for event in events if event["stage"] == "sudo")["library_path"], "/inherited loader override")
-        for stage in ("timeout", "workload"):
-            self.assertEqual(next(event for event in events if event["stage"] == stage)["library_path"], directory)
+        self.assertIsNone(next(event for event in events if event["stage"] == "timeout")["library_path"])
+        self.assertEqual(next(event for event in events if event["stage"] == "workload")["library_path"], directory)
 
     def test_no_override_preserves_sudo_default_behavior(self):
         events = self.run_capture(None)
