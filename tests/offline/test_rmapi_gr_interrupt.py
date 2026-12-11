@@ -15,7 +15,7 @@ ENGINE = ROOT / "src/nvidia/kernel/rmapi_engine.rs"
 HARNESS = r"""
 use std::collections::VecDeque;
 
-// The fork shares its checked PCI reader with other engines. Keep its
+// The engine shares its checked PCI reader with other engines. Keep its
 // unit-test hooks inactive so all operations reach the scripted PCI stub.
 use Pci as c_void;
 type NvStatus = u32;
