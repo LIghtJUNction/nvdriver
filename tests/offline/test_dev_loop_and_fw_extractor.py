@@ -346,7 +346,9 @@ class TestDevLoopScripts(unittest.TestCase):
                     (root / "tools/ioctl_capture").mkdir(parents=True)
                     (root / "bin").mkdir()
                     (root / "dev").mkdir()
+                    (root / "dev/nvidia0").touch()
                     if state is not None:
+                        (root / "sys/module/nvidia").mkdir(parents=True)
                         module = root / "sys/module/nvidia_rs"
                         module.mkdir(parents=True)
                         (module / "initstate").write_text(state + "\n")
@@ -362,7 +364,8 @@ class TestDevLoopScripts(unittest.TestCase):
                         "sync": "exit 0\n",
                         "sudo": 'case "$1" in\n'
                         'udevadm) printf "misc-replay\\n"; exit "$TRIGGER_STATUS" ;;\n'
-                        'sh|rm) exit 0 ;;\n'
+                        'sh) exit 0 ;;\n'
+                        'rm|rmmod) echo "cleanup:$*" ;;\n'
                         '*) exit 97 ;;\nesac\n',
                     }.items():
                         path = root / "bin" / name
@@ -374,6 +377,11 @@ class TestDevLoopScripts(unittest.TestCase):
                     proc = subprocess.run(["sh", str(script), "restore"], env=env,
                                           capture_output=True, text=True, timeout=5)
                     self.assertEqual(proc.returncode, reload_rc or trigger_rc, proc.stderr)
+                    if state is None:
+                        self.assertIn("cleanup:rm", proc.stdout)
+                        self.assertIn(str(root / "dev/nvidia0"), proc.stdout)
+                    else:
+                        self.assertNotIn("cleanup:", proc.stdout)
                     self.assertEqual("misc-replay" in proc.stdout,
                                      reload_rc == 0 or (reload_rc == 3 and state == "live" and health_rc == 0))
                     self.assertEqual("health:pre" in proc.stdout, reload_rc == 3 and state == "live")
