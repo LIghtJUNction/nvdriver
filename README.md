@@ -249,6 +249,16 @@ Or set options directly in `/etc/modprobe.d/nvdriver.conf`:
 options nvidia_rs pci_target=* runtime_engines=1
 ```
 
+For the GA106 RTX A2000 12GB report in [issue #1344](https://github.com/nvdriver/nvdriver/issues/1344),
+setting `gsp_abi=620` did not select 620 firmware: the default `ga10x_gsp=1`,
+`ga10x_gsp_rm=580` path booted GSP-RM `580.178.04`. This matches the
+[GA10x boot path](src/nvidia/kernel/ga10x_gsp.rs) and
+[profile selector](kernel-open/nvidia/ga10x_adapter.c). On that path, `driver_version`
+selects the supported 580 release and `ga10x_gsp_rm` selects an available driver
+profile; staging 620 firmware or setting `gsp_abi=620` alone does not select it.
+The report also records an aborted Cargo test; it is not evidence of a complete
+offline gate pass or graphics qualification.
+
 Key module parameters:
 - `v100_hbm_ndiv=0` *(default = stock `877.5 MHz`, runtime-writable `0644`)*: GV100 / CMP 100-210 HBM2 clock divider. Opt in to `82` (`1107 MHz` V100S spec / +26.2%), `80` (`1080 MHz` / +23%), or `78` (`1053 MHz` / +20%). One V100-PCIe-32GB field report saw hangs or NaN results at 1107 and 1053 MHz while stock clocks ran clean; stability varies by card ([Issue #76](https://github.com/nvdriver/nvdriver/issues/76)).
 - `v100_hbm_ndiv_map=""` *(optional, runtime-writable `0644`)*: Per-BDF GV100 HBM2 NDIV overrides (e.g. `v100_hbm_ndiv_map="0000:81:00.0=67,82:00.0=82"`), falling back to `v100_hbm_ndiv`.
@@ -267,7 +277,7 @@ Key module parameters:
 - `vram_limit_mb=0` *(opt-in)*: Caps exposed VRAM size in MiB (useful for testing or isolating bad memory regions).
 - `idle_pstate=0` *(opt-in, runtime-writable `0644`; plus `idle_pstate_delay_s=5`, `idle_pstate_gpc_khz=0`)*: Activity-wake idle clock governor.
 - `hwmon_poll_ms` *(runtime-writable `0644`)*: Cache TTL in ms for on-demand GSP-RM `hwmon` telemetry polling.
-- `gsp_abi=620` *(default)*: Selects GSP-RM `620.70.06` / `620.73.04` MCTP+NVDM framing for Turing–Blackwell–Rubin (`580` for `580.178.04` compat).
+- `gsp_abi=620` *(default)*: Selects the firmware ABI and framing for the alternate `gsp_bringup` path (`ga10x_gsp=0`): `620` for R620 MCTP+NVDM framing, or `580` for `580.178.04` compatibility. It does not select the firmware release on the default `ga10x_gsp=1` path.
 - `driver_version=auto` *(default)* & `strict_version_check=0` *(default)*: Automatically negotiates userspace NVML/`libcuda` version strings per open file (`driver_version=<ver>` pins a specific string; `strict_version_check=1` restores strict stock version matching).
 - `ga10x_gsp=1` *(default)*: Boots Turing through Blackwell (`TU10x`/`TU11x`, `GA100`/`GA10x`, `AD10x`, `GH100`, `GB10x`/`GB20x`) on GSP-RM `580.178.04` through `ga10x_gsp.rs` regardless of `gsp_abi`; with `driver_version=580.196.07`, TU102/TU116 and GA102-class GPUs boot GSP-RM `580.196.07` instead. Set `0` to use `gsp_bringup`.
 - `ga10x_events=1` *(default)*: Delivers RM events from GR and copy-engine non-stall interrupts on GA10x and GV100 so blocking-sync waits wake right away instead of hitting `libcuda`'s 100 ms fallback timer.
