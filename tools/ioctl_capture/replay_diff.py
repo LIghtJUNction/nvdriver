@@ -253,8 +253,24 @@ def analyze_workload(name, gold, cand, *, masks=None, diff_payload=False):
         for step in steps
         if is_inforom_object(step)
     )
-    gk = [key(s, use_inforom_object) for s in gold]
-    ck = [key(s, use_inforom_object) for s in cand]
+    # Parameter size is part of the RM control/alloc identity. Keep existing
+    # labels for matched calls and unambiguous unmatched calls.
+    def alignment_key(step):
+        return key(step, use_inforom_object), step.get("size")
+
+    gk = [alignment_key(s) for s in gold]
+    ck = [alignment_key(s) for s in cand]
+    sizes = {}
+    for label, size in (*gk, *ck):
+        sizes.setdefault(label, set()).add(size)
+
+    def unmatched_sig(step):
+        label, size = alignment_key(step)
+        signature = sig(step, use_inforom_object)
+        if len(sizes[label]) > 1:
+            signature += f" size={size}"
+        return signature
+
     sm = difflib.SequenceMatcher(None, gk, ck, autojunk=False)
     issues = []
     payload_issues = []
@@ -271,7 +287,7 @@ def analyze_workload(name, gold, cand, *, masks=None, diff_payload=False):
 
     for op, g0, g1, c0, c1 in sm.get_opcodes():
         if op == "equal":
-            for gs, cs, label in zip(gold[g0:g1], cand[c0:c1], gk[g0:g1]):
+            for gs, cs, (label, _) in zip(gold[g0:g1], cand[c0:c1], gk[g0:g1]):
                 matched_steps += 1
                 if gs["status"] == cs["status"]:
                     if (gs.get("node") == "uvm" and gs["status"] == "ok"
@@ -317,9 +333,9 @@ def analyze_workload(name, gold, cand, *, masks=None, diff_payload=False):
                         volatile_payload_steps += 1
         else:
             for gs in gold[g0:g1]:
-                issues.append(f"{name}: missing in ours: {sig(gs, use_inforom_object)}")
+                issues.append(f"{name}: missing in ours: {unmatched_sig(gs)}")
             for cs in cand[c0:c1]:
-                issues.append(f"{name}: extra in ours: {sig(cs, use_inforom_object)}")
+                issues.append(f"{name}: extra in ours: {unmatched_sig(cs)}")
 
     gold_durs = sorted(s["dur_ns"] for s in gold if "dur_ns" in s)
     cand_durs = sorted(s["dur_ns"] for s in cand if "dur_ns" in s)

@@ -158,6 +158,36 @@ class IoctlCaptureTests(unittest.TestCase):
             self.assertEqual(rc, 0)
             self.assertEqual(json.loads(baseline.read_text()), [])
 
+    def test_alignment_distinguishes_rm_parameter_sizes(self) -> None:
+        for kind, field, identifier in (("control", "cmd", 0x20800101),
+                                        ("alloc", "class", 0x40)):
+            with self.subTest(kind=kind):
+                first = {"kind": kind, field: identifier, "size": 16, "status": 0}
+                last = dict(first, size=32, status=0x57)
+                extra = dict(first, size=48)
+                issues, metrics = replay_diff.analyze_workload(
+                    "sample", [first, last], [first, extra, last])
+                self.assertEqual(metrics["matched_steps"], 2)
+                self.assertEqual(metrics["status_matches"], 2)
+                self.assertEqual(issues, [
+                    f"sample: extra in ours: {kind} {field}={identifier:#x} status=0 size=48",
+                ])
+
+                issues, metrics = replay_diff.analyze_workload(
+                    "sample", [first], [dict(first, size=32)])
+                self.assertEqual(metrics["matched_steps"], 0)
+                self.assertEqual(issues, [
+                    f"sample: missing in ours: {kind} {field}={identifier:#x} status=0 size=16",
+                    f"sample: extra in ours: {kind} {field}={identifier:#x} status=0 size=32",
+                ])
+
+                # Keep existing single-size divergence labels stable.
+                issues, _ = replay_diff.analyze_workload(
+                    "sample", [first], [first, first])
+                self.assertEqual(issues, [
+                    f"sample: extra in ours: {kind} {field}={identifier:#x} status=0",
+                ])
+
     def test_inforom_object_input_selector(self) -> None:
         for pin, expected in (
             ("4543430000", "454343"),
