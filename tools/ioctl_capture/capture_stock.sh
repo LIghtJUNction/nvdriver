@@ -168,10 +168,11 @@ restore)
         fi
     fi
     restore_preflight || exit "$?"
+    # A failed DMA32 allocation can leave the module loaded. Prepare memory on retries too.
+    sync; sudo sh -c 'echo 3 > /proc/sys/vm/drop_caches; echo 1 > /proc/sys/vm/compact_memory'
     # On a restore retry the replacement may already own the device aliases
     # and compatibility modules. Leave them intact if dev_reload refuses.
     if [ ! -e /sys/module/nvidia_rs ]; then
-        sync; sudo sh -c 'echo 3 > /proc/sys/vm/drop_caches; echo 1 > /proc/sys/vm/compact_memory'
         for m in nvidia_uvm nvidia; do
             [ -e "/sys/module/$m" ] || continue
             bounded 120 sudo rmmod "$m" || exit 1

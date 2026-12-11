@@ -152,7 +152,12 @@ class RestorePreflightTests(unittest.TestCase):
             fixture_env={"NV_RESTORE_FIXTURE_RELOAD": "1"})
         self.assertEqual(result.returncode, 1, result.stderr)
         self.assertIn(["reload", "rm_api=620", "gsp_abi=620"], events)
-        self.assertFalse([row for row in events if row[0] in ("sync", "sudo")], events)
+        self.assertIn(["sync"], events)
+        sudo_calls = [row for row in events if row[0] == "sudo"]
+        self.assertEqual(len(sudo_calls), 1, events)
+        self.assertEqual(sudo_calls[0][:3], ["sudo", "sh", "-c"])
+        self.assertIn("drop_caches", sudo_calls[0][3])
+        self.assertIn("compact_memory", sudo_calls[0][3])
 
     def test_restore_replays_only_after_success_or_safe_failed_settle(self):
         for reload_rc, state, trigger_rc, health_rc in (
