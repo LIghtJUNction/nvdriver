@@ -249,13 +249,14 @@ class TestCaptureAndReplayScripts(unittest.TestCase):
                                      capture_output=True, text=True)
                 self.assertEqual(res.returncode, 2, res.stdout + res.stderr)
                 self.assertIn("usage:", res.stderr)
-            res3 = subprocess.run(
-                ["sh", str(script)], env=env,
-                capture_output=True,
-                text=True,
-            )
-            self.assertEqual(res3.returncode, 2, res3.stdout + res3.stderr)
-            self.assertIn("missing golden capture", res3.stderr)
+            for arguments in ((), ("--update",)):
+                res3 = subprocess.run(
+                    ["sh", str(script), *arguments], env=env,
+                    capture_output=True,
+                    text=True,
+                )
+                self.assertEqual(res3.returncode, 2, res3.stdout + res3.stderr)
+                self.assertIn("missing golden capture", res3.stderr)
 
     def test_replay_golden_override_is_checked_before_module_state(self) -> None:
         with tempfile.TemporaryDirectory() as td:
