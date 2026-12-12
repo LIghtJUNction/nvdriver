@@ -96,6 +96,8 @@ jobs:
         run: python3 -m pip install --disable-pip-version-check -r requirements-ci.txt
       - name: unittest discover tests/offline
         run: python3 -m unittest discover -s tests/offline -v
+      - name: nv-nice offline CLI tests
+        run: python3 tools/test_nv_nice.py -v
 
   kernel-modules:
     name: kernel module build (nvidia_rs)
