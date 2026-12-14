@@ -734,8 +734,11 @@ inspect_caps_reconcile() {
     local cap_node="$1" linked_directory="$2"
     CAP_RECONCILE_ACTION=replace
     CAP_ENTRY_ID=""
+    CAP_ENTRY_FINGERPRINT=""
     if [ -e "$cap_node" ] || [ -L "$cap_node" ]; then
-        CAP_ENTRY_ID=$(stat -c '%d:%i' -- "$cap_node") || return 1
+        # Inode numbers can be reused after unlink; include the device number.
+        CAP_ENTRY_FINGERPRINT=$(stat -c '%d:%i:%t:%T' -- "$cap_node") || return 1
+        CAP_ENTRY_ID="${CAP_ENTRY_FINGERPRINT%:*:*}"
     fi
     if [ -c "$cap_node" ]; then
         read_caps_node_metadata "$cap_node" || return 1
@@ -871,7 +874,7 @@ reconcile_caps() (
         caps_reconcile_expected "$minor" "$caps_major" || return 1
         inspect_caps_reconcile "$cap_node" "$linked_directory" || return 1
         [ "$CAP_RECONCILE_ACTION" = current ] || needs_mutation=1
-        preflight_entries["$minor"]="$CAP_ENTRY_ID"
+        preflight_entries["$minor"]="$CAP_ENTRY_FINGERPRINT"
     done
     caps_directory_unchanged "$linked_directory" || return 1
     if [ "$needs_mutation" -ne 0 ]; then caps_directory_mutable || return 1; fi
@@ -891,19 +894,20 @@ reconcile_caps() (
         fi
         # The current observation, never the cached preflight result, decides.
         [ "$CAP_RECONCILE_ACTION" != current ] || continue
+        if [ -n "$CAP_ENTRY_ID" ] &&
+           [ "$CAP_ENTRY_FINGERPRINT" != "${preflight_entries[$minor]:-}" ]; then
+            echo "ABORT: capability path was replaced after preflight: $cap_node." >&2
+            reconcile_status=1
+            continue
+        fi
         if [ "$CAP_RECONCILE_ACTION" = metadata ]; then
             restrict_caps_node "$minor" "$caps_major" "$CAP_ENTRY_ID" "$CAP_EXPECTED_MODE" \
                 "$CAP_EXPECTED_UID" "$CAP_EXPECTED_GID" || reconcile_status=1
             continue
         fi
         if [ -n "$CAP_ENTRY_ID" ]; then
-            if [ "$CAP_ENTRY_ID" != "${preflight_entries[$minor]:-}" ]; then
-                echo "ABORT: capability path was replaced after preflight: $cap_node." >&2
-                reconcile_status=1
-                continue
-            fi
-            current_id=$(stat -c '%d:%i' -- "$cap_node") || { reconcile_status=1; continue; }
-            if [ "$current_id" != "$CAP_ENTRY_ID" ]; then
+            current_id=$(stat -c '%d:%i:%t:%T' -- "$cap_node") || { reconcile_status=1; continue; }
+            if [ "$current_id" != "$CAP_ENTRY_FINGERPRINT" ]; then
                 echo "ABORT: capability path changed before repair: $cap_node." >&2
                 reconcile_status=1
                 continue

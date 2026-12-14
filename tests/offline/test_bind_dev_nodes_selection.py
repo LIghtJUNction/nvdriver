@@ -96,10 +96,17 @@ def replace_cap_after_preflight():
         return
     once.touch()
     target = root / "dev/nvidia-caps/nvidia-cap1"
+    if action != "missing":
+        # Retain the original inode so the ordinary replacement case is
+        # deterministic on filesystems that immediately reuse inode numbers.
+        old_inode = target.stat().st_ino
+        target.rename(root / "preflight-retained-cap1")
+        if action == "foreign-reused":
+            (root / "preflight-reused-inode").write_text(str(old_inode))
     remove_fake_entry(target)
     if action != "missing":
         target.write_text("concurrent capability owner")
-        chars[str(target)] = "f0:1" if action == "current" else "f1:1"
+        chars[str(target)] = "f0:1" if action in ("current", "metadata") else "f1:1"
         metadata[str(target)] = {"mode": 0o400, "uid": 123, "gid": 456}
         mark_char(target)
         (root / "replacement-cap-inode").write_text(str(target.stat().st_ino))
@@ -260,6 +267,9 @@ def run():
             values = mount_ids.get(target.name)
             if values is None:
                 values = attributes(Path(mounts.get(target.name, str(target))))
+        reused = root / "preflight-reused-inode"
+        if target.name == "nvidia-cap1" and reused.exists():
+            values["inode"] = int(reused.read_text())
         major, minor = values["rdev"].split(":")
         fields = {"%t": major, "%T": minor, "%d": str(values["device"]),
                   "%i": str(values["inode"]), "%a": format(values["mode"], "o"),
@@ -1806,6 +1816,25 @@ printf() {
         self.assertEqual(self.cap.read_text(), "concurrent capability owner")
         self.assertEqual(self.fake_chars()[str(self.cap)], "f1:1")
         self.assertFalse(self.final_caps_removals() + self.calls("mknod"))
+
+    def test_reconcile_rejects_foreign_device_even_with_reused_inode(self):
+        self.create_current_caps()
+        self.env["NODE_CAP_CHANGE_AFTER_PREFLIGHT"] = "foreign-reused"
+        result = self.invoke("--reconcile-caps")
+        self.assertNotEqual(result.returncode, 0, result.stderr)
+        self.assertEqual(self.cap.read_text(), "concurrent capability owner")
+        self.assertEqual(self.fake_chars()[str(self.cap)], "f1:1")
+        self.assertFalse(self.final_caps_removals() + self.calls("mknod"))
+
+    def test_reconcile_does_not_restrict_replacement_after_preflight(self):
+        self.create_current_caps()
+        self.env["NODE_CAP_CHANGE_AFTER_PREFLIGHT"] = "metadata"
+        receipt = self.receipt(1, mode=0o400, uid=321, gid=654)
+        result = self.invoke("--reconcile-caps", receipt)
+        self.assertNotEqual(result.returncode, 0, result.stderr)
+        self.assertEqual(self.cap.read_text(), "concurrent capability owner")
+        self.assertEqual(self.fake_metadata()[str(self.cap)], {"mode": 0o400, "uid": 123, "gid": 456})
+        self.assertFalse(self.caps_mutations())
 
     def test_reconcile_final_check_detects_a_node_lost_during_publication(self):
         self.cap.unlink()
