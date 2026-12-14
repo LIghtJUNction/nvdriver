@@ -39,8 +39,10 @@ bool nv_rs_ga10x_gsp_enabled(void) { return false; }
 void nv_rs_uvm_unmap_gpu_dev(struct device *dev) { (void)dev; }
 void *nv_rs_uvm_kvzalloc(size_t size);
 void nv_rs_uvm_kvfree(void *ptr);
+void nv_rs_uvm_cond_resched(void);
 void *nv_rs_uvm_kvzalloc(size_t size) { return kvzalloc(size, GFP_KERNEL); }
 void nv_rs_uvm_kvfree(void *ptr) { kvfree(ptr); }
+void nv_rs_uvm_cond_resched(void) { cond_resched(); }
 extern size_t vm_rust_backing_size(void);
 extern size_t vm_rust_backing_align(void);
 extern int vm_rust_backing(struct nv_rs_pci *, void *, size_t);
