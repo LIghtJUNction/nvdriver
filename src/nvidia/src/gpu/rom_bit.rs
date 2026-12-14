@@ -431,6 +431,12 @@ pub fn parse_bit_bios_data(data: &[u8], tok: &BitTokenEntry) -> Result<BitBiosDa
 }
 
 /// Decodes BIT `'P'` (`0x50`) PERF/THERM/POWER table pointers (`_nv037435rm`).
+///
+/// The voltage and thermal pointers change places between the two data versions. Stock
+/// 580.178.04 stores version 1 dword 3 and version 2 dword 4 in one object word (`+0x3b0`),
+/// and version 1 dword 4 and version 2 dword 3 in another (`+0x3b8`)
+/// (`reports/bit-perf-token-rea/voltage-thermal-pointers.md`). On a real version 2 ROM
+/// (GTX 750 Ti) dword 3 points at the voltage table and dword 4 at the thermal table.
 pub fn parse_bit_perf_ptrs(data: &[u8], tok: &BitTokenEntry) -> Result<BitPerfPtrs, NvStatus> {
     if tok.id != BitTokenId::Perf as u8 {
         return Err(NvStatus(0x40));
@@ -449,8 +455,8 @@ pub fn parse_bit_perf_ptrs(data: &[u8], tok: &BitTokenEntry) -> Result<BitPerfPt
         Ok(BitPerfPtrs {
             perf_table_ptr: rd_u32(0),
             memory_clock_table_ptr: rd_u32(4),
-            voltage_table_ptr: rd_u32(16),
-            thermal_table_ptr: rd_u32(28),
+            voltage_table_ptr: rd_u32(12),
+            thermal_table_ptr: rd_u32(16),
             power_sensors_ptr: rd_u32(36),
             power_capping_ptr: rd_u32(40),
         })
@@ -458,8 +464,8 @@ pub fn parse_bit_perf_ptrs(data: &[u8], tok: &BitTokenEntry) -> Result<BitPerfPt
         Ok(BitPerfPtrs {
             perf_table_ptr: rd_u32(0),
             memory_clock_table_ptr: rd_u32(4),
-            voltage_table_ptr: rd_u32(12),
-            thermal_table_ptr: rd_u32(16),
+            voltage_table_ptr: rd_u32(16),
+            thermal_table_ptr: rd_u32(12),
             power_sensors_ptr: 0,
             power_capping_ptr: 0,
         })
@@ -826,7 +832,7 @@ mod tests {
         rom[0xc8..0xcc].copy_from_slice(&0x3000u32.to_le_bytes());
         // 'P' PERF v2 at 0xe0
         rom[0xe0..0xe4].copy_from_slice(&0x4000u32.to_le_bytes());
-        rom[0xfc..0x100].copy_from_slice(&0x5000u32.to_le_bytes());
+        rom[0xf0..0xf4].copy_from_slice(&0x5000u32.to_le_bytes());
         rom[0x108..0x10c].copy_from_slice(&0x6000u32.to_le_bytes());
         // 'U' DISPLAY at 0x120
         rom[0x120..0x124].copy_from_slice(&0x7000u32.to_le_bytes());
@@ -1036,5 +1042,52 @@ mod tests {
         // Aligned Err propagates as None (never silent 0).
         assert_eq!(prom_read32_checked(&mut reader, 0x10), None);
         assert_eq!(calls.get(), 5);
+    }
+
+    /// The BIT 'P' version 2 token data of a real ROM: EVGA GTX 750 Ti (GM107, `10de:1380`,
+    /// `3842:3751`), VBIOS `82.07.32.00.50`, image SHA-256 `6c967247...e1733`, token data at
+    /// ROM `0x2c1`, `0x68` bytes. In that image dword 3 points at a table whose first byte is
+    /// `0x50` (Voltage Table 5.0) and dword 4 at one whose first byte is `0x24` (thermal).
+    /// Dword 7, which this decoder read as the thermal pointer before, is zero.
+    #[test]
+    fn perf_ptrs_real_gm107_750ti_v2_token() {
+        const DWORDS: [u32; 26] = [
+            0x00006d7d, 0x0000722c, 0x00007581, 0x000077eb, 0x00008c5a, 0x00008cfe, 0x00000000,
+            0x00000000, 0x00007828, 0x00007211, 0x00008429, 0x000085fc, 0x00006ec6, 0x00006fbc,
+            0x00007128, 0x000084c4, 0x00008864, 0x0000721e, 0x00008d0e, 0x00008d3f, 0x00008c88,
+            0x00007559, 0x00008d4d, 0x00008d6b, 0x0000915d, 0x00008d90,
+        ];
+        let mut data = [0u8; 0x68];
+        for (index, word) in DWORDS.iter().enumerate() {
+            data[index * 4..index * 4 + 4].copy_from_slice(&word.to_le_bytes());
+        }
+        let tok = BitTokenEntry {
+            id: BitTokenId::Perf as u8,
+            data_version: 2,
+            data_size: 0x68,
+            data_ptr: 0,
+        };
+        let p = parse_bit_perf_ptrs(&data, &tok).unwrap();
+        assert_eq!(p.perf_table_ptr, 0x6d7d);
+        assert_eq!(p.voltage_table_ptr, 0x77eb);
+        assert_eq!(p.thermal_table_ptr, 0x8c5a);
+    }
+
+    /// Version 1 has the two pointers the other way round: stock stores dword 3 where it
+    /// stores version 2 dword 4, and dword 4 where it stores version 2 dword 3.
+    #[test]
+    fn perf_ptrs_v1_voltage_and_thermal_are_exchanged() {
+        let mut data = [0u8; 20];
+        data[12..16].copy_from_slice(&0x5000u32.to_le_bytes());
+        data[16..20].copy_from_slice(&0x4000u32.to_le_bytes());
+        let tok = BitTokenEntry {
+            id: BitTokenId::Perf as u8,
+            data_version: 1,
+            data_size: 20,
+            data_ptr: 0,
+        };
+        let p = parse_bit_perf_ptrs(&data, &tok).unwrap();
+        assert_eq!(p.thermal_table_ptr, 0x5000);
+        assert_eq!(p.voltage_table_ptr, 0x4000);
     }
 }
