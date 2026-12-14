@@ -1592,6 +1592,8 @@ pub(crate) unsafe fn on_gsp_client_free(client: u32) {
                 client,
             );
             (&mut *ptr).classes.remove_client(&mut KernelOs, client);
+            #[cfg(not(feature = "host"))]
+            crate::uvm_interface_ffi::notify_backing_retirement();
         }
     }
 }
@@ -1788,8 +1790,10 @@ pub(crate) unsafe fn set_vaspace_page_directory(
     root_phys: Option<u64>,
     require_gsp_unset: bool,
 ) -> nv_rs_abi::NvStatus {
-    unsafe { set_vaspace_page_directory_staged(client, handle, root_phys, 512, true, require_gsp_unset) }
-        .status()
+    unsafe {
+        set_vaspace_page_directory_staged(client, handle, root_phys, 512, true, require_gsp_unset)
+    }
+    .status()
 }
 
 #[cfg(not(nv_rs_edu_guest))]
@@ -1797,7 +1801,9 @@ pub(crate) unsafe fn vaspace_page_directory(
     client: u32,
     handle: u32,
 ) -> Option<nv_rs_core::rmapi::channel::PageDir> {
-    unsafe { RMAPI_NODE_PTR.as_ref() }?.classes.page_directory(client, handle)
+    unsafe { RMAPI_NODE_PTR.as_ref() }?
+        .classes
+        .page_directory(client, handle)
 }
 
 #[cfg(not(nv_rs_edu_guest))]
@@ -1833,7 +1839,8 @@ pub(crate) unsafe fn set_vaspace_page_directory_full(
     entries: u32,
     sysmem: bool,
 ) -> NvStatus {
-    unsafe { set_vaspace_page_directory_staged(client, handle, root_phys, entries, sysmem, false) }.status()
+    unsafe { set_vaspace_page_directory_staged(client, handle, root_phys, entries, sysmem, false) }
+        .status()
 }
 
 /// Commits or revokes an externally owned `0x90f1` VA space page directory with explicit
@@ -1852,7 +1859,11 @@ pub(crate) unsafe fn set_vaspace_page_directory_staged(
         if ptr.is_null() {
             return PageDirectoryUpdate::Confirmed(nv_rs_core::rmapi::status::INVALID_STATE);
         }
-        let dir = root_phys.map(|address| nv_rs_core::rmapi::channel::PageDir { address, entries, sysmem });
+        let dir = root_phys.map(|address| nv_rs_core::rmapi::channel::PageDir {
+            address,
+            entries,
+            sysmem,
+        });
         if dir.is_none() {
             match crate::gsp_route::ga10x_page_directory(client, handle, None, sysmem) {
                 Some(reply) => {
@@ -1870,10 +1881,14 @@ pub(crate) unsafe fn set_vaspace_page_directory_staged(
         let previous = (&*ptr).classes.page_directory(client, handle);
         let st = (&mut *ptr).classes.set_page_directory(client, handle, dir);
         if st == NvStatus::OK && dir.is_some() {
-            if let Some(reply) = crate::gsp_route::ga10x_page_directory(client, handle, root_phys, sysmem) {
+            if let Some(reply) =
+                crate::gsp_route::ga10x_page_directory(client, handle, root_phys, sysmem)
+            {
                 let update = PageDirectoryUpdate::from_gsp(reply);
                 if update.status() != NvStatus::OK {
-                    let _ = (&mut *ptr).classes.set_page_directory(client, handle, previous);
+                    let _ = (&mut *ptr)
+                        .classes
+                        .set_page_directory(client, handle, previous);
                 }
                 return update;
             }
@@ -2083,7 +2098,12 @@ pub(crate) fn retire_removed_pci_engine(gpu_id: u32) -> bool {
         }
         unsafe { nv_rs_rmapi_retire_pci_dma(pci) };
         if let Some(node) = unsafe { RMAPI_NODE_PTR.as_mut() } {
-            node.recover_mem_mapper_map_pins(&mut KernelOs, &mut nv_rs_core::rmapi::channel::NoEngine, gpu_id, true);
+            node.recover_mem_mapper_map_pins(
+                &mut KernelOs,
+                &mut nv_rs_core::rmapi::channel::NoEngine,
+                gpu_id,
+                true,
+            );
         }
         #[cfg(not(feature = "host"))]
         crate::uvm_interface_ffi::queue_backing_reclaim();
@@ -2176,7 +2196,8 @@ pub(crate) unsafe fn check_pci_runtime_recovery(pci: *mut core::ffi::c_void) -> 
     }
     let gpu_id = unsafe { nv_rs_pci_gpu_id(pci) };
     let generation = crate::gpu_registry::generation_for_pci(pci).unwrap_or(0);
-    let recovered = with_uvm_backing(|engines, _| check_runtime_recovery(engines, gpu_id, pci, generation))?;
+    let recovered =
+        with_uvm_backing(|engines, _| check_runtime_recovery(engines, gpu_id, pci, generation))?;
     if recovered {
         unsafe { crate::uvm_interface_ffi::reclaim_retired_engine_backings() };
         #[cfg(not(feature = "host"))]
@@ -2203,7 +2224,7 @@ pub(crate) fn check_runtime_recovery(
 
 #[cfg(all(test, not(nv_rs_edu_guest)))]
 mod recovery_tests {
-    use super::{LiveEnginePool, check_runtime_recovery, deactivate_runtime_gpu};
+    use super::{check_runtime_recovery, deactivate_runtime_gpu, LiveEnginePool};
 
     #[test]
     fn runtime_recovery_blocks_only_the_gpu_with_retained_state() {
@@ -2339,7 +2360,8 @@ pub(crate) unsafe fn activate_runtime(
             refresh_invalidated_ce_states(node);
         }
         if let Some(f) = node.gpus.facts_mut(gpu_id) {
-            f.gv100_gr_static_info_loaded = (&*ptr::addr_of!(LIVE_ENGINES)).by_gpu(gpu_id).is_some();
+            f.gv100_gr_static_info_loaded =
+                (&*ptr::addr_of!(LIVE_ENGINES)).by_gpu(gpu_id).is_some();
             let rd = |off: u64| -> u32 {
                 let mut v = 0u32;
                 let _ = nv_rs_pci_read32(pci, off, &mut v);
@@ -2475,7 +2497,7 @@ pub(crate) unsafe fn update_live_telemetry(
             f.live_mclk_khz = mclk_khz;
             f.live_mclk_observed = true;
         } else if mclk_khz == 0 {
-            use nv_rs_core::gpu::legacy_hal::chip::{ChipId, profile_for_arch_impl};
+            use nv_rs_core::gpu::legacy_hal::chip::{profile_for_arch_impl, ChipId};
 
             let boot_id = nv_rs_core::gpu::chip_arch::BootId::decode(f.boot0, 0);
             let profile =
@@ -2806,7 +2828,10 @@ pub(crate) unsafe fn reserve_runtime_bar1(pci: *mut core::ffi::c_void) -> Result
 }
 
 #[cfg(not(nv_rs_edu_guest))]
-pub(crate) unsafe fn complete_runtime_bar1(slot: usize, deferred: Option<crate::bar1_bringup::DeferredRuntimeHold>) {
+pub(crate) unsafe fn complete_runtime_bar1(
+    slot: usize,
+    deferred: Option<crate::bar1_bringup::DeferredRuntimeHold>,
+) {
     unsafe { with_runtime_bar1_engines(|engines| engines.complete_runtime_bar1(slot, deferred)) };
 }
 
@@ -2863,10 +2888,7 @@ pub(crate) unsafe fn deactivate_runtime(pci: *mut core::ffi::c_void) -> Result<(
                     .memory
                     .release_bar1_mappings_for_gpu(&mut KernelOs, gpu_id);
             }
-            let retired = deactivate_runtime_gpu(
-                gpu_id,
-                &mut *ptr::addr_of_mut!(LIVE_ENGINES),
-            );
+            let retired = deactivate_runtime_gpu(gpu_id, &mut *ptr::addr_of_mut!(LIVE_ENGINES));
             if !node_ptr.is_null() {
                 let node = &mut *node_ptr;
                 if let Some(facts) = node.gpus.facts_mut(gpu_id) {
@@ -2904,7 +2926,10 @@ pub(crate) unsafe fn flush_gpu_tlb(gpu_id: u32, pdb_phys: u64) {
 
 #[cfg(not(nv_rs_edu_guest))]
 #[inline(never)]
-pub(crate) unsafe fn flush_gpu_tlb_checked(gpu_id: u32, pdb_phys: u64) -> Result<(), nv_rs_abi::NvStatus> {
+pub(crate) unsafe fn flush_gpu_tlb_checked(
+    gpu_id: u32,
+    pdb_phys: u64,
+) -> Result<(), nv_rs_abi::NvStatus> {
     use nv_rs_core::rmapi::status;
 
     match crate::gsp_route::ga10x_flush(gpu_id) {
@@ -3061,7 +3086,12 @@ pub(crate) fn uvm_hw_map_pages(
 }
 
 #[cfg(not(nv_rs_edu_guest))]
-pub(crate) fn uvm_retire_sysmem(backing: UvmSysmemBacking, va: u64, bytes: u64, active_pde3: u64) -> bool {
+pub(crate) fn uvm_retire_sysmem(
+    backing: UvmSysmemBacking,
+    va: u64,
+    bytes: u64,
+    active_pde3: u64,
+) -> bool {
     unsafe {
         let _node_guard = RmapiNodeLockGuard::acquire();
         (&mut *ptr::addr_of_mut!(LIVE_ENGINES)).uvm_retire_sysmem(backing, va, bytes, active_pde3)
@@ -3069,7 +3099,12 @@ pub(crate) fn uvm_retire_sysmem(backing: UvmSysmemBacking, va: u64, bytes: u64, 
 }
 
 #[cfg(nv_rs_edu_guest)]
-pub(crate) fn uvm_retire_sysmem(_backing: UvmSysmemBacking, _va: u64, _bytes: u64, _active_pde3: u64) -> bool {
+pub(crate) fn uvm_retire_sysmem(
+    _backing: UvmSysmemBacking,
+    _va: u64,
+    _bytes: u64,
+    _active_pde3: u64,
+) -> bool {
     true
 }
 
@@ -3114,7 +3149,8 @@ pub(crate) unsafe fn uvm_hw_submit_ce_runlist(
 ) -> nv_rs_abi::NvStatus {
     with_uvm_backing(|engines, node| {
         #[cfg(test)]
-        static EMPTY_RUNLISTS: nv_rs_core::rmapi::channel::Table = nv_rs_core::rmapi::channel::Table::new();
+        static EMPTY_RUNLISTS: nv_rs_core::rmapi::channel::Table =
+            nv_rs_core::rmapi::channel::Table::new();
 
         let runlists: &dyn nv_rs_core::rmapi::channel::RunlistOwner = match node {
             Some(node) => &node.classes.channels,
@@ -3237,10 +3273,15 @@ pub(crate) fn test_after_next_node_unlock(hook: fn()) {
 }
 
 #[cfg(not(nv_rs_edu_guest))]
-pub(crate) fn with_uvm_backing<T>(inspect: impl FnOnce(&mut LiveEnginePool, Option<&Node>) -> T) -> T {
+pub(crate) fn with_uvm_backing<T>(
+    inspect: impl FnOnce(&mut LiveEnginePool, Option<&Node>) -> T,
+) -> T {
     unsafe {
         let _node_guard = RmapiNodeLockGuard::acquire();
-        inspect(&mut *ptr::addr_of_mut!(LIVE_ENGINES), RMAPI_NODE_PTR.as_ref())
+        inspect(
+            &mut *ptr::addr_of_mut!(LIVE_ENGINES),
+            RMAPI_NODE_PTR.as_ref(),
+        )
     }
 }
 
@@ -3260,7 +3301,9 @@ pub(crate) unsafe fn uvm_rm_space_handle(
     space_id: u64,
     matches: impl FnMut(u32, u32) -> bool,
 ) -> Option<(u32, u32)> {
-    unsafe { RMAPI_NODE_PTR.as_ref() }?.classes.space_handle_with(space_id, matches)
+    unsafe { RMAPI_NODE_PTR.as_ref() }?
+        .classes
+        .space_handle_with(space_id, matches)
 }
 
 /// Serializes the hardware root update against runtime deactivation.
@@ -3278,9 +3321,14 @@ pub(crate) unsafe fn uvm_hw_set_page_directory(
     unsafe {
         let _node_guard = RmapiNodeLockGuard::acquire();
         match (&mut *ptr::addr_of_mut!(LIVE_ENGINES)).uvm_engine_with_lifetime(gpu_id, lifetime) {
-            Some(eng) => {
-                eng.uvm_set_registered_page_directory(va_space, old, new, default, recovery_pde3, channel_insts)
-            }
+            Some(eng) => eng.uvm_set_registered_page_directory(
+                va_space,
+                old,
+                new,
+                default,
+                recovery_pde3,
+                channel_insts,
+            ),
             None => nv_rs_core::rmapi::status::INVALID_STATE,
         }
     }
@@ -3314,7 +3362,9 @@ pub(crate) unsafe fn uvm_hw_unset_page_directory(
         let _node_guard = RmapiNodeLockGuard::acquire();
         let engines = &mut *ptr::addr_of_mut!(LIVE_ENGINES);
         match engines.uvm_engine_with_lifetime(gpu_id, lifetime) {
-            Some(eng) => eng.uvm_unset_page_directory(va_space, old, default, recovery_pde3, channel_insts),
+            Some(eng) => {
+                eng.uvm_unset_page_directory(va_space, old, default, recovery_pde3, channel_insts)
+            }
             None => nv_rs_core::rmapi::status::INVALID_STATE,
         }
     }
@@ -3622,12 +3672,7 @@ pub(crate) fn gpu_power_limit_mw(gpu_id: u32) -> u32 {
 /// and publishes `default_mw` to hwmon/rmapi when no user power limit has been set yet.
 #[cfg_attr(nv_rs_edu_guest, allow(dead_code))]
 #[inline]
-pub(crate) fn set_gpu_vbios_power_limits(
-    gpu_id: u32,
-    min_mw: u32,
-    default_mw: u32,
-    max_mw: u32,
-) {
+pub(crate) fn set_gpu_vbios_power_limits(gpu_id: u32, min_mw: u32, default_mw: u32, max_mw: u32) {
     if let Some(slot) = power_limit_slot(gpu_id, true) {
         // Publish `min`/`default` before `max` (Release) so readers loading `max` first
         // with Acquire observe a consistent triplet.
@@ -3727,11 +3772,7 @@ fn reset_gpu_power_limit_slot(gpu_id: u32) {
 /// when set, otherwise the captured VBIOS `PWR_POLICY` default or board fallback default.
 /// Preserves `limit_mw == 0` as the no-override sentinel.
 #[inline]
-pub(crate) fn gpu_reported_power_cap_mw(
-    gpu_id: u32,
-    arch: [u32; 3],
-    pci_device_id: u32,
-) -> u32 {
+pub(crate) fn gpu_reported_power_cap_mw(gpu_id: u32, arch: [u32; 3], pci_device_id: u32) -> u32 {
     let user_lim = gpu_power_limit_mw(gpu_id);
     if user_lim != 0 {
         user_lim
@@ -3743,11 +3784,7 @@ pub(crate) fn gpu_reported_power_cap_mw(
 /// Effective default power cap in mW for `PowerCapGovernor`: VBIOS `PWR_POLICY` rated
 /// limit when available, otherwise the board-derived fallback (`pwr_limits_for_board`).
 #[inline]
-pub(crate) fn gpu_default_power_limit_mw(
-    gpu_id: u32,
-    arch: [u32; 3],
-    pci_device_id: u32,
-) -> u32 {
+pub(crate) fn gpu_default_power_limit_mw(gpu_id: u32, arch: [u32; 3], pci_device_id: u32) -> u32 {
     gpu_vbios_power_limits(gpu_id)
         .map(|l| l.default_mw)
         .unwrap_or_else(|| {
@@ -6372,8 +6409,12 @@ pub unsafe extern "C" fn nv_rs_rmapi_gpu_attach_registers(
                 #[cfg(nv_rs_edu_guest)]
                 {
                     let gpus = &mut (&mut *node).gpus;
-                    if let Some(f) = gpus.gpu_id_of_minor(minor).and_then(|id| gpus.facts_mut(id)) {
-                        f.gv100_gr_static_info_loaded = f.is_gv100() && f.pci_device_id == 0x11e8_1234;
+                    if let Some(f) = gpus
+                        .gpu_id_of_minor(minor)
+                        .and_then(|id| gpus.facts_mut(id))
+                    {
+                        f.gv100_gr_static_info_loaded =
+                            f.is_gv100() && f.pci_device_id == 0x11e8_1234;
                     }
                 }
                 // If display is not fused off (NV_FUSE_STATUS_OPT_DISPLAY bit 0 == 0),
