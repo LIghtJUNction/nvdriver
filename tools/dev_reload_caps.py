@@ -31,7 +31,7 @@ LIFECYCLE_DIR = Path("/run/nvdriver-lifecycle")
 LIFECYCLE_LOCK_ENV = "NV_RS_LIFECYCLE_LOCK_FD"
 LIFECYCLE_SETTINGS = {
     "install": frozenset(("KREL", "STANDALONE_DESKTOP", "LOAD_DESKTOP_KMS", "BUILD_BRIDGES",
-                          "BIND_DEV_NODES", "CONFIGURE_MODPROBE", "CONFIGURE_UDEV", "UNLOAD_STOCK",
+                          "BIND_DEV_NODES", "CONFIGURE_MODPROBE", "CONFIGURE_UDEV", "UNLOAD_STOCK", "AUTOLOAD",
                           "EXTRACT_FIRMWARE", "MODPROBE_ARGS")),
     "uninstall": frozenset(("UNLOAD", "REMOVE_FIRMWARE")),
 }

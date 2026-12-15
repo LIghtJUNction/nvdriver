@@ -96,7 +96,7 @@ def run():
             if config.get("remove_built_before_supervisor"):
                 (root / "kernel-open/nvidia_rs.ko").unlink()
             os.execv(sys.executable, [sys.executable, *args])
-        if name not in {"bash", "sh", "systemctl", "umount", "rmmod", "install", "depmod", "tee", "udevadm", "modprobe"}:
+        if name not in {"bash", "sh", "systemctl", "umount", "rmmod", "install", "depmod", "tee", "udevadm", "modprobe", "rm"}:
             raise RuntimeError("unexpected privileged command: " + name)
     if name == "bash":
         if len(args) == 2 and inside(args[0]) == root / "install.sh" and args[1] == "--nv-rs-lifecycle-locked":
@@ -166,7 +166,7 @@ def run():
             service.unlink(missing_ok=True)
         elif args == ["start", "nvidia-persistenced"]:
             service.touch()
-        elif args not in (["daemon-reload"], ["enable", "nvdriver-devnodes.service"]):
+        elif args not in (["daemon-reload"], ["enable", "nvdriver-devnodes.service"], ["disable", "nvdriver-devnodes.service"]):
             raise RuntimeError("unexpected systemctl arguments")
     elif name == "rmmod" and privileged:
         if len(args) != 1 or args[0] != "nvidia_rs":
@@ -203,6 +203,11 @@ def run():
         data = sys.stdin.read()
         target.write_text(data)
         sys.stdout.write(data)
+    elif name == "rm" and privileged and len(args) == 2 and args[0] == "-f":
+        target = inside(args[1])
+        if target != root / "etc/modules-load.d/nvdriver.conf":
+            raise RuntimeError("unexpected policy removal")
+        target.unlink(missing_ok=True)
     elif name == "depmod" and privileged and args == ["-a", "fixture-kernel"]:
         pass
     elif name == "udevadm" and privileged and args == ["control", "--reload-rules"]:
@@ -249,7 +254,7 @@ class InstallDeviceNodePreflightTests(unittest.TestCase):
         stub.write_text("#!" + sys.executable + "\n" + COMMAND_STUB)
         stub.chmod(0o700)
         for name in ("sudo", "uname", "make", "mokutil", "lsmod", "modinfo", "mountpoint", "systemctl",
-                     "bash", "sh", "umount", "rmmod", "install", "depmod", "tee", "udevadm", "modprobe"):
+                     "bash", "sh", "umount", "rmmod", "install", "depmod", "tee", "udevadm", "modprobe", "rm"):
             (self.root / "bin" / name).symlink_to(stub)
         # These read-only commands inspect only the relocated source/fixture.
         # No host sudo, install, mount, module or service executable is on PATH.
@@ -294,7 +299,7 @@ class InstallDeviceNodePreflightTests(unittest.TestCase):
         return [event for event in self.events if event["command"] in {
             "rmmod", "modprobe", "install", "depmod", "tee", "udevadm", "umount", "dev-mode",
         } or (event["command"] == "systemctl" and event["args"][0] in {
-            "stop", "start", "daemon-reload", "enable",
+            "stop", "start", "daemon-reload", "enable", "disable",
         })]
 
     def linked_caps(self):

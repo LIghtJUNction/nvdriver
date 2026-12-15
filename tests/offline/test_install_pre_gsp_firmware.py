@@ -22,11 +22,19 @@ class InstallPreGspFirmware(unittest.TestCase):
         spec.loader.exec_module(module)
         cls.fixture_class = module.InstallDeviceNodePreflightTests
 
-    def exercise(self, staged, extract="1", **settings):
+    def exercise(self, staged, extract="1", unit_present=False, stale_autoload=False, **settings):
         case = self.fixture_class()
         try:
             case.setUp()
             work = case.root
+            if unit_present:
+                unit = work / "etc/systemd/system/nvdriver-devnodes.service"
+                unit.parent.mkdir(parents=True)
+                unit.write_text("[Unit]\nDescription=earlier run\n")
+            if stale_autoload:
+                entry = work / "etc/modules-load.d/nvdriver.conf"
+                entry.parent.mkdir(parents=True)
+                entry.write_text("nvidia_rs\n")
             obj = work / "usr/src" / RM_OBJECT
             obj.parent.mkdir(parents=True)
             obj.touch()
@@ -74,13 +82,26 @@ for name in {PACKS!r} if family == "all" else (f"{{family}}.fw",):
                 if event["command"] == "modprobe" and event["args"][0] == "nvidia_rs"
             ]
             self.assertEqual(len(loaded), 1)
+            autoload = work / "etc/modules-load.d/nvdriver.conf"
+            self.last_systemctl = [" ".join(e["args"]) for e in case.events if e["command"] == "systemctl"]
+            self.last_order = [
+                "rm /etc/modules-load.d/nvdriver.conf" if e["command"] == "rm" else "write-modprobe"
+                for e in case.events
+                if e["command"] == "rm" or (e["command"] == "tee" and e["args"] == [str(config)])
+            ]
+            etc = work / "etc"
+            self.last_etc = {str(p.relative_to(etc)): p.read_text()
+                             for p in etc.rglob("*") if p.is_file()}
+            # The real fixture checks the inherited lifecycle descriptor for every
+            # mutation (including binder enable/disable) instead of a second lock.
             return (extracted, installed, loaded[0],
-                    config.read_text() if config.exists() else None)
+                    config.read_text() if config.exists() else None,
+                    autoload.read_text() if autoload.exists() else None)
         finally:
             case.doCleanups()
 
     def assert_extracts_missing_packs(self, staged, families):
-        args, installed, _, _ = self.exercise(staged)
+        args, installed, _, _, _ = self.exercise(staged)
         self.assertEqual(args, [
             f"--rm-object /usr/src/{RM_OBJECT} --family {family}" for family in families
         ])
@@ -102,12 +123,12 @@ for name in {PACKS!r} if family == "all" else (f"{{family}}.fw",):
         self.assert_extracts_missing_packs([], ["all"])
 
     def test_skips_extraction_when_all_packs_are_staged(self):
-        args, installed, _, _ = self.exercise(PACKS)
+        args, installed, _, _, _ = self.exercise(PACKS)
         self.assertEqual(args, [])
         self.assertEqual(installed, dict.fromkeys(PACKS, b"staged"))
 
     def test_extraction_opt_out_still_installs_staged_packs(self):
-        args, installed, _, _ = self.exercise(["gv100.fw"], extract="0")
+        args, installed, _, _, _ = self.exercise(["gv100.fw"], extract="0")
         self.assertEqual(args, [])
         self.assertEqual(installed, {"gv100.fw": b"staged"})
 
@@ -123,7 +144,7 @@ for name in {PACKS!r} if family == "all" else (f"{{family}}.fw",):
         )
         for name, bind_nodes, configure_modprobe, settings, expected in cases:
             with self.subTest(name=name):
-                _, _, loaded, config = self.exercise(
+                _, _, loaded, config, _ = self.exercise(
                     PACKS, BIND_DEV_NODES=bind_nodes, CONFIGURE_MODPROBE=configure_modprobe, **settings,
                 )
                 self.assertEqual([arg for arg in loaded if arg.startswith("uvm_sysfs_compat=")], expected)
@@ -134,6 +155,55 @@ for name in {PACKS!r} if family == "all" else (f"{{family}}.fw",):
                     directives = [line.split() for line in config.splitlines()]
                     saved = [words[2:] for words in directives if words[:2] == ["options", "nvidia_rs"]]
                     self.assertEqual(saved, [loaded])
+
+    def test_autoload_is_opt_in(self):
+        # Boot autoload and the stock blacklist go together: leaving them on by default
+        # boots a driver that has no framebuffer yet with nothing behind it.
+        _, _, _, config, autoload = self.exercise(
+            PACKS, CONFIGURE_MODPROBE="1", BIND_DEV_NODES="1")
+        self.assertIsNotNone(config)
+        self.assertNotIn("blacklist", config)
+        self.assertNotIn("install nvidia", config)
+        self.assertIsNone(autoload)
+        # Trial mode does not autoload nvidia_rs, so the boot-time binder would wait
+        # for a control node nobody creates and fail; it must stay disabled.
+        self.assertIn("disable nvdriver-devnodes.service", " ".join(self.last_systemctl))
+
+        _, _, _, config, autoload = self.exercise(
+            PACKS, CONFIGURE_MODPROBE="1", BIND_DEV_NODES="1", AUTOLOAD="1")
+        self.assertIn("blacklist nvidia\n", config)
+        self.assertIn("install nvidia /bin/false\n", config)
+        self.assertEqual(autoload.splitlines()[0], "nvidia_rs")
+        self.assertIn("enable nvdriver-devnodes.service", " ".join(self.last_systemctl))
+
+        # A rerun with BIND_DEV_NODES=0 installs nothing, but must still disable the unit
+        # an earlier opt-in run enabled: at boot it would wait 60 s for a control node
+        # that nothing creates and then delay the services ordered after it.
+        self.exercise(PACKS, CONFIGURE_MODPROBE="1", BIND_DEV_NODES="0", unit_present=True)
+        self.assertIn("disable nvdriver-devnodes.service", " ".join(self.last_systemctl))
+
+        # A host that manages module loading itself (CONFIGURE_MODPROBE=0) keeps the
+        # binder: nvidia_rs still loads at boot, and only the unit creates the
+        # /dev/nvidia* nodes its workloads open.
+        self.exercise(PACKS, CONFIGURE_MODPROBE="0", BIND_DEV_NODES="1")
+        self.assertIn("enable nvdriver-devnodes.service", " ".join(self.last_systemctl))
+
+        # Converting a takeover to trial removes the autoload entry before it drops the
+        # blacklist: an interrupted conversion then boots with stock still blocked and
+        # nothing loading nvidia_rs, which keeps the console. The reverse order would
+        # leave nvidia_rs_drm (fbdev=0) able to claim the display ahead of the stock
+        # driver that trial mode is supposed to bring back.
+        self.exercise(PACKS, CONFIGURE_MODPROBE="1", BIND_DEV_NODES="0", stale_autoload=True)
+        self.assertNotIn("modules-load.d/nvdriver.conf", self.last_etc)
+        self.assertNotIn("blacklist", self.last_etc["modprobe.d/nvdriver.conf"])
+        self.assertLess(self.last_order.index("rm /etc/modules-load.d/nvdriver.conf"),
+                        self.last_order.index("write-modprobe"))
+
+        # An all-off rerun writes no configuration file, but the binder reconcile still
+        # touches systemd state, so it has to take the same lock an opt-in install does:
+        # otherwise its disable can land right after that install enabled the unit.
+        self.exercise(PACKS, unit_present=True)
+        self.assertIn("disable nvdriver-devnodes.service", " ".join(self.last_systemctl))
 
 
 if __name__ == "__main__":
