@@ -9484,6 +9484,7 @@ mod tests {
                     sparse: false,
                 },
                 p2p: 0,
+                device_read_only: false,
                 duped: false,
             };
             if op_type <= 2 {
