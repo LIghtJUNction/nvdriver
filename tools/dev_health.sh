@@ -8,6 +8,7 @@
 # post: the freshly loaded module answers (opens a node, so it runs under a timeout).
 # NV_RS_CUDA_LIBDIR selects isolated libraries and their paired nvidia-smi.
 # Exit 0 = healthy, 1 = stop all GPU work and report to the user, 2 = usage.
+# Exit 4 = post probe failed with missing device nodes (not a timeout).
 set -u
 ROOT=$(CDPATH= cd -- "$(dirname -- "$0")/.." && pwd)
 MODE=${1:-pre}
@@ -119,7 +120,24 @@ if [ "$MODE" = post ] && [ "$BAD" -eq 0 ]; then
     trap 'rm -f "$SMI"' EXIT
     set -- "$SMI_BIN" -L
     [ -z "$SMI_LIBDIR" ] || set -- env "LD_LIBRARY_PATH=$SMI_LIBDIR" "$@"
-    if ! timeout -k 5 30 sudo -n "$@" >"$SMI" 2>&1; then
+    timeout -k 5 30 sudo -n "$@" >"$SMI" 2>&1
+    SMI_RC=$?
+    if [ "$SMI_RC" -ne 0 ]; then
+        MISSING=
+        for n in /dev/nvidiactl /dev/nvidia0; do
+            [ -c "$n" ] || MISSING="$MISSING $n"
+        done
+        # A quick failure with no node to open is a setup problem, not a wedge (124/137 = timed out).
+        if [ -n "$MISSING" ] && [ "$SMI_RC" -ne 124 ] && [ "$SMI_RC" -ne 137 ]; then
+            echo "FAIL: nvidia-smi -L failed because device nodes are missing:$MISSING"
+            echo "  This is not a GSP-RM wedge; rerunning 'sh tools/dev_health.sh post' is safe once the nodes exist."
+            echo "  Create them now: sudo bash tools/bind_dev_nodes.sh --bind"
+            echo "  Persistent setup: ./install.sh installs /etc/udev/rules.d/70-nvdriver.rules, the"
+            echo "  char-major-195 alias in /etc/modprobe.d/nvdriver.conf and nvdriver-devnodes.service."
+            echo "  If a reload recovery journal is pending, complete recovery before changing device bindings."
+            cat "$SMI"
+            exit 4
+        fi
         fail "nvidia-smi -L failed or timed out (30 s); GSP-RM may be wedged. Do not retry:"
         cat "$SMI"
     else

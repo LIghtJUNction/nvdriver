@@ -14,6 +14,8 @@
 # to the selected BDF.
 # Exit 3 is reserved for failed udev settling after replacement and device restoration.
 # The recovery journal remains available; the post probe is not run.
+# Exit 4 from the post health check means device nodes are missing, not a timeout.
+# The recovery journal remains available; do not bypass its binding fences.
 set -u
 cd "$(dirname "$0")/.." || exit 2
 # Opt-in: the reload unbinds a GPU from nvidia_rs, so it must be told which single device it may touch.
