@@ -385,18 +385,52 @@ UNEXPECTED_KERNEL_CALL(u32, nv_rs_os_pid_in_namespace, u32, u64)
 // Test devices stay connected, so teardown must use the normal shutdown path.
 bool nv_rs_pci_permanently_disconnected(void *) { return false; }
 
-// The prelaunch cleanup fixture checks BAR0 availability before retiring DMA.
+// GSP registers of the 615 status queue fixture (`fixture_gsp_regs(true)`): written values read back, unwritten
+// ones read as zero. Off, no register is read and the 580 GSP queue fixture only rings the command doorbell.
+#define NV_RS_TEST_GSP_REGS 8u
+static bool gsp_regs_on;
+static unsigned gsp_reg_count;
+static u64 gsp_reg_offsets[NV_RS_TEST_GSP_REGS];
+static u32 gsp_reg_values[NV_RS_TEST_GSP_REGS];
+void fixture_gsp_regs(bool on)
+{
+    gsp_regs_on = on;
+    gsp_reg_count = 0;
+}
+static u32 *gsp_reg(u64 offset)
+{
+    for (unsigned i = 0; i < gsp_reg_count; i++)
+        if (gsp_reg_offsets[i] == offset)
+            return &gsp_reg_values[i];
+    if (gsp_reg_count == NV_RS_TEST_GSP_REGS)
+        abort();
+    gsp_reg_offsets[gsp_reg_count] = offset;
+    gsp_reg_values[gsp_reg_count] = 0;
+    return &gsp_reg_values[gsp_reg_count++];
+}
 int nv_rs_pci_read32_irq(void *pci, u64 offset, u32 *value)
 {
-    if (pci || offset || !value)
+    // Outside the 615 fixture, only the prelaunch BAR0 probe is valid.
+    if (!pci && !gsp_regs_on && !offset && value) {
+        *value = 0;
+        return 0;
+    }
+    if (pci || !gsp_regs_on || !value) {
+        fputs("unexpected kernel call: nv_rs_pci_read32_irq\n", stderr);
         abort();
-    *value = 0;
+    }
+    *value = *gsp_reg(offset);
     return 0;
 }
-// The GSP queue fixture only rings the command doorbell.
 int nv_rs_pci_write32_irq(void *pci, u64 offset, u32 value)
 {
-    if (pci || offset != 0x110c00 || value)
+    if (pci)
+        abort();
+    if (gsp_regs_on) {
+        *gsp_reg(offset) = value;
+        return 0;
+    }
+    if (offset != 0x110c00 || value)
         abort();
     return 0;
 }
