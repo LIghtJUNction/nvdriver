@@ -164,9 +164,9 @@ static void nv_rs_uvm_fault_work_fn(struct work_struct *work)
                     raw, mapped, replays);
         }
         if (cancelled_inst_ptr != 0) {
-            pr_err("NVRM: Xid (PCI:%04x:%02x:%02x.0): 31, pid=%d, name=%s, Channel %08x, TSG %u, FaultVA 0x%llx (inst=0x%llx notified=%u gr_st=0x%x ctx=0x%x eng=0x%x)\n",
+            pr_err("NVRM: Xid (PCI:%04x:%02x:%02x.0): 31, Channel %08x, TSG %u, FaultVA 0x%llx (inst=0x%llx notified=%u gr_st=0x%x ctx=0x%x eng=0x%x)\n",
                    (cancelled_gpu_id >> 16) & 0xffffu, (cancelled_gpu_id >> 8) & 0xffu,
-                   cancelled_gpu_id & 0xffu, task_pid_nr(current), current->comm,
+                   cancelled_gpu_id & 0xffu,
                    chid, tsg_id, (unsigned long long)cancelled_va,
                    (unsigned long long)cancelled_inst_ptr, notified,
                    diag[0], diag[1], diag[2]);
@@ -776,7 +776,7 @@ static long nv_rs_uvm_ioctl(struct file *file, unsigned int cmd, unsigned long a
                     pr_info_ratelimited("nvidia_rs: rt UVM cmd=0x%x rc=%d rmStatus=0x%x requested_bytes=%llu\n",
                                         cmd, rc, rm_st, a1);
             } else
-                pr_info("nvidia_rs: rt UVM cmd=0x%x rc=%d rmStatus=0x%x a0=0x%llx a1=0x%llx\n",
+                pr_info_ratelimited("nvidia_rs: rt UVM cmd=0x%x rc=%d rmStatus=0x%x a0=0x%llx a1=0x%llx\n",
                     cmd, rc, rm_st, (unsigned long long)a0, (unsigned long long)a1);
         }
     }
