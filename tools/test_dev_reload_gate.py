@@ -1043,6 +1043,16 @@ class ReloadGateTests(unittest.TestCase):
         self.assert_bound(events)
         self.assertEqual((self.device / "prepare_reload").read_text(), "")
 
+    def test_modeset_alias_without_planned_provider_refuses_before_teardown(self) -> None:
+        (self.root / "dev/nvidia-modeset").write_text("fixture stale alias\n")
+        result, events = self.run_case("success", unload_only=False)
+        self.assertEqual(result.returncode, 2, result.stdout + result.stderr)
+        self.assertIn("saved modeset alias has no planned provider", result.stderr)
+        self.assertTrue(set(events) <= {"health_pre", "health_pre_unbind"}, events)
+        self.assertEqual((self.root / "service-state").read_text(), "active\n")
+        self.assertFalse(self.journal.exists())
+        self.assert_bound(events)
+
     def test_check_rejects_health_service_and_alias_inspection_failures(self) -> None:
         for case in ("health_pre_unbind_failure", "service_query_failure",
                      "service_activity_failure", "service_transient", "masked_active", "missing_active",

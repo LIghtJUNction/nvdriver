@@ -300,7 +300,8 @@ class TestBindDevNodesArguments(unittest.TestCase):
 
 class TestSelectedDeviceAliases(unittest.TestCase):
     def exercise(self, args, mounted=(), missing=(), foreign=(), caps=False,
-                 symlink_sources=(), mount_error=0, unmount_error=False, vanish_after_ctl=False):
+                 symlink_sources=(), mount_error=0, unmount_error=False, vanish_after_ctl=False,
+                 stale=None, stale_fs="0:5"):
         with tempfile.TemporaryDirectory() as td:
             root = Path(td)
             for name in ("dev", "sys", "proc", "bin"):
@@ -312,7 +313,7 @@ class TestSelectedDeviceAliases(unittest.TestCase):
                 if alias not in missing:
                     (root / "dev" / src).write_text("source")
                 dest = root / "dev" / alias
-                if alias in mounted and alias not in foreign:
+                if alias in mounted and alias not in foreign and alias not in (stale or {}):
                     dest.hardlink_to(root / "dev" / src)
                 else:
                     dest.write_text("unrelated")
@@ -322,6 +323,15 @@ class TestSelectedDeviceAliases(unittest.TestCase):
                     source_path.rename(actual)
                     source_path.symlink_to(actual.name)
             (root / "dev/nvidia0-backup").write_text("unrelated")
+            if stale is not None:
+                lines = [f"22 1 0:5 / {root}/dev rw - devtmpfs udev rw"]
+                records = [(alias, mount_root) for alias, roots in stale.items()
+                           for mount_root in ((roots,) if isinstance(roots, str) else roots)]
+                for mount_id, (alias, mount_root) in enumerate(records, 30):
+                    lines.append(f"{mount_id} 22 {stale_fs} {mount_root} {root}/dev/{alias} "
+                                 "rw - devtmpfs udev rw")
+                (root / "proc/self").mkdir()
+                (root / "proc/self/mountinfo").write_text("\n".join(lines) + "\n")
             source = (REPO / "tools/bind_dev_nodes.sh").read_text()
             for name in ("dev", "sys", "proc"):
                 source = source.replace(f"/{name}/", f"{root}/{name}/")
@@ -369,6 +379,39 @@ class TestSelectedDeviceAliases(unittest.TestCase):
         proc, calls = self.exercise(["--list-bound"], mounted=("nvidia12",), symlink_sources=("nvidia12",))
         self.assertNotEqual(proc.returncode, 0)
         self.assertIn("refusing unrelated mount", proc.stderr)
+        self.assertTrue(all(line.startswith("mountpoint ") for line in calls))
+
+    def test_snapshot_lists_alias_whose_own_source_was_deleted(self):
+        for missing in (("nvidia-uvm",), ()):
+            with self.subTest(missing=missing):
+                proc, calls = self.exercise(["--list-bound"], mounted=("nvidia-uvm",),
+                                            missing=missing,
+                                            stale={"nvidia-uvm": "/nvidia-rs-uvm//deleted"})
+                self.assertEqual(proc.returncode, 0, proc.stderr)
+                self.assertEqual(proc.stdout.split(), ["nvidia-uvm"])
+                self.assertTrue(all(line.startswith("mountpoint ") for line in calls))
+
+    def test_snapshot_refuses_other_deleted_or_overmounted_sources(self):
+        deleted = "/nvidia-rs-uvm//deleted"
+        for roots, fs in (("/nvidia-rs-rmapi-gpu12//deleted", "0:5"),
+                          ("/nvidia-uvm//deleted", "0:5"),
+                          ("/nvidia-rs-uvm", "0:5"), (deleted, "0:99"),
+                          ((deleted, "/nvidia-uvm"), "0:5"),
+                          (("/nvidia-uvm", deleted), "0:5"),
+                          ((deleted, deleted), "0:5")):
+            with self.subTest(roots=roots, fs=fs):
+                proc, calls = self.exercise(["--list-bound"], mounted=("nvidia-uvm",),
+                                            stale={"nvidia-uvm": roots}, stale_fs=fs)
+                self.assertNotEqual(proc.returncode, 0)
+                self.assertEqual(proc.stdout, "")
+                self.assertTrue(all(line.startswith("mountpoint ") for line in calls))
+
+    def test_snapshot_refuses_stale_alias_with_symlinked_source(self):
+        proc, calls = self.exercise(["--list-bound"], mounted=("nvidia-uvm",),
+                                    symlink_sources=("nvidia-uvm",),
+                                    stale={"nvidia-uvm": "/nvidia-rs-uvm//deleted"})
+        self.assertNotEqual(proc.returncode, 0)
+        self.assertEqual(proc.stdout, "")
         self.assertTrue(all(line.startswith("mountpoint ") for line in calls))
 
     def test_snapshot_reports_mountpoint_errors_without_mutation(self):

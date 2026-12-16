@@ -426,6 +426,17 @@ else
     done
 fi
 
+# An orphaned modeset alias is recognizable, but a fresh reload cannot
+# recreate it unless the standalone provider is part of the saved plan.
+if [ "$RECOVERY" -eq 0 ] && [ "$RELOAD_MODESET" -eq 0 ]; then
+    for alias in $ALIASES; do
+        if [ "$alias" = nvidia-modeset ]; then
+            echo "refusing: saved modeset alias has no planned provider" >&2
+            exit 2
+        fi
+    done
+fi
+
 if [ "$CAPS_PENDING" -ne 0 ]; then
     echo "Capability cleanup was interrupted; keeping its receipts fenced and the recovery journal unchanged." >&2
     [ "$CHECK_ONLY" -eq 0 ] || exit 2

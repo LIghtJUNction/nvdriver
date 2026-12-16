@@ -975,6 +975,17 @@ report_remaining_caps() (
     return "$remaining"
 )
 
+# A deleted source can leave a bind mount on its alias. Recognize only a
+# single mount of that alias's exact deleted node on the /dev filesystem.
+# Full unbind still requires a recoverable current inode for rollback.
+stale_alias_mount() {
+    awk -v dst="$1" -v dir="${1%/*}" -v root="/${2##*/}//deleted" '
+        $5 == dir { dev = $3; dirs++ }
+        $5 == dst { mnt = $3 " " $4; n++ }
+        END { exit !(dirs == 1 && n == 1 && mnt == dev " " root) }
+    ' /proc/self/mountinfo 2>/dev/null
+}
+
 # Full unbind owns both transaction locks. Preserve only the mounted canonical
 # aliases whose live source identity can be reproduced without guessing.
 snapshot_unbind_aliases() {
@@ -989,6 +1000,10 @@ snapshot_unbind_aliases() {
             if [ "$MODE" = --list-bound ] && { [ -L "$src" ] || [ -L "$dst" ]; }; then
                 echo "ABORT: refusing unrelated mount at $dst (symlink)." >&2
                 return 1
+            fi
+            if [ "$MODE" = --list-bound ] && [ -c "$dst" ] && stale_alias_mount "$dst" "$src"; then
+                FULL_UNBIND_MOUNTED+=("$alias")
+                continue
             fi
             if [ ! -c "$src" ] || [ ! -c "$dst" ]; then
                 echo "ABORT: mounted alias $dst has no recoverable current driver source." >&2
