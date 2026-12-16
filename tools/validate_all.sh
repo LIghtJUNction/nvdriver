@@ -123,6 +123,7 @@ else
     step guest python3 tools/vm/run_guest.py
     step guest_iommu python3 tools/vm/run_guest.py --iommu
 fi
+step connector_edid python3 tests/vm/test_connector_edid.py
 step result_gate python3 tests/vm/test_result_gate.py
 step run_guest_report python3 tests/vm/test_run_guest_report.py
 step git_isolation python3 tests/offline/test_git_isolation.py
