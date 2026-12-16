@@ -7328,6 +7328,304 @@ mod tests {
         }
     }
 
+    /// A range the chunk log cannot name must not retire the channel.
+    #[test]
+    fn oversized_scrub_submit_does_not_retire() {
+        let src = include_str!("../../kernel/ga10x_scrub.rs");
+        let body = src.split_once("fn submit_range(").unwrap().1;
+        let before_chunks = body.split_once("let chunks").unwrap().0;
+        assert!(before_chunks.contains("bytes > max_bytes"));
+        assert!(!before_chunks.contains("retire"));
+    }
+
+    /// Byte offset of each needle in `body`, in order. Panics on a missing one.
+    fn glue_offsets<const N: usize>(body: &str, needles: [&str; N]) -> [usize; N] {
+        needles.map(|n| body.find(n).unwrap_or_else(|| panic!("missing {n}")))
+    }
+
+    /// The first arm of a load: a fresh `Ga10xGpu` over a table that is still armed
+    /// stops first; then parked frees are zeroed, the CE comes up, the gpu is armed, and
+    /// only then is the heap zero queued. A failed arm or zero disarms.
+    #[test]
+    fn client_heap_scrub_order() {
+        let src = include_str!("../../kernel/ga10x.rs");
+        let body = src
+            .split_once("fn start_client_heap_scrub(")
+            .unwrap()
+            .1
+            .split_once("\n}\n")
+            .unwrap()
+            .0;
+        let at = glue_offsets(
+            body,
+            [
+                "ga10x_scrub::is_fresh(g)",
+                "boot_dropped_spans(gpu_id, g)",
+                "ga10x_scrub::activate(g)",
+                "ga10x_arm_scrub(gpu_id)",
+                "boot_zero_heap(gpu_id, g, base, last)",
+            ],
+        );
+        assert!(at.windows(2).all(|w| w[0] < w[1]), "{at:?}");
+        let tail = &body[at[4]..];
+        assert!(tail.contains("ga10x_disarm_scrub(gpu_id)"));
+    }
+
+    /// The body after `open` (`"fn name("`) in `src`, up to the first top-level `}`.
+    fn glue_fn<'a>(src: &'a str, open: &str) -> &'a str {
+        let body = src.split_once(open).unwrap().1;
+        body.split_once("\n}\n").unwrap().0
+    }
+
+    /// The needles appear in order and the one at `live` is not commented out.
+    fn assert_glue_order<const N: usize>(body: &str, needles: [&str; N], live: usize) {
+        let at = glue_offsets(body, needles);
+        assert!(at.windows(2).all(|w| w[0] < w[1]), "{at:?}");
+        let line = body[..at[live]].rsplit_once('\n').unwrap().1;
+        assert!(!line.contains("//"), "{} is commented out", needles[live]);
+    }
+
+    /// PCI remove ends the `Ga10xGpu`, then forgets this load's heap zero before the
+    /// gpu leaves the node, so a card bound again at the BDF zeros its heap again.
+    #[test]
+    fn gpu_remove_forgets_heap_zero() {
+        let body = glue_fn(
+            include_str!("../../kernel/rmapi_node.rs"),
+            "fn nv_rs_rmapi_gpu_remove(",
+        );
+        assert_glue_order(
+            body,
+            [
+                "ga10x::end(gpu_id, true)",
+                "memory.forget_heap_zeroed(gpu_id)",
+                "gpus.remove(gpu_id)",
+            ],
+            1,
+        );
+    }
+
+    /// PM suspend (system, hibernate, runtime) ends the `Ga10xGpu`, then forgets the heap
+    /// zero under the same node lock, so the resume boot zeros the heap again. Another OS
+    /// or a D3cold may have changed VRAM in between.
+    #[test]
+    fn pm_suspend_forgets_heap_zero() {
+        let body = glue_fn(
+            include_str!("../../kernel/gsp_bringup.rs"),
+            "fn nv_rs_gpu_pm_suspend_cleanup(",
+        );
+        assert_glue_order(
+            body,
+            [
+                "NodeLockGuard::acquire()",
+                "ga10x::end(gpu_id, removing)",
+                "rmapi_node::ga10x_forget_heap_zeroed(gpu_id)",
+                "teardown_gsp_rm(gpu_id)",
+            ],
+            2,
+        );
+        let helper = glue_fn(
+            include_str!("../../kernel/rmapi_node.rs"),
+            "fn ga10x_forget_heap_zeroed(",
+        );
+        assert_glue_order(
+            helper,
+            ["node_ptr.is_null()", "memory.forget_heap_zeroed(gpu_id)"],
+            1,
+        );
+    }
+
+    /// A Nested suspend skips `nv_rs_gpu_pm_suspend_cleanup`, so it forgets the heap zero
+    /// itself. Otherwise an open that boots the GPU while it is still marked suspended (after
+    /// a failed resume) keeps its zero through the next hibernate.
+    #[test]
+    fn pm_nested_suspend_forgets_heap_zero() {
+        let pci = include_str!("../../../../kernel-open/nvidia/pci_driver.c");
+        let suspend = pci
+            .split_once("nv_rs_pm_do_suspend(")
+            .unwrap()
+            .1
+            .split_once("nv_rs_pm_do_resume(")
+            .unwrap()
+            .0;
+        assert_glue_order(
+            suspend,
+            [
+                "if (decision == 0) {",
+                "nv_rs_gpu_pm_forget_heap_zero(gpu_id);",
+            ],
+            1,
+        );
+        let skipped = glue_fn(
+            include_str!("../../kernel/gsp_bringup.rs"),
+            "fn nv_rs_gpu_pm_mark_suspend_teardown_skipped(",
+        );
+        assert_glue_order(
+            skipped,
+            [
+                "NodeLockGuard::acquire()",
+                "rmapi_node::ga10x_forget_heap_zeroed(gpu_id)",
+            ],
+            1,
+        );
+        let helper = glue_fn(
+            include_str!("../../kernel/gsp_bringup.rs"),
+            "fn nv_rs_gpu_pm_forget_heap_zero(",
+        );
+        assert_glue_order(
+            helper,
+            [
+                "NodeLockGuard::acquire()",
+                "rmapi_node::ga10x_forget_heap_zeroed(gpu_id)",
+            ],
+            1,
+        );
+    }
+
+    /// A runtime suspend also forgets the heap zero, so each runtime resume would zero the
+    /// whole client heap again (~95 GiB on GB202). That is free only while runtime PM never
+    /// fires: the PCI core forbids it at enumeration and probe keeps the usage count
+    /// `local_pci_probe` took, since every `pm_runtime_put_noidle` balances a get in
+    /// `nv_rs_pci_power_get`. Enabling RTD3 must first make the runtime path keep the zero
+    /// when VRAM stays powered (D3hot), or measure the re-zero per resume.
+    ///
+    /// Every `.c`, `.h` and `.rs` under `kernel-open/` and `src/nvidia/kernel/` is scanned.
+    /// The only allowed calls are the balanced pairs in `ALLOWED`. The GV11B platform
+    /// driver's `pm_runtime_put_sync` (its test stub and the unbind put of probe's
+    /// `pm_runtime_resume_and_get`) is a platform device, not the PCI runtime suspend.
+    #[test]
+    fn runtime_pm_stays_off_while_runtime_suspend_forgets_heap_zero() {
+        const CALLS: [&str; 10] = [
+            "pm_runtime_allow(",
+            "pm_runtime_put(",
+            "pm_runtime_put_sync(",
+            "pm_runtime_put_autosuspend(",
+            "pm_runtime_put_sync_autosuspend(",
+            "pm_runtime_use_autosuspend(",
+            "pm_runtime_set_autosuspend_delay(",
+            "pm_runtime_idle(",
+            "pm_runtime_mark_last_busy(",
+            "pm_runtime_put_noidle(",
+        ];
+        const ALLOWED: [(&str, &str, usize); 2] = [
+            (
+                "kernel-open/nvidia/pci_adapter.c",
+                "pm_runtime_put_noidle(",
+                2,
+            ),
+            (
+                "kernel-open/nvidia/platform_driver.c",
+                "pm_runtime_put_sync(",
+                2,
+            ),
+        ];
+        fn walk(dir: &std::path::Path, out: &mut Vec<std::path::PathBuf>) {
+            for entry in std::fs::read_dir(dir).unwrap() {
+                let path = entry.unwrap().path();
+                if path.is_dir() {
+                    walk(&path, out);
+                } else if matches!(
+                    path.extension().and_then(|e| e.to_str()),
+                    Some("c" | "h" | "rs")
+                ) {
+                    out.push(path);
+                }
+            }
+        }
+        let root = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../..");
+        let mut files = Vec::new();
+        walk(&root.join("kernel-open"), &mut files);
+        walk(&root.join("src/nvidia/kernel"), &mut files);
+        assert!(files.len() >= 120, "scanned only {} files", files.len());
+        let mut seen = 0;
+        for path in &files {
+            let rel = path
+                .strip_prefix(&root)
+                .unwrap()
+                .to_str()
+                .unwrap()
+                .replace('\\', "/");
+            let bytes = std::fs::read(path).unwrap();
+            let text = std::string::String::from_utf8_lossy(&bytes);
+            for call in CALLS {
+                let n = text.matches(call).count();
+                let allowed = ALLOWED
+                    .iter()
+                    .find(|(f, c, _)| *f == rel && *c == call)
+                    .map_or(0, |a| a.2);
+                assert_eq!(n, allowed, "{rel} calls {call} {n} times");
+                if allowed != 0 {
+                    seen += 1;
+                }
+            }
+        }
+        assert_eq!(seen, ALLOWED.len());
+        let adapter = include_str!("../../../../kernel-open/nvidia/pci_adapter.c");
+        let platform = include_str!("../../../../kernel-open/nvidia/platform_driver.c");
+        assert!(platform.contains("pm_runtime_resume_and_get(dev)"));
+        assert!(platform.contains("if (g->pm_active) {\n        pm_runtime_put_sync(dev);"));
+        let power = glue_fn(adapter, "int nv_rs_pci_power_get(");
+        assert!(power.contains("pm_runtime_put_noidle(dev);"));
+        let put = glue_fn(adapter, "void nv_rs_pci_power_put(");
+        assert!(put.contains("pm_runtime_put_noidle(&p->pdev->dev);"));
+    }
+
+    /// The poll itself drains. A drain only above `poll_sleep` does not count.
+    #[test]
+    fn wait_seq_drains_msgq_inside_the_poll() {
+        let src = include_str!("../../kernel/ga10x_scrub.rs");
+        let body = src.split_once("fn wait_seq(").unwrap().1;
+        let after_poll = body.split_once("poll_sleep").unwrap().1;
+        let poll_closure = after_poll.split_once("}) {").unwrap().0;
+        assert!(poll_closure.contains("drain_gsp_msgq"));
+    }
+
+    /// A missing semaphore read is `None`, not seq 0. The next method's doc is not part of this one.
+    #[test]
+    fn video_scrub_sample_default_is_not_zero() {
+        let src = include_str!("../rmapi/channel.rs");
+        let body = src.split_once("fn video_scrub_sample").unwrap().1;
+        let method = body.split_once("\n    ///").unwrap().0;
+        assert!(method.contains("None"));
+        assert!(!method.contains("video_scrub_done"));
+        assert!(!method.contains("Some(0)"));
+    }
+
+    /// Modeset `Fallback` frames are zeroed before they can be mapped.
+    #[test]
+    fn modeset_fallback_frames_are_zeroed() {
+        let src = include_str!("../../kernel/rmapi_node.rs");
+        let alloc = src.split_once("fn modeset_vram_alloc(").unwrap().1;
+        let alloc = alloc.split_once("fn modeset_vram_free(").unwrap().0;
+        let fallback = alloc.split_once("ScrubGrant::Fallback(video)").unwrap().1;
+        let fallback = fallback.split_once("Err(").unwrap().0;
+        assert!(fallback.contains("zero_granted_video"));
+        assert!(fallback.contains(".is_err()"));
+        assert!(fallback.contains("free_scatter_id(video.scatter_id)"));
+        assert!(fallback.contains("return -12; // -ENOMEM"));
+        let zero_pos = alloc.find("zero_granted_video").unwrap();
+        let insert_pos = alloc
+            .find(".insert(nv_rs_core::rmapi::memory::Object")
+            .unwrap();
+        assert!(
+            zero_pos < insert_pos,
+            "zero_granted_video must run before publishing the modeset allocation"
+        );
+        let channel = include_str!("../rmapi/channel.rs");
+        let zero = channel.split_once("pub fn zero_granted_video").unwrap().1;
+        let zero = zero.split_once("\n}\n").unwrap().0;
+        assert!(zero.contains("scrub_video_memory_for_kind"));
+    }
+
+    /// A modeset free must not scrub a scanout a dup or an export pin still holds.
+    #[test]
+    fn modeset_free_releases_only_unreferenced_video() {
+        let src = include_str!("../../kernel/rmapi_node.rs");
+        let free = src.split_once("fn modeset_vram_free(").unwrap().1;
+        let free = free.split_once("\n}\n").unwrap().0;
+        assert!(free.contains("channel::release_video_if_unreferenced("));
+        assert!(!free.contains("release_video_final"));
+    }
+
     #[test]
     fn disp_low_engine_idx_resolves_r580_and_gmcapi_r620() {
         assert_eq!(MC_ENGINE_IDX_DISP, 0x02);
