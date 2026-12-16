@@ -3058,6 +3058,9 @@ fn end_with_restore(
         if matches!(state, ACTIVE | ENDING) {
             s.state.store(ENDING, Ordering::Release);
             unsafe { nv_rs_uvm_vid_area_ending(gpu_id) };
+            // ENDING hides the slot from get(); drain lock-decoupled semsurf
+            // pins before teardown while retaining ownership for a failed retry.
+            crate::gsp_route::unpublish_fast_semsurf_gpu(gpu_id);
             let p = s.gpu.load(Ordering::Relaxed);
             if !p.is_null() {
                 let g = unsafe { &mut *p };
@@ -3129,6 +3132,9 @@ pub(crate) fn mark_suspend_teardown_skipped(gpu_id: u32) {
         {
             unsafe { nv_rs_uvm_vid_area_ending(gpu_id) };
             let p = s.gpu.swap(ptr::null_mut(), Ordering::AcqRel);
+            // Drain every in-flight lock-decoupled fast semsurf pin on `gpu_id` before
+            // quarantining/retiring `Ga10xGpu`.
+            crate::gsp_route::unpublish_fast_semsurf_gpu(gpu_id);
             if let Some(mut h) = unsafe { Heap::from_raw(p) } {
                 h.get().quarantine_skipped_teardown();
                 s.retire_gpu(h.into_raw());
