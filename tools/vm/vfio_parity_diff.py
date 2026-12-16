@@ -429,6 +429,15 @@ def check_report_binding(report: Any, log_bytes: bytes, driver: str, allow_stock
     want = report.get("log_sha256")
     if not isinstance(want, str) or hashlib.sha256(log_bytes).hexdigest() != want:
         raise ValueError("log does not match the report's log_sha256 (stale, replaced or foreign log)")
+    if driver == "rust":
+        module = report.get("rust_module")
+        cfg = report.get("config")
+        inputs = cfg.get("ignored_inputs") if isinstance(cfg, dict) else None
+        staged = module.get("sha256") if isinstance(module, dict) else None
+        live = inputs.get(_rvg().LIVE_RUST_MODULE) if isinstance(inputs, dict) else None
+        if not isinstance(staged, str) or not re.fullmatch(r"[0-9a-f]{64}", staged) or staged != live:
+            raise ValueError("rust_module.sha256 is missing, invalid or does not match the recorded "
+                             "config.ignored_inputs module digest")
 
 
 def build_guest_probe_command(workload_cmd: str) -> str:

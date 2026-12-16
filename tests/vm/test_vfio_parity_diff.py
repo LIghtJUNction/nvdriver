@@ -70,7 +70,7 @@ class _FakePopen:
 
 
 _TREE = {"head": "h" * 40, "diff_sha256": "d" * 64, "tracked_sha256": "t" * 64, "untracked_sha256": "u" * 64}
-_CFG = {"cmd": "w", "romfile": False, "romfile_sha256": None, "tree": _TREE, "kernel_sha256": "k", "ignored_inputs": {"a": "absent"}, "host_userspace": {"/usr/bin/nvidia-smi": "h"},
+_CFG = {"cmd": "w", "romfile": False, "romfile_sha256": None, "tree": _TREE, "kernel_sha256": "k", "ignored_inputs": {"a": "absent", "kernel-open/nvidia_rs.ko": "d" * 64}, "host_userspace": {"/usr/bin/nvidia-smi": "h"},
         "host_firmware": {"/usr/lib/firmware/nvidia": "absent"}, "guest_devices": ["q35"], "userspace": None, "home_mount": None, "extra_blk": [],
         "home_mount_stat": None, "extra_blk_stat": []}
 
@@ -773,6 +773,7 @@ class VfioParityDiffTests(unittest.TestCase):
         body = {"passed": True, "state": "passed", "driver": driver,
                 "stock_module_version": "580.178.04" if driver == "stock" else None, "bdfs": list(bdfs),
         "stock": {"uvm_loaded": True} if driver == "stock" else None,
+                "rust_module": {"sha256": "d" * 64} if driver == "rust" else None,
                 "log_sha256": log_sha or hashlib.sha256(log.read_bytes()).hexdigest(),
                 "config": {**_CFG, "modparams": "", **(config or {})}}
         body.update(report_extra or {})
@@ -855,6 +856,26 @@ class VfioParityDiffTests(unittest.TestCase):
             (s, _), (r, rl) = self._pair(p)
             rl.write_text("PASS replaced\n")  # a different run's log under the report's name
             self.assertIn("log_sha256", self._cli(self._co(s, r, "--out-dir", str(p / "o"))))
+
+    def test_cli_refuses_inconsistent_rust_module_identity(self) -> None:
+        log = "PASS smoke ok\n" + _smi_block("1530 MHz") + _HW
+        cases = (
+            ({"rust_module": {"sha256": "e" * 64}}, {}),
+            ({"rust_module": None}, {}),
+            ({"rust_module": {"sha256": 123}}, {}),
+            ({"rust_module": {"sha256": "invalid"}}, {"ignored_inputs": {"kernel-open/nvidia_rs.ko": "invalid"}}),
+            ({}, {"ignored_inputs": {"a": "absent"}}),
+            ({}, {"ignored_inputs": []}),
+        )
+        for extra, config in cases:
+            with self.subTest(extra=extra, config=config), tempfile.TemporaryDirectory() as td:
+                p = Path(td)
+                (s, _), (r, _) = self._pair(p, s=dict(log_text=log, config=config),
+                                          r=dict(log_text=log, config=config, report_extra=extra))
+                out = p / "o"
+                err = self._cli(self._co(s, r, "--out-dir", str(out)))
+                self.assertIn("rust_module.sha256", err)
+                self.assertFalse(out.exists())
 
     def test_cli_arms_must_share_configuration(self) -> None:
         with tempfile.TemporaryDirectory() as td:
