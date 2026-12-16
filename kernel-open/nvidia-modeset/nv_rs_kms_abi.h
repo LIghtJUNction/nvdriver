@@ -301,6 +301,8 @@ struct nv_rs_kms_ops {
 	int (*revoke_permissions)(struct nv_rs_kms_device *dev, u64 issuer_id,
 				  u32 dpy_id, u32 type);
 	void (*release_issuer_permissions)(u64 issuer_id);
+	int (*prepare_scanout)(struct nv_rs_kms_device *dev,
+			       struct nv_rs_kms_memory *mem);
 };
 
 #define NV_RS_KMS_ABI_VERSION      2U

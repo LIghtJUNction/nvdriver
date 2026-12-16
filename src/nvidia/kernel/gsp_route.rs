@@ -6461,6 +6461,7 @@ fn set_nonstall_action(client: u32, gpu: u32, source: u32, ev_idx: u32, action: 
     }
 }
 
+#[cfg(test)]
 fn nonstall_action(gpu: u32, client: u32, source: u32, ev_idx: u32) -> u32 {
     let table = unsafe { &*core::ptr::addr_of!(NONSTALL_ACTIONS) };
     table
@@ -6509,16 +6510,12 @@ pub(crate) fn invalidate_fast_nonstall_table() {
     unsafe { nv_rs_rmapi_nonstall_fast_invalidate() };
 }
 
-/// Returns the `Events` slot bitmask matched by an active non-stall event, or `None` when
-/// disabled by `nonstall_action` or unmapped.
+/// Engine non-stall listeners are independent of subdevice notification actions.
 fn active_nonstall_slot_mask(e: &nv_rs_core::rmapi::event::Event) -> Option<u32> {
     if !e.nonstall {
         return None;
     }
     let nidx = e.notify_index & nv_rs_core::rmapi::event::NOTIFY_INDEX_MASK;
-    if nonstall_action(e.gpu_id, e.client, e.source, nidx) == 0 {
-        return None;
-    }
     // 580.196.07 `intrServiceNotificationRecords_IMPL` (`0x22d339..0x22d36d`): on Turing+
     // (`bDefaultNonstallNotify == true`), every engine non-stall interrupt also notifies
     // `NV2080_ENGINE_TYPE_HOST` (`NV2080_NOTIFIERS_FIFO_EVENT_MTHD`, `0x23`).
@@ -10852,8 +10849,8 @@ impl ModesetCtxRec {
     };
 }
 
-static mut MODESET_MEMS: [ModesetMemRec; 128] = [ModesetMemRec::EMPTY; 128];
-static mut MODESET_CTXS: [ModesetCtxRec; 128] = [ModesetCtxRec::EMPTY; 128];
+static mut MODESET_MEMS: [ModesetMemRec; 512] = [ModesetMemRec::EMPTY; 512];
+static mut MODESET_CTXS: [ModesetCtxRec; 512] = [ModesetCtxRec::EMPTY; 512];
 
 fn has_mirror_slots(need: usize) -> bool {
     let mut free = 0usize;
@@ -13137,24 +13134,40 @@ mod tests {
         let _ = unsafe { nv_rs_gpu_events((&raw mut node).cast(), gpu, ce0_bit) };
         assert_eq!(unsafe { nv_rs_test_fast_nonstall_posted_count(0x1002) }, 1);
 
-        // 4) `0x2080_0301` disable (`action=0`) -> re-enable (`action=2`) bumps `NONSTALL_ACTION_GEN`
-        //    and removes/restores the CE0 OS-event entry in the hardirq fast-post snapshot.
+        // 4) Subdevice actions change the generation but do not silence the CE0 listener.
+        let post = |node: &Node| {
+            sync_fast_nonstall_table(node);
+            unsafe { nv_rs_test_fast_nonstall_clear_posts() };
+            assert_eq!(crate::ga10x_events::fast_post_nonstall(gpu, ce0_bit), 0);
+            unsafe { nv_rs_test_fast_nonstall_posted_count(0x1002) }
+        };
         let gen0 = NONSTALL_ACTION_GEN.load(Ordering::Relaxed);
         set_nonstall_action(1, gpu, 0x2080, 0x17, 0);
         let gen1 = NONSTALL_ACTION_GEN.load(Ordering::Relaxed);
         assert_ne!(gen1, gen0);
-        sync_fast_nonstall_table(&node);
-        unsafe { nv_rs_test_fast_nonstall_clear_posts() };
-        assert_eq!(crate::ga10x_events::fast_post_nonstall(gpu, ce0_bit), 0);
-        assert_eq!(unsafe { nv_rs_test_fast_nonstall_total_posts() }, 0);
-
+        let disabled = post(&node);
         set_nonstall_action(1, gpu, 0x2080, 0x17, 2);
         let gen2 = NONSTALL_ACTION_GEN.load(Ordering::Relaxed);
         assert_ne!(gen2, gen1);
-        sync_fast_nonstall_table(&node);
+        let enabled = post(&node);
+
+        // 5) A replacement FIFO listener still receives both paths after a subdevice disable.
+        let (_, ce) = node.classes.events.release(1, 0x11, 0).unwrap();
+        let fifo = Event { notify_index: 0x3800_0023, ..ce };
+        node.classes.events.events.insert(fifo).unwrap();
+        set_nonstall_action(1, gpu, 0x2080, 0x23, 0);
+        node.classes.events.release(1, fifo.handle, 0).unwrap();
+        node.classes.events.events.insert(Event { handle: 0x13, ..fifo }).unwrap();
+        assert_eq!(nonstall_action(gpu, 1, 0x2080, 0x23), 0);
+        let fast = post(&node);
         unsafe { nv_rs_test_fast_nonstall_clear_posts() };
-        assert_eq!(crate::ga10x_events::fast_post_nonstall(gpu, ce0_bit), 0);
-        assert_eq!(unsafe { nv_rs_test_fast_nonstall_posted_count(0x1002) }, 1);
+        invalidate_fast_nonstall_table();
+        let rem = crate::ga10x_events::fast_post_nonstall(gpu, ce0_bit);
+        assert_eq!(rem, ce0_bit);
+        sync_fast_nonstall_table(&node);
+        unsafe { nv_rs_gpu_events((&raw mut node).cast(), gpu, rem) };
+        let threaded = unsafe { nv_rs_test_fast_nonstall_posted_count(0x1002) };
+        assert_eq!((disabled, enabled, fast, threaded), (1, 1, 1, 1));
     }
 
     struct MockSemOs {
