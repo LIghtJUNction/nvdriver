@@ -149,6 +149,12 @@ class TestCaptureAndReplayScripts(unittest.TestCase):
                     (ROOT / "tools/ioctl_capture" / name).read_text()
                 )
             tmp_script = str(tmp_root / "tools/ioctl_capture/capture_stock.sh")
+            # Existing permissive capture artifacts must be tightened before use.
+            (tmp_root / "captures/sub").mkdir(parents=True)
+            for suffix in ("jsonl", "stdout", "stderr", "verdict"):
+                artifact = tmp_root / f"captures/sub/ok_case.{suffix}"
+                artifact.write_text("old private data\n")
+                artifact.chmod(0o644)
             ok = subprocess.run(
                 ["sh", tmp_script, "run", "sub/ok_case", "--", "sh", "-c", "echo hi"],
                 capture_output=True,
@@ -157,6 +163,29 @@ class TestCaptureAndReplayScripts(unittest.TestCase):
             self.assertEqual(ok.returncode, 0, ok.stdout + ok.stderr)
             self.assertTrue((tmp_root / "captures/sub/ok_case.jsonl").is_file())
             self.assertEqual((tmp_root / "captures/sub/ok_case.stdout").read_text(), "hi\n")
+            self.assertEqual(
+                (tmp_root / "captures/sub/ok_case.verdict").read_text(),
+                "exit=0 records=0\n")
+            for suffix in ("jsonl", "stdout", "stderr", "verdict"):
+                mode = (tmp_root / f"captures/sub/ok_case.{suffix}").stat().st_mode & 0o777
+                self.assertEqual(mode, 0o600, f"ok_case.{suffix} mode={mode:o}")
+
+            # A refused rerun must preserve the previous capture diagnostics.
+            for suffix in ("jsonl", "stdout", "stderr", "verdict"):
+                artifact = tmp_root / f"captures/sub/preflight_case.{suffix}"
+                artifact.write_text("previous diagnostics\n")
+                artifact.chmod(0o644)
+            refused = subprocess.run(
+                ["sh", tmp_script, "run", "sub/preflight_case", "--", "true"],
+                env={**os.environ, "CAPTURE_TIMEOUT": "0"},
+                capture_output=True,
+                text=True,
+            )
+            self.assertEqual(refused.returncode, 2, refused.stdout + refused.stderr)
+            for suffix in ("jsonl", "stdout", "stderr", "verdict"):
+                artifact = tmp_root / f"captures/sub/preflight_case.{suffix}"
+                self.assertEqual(artifact.read_text(), "previous diagnostics\n")
+                self.assertEqual(artifact.stat().st_mode & 0o777, 0o600)
 
             fail = subprocess.run(
                 ["sh", tmp_script, "run", "sub/fail_case", "--", "sh", "-c", "exit 7"],
@@ -165,6 +194,9 @@ class TestCaptureAndReplayScripts(unittest.TestCase):
             )
             self.assertEqual(fail.returncode, 7, fail.stdout + fail.stderr)
             self.assertIn("exit=7", fail.stdout)
+            self.assertEqual(
+                (tmp_root / "captures/sub/fail_case.verdict").read_text(),
+                "exit=7 records=0\n")
 
             # NV_CAPTURE_ALLOW_WORKLOAD_FAIL=1 permits ordinary non-zero workload exits when
             # ioctl records were captured, but keeps sudo failures, empty captures (0 records),
@@ -186,6 +218,9 @@ class TestCaptureAndReplayScripts(unittest.TestCase):
                 text=True,
             )
             self.assertEqual(allowed.returncode, 0, allowed.stdout + allowed.stderr)
+            self.assertEqual(
+                (tmp_root / "captures/sub/allowed_fail.verdict").read_text(),
+                "exit=7 records=1\n")
 
             empty_fail = subprocess.run(
                 ["sh", tmp_script, "run", "sub/empty_fail", "--", "sh", "-c", "exit 7"],
@@ -218,8 +253,11 @@ class TestCaptureAndReplayScripts(unittest.TestCase):
                 text=True,
             )
             self.assertEqual(timed.returncode, 124, timed.stdout + timed.stderr)
+            self.assertEqual(
+                (tmp_root / "captures/sub/timeout_case.verdict").read_text(),
+                "exit=124 records=0\n")
 
-            for bad_timeout in ("--help", "0", "-5", "abc"):
+            for bad_timeout in ("--help", "0", "00", "000", "-5", "abc"):
                 bad_to = subprocess.run(
                     ["sh", tmp_script, "run", "sub/bad_timeout", "--", "true"],
                     env={**allow_env, "CAPTURE_TIMEOUT": bad_timeout},
@@ -282,6 +320,57 @@ class TestCaptureAndReplayScripts(unittest.TestCase):
                         self.assertIn("missing golden capture: missing.json", res.stderr)
                     else:
                         self.assertIn("nvidia_rs is not loaded", res.stdout)
+
+
+
+    def test_replay_r580_checks_fresh_verdict_before_comparison_or_update(self) -> None:
+        with tempfile.TemporaryDirectory() as td:
+            root = Path(td)
+            tools = root / "tools"
+            capture = tools / "ioctl_capture"
+            capture.mkdir(parents=True)
+            module = root / "module"
+            params = module / "parameters"
+            params.mkdir(parents=True)
+            for name, value in (("ga10x_gsp", "Y"), ("rm_api", "580"), ("driver_version", "580.178.04")):
+                (params / name).write_text(value + "\n")
+            golden = root / "golden.json"
+            golden.write_text("{}\n")
+            replay = capture / "replay_live.sh"
+            replay.write_text((ROOT / "tools/ioctl_capture/replay_live.sh").read_text().replace(
+                "/sys/module/nvidia_rs", str(module)))
+            (tools / "cuda_preflight.py").write_text(
+                "def load_golden(path): return {'error': None, 'driver': 'stock 580.178.04'}\n"
+                "def stock_version(driver): return '580.178.04'\n")
+            (capture / "capture_stock.sh").write_text(
+                "#!/bin/sh\n"
+                '[ "$NV_CAPTURE_UVM_ABI" = 580 ] && [ "$NV_CAPTURE_ALLOW_WORKLOAD_FAIL" = 0 ] || exit 99\n'
+                'out="captures/$2"\n'
+                'case "$2" in */cuda-basic)\n'
+                '  [ "$FIXTURE" != stale ] || exit 7\n'
+                '  [ "$FIXTURE" != bad-verdict ] || { echo "exit=7 records=1" > "$out.verdict"; exit 0; };; esac\n'
+                'echo "{}" > "$out.jsonl"\n'
+                'echo "exit=0 records=1" > "$out.verdict"\n')
+            (capture / "replay_diff.py").write_text(
+                "import sys\n"
+                "with open('calls.txt', 'a') as f: f.write(' '.join(sys.argv[1:]) + '\\n')\n")
+            env = {**os.environ, "NV_RS_REPLAY_GOLDEN": str(golden), "NV_RS_CUDA_LIBDIR": "",
+                   "NV_CAPTURE_ALLOW_WORKLOAD_FAIL": "1"}
+            for scenario in ("ok", "stale", "bad-verdict"):
+                with self.subTest(scenario=scenario):
+                    log = root / "calls.txt"
+                    log.unlink(missing_ok=True)
+                    result = subprocess.run(["sh", replay, "--update"], env={**env, "FIXTURE": scenario},
+                                            capture_output=True, text=True, timeout=10)
+                    calls = log.read_text()
+                    if scenario == "ok":
+                        self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
+                        self.assertIn("update-baselines", calls)
+                        self.assertIn("captures/ours-580", calls)
+                    else:
+                        self.assertNotEqual(result.returncode, 0, result.stdout + result.stderr)
+                        self.assertNotIn("update-baselines", calls)
+                        self.assertNotIn("cuda-basic", calls)
 
 
 if __name__ == "__main__":

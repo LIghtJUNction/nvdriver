@@ -111,13 +111,14 @@ UPDATE=
 [ "${1:-}" = "--update" ] && UPDATE=1
 mkdir -p "captures/$CAPTURE_DIR" || exit 1
 rc=0
+completed=
 for name in nvidia-smi-L nvidia-smi cuda-basic; do
     case "$name" in
         nvidia-smi-L) set -- "$SMI" -L ;;
         nvidia-smi) set -- "$SMI" ;;
         cuda-basic) set -- python3 tools/ioctl_capture/cuda_basic.py ;;
     esac
-    NV_CAPTURE_UVM_ABI="${rm_api:-${NV_CAPTURE_UVM_ABI:-}}" NV_CAPTURE_LIBRARY_PATH="$LIBDIR" CAPTURE_SUDO='sudo -n' \
+    NV_CAPTURE_UVM_ABI="${rm_api:-${NV_CAPTURE_UVM_ABI:-}}" NV_CAPTURE_LIBRARY_PATH="$LIBDIR" NV_CAPTURE_ALLOW_WORKLOAD_FAIL=0 CAPTURE_SUDO='sudo -n' \
         sh tools/ioctl_capture/capture_stock.sh run "$CAPTURE_DIR/$name" -- "$@"
     result=$?
     case "$result" in
@@ -126,19 +127,27 @@ for name in nvidia-smi-L nvidia-smi cuda-basic; do
             exit "$result"
             ;;
         0) ;;
-        *) rc=1 ;;
+        *) rc=1; continue ;;
     esac
     if [ ! -s "captures/$CAPTURE_DIR/$name.jsonl" ]; then
         echo "$name produced no ioctl capture" >&2
         rc=1
+        continue
     fi
+    verdict="captures/$CAPTURE_DIR/$name.verdict"
+    if [ ! -s "$verdict" ] || ! grep -q '^exit=0 ' "$verdict"; then
+        echo "workload failed for $name; retaining stdout/stderr and refusing to diff or update baseline" >&2
+        rc=1
+        continue
+    fi
+    completed="$completed $name"
 done
 if [ "$rc" -eq 0 ] && [ -n "$UPDATE" ]; then
     python3 tools/ioctl_capture/replay_diff.py update-baselines "$GOLDEN" \
         "captures/$CAPTURE_DIR" "captures/$BASELINE_DIR"
     exit "$?"
 fi
-for name in nvidia-smi-L nvidia-smi cuda-basic; do
+for name in $completed; do
     [ -s "captures/$CAPTURE_DIR/$name.jsonl" ] || continue
     baseline="captures/$BASELINE_DIR/$name.json"
     set --
