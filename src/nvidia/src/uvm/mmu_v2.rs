@@ -733,20 +733,21 @@ mod tests {
 
         // the trees drop their video memory tables before GA10x tears the allocator down
         let ga10x = include_str!("../../kernel/ga10x.rs");
-        for (f, teardown) in [
-            ("fn end_with_restore(", ".teardown()"),
-            (
-                "pub(crate) fn mark_suspend_teardown_skipped(",
-                ".quarantine_skipped_teardown()",
-            ),
-        ] {
-            let end = body(ga10x, f);
-            let lost = end.find("nv_rs_uvm_vid_area_ending(gpu_id)").unwrap();
-            assert!(
-                lost < end.find("s.gpu.swap(").unwrap() && lost < end.find(teardown).unwrap(),
-                "{f}"
-            );
-        }
+        // The fork retains the slot pointer if teardown fails, so the
+        // successful path clears it only after teardown has completed.
+        let end = body(ga10x, "fn end_with_restore(");
+        let lost = end.find("nv_rs_uvm_vid_area_ending(gpu_id)").unwrap();
+        let teardown = end.find("g.teardown()").unwrap();
+        let clear = end.find("s.gpu.store(ptr::null_mut()").unwrap();
+        assert!(lost < teardown && teardown < clear);
+        assert!(end[teardown..clear].contains("continue;"));
+
+        let skipped = body(ga10x, "pub(crate) fn mark_suspend_teardown_skipped(");
+        let lost = skipped.find("nv_rs_uvm_vid_area_ending(gpu_id)").unwrap();
+        assert!(
+            lost < skipped.find("s.gpu.swap(").unwrap()
+                && lost < skipped.find(".quarantine_skipped_teardown()").unwrap()
+        );
 
         let route = include_str!("../../kernel/gsp_route.rs");
         for f in [
