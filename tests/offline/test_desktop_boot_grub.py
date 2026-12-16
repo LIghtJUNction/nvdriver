@@ -90,7 +90,7 @@ class DesktopBootGrubTests(unittest.TestCase):
             (work / "hooks.sh").write_text(
                 "modprobe() { echo modprobe >> /work/operations; }\n"
                 "insmod() { echo insmod >> /work/operations; }\n"
-                "modinfo() { echo fixture; }\n"
+                "modinfo() { echo 580.178.04; }\n"
             )
             (work / "run").mkdir()
             result = subprocess.run(
@@ -120,13 +120,13 @@ class DesktopBootGrubTests(unittest.TestCase):
             (work / "hooks.sh").write_text(
                 "modprobe() { echo \"modprobe $*\" >> /work/operations; }\n"
                 "insmod() { echo \"insmod $*\" >> /work/operations; }\n"
-                "modinfo() { echo fixture; }\n"
+                "modinfo() { echo 580.178.04; }\n"
             )
             params = work / "sys/module/nvidia_rs/parameters"
             params.mkdir(parents=True)
             for name, value in (("compat_chardev_major", "Y"), ("uvm_sysfs_compat", "N"),
                                 ("pci_target", "0000:01:00.0"), ("runtime_engines", "Y"), ("gsp_abi", "580"),
-                                ("driver_version", "fixture")):
+                                ("driver_version", "580.178.04")):
                 (params / name).write_text(value + "\n")
             (work / "sys/bus/pci/drivers/nvidia_rs/0000:01:00.0").mkdir(parents=True)
             (work / "run").mkdir()
