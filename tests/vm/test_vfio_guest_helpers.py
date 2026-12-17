@@ -1972,6 +1972,14 @@ class MainEndToEndTests(unittest.TestCase):
                     self.assertEqual(steps, [])
                     self.assertEqual(drivers, {b: "nouveau" for b in self.BDFS})
 
+    def test_pcie_switch_report_uses_the_qemu_decision(self) -> None:
+        # A second host BAR read could produce a different result.
+        with mock.patch.object(vfio, "use_pcie_switch", side_effect=[True, False]) as decision:
+            rc, report, _, _, _ = self._run()
+        self.assertEqual(rc, 0)
+        self.assertEqual(report["config"]["pcie_switch"], self.calls["qemu_build"][1]["pcie_switch"])
+        decision.assert_called_once_with(list(self.BDFS))
+
     def test_guest_ram_default_and_override_reach_qemu_and_report(self) -> None:
         for raw, want in (("", 4096), ("8192", 8192)):
             with self.subTest(raw=raw):
