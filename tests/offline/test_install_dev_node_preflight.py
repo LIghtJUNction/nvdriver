@@ -242,6 +242,10 @@ class InstallDeviceNodePreflightTests(unittest.TestCase):
         (self.root / "tools/bind_dev_nodes.sh").write_text("#!/bin/sh\n# Fixture helper; sudo dispatches its API.\n")
         for name in ("nvdriverctl", "dev_mode.sh", "dev_health.sh", "dev_reload.sh", "dev_reload_state.py"):
             (self.root / "tools" / name).write_text("# Installer-copy fixture; never executed.\n")
+        # install.sh sources this helper when extraction is enabled. The fixture's
+        # empty PCI tree keeps the real helper on the no-Ada path.
+        ada_helper = Path(__file__).resolve().parents[2] / "tools/stage_ad102_firmware.sh"
+        shutil.copyfile(ada_helper, self.root / "tools" / ada_helper.name)
         packaging = self.root / "packaging/arch"
         packaging.mkdir(parents=True)
         (packaging / "62-nvdriver-dev.rules").write_text("# Fixture udev rule.\n")

@@ -59,7 +59,7 @@ if args[:1] == ["preflight"]:
 if args == ["health", "pre"]:
     sys.exit(int(os.environ["NV_REPLAY_FIXTURE_HEALTH_FAIL"]))
 if args[:2] == ["capture", "run"] and args[3:4] == ["--"]:
-    output = (root / "captures" / (args[2] + ".jsonl")).resolve()
+    output = (Path(os.environ["NV_CAPTURE_ROOT"]) / (args[2] + ".jsonl")).resolve()
     if not output.is_relative_to(root):
         sys.exit("capture fixture path escaped temporary root")
     record = {"dev": "/dev/nvidiactl", "request": "0x46d2", "nr": "0xd2",
@@ -68,6 +68,7 @@ if args[:2] == ["capture", "run"] and args[3:4] == ["--"]:
     if output.stem == os.environ.get("NV_REPLAY_FIXTURE_BAD_CAPTURE"):
         data = os.environ["NV_REPLAY_FIXTURE_BAD_CAPTURE_DATA"]
     output.write_text(data)
+    output.with_suffix(".verdict").write_text("exit=" + os.environ["NV_REPLAY_FIXTURE_CAPTURE_STATUS"] + " records=1\n")
     with (root / "events.jsonl").open("a") as stream:
         stream.write(json.dumps(["capture_env", os.environ.get("NV_CAPTURE_LIBRARY_PATH")]) + "\n")
     sys.exit(int(os.environ["NV_REPLAY_FIXTURE_CAPTURE_STATUS"]))
@@ -90,7 +91,9 @@ class ReplayPreflightTests(unittest.TestCase):
         source = SOURCE.read_text()
         commands = "\n".join(line for line in source.splitlines() if not line.lstrip().startswith("#"))
         self.assertIsNone(re.search(r"/(?:usr/)?s?bin/", commands), "absolute executable needs a fixture")
-        for name in ("sys", "proc", "dev"):
+        # The lock identity check compares two descriptors in this process.
+        # Keep that path real while redirecting module and device lookups.
+        for name in ("sys", "dev"):
             source = source.replace(f"/{name}/", f"{self.root}/{name}/")
         # The redirected health output needs an ordinary empty file at fake /dev/null.
         (self.root / "dev").mkdir()
@@ -121,7 +124,7 @@ class ReplayPreflightTests(unittest.TestCase):
         (self.root / DEFAULT_GOLDEN).write_text(json.dumps(golden_fixture(DRIVER_620)))
         (self.root / "captures/ours/cuda-basic.jsonl").write_text("original R620 capture\n")
         (self.root / "captures/baseline/cuda-basic.json").write_text('["original R620 comparison baseline"]\n')
-        for name in ("sh", "dirname", "cat", "mkdir"):
+        for name in ("sh", "dirname", "cat", "mkdir", "flock", "mktemp", "grep"):
             command = shutil.which(name)
             if command is None:
                 self.fail(f"required utility unavailable: {name}")
@@ -196,6 +199,19 @@ class ReplayPreflightTests(unittest.TestCase):
         events = [json.loads(line) for line in log.read_text().splitlines()] if log.exists() else []
         return result, events
 
+    def artifact_dir(self, result, directory):
+        paths = [Path(line.removeprefix("replay artifacts: ")) for line in result.stdout.splitlines()
+                 if line.startswith("replay artifacts: ")]
+        self.assertEqual(len(paths), 1, result.stdout)
+        run, = paths
+        self.assertEqual(run.parent, self.root / "captures" / directory)
+        self.assertTrue(run.name.startswith("replay."))
+        self.assertEqual(run.stat().st_mode & 0o777, 0o700)
+        for name in WORKLOADS:
+            self.assertTrue((run / (name + ".jsonl")).is_file())
+            self.assertTrue((run / (name + ".verdict")).is_file())
+        return run
+
     def assert_r620_preserved(self) -> None:
         self.assertEqual((self.root / "captures/ours/cuda-basic.jsonl").read_text(), "original R620 capture\n")
         self.assertEqual((self.root / "captures/baseline/cuda-basic.json").read_text(), '["original R620 comparison baseline"]\n')
@@ -215,11 +231,12 @@ class ReplayPreflightTests(unittest.TestCase):
         self.assertEqual(len(preflight), 1)
         self.assertLess(events.index(preflight[0]), events.index(["health", "pre"]))
         self.assertLess(events.index(["health", "pre"]), events.index(captures[0]))
-        self.assertEqual([event[2] for event in captures], [f"ours-580/{name}" for name in WORKLOADS])
+        self.assertEqual([event[2] for event in captures], WORKLOADS)
+        run = self.artifact_dir(result, "ours-580")
         if update:
             self.assertEqual(diffs, [])
             self.assertEqual([event for event in events if event[0] == "update-baselines"], [
-                ["update-baselines", CUSTOM_GOLDEN, "captures/ours-580", "captures/baseline-580"]
+                ["update-baselines", CUSTOM_GOLDEN, str(run), "captures/baseline-580"]
             ])
             for name in WORKLOADS:
                 self.assertEqual(json.loads((self.root / f"captures/baseline-580/{name}.json").read_text()), [])
@@ -227,7 +244,7 @@ class ReplayPreflightTests(unittest.TestCase):
             self.assertEqual(len(diffs), 3)
             for event, name in zip(diffs, WORKLOADS):
                 self.assertEqual(event, [
-                    "diff", CUSTOM_GOLDEN, name, f"captures/ours-580/{name}.jsonl",
+                    "diff", CUSTOM_GOLDEN, name, str(run / (name + ".jsonl")),
                     *(["--baseline", f"captures/baseline-580/{name}.json"] if existing else []),
                 ])
         self.assertIn(CUSTOM_GOLDEN, result.stdout)
@@ -317,11 +334,12 @@ class ReplayPreflightTests(unittest.TestCase):
         self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
         captures = [event for event in events if event[0] == "capture"]
         diffs = [event for event in events if event[0] == "diff"]
-        self.assertEqual([event[2] for event in captures], [f"ours/{name}" for name in WORKLOADS])
+        self.assertEqual([event[2] for event in captures], WORKLOADS)
+        run = self.artifact_dir(result, "ours")
         self.assertEqual(len(diffs), 3)
         for event, name in zip(diffs, WORKLOADS):
             self.assertEqual(event, [
-                "diff", DEFAULT_GOLDEN, name, f"captures/ours/{name}.jsonl",
+                "diff", DEFAULT_GOLDEN, name, str(run / (name + ".jsonl")),
                 *(["--baseline", f"captures/baseline/{name}.json"] if name == "cuda-basic" else []),
             ])
         self.assertFalse((self.root / "captures/ours-580").exists())
@@ -443,7 +461,7 @@ class ReplayPreflightTests(unittest.TestCase):
         result, events = self.run_case(ga10x="N", explicit=False, update=True)
         self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
         self.assertEqual([event for event in events if event[0] == "update-baselines"], [
-            ["update-baselines", DEFAULT_GOLDEN, "captures/ours", "captures/baseline"]
+            ["update-baselines", DEFAULT_GOLDEN, str(self.artifact_dir(result, "ours")), "captures/baseline"]
         ])
         for name in WORKLOADS:
             self.assertEqual(json.loads((self.root / f"captures/baseline/{name}.json").read_text()), [])
@@ -561,7 +579,7 @@ class CaptureLoaderEnvironmentTests(unittest.TestCase):
                 path = root / "bin" / name
                 path.write_text(f"#!{sys.executable}\n" + CAPTURE_FIXTURE)
                 path.chmod(0o755)
-            for name in ("sh", "bash", "dirname", "mkdir", "cat", "wc", "env"):
+            for name in ("sh", "bash", "dirname", "mkdir", "cat", "wc", "env", "mktemp", "chmod", "rm", "grep", "tr"):
                 command = shutil.which(name)
                 self.assertIsNotNone(command, f"required utility unavailable: {name}")
                 (root / "bin" / name).symlink_to(command)

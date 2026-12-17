@@ -225,6 +225,8 @@ static void mutex_lock(struct mutex *m) {
     assert(!m->held);
     m->held = true;
 }
+/* Model the single-threaded acquire at the same admission checkpoint. */
+static void nv_rs_rmapi_lock_acquire(void) { mutex_lock(&nv_rs_rmapi_lock); }
 static void mutex_unlock(struct mutex *m) { assert(m == &nv_rs_rmapi_lock && m->held); m->held = false; }
 static int nv_rs_rmapi_gpu_minor(void *state, u32 domain, u8 bus_number, u8 slot) {
     assert(state == &state_storage && nv_rs_rmapi_lock.held);
@@ -297,6 +299,16 @@ static void put_device(struct device *dev) { assert(dev == &card.dev && dev->ref
 static u32 nv_rs_gpu_slot_deactivate(u32 minor) { assert(minor == 0); slot_deactivations++; return ++slot_generation; }
 static void nv_rs_rmapi_revoke_gpu_userd(int minor, u32 generation) { assert(minor == 0 && generation == 42 && !nv_rs_rmapi_lock.held); }
 static void nv_rs_rmapi_revoke_gpu_plat_io(int minor, u32 generation) { assert(minor == 0 && generation == 42 && !nv_rs_rmapi_lock.held); }
+static void nv_rs_rmapi_revoke_gpu_dyn_bar1(int minor, unsigned int generation, u32 gpu_id) {
+    assert(minor == 0 && generation == 42 && gpu_id == 0x100 && !nv_rs_rmapi_lock.held);
+}
+static void nv_rs_pgraph_rc_drain_gpu(u32 gpu_id, bool wait_inflight) {
+    (void)wait_inflight;
+    assert(gpu_id == 0x100 && !nv_rs_rmapi_lock.held);
+}
+static void nv_rs_rmapi_hbm_slot_reclaim(void *state, u32 gpu_id) {
+    assert(state == &state_storage && gpu_id == 0x100 && nv_rs_rmapi_lock.held);
+}
 static void nv_rs_rmapi_allocs_unmap_dev(struct device *dev) { assert(dev == &card.dev && !nv_rs_rmapi_lock.held); }
 static void nv_rs_uvm_unmap_gpu_dev(struct device *dev) { assert(dev == &card.dev && !nv_rs_rmapi_lock.held); }
 static void device_destroy(void *class, unsigned dev) { (void)class; (void)dev; }

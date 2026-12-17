@@ -3,10 +3,9 @@
 
 Usage: python3 tools/test_ga10x_work_submit.py [--repo-root PATH]
 Requires rustc; no kernel, module, GPU, device node or external crate is used.
-The Rust fixture extracts the real token/PTIMER functions, notification encoder,
-and control arm. Only their hardware, object lookup and response helpers are mocked.
-Bridge write failure -> INVALID_STATE is local policy, not a claim that NVIDIA's
-original mapped-memory stores individually return an error.
+The fixture extracts the real engine topology, token/PTIMER functions, mapped
+notifier writes and control arm. Hardware, object storage and response helpers
+are mocked. Only system-memory notifications are exercised.
 """
 
 from __future__ import annotations
@@ -27,8 +26,10 @@ VISIBILITY = r"(?:pub(?:\([^\n)]*\))?\s+)?(?:const\s+)?"
 
 def function(source: str, name: str) -> str:
     masked = mask_rust(source)
-    pattern = rf"^[ \t]*{VISIBILITY}fn\s+{re.escape(name)}\s*\("
-    if name == "notification":
+    # Public firmware functions share names with trait methods.
+    visibility = r"pub\s+(?:const\s+)?" if name in {"wr32", "wr64"} else VISIBILITY
+    pattern = rf"^[ \t]*{visibility}fn\s+{re.escape(name)}\s*\("
+    if name == "write_notifier_slot":
         # Array parameter/return types contain legal header semicolons. Consume
         # bracketed types while still refusing a declaration-ending semicolon.
         pattern += r"(?:[^\[\]{};]|\[[^\[\]{}]*\])*(?=\{)"
@@ -62,6 +63,8 @@ const GROUP: u32 = 0x33;
 const CLASS: u32 = 0xc36f;
 const COMMAND: u32 = 0xc36f_0108;
 const ENGINE_GR0: u32 = 1;
+const ST_OBJECT_NOT_FOUND: u32 = 0x57;
+const ST_INVALID_STATE: u32 = 0x40;
 const MAX_TSG: usize = 1;
 const BASE: usize = 16;
 const INITIAL: u8 = 0xa5;
@@ -102,19 +105,21 @@ struct Memory {
 }
 
 impl Memory {
-    fn wr32(&self, _: u64, _: u32) {
+    fn try_wr32(&self, _: u64, _: u32) -> Result<(), ()> {
         panic!("unexpected VRAM notifier write in system-memory fixture");
     }
 
-    fn wr64(&self, _: u64, _: u64) {
-        panic!("unexpected VRAM notifier write in system-memory fixture");
+    fn try_rd32(&self, _: u64) -> Result<u32, ()> {
+        panic!("unexpected VRAM notifier read in system-memory fixture");
     }
 }
 
 #[derive(Clone, Copy)]
 struct Chan {
     client: u32,
-    object: u32,
+    handle: u32,
+    host_retired: bool,
+    err_mem: u32,
     tsg: u32,
     internal_tsg_slot: u32,
     chid: u32,
@@ -139,8 +144,8 @@ struct Objects {
 }
 
 impl Objects {
-    fn chan(&self, client: u32, object: u32) -> Option<usize> {
-        self.chan.iter().position(|c| c.client == client && c.object == object)
+    fn active_channels(&self) -> &[Chan] {
+        &self.chan
     }
 
     fn tsg(&self, client: u32, object: u32) -> Option<usize> {
@@ -152,7 +157,7 @@ impl Objects {
 struct BootId(Option<nv_rs_core::gpu::chip_arch::ArchFamily>);
 
 impl BootId {
-    fn arch_family(self) -> Option<nv_rs_core::gpu::chip_arch::ArchFamily> {
+    const fn arch_family(self) -> Option<nv_rs_core::gpu::chip_arch::ArchFamily> {
         self.0
     }
 }
@@ -166,6 +171,12 @@ struct Ga10xGpu {
 }
 
 impl Ga10xGpu {
+    fn engine_topology(&self) -> nv_rs_core::gpu::gsp_engine_topology::EngineTopology<'_> {
+        use nv_rs_core::gpu::gsp_engine_topology::{EngineTopology, ExistingEngineMapping};
+        EngineTopology::with_mapping(&self.runlist, &self.runlist_valid, &[], ExistingEngineMapping)
+            .expect("fixture runlist dimensions must match")
+    }
+
     fn boot_id(&self) -> BootId {
         self.boot_id
     }
@@ -192,7 +203,8 @@ impl Fixture {
             mem: Memory { regs: Registers(pointer) },
             objs: Objects {
                 chan: vec![Chan {
-                    client: CLIENT, object: CHANNEL, tsg: GROUP, internal_tsg_slot: 0,
+                    client: CLIENT, handle: CHANNEL, tsg: GROUP, internal_tsg_slot: 0,
+                    host_retired: false, err_mem: 1,
                     chid: 0xabc, err: pointer as usize as u64,
                     err_pa: 0, err_off: 0, err_size: 4096, err_vram: false, notif_index: 1, engine: 0,
                 }],
@@ -204,7 +216,7 @@ impl Fixture {
         Self { gpu, io }
     }
 
-    fn token(&mut self) -> Option<(u32, u32)> {
+    fn token(&mut self) -> Result<Option<u32>, u32> {
         objs::work_submit_token(&mut self.gpu, CLIENT, CHANNEL)
     }
 }
@@ -219,7 +231,7 @@ unsafe fn nv_rs_rmapi_os_kernel_write(
 ) -> u32 {
     assert_eq!(gpu_id, GPU_ID, "notifier writes must retain the GPU identity");
     assert_ne!(handle, 0, "absent notifier must not reach the bridge");
-    assert!(matches!(bytes, 2 | 4), "unexpected notifier write width");
+    assert!(matches!(bytes, 2 | 4 | 12 | 14), "unexpected notifier write width");
     let mut io = unsafe { &*(handle as usize as *const RefCell<Io>) }.borrow_mut();
     let data = unsafe { std::slice::from_raw_parts(source, bytes) }.to_vec();
     let result = if io.fail_write == Some(io.write_count) { 0x1f } else { 0 };
@@ -255,13 +267,10 @@ mod tests {
 
     // These expected bytes are independent of the extracted notification encoder.
     fn writes(token: u32, high: u32, low: u32) -> Vec<(u64, Vec<u8>)> {
-        vec![
-            ((BASE + 12) as u64, vec![0, 0]),
-            ((BASE + 8) as u64, token.to_le_bytes().to_vec()),
-            (BASE as u64, high.to_le_bytes().to_vec()),
-            ((BASE + 4) as u64, low.to_le_bytes().to_vec()),
-            ((BASE + 14) as u64, vec![0xff, 0xff]),
-        ]
+        let mut prefix = low.to_le_bytes().to_vec();
+        prefix.extend(high.to_le_bytes());
+        prefix.extend(token.to_le_bytes());
+        vec![(BASE as u64, prefix), ((BASE + 12) as u64, vec![0, 0, 0xff, 0xff])]
     }
 
     fn expected_reads() -> Vec<Event> {
@@ -283,7 +292,7 @@ mod tests {
     fn assert_io(fixture: &Fixture, failure: Option<usize>) {
         let expected_writes = writes(TOKEN, TIME_HIGH, TIME_LOW);
         let mut events = expected_reads();
-        let count = failure.map_or(5, |index| index + 1);
+        let count = failure.map_or(expected_writes.len(), |index| index + 1);
         for (index, (offset, bytes)) in expected_writes.iter().take(count).enumerate() {
             events.push(Event::Write(
                 *offset, bytes.clone(), if failure == Some(index) { 0x1f } else { 0 },
@@ -293,7 +302,7 @@ mod tests {
         assert_eq!(io.events, events);
         assert_eq!(io.write_count, count);
         assert!(io.reads.is_empty());
-        assert_eq!(io.notifier, expected_image(&expected_writes, failure.unwrap_or(5)));
+        assert_eq!(io.notifier, expected_image(&expected_writes, failure.unwrap_or(expected_writes.len())));
         if failure.is_some() {
             assert_eq!(&io.notifier[BASE + 14..BASE + 16], &[INITIAL; 2]);
         }
@@ -310,7 +319,7 @@ mod tests {
     #[test]
     fn mapped_notifier_uses_exact_offsets_widths_order_and_timestamp_halves() {
         let mut fixture = Fixture::new();
-        assert_eq!(fixture.token(), Some((TOKEN, 0)));
+        assert_eq!(fixture.token(), Ok(Some(TOKEN)));
         assert_io(&fixture, None);
     }
 
@@ -318,37 +327,74 @@ mod tests {
     fn configured_notifier_slot_preserves_exact_system_memory_writes() {
         let mut fixture = Fixture::new();
         fixture.gpu.objs.chan[0].notif_index = 3;
-        assert_eq!(fixture.token(), Some((TOKEN, 0)));
+        assert_eq!(fixture.token(), Ok(Some(TOKEN)));
         let expected: Vec<_> = writes(TOKEN, TIME_HIGH, TIME_LOW)
             .into_iter().map(|(offset, data)| (offset + 32, data)).collect();
         let mut events = expected_reads();
         events.extend(expected.iter().map(|(offset, data)| Event::Write(*offset, data.clone(), 0)));
         let io = fixture.io.borrow();
         assert_eq!(io.events, events);
-        assert_eq!(io.notifier, expected_image(&expected, 5));
+        assert_eq!(io.notifier, expected_image(&expected, expected.len()));
     }
 
     #[test]
     fn absent_notifier_returns_token_without_writes_or_ptimer_reads() {
         let mut fixture = Fixture::new();
         fixture.gpu.objs.chan[0].err = 0;
-        assert_eq!(fixture.token(), Some((TOKEN, 0)));
+        assert_eq!(fixture.token(), Ok(Some(TOKEN)));
         assert_no_io(&fixture);
     }
 
     #[test]
-    fn each_bridge_failure_stops_writes_preserves_token_and_never_completes_status() {
-        for index in 0..5 {
+    fn retired_channel_is_rejected_before_io() {
+        let mut fixture = Fixture::new();
+        fixture.gpu.objs.chan[0].host_retired = true;
+        assert_eq!(fixture.token(), Err(ST_OBJECT_NOT_FOUND));
+        assert_no_io(&fixture);
+    }
+
+    #[test]
+    fn missing_short_and_overflowing_notifiers_are_not_touched() {
+        for (mem, size, off) in [(0, 4096, 0), (1, 31, 0), (1, 4096, u64::MAX - 31)] {
+            let mut fixture = Fixture::new();
+            let ch = &mut fixture.gpu.objs.chan[0];
+            ch.err_mem = mem;
+            ch.err_size = size;
+            ch.err_off = off;
+            assert_eq!(fixture.token(), Ok(Some(TOKEN)));
+            assert_no_io(&fixture);
+        }
+    }
+
+    #[test]
+    fn unaligned_status_is_written_last_in_a_separate_halfword() {
+        for delta in 1..=3 {
+            let mut fixture = Fixture::new();
+            fixture.gpu.objs.chan[0].err_off = delta;
+            assert_eq!(fixture.token(), Ok(Some(TOKEN)));
+            let mut prefix = writes(TOKEN, TIME_HIGH, TIME_LOW)[0].1.clone();
+            prefix.extend([0, 0]);
+            let start = BASE as u64 + delta;
+            let mut expected = expected_reads();
+            expected.push(Event::Write(start, prefix, 0));
+            expected.push(Event::Write(start + 14, vec![0xff, 0xff], 0));
+            assert_eq!(fixture.io.borrow().events, expected);
+        }
+    }
+
+    #[test]
+    fn each_bridge_failure_propagates_the_error_and_never_completes_status() {
+        for index in 0..2 {
             let mut fixture = Fixture::new();
             fixture.io.borrow_mut().fail_write = Some(index);
-            assert_eq!(fixture.token(), Some((TOKEN, 0x40)), "write {index}");
+            assert_eq!(fixture.token(), Err(0x1f), "write {index}");
             assert_io(&fixture, Some(index));
         }
     }
 
     #[test]
-    fn real_control_arm_preserves_token_and_writes_status_for_success_and_each_failure() {
-        for failure in [None, Some(0), Some(1), Some(2), Some(3), Some(4)] {
+    fn real_control_arm_publishes_token_only_on_success_and_forwards_errors() {
+        for failure in [None, Some(0), Some(1)] {
             let mut fixture = Fixture::new();
             fixture.io.borrow_mut().fail_write = failure;
             let mut top = [0x3c; 64];
@@ -357,10 +403,12 @@ mod tests {
                 &mut fixture.gpu, CLIENT, CHANNEL, CLASS, COMMAND, &mut top, &mut params,
             ), Some(0));
             let mut expected_top = [0x3c; 64];
-            let status: u32 = if failure.is_some() { 0x40 } else { 0 };
+            let status: u32 = if failure.is_some() { 0x1f } else { 0 };
             expected_top[28..32].copy_from_slice(&status.to_le_bytes());
             let mut expected_params = [0x9d; 16];
-            expected_params[..4].copy_from_slice(&TOKEN.to_le_bytes());
+            if failure.is_none() {
+                expected_params[..4].copy_from_slice(&TOKEN.to_le_bytes());
+            }
             assert_eq!(top, expected_top, "failure {failure:?}");
             assert_eq!(params, expected_params, "failure {failure:?}");
             assert_io(&fixture, failure);
@@ -384,15 +432,15 @@ mod tests {
     }
 
     #[test]
-    fn token_masks_runlist_to_seven_bits_and_chid_to_twelve_bits() {
-        for (runlist, runlist_bits) in [(0, 0), (0x7f, 0x007f_0000), (0x80, 0), (0xff, 0x007f_0000)] {
+    fn token_preserves_observed_runlist_byte_and_masks_chid_to_twelve_bits() {
+        for (runlist, runlist_bits) in [(0, 0), (0x7f, 0x007f_0000), (0x80, 0x0080_0000), (0xff, 0x00ff_0000)] {
             for (chid, chid_bits) in [(0, 0), (0xfff, 0xfff), (0x1000, 0), (0x1234_5abc, 0xabc), (u32::MAX, 0xfff)] {
                 let mut fixture = Fixture::new();
                 fixture.gpu.objs.chan[0].err = 0;
                 fixture.gpu.objs.chan[0].chid = chid;
                 fixture.gpu.runlist[1] = runlist;
                 let expected = runlist_bits | chid_bits;
-                assert_eq!(fixture.token(), Some((expected, 0)));
+                assert_eq!(fixture.token(), Ok(Some(expected)));
                 assert_no_io(&fixture);
             }
         }
@@ -404,10 +452,10 @@ mod tests {
         fixture.gpu.boot_id = BootId(Some(nv_rs_core::gpu::chip_arch::ArchFamily::Blackwell2));
         fixture.gpu.runlist[1] = 0xb5;
         fixture.gpu.objs.chan[0].chid = 0x1abc;
-        let token = 0x4035_0abc;
-        assert_eq!(fixture.token(), Some((token, 0)));
+        let token = 0x40b5_0abc;
+        assert_eq!(fixture.token(), Ok(Some(token)));
         let expected = writes(token, TIME_HIGH, TIME_LOW);
-        assert_eq!(fixture.io.borrow().notifier, expected_image(&expected, 5));
+        assert_eq!(fixture.io.borrow().notifier, expected_image(&expected, expected.len()));
     }
 
     #[test]
@@ -424,7 +472,7 @@ mod tests {
                 } else {
                     channel.engine = engine;
                 }
-                assert_eq!(fixture.token(), Some((token, 0)),
+                assert_eq!(fixture.token(), Ok(Some(token)),
                            "group={group}, internal_slot={internal_slot}, engine={engine}");
                 assert_no_io(&fixture);
             }
@@ -445,7 +493,7 @@ mod tests {
                 6 => fixture.gpu.objs.tsg[0].engine = u32::MAX,
                 _ => unreachable!(),
             }
-            assert_eq!(fixture.token(), None, "case {case}");
+            assert_eq!(fixture.token(), Ok(None), "case {case}");
             let mut top = [0x3c; 64];
             let mut params = [0x9d; 4];
             assert_eq!(control(
@@ -480,34 +528,67 @@ mod tests {
             (0x9410, 8), (0x9400, 0x1122_3344), (0x9410, 8),
         ];
         fixture.io.borrow_mut().reads = reads.into();
-        assert_eq!(fixture.token(), Some((TOKEN, 0)));
+        assert_eq!(fixture.token(), Ok(Some(TOKEN)));
         let expected_writes = writes(TOKEN, 8, 0x1122_3344);
         let mut events: Vec<Event> = reads.into_iter().map(|(o, v)| Event::Read(o, v)).collect();
         events.extend(expected_writes.iter().map(|(o, v)| Event::Write(*o, v.clone(), 0)));
         let io = fixture.io.borrow();
         assert_eq!(io.events, events);
         assert!(io.reads.is_empty());
-        assert_eq!(io.notifier, expected_image(&expected_writes, 5));
+        assert_eq!(io.notifier, expected_image(&expected_writes, expected_writes.len()));
     }
 }
 '''
 
 
-def make_harness(objects: str, route: str, channel_image: str, gsp: str) -> str:
+def make_harness(objects: str, route: str, topology: str, gsp: str) -> str:
     _, opening, end = unique_block(objects, mask_rust(objects), r"^[ \t]*impl\s+Objects\b", "impl Objects")
     objects_impl = objects[opening + 1:end - 1]
-    engine_lookup = "\n".join(function(objects_impl, name) for name in ("chan_tsg", "channel_engine"))
+    engine_lookup = "\n".join(function(objects_impl, name) for name in ("chan", "live_chan", "chan_tsg", "channel_engine"))
+    # Use the actual topology with its mapping and doorbell policy, without
+    # pulling in that module's independent test suite.
+    topology, sep, _ = topology.partition("#[cfg(test)]\nmod tests")
+    if not sep:
+        raise ValueError("unexpected engine topology test boundary")
+    fw_helpers = "\n".join(function(gsp, name) for name in ("wr32", "wr64", "notifier_prefix_tail"))
     return (
         "// Generated from production work-submit, PTIMER, notification and control sources.\n"
         + FIXTURE
         + "\nimpl Objects {\n" + engine_lookup + "\n}\n"
-        + "\nmod nv_rs_core {\n"
-        + "pub mod gpu { pub mod chip_arch { #[derive(Clone, Copy, PartialEq, Eq)] pub enum ArchFamily { Blackwell2 } } }\n"
-        + "pub mod rmapi {\n"
-        + "pub mod status { pub struct Status(pub u32); pub const INVALID_STATE: Status = Status(0x40); }\n"
-        + "pub mod channel_image {\n" + function(channel_image, "notification") + "\n}\n}}\n"
+        + """
+mod nv_rs_core {
+    pub mod gpu {
+        pub mod chip_arch {
+            pub(crate) use crate::BootId;
+            #[derive(Clone, Copy, PartialEq, Eq)] pub enum ArchFamily { Blackwell2 }
+        }
+        pub mod class_list_gmc {
+            #[allow(dead_code)]
+            pub trait Engines {
+                fn in_fifo(&self, engine_type: u32) -> bool;
+                fn in_caps(&self, engine_type: u32) -> bool;
+            }
+        }
+        pub mod ga10x_gsp {
+"""
+        + function(gsp, "nv2080_to_rm_engine_type")
+        + "\n}\n#[allow(dead_code)] pub mod gsp_engine_topology {\n" + topology + "\n}}}\n"
+        + """
+mod fw {
+    pub const NV_NOTIFICATION_BYTES: usize = 16;
+    pub enum Error { Truncated }
+    type Result<T> = core::result::Result<T, Error>;
+    pub fn write_vram_notification_ordered(
+        _: impl FnMut(u64) -> core::result::Result<u32, ()>,
+        _: impl FnMut(u64, u32) -> core::result::Result<(), ()>,
+        _: u64, _: &[u8; NV_NOTIFICATION_BYTES],
+    ) -> core::result::Result<(), ()> {
+        panic!("system memory notifier must not route to VRAM");
+    }
+"""
+        + fw_helpers + "\n}\n"
         + "mod objs { use super::*;\n" + function(objects, "ptimer") + "\n"
-        + function(gsp, "nv2080_to_rm_engine_type") + "\n"
+        + function(objects, "write_notifier_slot") + "\n"
         + function(objects, "work_submit_token") + "\n}\n"
         + "fn control(g: &mut Ga10xGpu, client: u32, object: u32, class: u32, cmd: u32, "
         + "top: &mut [u8], params: &mut [u8]) -> Option<i32> {\n"
@@ -526,7 +607,7 @@ def main() -> int:
         harness = make_harness(
             (args.repo_root / "src/nvidia/kernel/ga10x_objects.rs").read_text(),
             (args.repo_root / "src/nvidia/kernel/gsp_route.rs").read_text(),
-            (args.repo_root / "src/nvidia/src/rmapi/channel_image.rs").read_text(),
+            (args.repo_root / "src/nvidia/src/gpu/gsp_engine_topology.rs").read_text(),
             (args.repo_root / "src/nvidia/src/gpu/ga10x_gsp.rs").read_text(),
         )
         if args.emit_only is not None:

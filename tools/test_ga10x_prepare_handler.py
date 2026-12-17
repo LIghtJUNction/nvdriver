@@ -258,6 +258,8 @@ static void mutex_lock(struct mutex *lock)
     lock->held = true;
 }
 
+/* Model the single-threaded acquire at the same admission checkpoint. */
+static void nv_rs_rmapi_lock_acquire(void) { mutex_lock(&nv_rs_rmapi_lock); }
 static void mutex_unlock(struct mutex *lock)
 {
     assert(lock == &nv_rs_rmapi_lock && lock->held);

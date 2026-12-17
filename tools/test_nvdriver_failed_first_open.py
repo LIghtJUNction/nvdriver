@@ -540,7 +540,17 @@ unsafe fn nv_rs_rmapi_node_unlock() {
     assert!(LOCKED.swap(false, Ordering::SeqCst));
     EVENTS.lock().unwrap().push(("unlock", 0));
 }
+unsafe fn nv_rs_uvm_vid_area_ending(gpu_id: u32) {
+    assert!(LOCKED.load(Ordering::SeqCst));
+    assert!(nv_rs_ga10x_runtime_stop_pending(gpu_id));
+    EVENTS.lock().unwrap().push(("uvm_end", gpu_id));
+}
 mod gsp_route {
+    pub fn unpublish_fast_semsurf_gpu(gpu_id: u32) {
+        assert!(super::LOCKED.load(super::Ordering::SeqCst));
+        assert!(super::nv_rs_ga10x_runtime_stop_pending(gpu_id));
+        super::EVENTS.lock().unwrap().push(("unpublish", gpu_id));
+    }
     pub fn forget_gpu(gpu_id: u32, gpu_nice: Option<()>) {
         assert!(gpu_nice.is_none() && super::LOCKED.load(super::Ordering::SeqCst));
         assert!(!super::nv_rs_ga10x_runtime_stop_pending(gpu_id));
@@ -651,14 +661,14 @@ fn failed_retry_preserves_owner_and_route_then_success_forgets_under_lock() {
     assert_eq!(SLOTS[0].gpu.load(Ordering::Acquire), pointer);
     assert!(nv_rs_ga10x_runtime_stop_pending(7));
     assert_eq!(*ROUTES.lock().unwrap(), vec![7]);
-    assert_eq!(*EVENTS.lock().unwrap(), vec![("lock", 0), ("teardown", 7), ("unlock", 0)]);
+    assert_eq!(*EVENTS.lock().unwrap(), vec![("lock", 0), ("uvm_end", 7), ("unpublish", 7), ("teardown", 7), ("unlock", 0)]);
     EVENTS.lock().unwrap().clear();
     TEARDOWN_ERROR.store(0, Ordering::SeqCst);
     assert_eq!(nv_rs_ga10x_retry_runtime_stop(7, -16), 0);
     assert!(SLOTS[0].gpu.load(Ordering::Acquire).is_null());
     assert_eq!(SLOTS[0].state.load(Ordering::Acquire), FREE);
     assert!(ROUTES.lock().unwrap().is_empty());
-    assert_eq!(*EVENTS.lock().unwrap(), vec![("lock", 0), ("teardown", 7), ("drop", 7), ("forget", 7), ("unlock", 0)]);
+    assert_eq!(*EVENTS.lock().unwrap(), vec![("lock", 0), ("uvm_end", 7), ("unpublish", 7), ("teardown", 7), ("drop", 7), ("forget", 7), ("unlock", 0)]);
     assert!(!LOCKED.load(Ordering::SeqCst));
 }
 #[test]
@@ -693,7 +703,7 @@ fn empty_ending_slot_still_forgets_route_after_end() {
     assert_eq!(nv_rs_ga10x_retry_runtime_stop(7, -5), 0);
     assert_eq!(SLOTS[0].state.load(Ordering::Acquire), FREE);
     assert!(ROUTES.lock().unwrap().is_empty());
-    assert_eq!(*EVENTS.lock().unwrap(), vec![("lock", 0), ("forget", 7), ("unlock", 0)]);
+    assert_eq!(*EVENTS.lock().unwrap(), vec![("lock", 0), ("uvm_end", 7), ("unpublish", 7), ("forget", 7), ("unlock", 0)]);
     assert!(gmc_tried_before(7, 0x42));
 }
 #[test]
@@ -739,13 +749,13 @@ fn successful_gmc_owner_rearms_only_after_teardown_and_preserves_other_gpu() {
     assert!(nv_rs_ga10x_runtime_stop_pending(7));
     assert!(gmc_tried_before(7, dsn));
     assert!(gmc_tried_before(8, other_dsn));
-    assert_eq!(*EVENTS.lock().unwrap(), vec![("lock", 0), ("teardown", 7), ("unlock", 0)]);
+    assert_eq!(*EVENTS.lock().unwrap(), vec![("lock", 0), ("uvm_end", 7), ("unpublish", 7), ("teardown", 7), ("unlock", 0)]);
 
     EVENTS.lock().unwrap().clear();
     TEARDOWN_ERROR.store(0, Ordering::SeqCst);
     assert_eq!(nv_rs_ga10x_retry_runtime_stop(7, -16), 0);
     assert_eq!(*EVENTS.lock().unwrap(), vec![
-        ("lock", 0), ("teardown", 7), ("rearm", 7), ("drop", 7), ("forget", 7), ("unlock", 0)
+        ("lock", 0), ("uvm_end", 7), ("unpublish", 7), ("teardown", 7), ("rearm", 7), ("drop", 7), ("forget", 7), ("unlock", 0)
     ]);
     assert!(SLOTS[0].gpu.load(Ordering::Acquire).is_null());
     assert_eq!(SLOTS[0].state.load(Ordering::Acquire), FREE);

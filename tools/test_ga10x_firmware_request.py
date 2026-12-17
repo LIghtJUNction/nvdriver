@@ -530,6 +530,11 @@ unsafe fn nv_rs_gsp_radix3_free(_: *mut c_void) {
     panic!("unexpected GMC image in the R580 fixture")
 }
 
+unsafe fn nv_rs_pci_gpu_id(pci: *mut c_void) -> u32 {
+    assert_eq!(pci as usize, 7);
+    7
+}
+
 struct Ga10xGsp {
     pci: *mut c_void,
     release: Release,
@@ -558,6 +563,8 @@ struct Ga10xGsp {
     // Inert GMC backing lets the production retirement path run in this R580 fixture.
     ucodes_radix3: Radix3,
     rm_state_monitor: DmaBuf,
+    oom_report: DmaBuf,
+    xid: VecDeque<()>,
     radix3_dma: u64,
     elem: *mut u8,
 }
@@ -575,11 +582,19 @@ impl Ga10xGsp {
             rmargs: empty, shm: empty, shm_cpu: ptr::null_mut(), shm_bytes: 0,
             sysmem_flush: empty, fmc: empty, fmc_args: empty, radix3_dma: 0,
             ucodes_radix3: unsafe { core::mem::zeroed() }, rm_state_monitor: empty,
+            oom_report: empty, xid: VecDeque::new(),
             elem: ptr::null_mut(),
         }
     }
 
     fn error(&self, _what: &[u8], _a: u64, _b: u64, _c: u64, _d: u64) {}
+    fn log_xids(&mut self, gpu: u32, drain: bool, owner: impl Fn(&()) -> Option<()>) {
+        assert_eq!(gpu, 7);
+        assert!(drain && !self.dma_open);
+        assert_eq!(owner(&()), None);
+        self.xid.clear();
+    }
+
     // The GMCAPI (615.71.09) loader is outside this fixture; `gmc` stays false here.
     fn gsprm_load_gmc(&mut self) -> Result<(), i32> {
         panic!("GMC GSP-RM load is outside this firmware-request fixture")
@@ -714,9 +729,11 @@ fn clear_faults() {
 }
 
 fn assert_final_retirement(gpu: &mut Ga10xGsp, expected: &[u64]) {
+    gpu.xid.push_back(());
     assert_eq!(gpu.retire_host_backing(), Ok(()));
     assert_eq!(gpu.retire_host_backing(), Ok(()));
     assert!(gpu.pending_booters.is_null() && !gpu.dma_open);
+    assert!(gpu.xid.is_empty(), "final retirement must drain queued Xids");
     STATE.with(|cell| {
         let state = cell.borrow();
         assert!(state.buffers.is_empty() && state.mapped_buffers.is_empty());
