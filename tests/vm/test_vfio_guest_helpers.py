@@ -848,6 +848,25 @@ class AcpiPr3AndStockKmodsTests(unittest.TestCase):
         import inspect
         self.assertNotIn('"reports/vfio-guest-', inspect.getsource(vfio._main))
 
+    def test_streaming_does_not_forward_host_stdin(self) -> None:
+        with tempfile.TemporaryDirectory() as td, tempfile.TemporaryFile() as inherited:
+            inherited.write(b"host input must not reach the guest")
+            inherited.seek(0)
+            real_popen = subprocess.Popen
+
+            def popen_with_host_input(*args, **kwargs):
+                # Model a caller with readable stdin without changing the test process's fd 0.
+                kwargs.setdefault("stdin", inherited)
+                return real_popen(*args, **kwargs)
+
+            log = Path(td) / "serial.log"
+            cmd = [sys.executable, "-c", "import sys; print(repr(sys.stdin.buffer.read()))"]
+            with mock.patch.object(vfio.subprocess, "Popen", side_effect=popen_with_host_input):
+                out, rc, timed_out = vfio.run_qemu_streaming(cmd, log, 5.0)
+            self.assertEqual((rc, timed_out), (0, False))
+            self.assertEqual(out, "b''\n")
+            self.assertEqual(log.read_text(), out)
+
     def test_stream_log_is_created_exclusively(self) -> None:
         with tempfile.TemporaryDirectory() as td:
             log = Path(td) / "s.log"

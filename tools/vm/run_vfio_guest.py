@@ -2392,6 +2392,7 @@ def run_qemu_streaming(
                 flag.check()
             proc = subprocess.Popen(
                 list(cmd),
+                stdin=subprocess.DEVNULL,  # unattended guest; do not forward host input
                 stdout=subprocess.PIPE,
                 stderr=subprocess.STDOUT,
                 pass_fds=tuple(pass_fds),  # e.g. the PCI lock fds: held as long as QEMU lives
