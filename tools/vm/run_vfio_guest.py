@@ -961,6 +961,14 @@ def lock_pci(bdf: str, sys_root: Path = Path("/sys")) -> int:
     path = sys_root / "bus/pci/devices" / bdf
     try:
         fd = os.open(path, os.O_RDONLY | os.O_DIRECTORY | os.O_CLOEXEC)
+        # A closed standard stream may have been reused by open(). Child
+        # stdio redirection must never replace the descriptor holding our lock.
+        if fd < 3:
+            try:
+                preserved = fcntl.fcntl(fd, fcntl.F_DUPFD_CLOEXEC, 3)
+            finally:
+                os.close(fd)
+            fd = preserved
     except OSError as exc:
         raise ValueError(f"cannot open {path} to lock it: {exc.strerror}") from exc
     try:
