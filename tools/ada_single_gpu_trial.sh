@@ -410,15 +410,17 @@ offline_gate() {
 # unstaged modifications to those exact paths for the key; staging, deletion, other
 # reports and source changes still mark it dirty. Gate reuse still requires raw clean status.
 gate_key() {
-    local rev status krel
-    rev=$(git -C "$REPO" describe --always --abbrev=12) || return 1
+    local rev status krel state=clean
+    # Use the full commit ID, not a tag or abbreviated description. The versioned
+    # key also prevents ambiguous legacy validate.ok records from being reused.
+    rev=$(git -C "$REPO" rev-parse --verify HEAD) || return 1
     status=$(git -C "$REPO" status --porcelain --untracked-files=normal) || return 1
     status=$(printf '%s\n' "$status" | sed -E \
         -e '/^ M reports\/(gpu-arch-production-codegen|kernel-module-codegen-validation|native-path-codegen-validation|vm-rust-object-validation)\.json$/d' \
         -e '/^ M reports\/vm-adapter(-iommu)?-(serial\.log|validation\.json)$/d') || return 1
-    [ -z "$status" ] || rev="$rev-dirty"
+    [ -z "$status" ] || state=dirty
     krel=$(uname -r) || return 1
-    echo "$rev $krel"
+    printf 'v2:%s:%s %s\n' "$rev" "$state" "$krel"
 }
 
 worst_case_minutes() {

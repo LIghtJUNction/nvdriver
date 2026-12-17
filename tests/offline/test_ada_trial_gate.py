@@ -7,6 +7,8 @@ import subprocess
 import tempfile
 import unittest
 
+from git_isolation import isolate_git_env
+
 SCRIPT = Path(__file__).resolve().parents[2] / "tools/ada_single_gpu_trial.sh"
 REPORTS = (
     "gpu-arch-production-codegen.json",
@@ -22,6 +24,7 @@ REPORTS = (
 
 class TestAdaTrialGate(unittest.TestCase):
     def setUp(self):
+        isolate_git_env(self)
         tmp = tempfile.TemporaryDirectory()
         self.addCleanup(tmp.cleanup)
         self.repo = Path(tmp.name) / "repo"
@@ -79,6 +82,31 @@ class TestAdaTrialGate(unittest.TestCase):
     def test_clean_tree_reuses_successful_gate(self):
         self.shell("offline_gate", refresh="0")
         self.shell("offline_gate", refresh="0")
+        self.assertEqual((self.prep / "calls").read_text().splitlines(), ["run"])
+
+    def test_dirty_tag_cannot_match_clean_successor(self):
+        self.git("-c", "user.name=Fixture", "-c", "user.email=fixture@example.invalid",
+                 "-c", "tag.gpgSign=false", "tag", "-am", "first", "fixture-v1")
+        source = self.repo / "source.txt"
+        source.write_text("dirty predecessor\n")
+        self.shell("offline_gate", refresh="0")
+        previous = self.key()
+        source.write_text("clean successor\n")
+        self.git("add", "--", "source.txt")
+        self.git("-c", "user.name=Fixture", "-c", "user.email=fixture@example.invalid",
+                 "-c", "commit.gpgsign=false", "commit", "-qm", "successor")
+        self.git("-c", "user.name=Fixture", "-c", "user.email=fixture@example.invalid",
+                 "-c", "tag.gpgSign=false", "tag", "-am", "second", "fixture-v1-dirty")
+        self.assertNotEqual(self.key(), previous)
+        self.shell("offline_gate", refresh="0")
+        self.assertEqual((self.prep / "calls").read_text().splitlines(), ["run", "run"])
+
+    def test_legacy_cache_is_not_reused(self):
+        old = self.git("describe", "--always", "--abbrev=12").strip()
+        kernel = subprocess.check_output(["uname", "-r"], text=True).strip()
+        (self.prep / "validate.ok").write_text(f"passed {old} {kernel}\n")
+        self.shell("offline_gate", refresh="0")
+        self.assertTrue((self.prep / "calls").exists())
         self.assertEqual((self.prep / "calls").read_text().splitlines(), ["run"])
 
     def test_source_and_other_report_changes_stay_dirty(self):
