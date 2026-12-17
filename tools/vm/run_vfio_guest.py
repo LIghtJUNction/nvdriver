@@ -759,8 +759,8 @@ def ensure_all_vfio_bound(
 
     The plans are rebuilt here, under the caller's locks; if they differ from `expect_plans` (the
     ones the lock set was derived from) nothing is touched. `flag` is read before every device: a
-    signal finishes the device being switched, then raises Interrupted, so no further GPU is unbound
-    or bound. `record` receives {bdf, before, after} per device (appended before the switch, `after`
+    signal before PCI writes stops the switch at the next check, including after module loading.
+    Once PCI writes start, the current device is finished before the next device's signal check. `record` receives {bdf, before, after} per device (appended before the switch, `after`
     filled when it ends), which the report publishes. Nothing is ever rebound to the old driver."""
     plans = validate_vfio_targets(bdfs, force_unbind=force_unbind, sys_root=sys_root, audio_bdfs=audio_bdfs)
     separate_audio = {aud for bdf, aud in (audio_bdfs or {}).items()
@@ -771,6 +771,8 @@ def ensure_all_vfio_bound(
             bound_driver(d, sys_root=sys_root) != "vfio-pci" for plan in plans for d in plan):
         if taint_file is not None:  # validation ran since the caller's check: no module load after an oops
             check_oops_taint(taint_file, "loading vfio-pci", record)
+        if flag is not None:
+            flag.check()
         sh("modprobe vfio-pci")  # a failure here must leave every card on its host driver, so it comes before the first unbind
     for bindable in plans:
         for dev in bindable:
@@ -792,6 +794,8 @@ def ensure_all_vfio_bound(
                     sh("modprobe vfio-pci")
                     if taint_file is not None:
                         check_oops_taint(taint_file, f"unbinding {dev}", record)
+                    if flag is not None:
+                        flag.check()
                     if not bind_entry.exists():
                         raise RuntimeError(f"vfio-pci has no bind entry ({bind_entry}) after modprobe; {dev} was not unbound")
                 if drv is not None:

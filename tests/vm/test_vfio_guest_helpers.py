@@ -2656,6 +2656,52 @@ class RunDirectoryDesignTests(unittest.TestCase):
             self.assertEqual(record[0]["before"], "nouveau")
             self.assertTrue(calls and not any("0000:27:00.0" in c for c in calls))  # the finished device was completed, the next untouched
 
+    def test_signal_during_validation_skips_vfio_preload(self) -> None:
+        with tempfile.TemporaryDirectory() as td:
+            sysfs = Path(td)
+            self._two_gpus(sysfs)
+            (sysfs / "bus/pci/drivers/vfio-pci/bind").unlink()
+            (sysfs / "bus/pci/drivers/vfio-pci").rmdir()
+            bdf = "0000:26:00.0"
+            flag = vfio.SignalFlag()
+            record: list = []
+            validate = vfio.validate_vfio_targets
+
+            def interrupted_validation(*a, **k):
+                plans = validate(*a, **k)
+                flag.signum = signal.SIGTERM
+                return plans
+
+            with mock.patch.object(vfio, "validate_vfio_targets", interrupted_validation), mock.patch.object(vfio, "sh") as sh:
+                with self.assertRaises(vfio.Interrupted):
+                    vfio.ensure_all_vfio_bound([bdf], sys_root=sysfs, flag=flag, record=record)
+                sh.assert_not_called()
+            self.assertEqual(record, [])
+            self.assertEqual(vfio.bound_driver(bdf, sys_root=sysfs), "nouveau")
+
+    def test_signal_during_fallback_modprobe_skips_pci_writes(self) -> None:
+        with tempfile.TemporaryDirectory() as td:
+            sysfs = Path(td)
+            self._two_gpus(sysfs)
+            bind = sysfs / "bus/pci/drivers/vfio-pci/bind"
+            bind.unlink()
+            bdf = "0000:26:00.0"
+            flag = vfio.SignalFlag()
+            calls: list = []
+            record: list = []
+
+            def fake_sh(cmd, *a, **k):
+                calls.append(cmd)
+                if cmd == "modprobe vfio-pci":
+                    bind.write_text("")
+                    flag.signum = signal.SIGTERM
+
+            with mock.patch.object(vfio, "sh", fake_sh):
+                with self.assertRaises(vfio.Interrupted):
+                    vfio.ensure_all_vfio_bound([bdf], sys_root=sysfs, flag=flag, record=record)
+            self.assertEqual(calls, ["modprobe vfio-pci"])
+            self.assertEqual(record, [{"bdf": bdf, "before": "nouveau", "after": "nouveau"}])
+
     def test_a_plan_that_changed_under_the_locks_touches_nothing(self) -> None:
         with tempfile.TemporaryDirectory() as td:
             sysfs = Path(td)
