@@ -224,7 +224,10 @@ def stage_stock_modules(override: Optional[Path], kver: str, dst_dir: Path,
             for name, fname in found.items():
                 if fname is not None:
                     ko = stage_kmod(Path(fname), dst_dir, name, dir_fd=dfd, trusted_owner=bool(override))
-                    mods[ko.name] = file_sha256(str(ko))
+                    digest = file_sha256(str(ko))
+                    if digest is None:
+                        raise ValueError(f"{ko}: cannot hash staged stock module")
+                    mods[ko.name] = digest
         finally:
             os.close(dfd)
         return {"source": "override" if override else "default", "dir": str(d), "modules": mods,
@@ -2954,6 +2957,9 @@ def _main(flag: SignalFlag, sys_root: Path = Path("/sys"), taint_file: Path = Pa
         rust_ko=out_dir / "rust/nvidia_rs.ko" if rust_module else None,
         require_uvm=args.require_uvm or args.cmd == DEFAULT_GUEST_CMD,  # only a custom --cmd may go without UVM
     )
+    kernel_sha256 = file_sha256(str(vmlinuz_path))
+    if kernel_sha256 is None:
+        ap.error(f"{vmlinuz_path}: cannot hash staged guest kernel (nothing was locked or unbound)")
     stock_version = stock["version"] if stock else None
     if stock and not stock["uvm_loaded"]:
         print("NOTE: nvidia-uvm.ko is not in the chosen stock module directory; the guest runs WITHOUT UVM "
@@ -3037,7 +3043,7 @@ def _main(flag: SignalFlag, sys_root: Path = Path("/sys"), taint_file: Path = Pa
             "hole64_gb": hole64_gb,
             "pcie_switch": bool(use_pcie_switch(bdfs)),
             "guest_devices": guest_devices(qemu_cmd, str(rom_copy) if rom_copy else None),
-            "kernel_sha256": file_sha256(str(vmlinuz_path)),
+            "kernel_sha256": kernel_sha256,
             "tree": tree_identity(),
             "ignored_inputs": ignored_inputs(),
             "host_userspace": host_userspace_digests(),

@@ -810,6 +810,19 @@ class AcpiPr3AndStockKmodsTests(unittest.TestCase):
             self.assertEqual(rec, {"source": "override", "dir": str(src_dir), "version": "580.1", "uvm_loaded": True,
                                    "modules": {"nvidia.ko": hashlib.sha256(b"NVKO").hexdigest(),
                                                "nvidia-uvm.ko": hashlib.sha256(b"UVMKO").hexdigest()}})
+    def test_unreadable_staged_stock_module_is_refused(self) -> None:
+        real_hash = vfio.file_sha256
+        for name in ("nvidia.ko", "nvidia-uvm.ko"):
+            with self.subTest(name=name), tempfile.TemporaryDirectory() as td:
+                src = Path(td) / "src"
+                src.mkdir()
+                (src / "nvidia.ko").write_bytes(b"NV")
+                (src / "nvidia-uvm.ko").write_bytes(b"UVM")
+                with mock.patch.object(vfio, "module_version", return_value="580.1"), \
+                        mock.patch.object(vfio, "file_sha256", side_effect=lambda p: None if Path(p).name == name else real_hash(p)):
+                    with self.assertRaisesRegex(ValueError, re.escape(name) + ": cannot hash staged stock module"):
+                        vfio.stage_stock_modules(src, "x", Path(td) / "dst")
+
     def test_stage_stock_modules_requires_nvidia_ko_and_never_falls_back_from_an_override(self) -> None:
         with tempfile.TemporaryDirectory() as td:
             src_dir = Path(td) / "src"
@@ -1981,6 +1994,21 @@ class MainEndToEndTests(unittest.TestCase):
                 self.assertEqual(report["config"]["ram_mb"], want)
                 self.assertEqual(self.calls["qemu_build"][1]["cpu"], "host,phys-bits=39")
                 self.assertEqual(report["config"]["cpu_effective"], "host,phys-bits=39")
+
+    def test_unreadable_staged_kernel_refuses_before_lock_or_unbind(self) -> None:
+        real_hash = vfio.file_sha256
+        with mock.patch.object(vfio, "file_sha256", side_effect=lambda p: None if Path(p).name == "vmlinuz" else real_hash(p)), \
+                mock.patch.object(vfio, "lock_all", wraps=vfio.lock_all) as lock, \
+                mock.patch.object(vfio, "use_pcie_switch", return_value=False), \
+                mock.patch.dict(vfio._PREPARE, clear=True), contextlib.redirect_stderr(io.StringIO()) as err:
+            rc, report, drivers, ran, steps = self._run()
+        self.assertEqual(rc, 2)
+        self.assertIn("cannot hash staged guest kernel", err.getvalue())
+        self.assertEqual(report["phase"], "prepare")
+        self.assertFalse(ran)
+        self.assertEqual(steps, [])
+        self.assertEqual(drivers, {b: "nouveau" for b in self.BDFS})
+        lock.assert_not_called()
 
     def test_a_wrong_expected_stock_version_refuses_before_any_lock_or_unbind(self) -> None:
         rc, report, drivers, qemu_ran, steps = self._run(stock_module=True, extra_argv=("--driver", "stock", "--expect-stock-version", "999.0"))
