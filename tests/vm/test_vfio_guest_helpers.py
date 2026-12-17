@@ -1584,7 +1584,8 @@ class MainEndToEndTests(unittest.TestCase):
              signal_after: float = 0.0, trees=None, extra_argv=(), stock_module: bool = False,
              ram_mb: str = "", cpu: str = "host",
              taint: str = "0", taint_after_build: str = "", userspace=None,
-             taint_on_bind: str = "", with_audio: bool = False, taint_after_qemu: str = ""):
+             taint_on_bind: str = "", with_audio: bool = False, taint_after_qemu: str = "",
+             through_main: bool = False):
         td = Path(tempfile.mkdtemp())
         self.addCleanup(shutil.rmtree, td, True)
         sysfs, repo, ran = td / "sys", td / "repo", td / "qemu-ran"
@@ -1690,7 +1691,18 @@ class MainEndToEndTests(unittest.TestCase):
                     flag.signum = signal.SIGTERM
                 threading.Thread(target=_when_started, daemon=True).start()
             try:
-                rc = vfio._main(flag, sysfs, td / "taint")
+                if through_main:
+                    real_main = vfio._main
+                    with mock.patch.object(vfio, "SignalFlag", return_value=flag), \
+                            mock.patch.object(vfio, "_main", lambda f: real_main(f, sysfs, td / "taint")):
+                        rc = vfio.main()
+                else:
+                    rc = vfio._main(flag, sysfs, td / "taint")
+            except OSError as exc:
+                if not through_main:
+                    raise
+                calls["prepare_exception"] = exc
+                rc = 1
             except SystemExit as exc:
                 rc = exc.code
             except (subprocess.CalledProcessError, RuntimeError):
@@ -1701,6 +1713,33 @@ class MainEndToEndTests(unittest.TestCase):
         drivers = {b: vfio.bound_driver(b, sys_root=sysfs) for b in bdfs}
         calls.update(ensure=ens.call_args, stream=stream.call_args, lifecycle=lifecycle.call_args, sysfs=sysfs, td=td)
         return rc, report, drivers, ran.exists(), steps
+
+    def test_prepare_directory_fsync_failure_finalizes_visible_started_report(self) -> None:
+        self.addCleanup(vfio._PREPARE.clear)
+        vfio._PREPARE.clear()
+        real_fsync = os.fsync
+        injected = []
+
+        def fail_first_report_directory_sync(fd):
+            path = Path(os.readlink(f"/proc/self/fd/{fd}")) / "report.json"
+            if not injected and path.is_file():
+                if json.loads(path.read_text())["state"] == "started":
+                    injected.append(path)
+                    raise OSError(errno.EIO, "injected directory fsync failure")
+            return real_fsync(fd)
+
+        with mock.patch.object(vfio.os, "fsync", fail_first_report_directory_sync):
+            rc, report, drivers, qemu_ran, steps = self._run(through_main=True)
+        self.assertEqual(len(injected), 1)
+        self.assertEqual(self.calls["prepare_exception"].errno, errno.EIO)
+        self.assertNotEqual(rc, 0)
+        self.assertEqual((report["phase"], report["state"], report["passed"]), ("prepare", "refused", False))
+        self.assertIn("injected directory fsync failure", report["error"])
+        self.assertEqual((qemu_ran, steps), (False, []))
+        self.assertEqual(drivers, {b: "nouveau" for b in self.BDFS})
+        self.assertIsNone(self.calls["ensure"])
+        self.assertNotIn("initramfs", self.calls)
+        self.assertEqual(vfio._PREPARE, {})
 
     def test_all_devices_bind_qemu_passes_and_the_report_says_passed(self) -> None:
         rc, report, drivers, qemu_ran, _ = self._run()
