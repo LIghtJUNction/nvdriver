@@ -298,6 +298,12 @@ if [ "$BIND_DEV_NODES" = "1" ]; then
   fi
 fi
 
+# Stage Ada firmware under the lifecycle lock, before stopping any service.
+if [ "$EXTRACT_FIRMWARE" = "1" ]; then
+  source tools/stage_ad102_firmware.sh
+  stage_ad102_firmware /sys/bus/pci/devices /usr/src /lib/firmware "$MODPROBE_ARGS"
+fi
+
 sudo install -Dm0755 tools/nvdriverctl /usr/local/bin/nvdriverctl
 for script in dev_mode.sh dev_health.sh dev_reload.sh dev_reload_state.py bind_dev_nodes.sh; do
   sudo install -Dm0755 "tools/$script" "/usr/local/share/nvdriver/tools/$script"

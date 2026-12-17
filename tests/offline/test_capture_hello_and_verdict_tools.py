@@ -3,14 +3,41 @@
 from __future__ import annotations
 
 import importlib.util
+import json
 import os
 from pathlib import Path
+import shutil
 import subprocess
 import sys
 import tempfile
+import textwrap
+import time
 import unittest
 
 ROOT = Path(__file__).resolve().parents[2]
+CAPTURE_ENV_KEYS = {
+    "CAPTURE_ALLOW_WORKLOAD_FAIL",
+    "CAPTURE_BUILD_DIR",
+    "CAPTURE_ROOT",
+    "CAPTURE_SUDO",
+    "CAPTURE_TIMEOUT",
+    "NV_CAPTURE_ALLOW_WORKLOAD_FAIL",
+    "NV_CAPTURE_BUILD_DIR",
+    "NV_CAPTURE_LIBRARY_PATH",
+    "NV_CAPTURE_PCI_BUS_ID",
+    "NV_CAPTURE_ROOT",
+    "NV_RS_CAPTURE_BDF",
+    "NV_RS_DEV_RELOAD_BDF",
+    "NV_RS_REPLAY_GOLDEN",
+    "NV_CAPTURE_UVM_ABI",
+    "STOCK_SRC",
+}
+
+
+def capture_env(**overrides: str) -> dict[str, str]:
+    env = {key: value for key, value in os.environ.items() if key not in CAPTURE_ENV_KEYS}
+    env.update(overrides)
+    return env
 
 
 def load_module(name: str, rel_path: str):
@@ -85,7 +112,7 @@ class TestCaptureAndReplayScripts(unittest.TestCase):
             command = commands / name
             command.write_text("#!/bin/sh\nprintf '%s\\n' \"${0##*/}\" >> blocked-commands\nexit 99\n")
             command.chmod(0o755)
-        env = {**os.environ, "PATH": str(commands) + os.pathsep + os.defpath}
+        env = capture_env(PATH=str(commands) + os.pathsep + os.defpath)
         env.pop("NV_RS_DEV_RELOAD_BDF", None)
         env.pop("NV_RS_CAPTURE_BDF", None)
         return str(script), env
@@ -157,6 +184,7 @@ class TestCaptureAndReplayScripts(unittest.TestCase):
                 artifact.chmod(0o644)
             ok = subprocess.run(
                 ["sh", tmp_script, "run", "sub/ok_case", "--", "sh", "-c", "echo hi"],
+                env=capture_env(),
                 capture_output=True,
                 text=True,
             )
@@ -170,6 +198,66 @@ class TestCaptureAndReplayScripts(unittest.TestCase):
                 mode = (tmp_root / f"captures/sub/ok_case.{suffix}").stat().st_mode & 0o777
                 self.assertEqual(mode, 0o600, f"ok_case.{suffix} mode={mode:o}")
 
+            # A caller can isolate one invocation's artifacts.  The preload
+            # library stays under the trusted checkout and is removed afterward.
+            private_root = tmp_root / "private-run"
+            isolated = subprocess.run(
+                ["sh", tmp_script, "run", "isolated", "--", "sh", "-c", "echo isolated"],
+                env=capture_env(NV_CAPTURE_ROOT=str(private_root)),
+                capture_output=True,
+                text=True,
+            )
+            self.assertEqual(isolated.returncode, 0, isolated.stdout + isolated.stderr)
+            self.assertFalse((tmp_root / "captures" / "isolated.jsonl").exists())
+            for suffix in ("jsonl", "stdout", "stderr", "verdict"):
+                artifact = private_root / f"isolated.{suffix}"
+                self.assertTrue(artifact.is_file(), artifact)
+                self.assertEqual(artifact.stat().st_mode & 0o777, 0o600)
+            self.assertFalse((private_root / ".build").exists())
+            self.assertEqual(list((tmp_root / "captures/.build").glob("run.*")), [])
+
+            # Artifact-root names are ordinary file-system paths, not LD_PRELOAD
+            # values.  Spaces, colons, dollar tokens, and a trailing newline are
+            # therefore preserved rather than interpreted or trimmed.
+            for index, special_root in enumerate((
+                tmp_root / "private run",
+                tmp_root / "private:root",
+                tmp_root / "$ORIGIN",
+                tmp_root / "${LIB}",
+                tmp_root / "$PLATFORM",
+                Path(str(tmp_root / "trailing\nroot")),
+            )):
+                name = f"special-{index}"
+                special = subprocess.run(
+                    ["sh", tmp_script, "run", name, "--", "true"],
+                    env=capture_env(NV_CAPTURE_ROOT=str(special_root)),
+                    capture_output=True,
+                    text=True,
+                )
+                self.assertEqual(
+                    special.returncode, 0,
+                    special.stdout + special.stderr,
+                )
+                self.assertTrue((special_root / f"{name}.jsonl").is_file())
+
+            # The checkout's build path is the LD_PRELOAD value, so it remains
+            # subject to loader delimiter and token restrictions.
+            space_checkout = tmp_root / "checkout with space"
+            space_tools = space_checkout / "tools/ioctl_capture"
+            space_tools.mkdir(parents=True)
+            for name in ("capture_stock.sh", "nv_ioctl_capture.c"):
+                (space_tools / name).write_text(
+                    (tmp_root / "tools/ioctl_capture" / name).read_text()
+                )
+            unsafe_build = subprocess.run(
+                ["sh", str(space_tools / "capture_stock.sh"), "run", "unsafe", "--", "true"],
+                env=capture_env(),
+                capture_output=True,
+                text=True,
+            )
+            self.assertEqual(unsafe_build.returncode, 2, unsafe_build.stdout + unsafe_build.stderr)
+            self.assertIn("loader-incompatible capture build path", unsafe_build.stderr)
+
             # A refused rerun must preserve the previous capture diagnostics.
             for suffix in ("jsonl", "stdout", "stderr", "verdict"):
                 artifact = tmp_root / f"captures/sub/preflight_case.{suffix}"
@@ -177,7 +265,7 @@ class TestCaptureAndReplayScripts(unittest.TestCase):
                 artifact.chmod(0o644)
             refused = subprocess.run(
                 ["sh", tmp_script, "run", "sub/preflight_case", "--", "true"],
-                env={**os.environ, "CAPTURE_TIMEOUT": "0"},
+                env=capture_env(CAPTURE_TIMEOUT="0"),
                 capture_output=True,
                 text=True,
             )
@@ -189,6 +277,7 @@ class TestCaptureAndReplayScripts(unittest.TestCase):
 
             fail = subprocess.run(
                 ["sh", tmp_script, "run", "sub/fail_case", "--", "sh", "-c", "exit 7"],
+                env=capture_env(),
                 capture_output=True,
                 text=True,
             )
@@ -201,7 +290,7 @@ class TestCaptureAndReplayScripts(unittest.TestCase):
             # NV_CAPTURE_ALLOW_WORKLOAD_FAIL=1 permits ordinary non-zero workload exits when
             # ioctl records were captured, but keeps sudo failures, empty captures (0 records),
             # launch errors (126/127), and timeouts (124) fatal.
-            allow_env = {**os.environ, "NV_CAPTURE_ALLOW_WORKLOAD_FAIL": "1"}
+            allow_env = capture_env(NV_CAPTURE_ALLOW_WORKLOAD_FAIL="1")
             allowed = subprocess.run(
                 [
                     "sh",
@@ -232,7 +321,8 @@ class TestCaptureAndReplayScripts(unittest.TestCase):
 
             sudo_fail = subprocess.run(
                 ["sh", tmp_script, "run", "sub/sudo_fail", "--", "true"],
-                env={**allow_env, "CAPTURE_SUDO": "false"},
+                env=capture_env(
+                    NV_CAPTURE_ALLOW_WORKLOAD_FAIL="1", CAPTURE_SUDO="false"),
                 capture_output=True,
                 text=True,
             )
@@ -257,6 +347,53 @@ class TestCaptureAndReplayScripts(unittest.TestCase):
                 (tmp_root / "captures/sub/timeout_case.verdict").read_text(),
                 "exit=124 records=0\n")
 
+            # A verdict-persistence failure must not replace a timeout status:
+            # the caller still needs the timeout to gate module restoration.
+            fake_bin = tmp_root / "fake-bin"
+            fake_bin.mkdir()
+            real_chmod = shutil.which("chmod")
+            self.assertIsNotNone(real_chmod)
+            fake_chmod = fake_bin / "chmod"
+            fake_chmod.write_text(
+                "#!/bin/sh\n"
+                "if [ -n \"${FAKE_CHMOD_FAIL_MARKER:-}\" ] && "
+                "[ -e \"$FAKE_CHMOD_FAIL_MARKER\" ]; then\n"
+                "  for arg in \"$@\"; do\n"
+                "    case \"$arg\" in\n"
+                "    */status_verdict.verdict) exit 1 ;;\n"
+                "    esac\n"
+                "  done\n"
+                "fi\n"
+                f"exec {real_chmod} \"$@\"\n"
+            )
+            fake_chmod.chmod(0o755)
+            chmod_marker = tmp_root / "chmod-failure.enabled"
+            status_preserved = subprocess.run(
+                [
+                    "sh",
+                    tmp_script,
+                    "run",
+                    "sub/status_verdict",
+                    "--",
+                    "sh",
+                    "-c",
+                    'touch "$FAKE_CHMOD_FAIL_MARKER"; exec sleep 5',
+                ],
+                env=capture_env(
+                    PATH=f"{fake_bin}:{os.environ['PATH']}",
+                    CAPTURE_TIMEOUT="1",
+                    FAKE_CHMOD_FAIL_MARKER=str(chmod_marker),
+                    NV_CAPTURE_ALLOW_WORKLOAD_FAIL="1",
+                ),
+                capture_output=True,
+                text=True,
+            )
+            self.assertEqual(
+                status_preserved.returncode, 124,
+                status_preserved.stdout + status_preserved.stderr,
+            )
+            self.assertIn("could not persist the capture verdict", status_preserved.stderr)
+
             for bad_timeout in ("--help", "0", "00", "000", "-5", "abc"):
                 bad_to = subprocess.run(
                     ["sh", tmp_script, "run", "sub/bad_timeout", "--", "true"],
@@ -266,6 +403,180 @@ class TestCaptureAndReplayScripts(unittest.TestCase):
                 )
                 self.assertEqual(bad_to.returncode, 2, f"timeout={bad_timeout!r}: {bad_to.stdout}{bad_to.stderr}")
 
+    def test_capture_signal_traps_preserve_signal_status(self) -> None:
+        source = (ROOT / "tools/ioctl_capture/capture_stock.sh").read_text()
+        self.assertIn("trap 'exit 129' 1", source)
+        self.assertIn("trap 'exit 130' 2", source)
+        self.assertIn("trap 'exit 143' 15", source)
+        self.assertNotIn("trap 'exit 2' 1 2 15", source)
+
+    def test_replay_live_uses_run_specific_artifacts_and_lock(self) -> None:
+        source = (ROOT / "tools/ioctl_capture/replay_live.sh").read_text()
+        self.assertIn('flock -n 9', source)
+        self.assertIn('mktemp -d "$PWD/captures/$CAPTURE_DIR/replay.XXXXXX"', source)
+        self.assertIn('NV_CAPTURE_ROOT="$run_dir"', source)
+        self.assertNotIn('NV_CAPTURE_BUILD_DIR', source)
+        self.assertNotIn('captures/ours/$name.jsonl', source)
+
+    def test_replay_live_serializes_handoff_and_survives_parent_exit(self) -> None:
+        with tempfile.TemporaryDirectory() as td:
+            root = Path(td)
+            tool_dir = root / "tools/ioctl_capture"
+            tool_dir.mkdir(parents=True)
+            (root / "captures/golden").mkdir(parents=True)
+            (root / "captures/golden/stock-620.73.04.json").write_text("{}\n")
+            (root / "tools/cuda_preflight.py").write_text(
+                "def load_golden(path): return {'error': None, 'driver': 'stock 620.73.04'}\n"
+                "def stock_version(driver): return '620.73.04'\n")
+            (root / "tools/fake-nvidia-rs").mkdir()
+            (root / "tools/dev_health.sh").write_text("#!/bin/sh\nexit 0\n")
+
+            source = (ROOT / "tools/ioctl_capture/replay_live.sh").read_text()
+            source = source.replace("/sys/module/nvidia_rs", str(root / "tools/fake-nvidia-rs"))
+            script = tool_dir / "replay_live.sh"
+            script.write_text(source)
+
+            (tool_dir / "capture_stock.sh").write_text(textwrap.dedent("""\
+                #!/bin/sh
+                set -eu
+                [ "$1" = "run" ] || exit 2
+                name=$2
+                shift 2
+                [ "$1" = "--" ] && shift
+                capture_root=${NV_CAPTURE_ROOT:?}
+                mkdir -p "$capture_root"
+                printf '{}\\n' > "$capture_root/$name.jsonl"
+                : > "$capture_root/$name.stdout"
+                : > "$capture_root/$name.stderr"
+                printf 'exit=0 records=1\\n' > "$capture_root/$name.verdict"
+                if [ -n "${FAKE_CAPTURE_RELEASE:-}" ]; then
+                    trap '' HUP TERM INT
+                    : > "$FAKE_CAPTURE_MARKER"
+                    waited=0
+                    while [ ! -e "$FAKE_CAPTURE_RELEASE" ]; do
+                        waited=$((waited + 1))
+                        if [ "$waited" -gt 10 ]; then
+                            echo "fake capture release watchdog expired" >&2
+                            exit 99
+                        fi
+                        sleep 1
+                    done
+                    : > "$FAKE_CAPTURE_DONE"
+                fi
+                """))
+            (tool_dir / "replay_diff.py").write_text(textwrap.dedent("""\
+                #!/usr/bin/env python3
+                import json
+                import os
+                from pathlib import Path
+                import sys
+
+                update = sys.argv[1] == "update-baselines"
+                if update:
+                    folder = Path(sys.argv[3])
+                    candidates = [folder / (name + ".jsonl") for name in ("nvidia-smi-L", "nvidia-smi", "cuda-basic")]
+                else:
+                    candidates = [Path(sys.argv[4])]
+                for candidate in candidates:
+                    verdict = candidate.with_suffix(".verdict")
+                    if not verdict.is_file():
+                        raise SystemExit(f"missing verdict for {candidate}")
+                    record = {"candidate": str(candidate), "verdict": str(verdict), "update": update}
+                    with open(os.environ["FAKE_DIFF_LOG"], "a") as log:
+                        log.write(json.dumps(record) + "\\n")
+                """))
+
+            diff_log = root / "diff.jsonl"
+            normal = subprocess.run(
+                ["sh", str(script), "--update"],
+                cwd=root,
+                env=capture_env(FAKE_DIFF_LOG=str(diff_log)),
+                capture_output=True,
+                text=True,
+                timeout=10,
+            )
+            self.assertEqual(normal.returncode, 0, normal.stdout + normal.stderr)
+            records = [json.loads(line) for line in diff_log.read_text().splitlines()]
+            self.assertEqual(len(records), 3)
+            for record in records:
+                candidate = Path(record["candidate"])
+                verdict = Path(record["verdict"])
+                self.assertTrue(candidate.is_file())
+                self.assertTrue(verdict.is_file())
+                self.assertEqual(candidate.parent, verdict.parent)
+                self.assertTrue(candidate.parent.name.startswith("replay."))
+                self.assertTrue(record["update"])
+
+            marker = root / "capture.started"
+            done = root / "capture.done"
+            release = root / "capture.release"
+            block_env = capture_env(
+                FAKE_CAPTURE_RELEASE=str(release),
+                FAKE_CAPTURE_MARKER=str(marker),
+                FAKE_CAPTURE_DONE=str(done),
+                FAKE_DIFF_LOG=str(root / "blocked-diff.jsonl"),
+            )
+            first = None
+            try:
+                with (root / "first.stdout").open("w") as stdout, \
+                        (root / "first.stderr").open("w") as stderr:
+                    first = subprocess.Popen(
+                        ["sh", str(script)],
+                        cwd=root,
+                        env=block_env,
+                        stdout=stdout,
+                        stderr=stderr,
+                    )
+                    deadline = time.monotonic() + 5
+                    while not marker.exists() and time.monotonic() < deadline:
+                        time.sleep(0.02)
+                    self.assertTrue(marker.exists(), "fake capture did not start")
+
+                    overlap = subprocess.run(
+                        ["sh", str(script)], cwd=root, env=block_env,
+                        capture_output=True, text=True, timeout=5)
+                    self.assertEqual(overlap.returncode, 2, overlap.stdout + overlap.stderr)
+                    self.assertIn("another live replay", overlap.stderr)
+
+                    first.terminate()
+                    first.wait(timeout=5)
+                    after_parent = subprocess.run(
+                        ["sh", str(script)], cwd=root, env=block_env,
+                        capture_output=True, text=True, timeout=5)
+                    self.assertEqual(
+                        after_parent.returncode, 2,
+                        after_parent.stdout + after_parent.stderr,
+                    )
+                    self.assertIn("another live replay", after_parent.stderr)
+
+                    release.touch()
+                    deadline = time.monotonic() + 6
+                    while not done.exists() and time.monotonic() < deadline:
+                        time.sleep(0.02)
+                    self.assertTrue(done.exists(), "surviving capture child did not finish")
+            finally:
+                release.touch()
+                if first is not None and first.poll() is None:
+                    first.terminate()
+                    first.wait(timeout=5)
+
+            deadline = time.monotonic() + 6
+            while True:
+                released = subprocess.run(
+                    ["sh", str(script)], cwd=root,
+                    env=capture_env(FAKE_DIFF_LOG=str(root / "released-diff.jsonl")),
+                    capture_output=True, text=True, timeout=10)
+                if released.returncode == 0:
+                    break
+                self.assertEqual(
+                    released.returncode, 2,
+                    released.stdout + released.stderr,
+                )
+                self.assertIn("another live replay", released.stderr)
+                if time.monotonic() >= deadline:
+                    self.fail("surviving capture child did not release the replay lock")
+                time.sleep(0.02)
+
     def test_replay_live_rejects_unknown_flags_and_missing_golden(self) -> None:
         with tempfile.TemporaryDirectory() as td:
             tmp_root = Path(td)
@@ -273,8 +584,7 @@ class TestCaptureAndReplayScripts(unittest.TestCase):
             script = tmp_root / "tools/ioctl_capture/replay_live.sh"
             source = (ROOT / "tools/ioctl_capture/replay_live.sh").read_text()
             script.write_text(source.replace("/sys/module/nvidia_rs", str(tmp_root / "module-not-loaded")))
-            env = dict(os.environ)
-            env.pop("NV_RS_REPLAY_GOLDEN", None)
+            env = capture_env()
             for flag in ("-h", "--help"):
                 result = subprocess.run(["sh", script, flag], env=env, capture_output=True, text=True, timeout=5)
                 self.assertEqual(result.returncode, 0, result.stderr)
@@ -296,6 +606,19 @@ class TestCaptureAndReplayScripts(unittest.TestCase):
                 self.assertEqual(res3.returncode, 2, res3.stdout + res3.stderr)
                 self.assertIn("missing golden capture", res3.stderr)
 
+            pinned_env = capture_env(NV_CAPTURE_PCI_BUS_ID="0000:b3:00.0")
+            for args in ((), ("--update",)):
+                result = subprocess.run(
+                    ["sh", script, *args],
+                    env=pinned_env,
+                    capture_output=True,
+                    text=True,
+                    timeout=5,
+                )
+                self.assertEqual(result.returncode, 2, args)
+                self.assertIn("refusing PCI-pinned live replay", result.stderr)
+            self.assertFalse((tmp_root / "captures").exists())
+
     def test_replay_golden_override_is_checked_before_module_state(self) -> None:
         with tempfile.TemporaryDirectory() as td:
             root = Path(td)
@@ -308,8 +631,7 @@ class TestCaptureAndReplayScripts(unittest.TestCase):
             default.write_text("{}\n")
             custom = root / "chosen golden.json"
             custom.write_text("{}\n")
-            env = dict(os.environ)
-            env.pop("NV_RS_REPLAY_GOLDEN", None)
+            env = capture_env()
             for override, expected in ((None, 1), ("", 1), (str(custom), 1), (custom.name, 1), ("missing.json", 2)):
                 with self.subTest(override=override):
                     selected_env = env if override is None else {**env, "NV_RS_REPLAY_GOLDEN": override}
@@ -345,8 +667,8 @@ class TestCaptureAndReplayScripts(unittest.TestCase):
             (capture / "capture_stock.sh").write_text(
                 "#!/bin/sh\n"
                 '[ "$NV_CAPTURE_UVM_ABI" = 580 ] && [ "$NV_CAPTURE_ALLOW_WORKLOAD_FAIL" = 0 ] || exit 99\n'
-                'out="captures/$2"\n'
-                'case "$2" in */cuda-basic)\n'
+                'out="$NV_CAPTURE_ROOT/$2"\n'
+                'case "$2" in cuda-basic)\n'
                 '  [ "$FIXTURE" != stale ] || exit 7\n'
                 '  [ "$FIXTURE" != bad-verdict ] || { echo "exit=7 records=1" > "$out.verdict"; exit 0; };; esac\n'
                 'echo "{}" > "$out.jsonl"\n'
