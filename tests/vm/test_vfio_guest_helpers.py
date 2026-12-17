@@ -1491,7 +1491,7 @@ class CodeRabbitShortWriteQuoteTests(unittest.TestCase):
 
     def test_initramfs_cpio_command_quotes_paths(self) -> None:
         cmds = []
-        with tempfile.TemporaryDirectory(prefix="a b ") as td:
+        with tempfile.TemporaryDirectory(prefix="a b ' ") as td:
             out = Path(td)
             with mock.patch.object(vfio, "sh", lambda c, *a, **k: cmds.append(c)), mock.patch.object(
                 vfio, "stage_busybox"
@@ -1502,8 +1502,14 @@ class CodeRabbitShortWriteQuoteTests(unittest.TestCase):
                 vfio.build_initramfs("true", "", "rust", out, out / "i r.gz", out / "vmlinuz", rust_ko=out / "k.ko")
         cpio = [c for c in cmds if "cpio" in c]
         self.assertEqual(len(cpio), 1)
-        self.assertIn("'" + str(out / "root") + "'", cpio[0])
-        self.assertIn("'" + str(out / "i r.gz") + "'", cpio[0])
+        lexer = shlex.shlex(cpio[0], posix=True, punctuation_chars=True)
+        lexer.whitespace_split = True
+        tokens = list(lexer)
+        self.assertEqual(tokens[:4], ["(", "cd", str(out / "root"), "&&"])
+        archive = str(out / "i r.gz")
+        gzip_index = tokens.index("gzip")
+        self.assertEqual(tokens[gzip_index:gzip_index + 7],
+                         ["gzip", "-n", "-1", "<", archive + ".cpio", ">", archive])
 class MainArmsTests(unittest.TestCase):
     """main() itself: how each way _main can end before the hardware phase is published and exited."""
 
