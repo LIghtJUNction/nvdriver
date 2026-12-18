@@ -2716,7 +2716,7 @@ def run_self_check() -> int:
     return 0
 
 
-# The pending "prepare" report (set by _main right after its first publish, cleared right before the
+# The pending "prepare" report (registered by _main before its first publish, cleared right before the
 # hardware phase): any exit in between is published as its final state, so a stale "started" never remains.
 _PREPARE: Dict[str, Any] = {}
 
@@ -2906,8 +2906,9 @@ def _main(flag: SignalFlag, sys_root: Path = Path("/sys"), taint_file: Path = Pa
     # may rely on that for as long as phase is "prepare".
     ident0 = {"run_id": run_id, "driver": args.driver, "bdfs": bdfs, "log": str(log_out), "phase": "prepare",
               "live_children": []}
-    publish_json(report_out, {**ident0, "state": "started", "passed": False})
+    # Register first: the rename may succeed even if the directory fsync fails.
     _PREPARE.update(report=report_out, ident=ident0)
+    publish_json(report_out, {**ident0, "state": "started", "passed": False})
     flag.check()
     # Scratch space (initramfs, kernel copy, staged stock modules, PR3 table) inside the 0700 run
     # directory; removed when the run ends, kept while QEMU may still be using it.
