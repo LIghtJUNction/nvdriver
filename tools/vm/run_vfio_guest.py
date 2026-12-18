@@ -2996,6 +2996,7 @@ def _main(flag: SignalFlag, sys_root: Path = Path("/sys"), taint_file: Path = Pa
         rom_copy = out_dir / "vbios.rom"
         rom_sha256 = stage_rom(args.romfile, rom_copy)
     cpu_effective = cpu_override or guest_cpu(ram_mb=ram_mb, hole64_gb=hole64_gb)
+    pcie_switch = use_pcie_switch(bdfs)
     qemu_cmd = build_qemu_cmd(
         bdfs,
         cpu=cpu_effective,
@@ -3007,7 +3008,7 @@ def _main(flag: SignalFlag, sys_root: Path = Path("/sys"), taint_file: Path = Pa
         initramfs=initramfs_path,
         rombar_off=args.rombar_off,
         romfile=str(rom_copy) if rom_copy else None,
-        pcie_switch=use_pcie_switch(bdfs),
+        pcie_switch=pcie_switch,
         acpi_ssdt=acpi_ssdt,
         companions=companions,
         pidfile=pidfile,
@@ -3041,7 +3042,7 @@ def _main(flag: SignalFlag, sys_root: Path = Path("/sys"), taint_file: Path = Pa
             # Host-derived inputs of the effective experiment (the checkout the guest sees, read-only, is identified by `tree`).
             "cpu_effective": cpu_effective,
             "hole64_gb": hole64_gb,
-            "pcie_switch": bool(use_pcie_switch(bdfs)),
+            "pcie_switch": pcie_switch,
             "guest_devices": guest_devices(qemu_cmd, str(rom_copy) if rom_copy else None),
             "kernel_sha256": file_sha256(str(vmlinuz_path)),
             "tree": tree_identity(),
