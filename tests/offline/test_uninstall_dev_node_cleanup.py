@@ -257,11 +257,18 @@ def run():
             root / "usr/local/sbin/nvdriver-bind-dev-nodes", root / "usr/local/sbin/nvdriver-cdi-patch",
             root / "etc/systemd/system/nvidia-cdi-refresh.service.d/10-nvdriver-dev-char.conf",
             root / "etc/systemd/system/nvdriver-devnodes.service",
+            root / "usr/local/bin/nvdriverctl",
         }
+        allowed.update(root / "usr/local/share/nvdriver/tools" / tool for tool in (
+            "dev_mode.sh", "dev_health.sh", "dev_reload.sh", "dev_reload_state.py", "bind_dev_nodes.sh",
+        ))
         if target.parent == root / "dev" and target.name in ("nvidia0", "nvidia1", "nvidiactl", "nvidia-uvm", "nvidia-modeset"):
             allowed.add(target)
         if target not in allowed:
             raise RuntimeError("unexpected removal target: " + str(target))
+        if config.get("remove_error") == target.relative_to(root).as_posix():
+            print("fixture: installed file removal failed", file=sys.stderr)
+            return 9
         if target.is_dir() and not target.is_symlink():
             if "-rf" not in args:
                 raise RuntimeError("unexpected directory removal")
@@ -271,7 +278,10 @@ def run():
         return 0
     if name == "rmdir" and privileged:
         target = inside(args[-1])
-        if target != root / "etc/systemd/system/nvidia-cdi-refresh.service.d":
+        if target not in {
+            root / "etc/systemd/system/nvidia-cdi-refresh.service.d",
+            root / "usr/local/share/nvdriver/tools", root / "usr/local/share/nvdriver",
+        }:
             raise RuntimeError("unexpected rmdir target")
         try:
             target.rmdir()
@@ -343,7 +353,7 @@ class UninstallDeviceNodeCleanupTests(unittest.TestCase):
         for name in ("sudo", "systemctl", "lsmod", "mountpoint", "udevadm", "stat", "is-char",
                      "bash", "umount", "rmmod", "rm", "rmdir", "depmod", "tee", "fuser"):
             (self.root / "bin" / name).symlink_to(stub)
-        for name in ("dirname", "grep", "cat", "awk"):
+        for name in ("dirname", "grep", "cat", "awk", "cmp", "readlink"):
             executable = shutil.which(name)
             if executable is None:
                 self.skipTest("missing read utility: " + name)
@@ -388,6 +398,84 @@ class UninstallDeviceNodeCleanupTests(unittest.TestCase):
 
     def calls(self, command):
         return [event for event in self.events if event["command"] == command]
+
+    def install_development_tools(self):
+        installed = {}
+        for name in ("nvdriverctl", "dev_mode.sh", "dev_health.sh", "dev_reload.sh",
+                     "dev_reload_state.py", "bind_dev_nodes.sh"):
+            source = self.root / "tools" / name
+            if not source.exists():
+                source.write_text("fixture source for " + name + "\n")
+            directory = "usr/local/bin" if name == "nvdriverctl" else "usr/local/share/nvdriver/tools"
+            target = self.root / directory / name
+            target.parent.mkdir(parents=True, exist_ok=True)
+            target.write_bytes(source.read_bytes())
+            installed[name] = target
+        return installed
+
+    def test_matching_development_tools_are_removed_and_custom_files_remain(self):
+        installed = self.install_development_tools()
+        custom = self.root / "usr/local/share/nvdriver/tools/custom-helper.py"
+        custom.write_text("preserve custom helper\n")
+        result = self.invoke(UNLOAD="0")
+        self.assertEqual(result.returncode, 0, result.stderr)
+        self.assertTrue(all(not target.exists() for target in installed.values()))
+        self.assertEqual(custom.read_text(), "preserve custom helper\n")
+        custom.unlink()
+        repeated = self.invoke(UNLOAD="0")
+        self.assertEqual(repeated.returncode, 0, repeated.stderr)
+        self.assertFalse((self.root / "usr/local/share/nvdriver").exists())
+
+    def test_changed_or_linked_development_tools_are_preserved(self):
+        installed = self.install_development_tools()
+        changed = installed["dev_mode.sh"]
+        changed.write_text("user modification or an older installed version\n")
+        linked = installed["nvdriverctl"]
+        self.sentinel.write_bytes(linked.read_bytes())
+        linked.unlink()
+        linked.symlink_to(self.sentinel)
+        result = self.invoke(UNLOAD="0")
+        self.assertEqual(result.returncode, 0, result.stderr)
+        self.assertEqual(changed.read_text(), "user modification or an older installed version\n")
+        self.assertTrue(linked.is_symlink())
+        self.assertEqual(self.sentinel.read_bytes(), (self.root / "tools/nvdriverctl").read_bytes())
+        for target in (changed, linked):
+            self.assertIn("preserving changed or unverified development tool: " + str(target), result.stderr)
+        self.assertTrue(all(not target.exists() for name, target in installed.items()
+                            if name not in ("nvdriverctl", "dev_mode.sh")))
+
+    def test_development_tool_parent_links_preserve_redirected_files(self):
+        installed = self.install_development_tools()
+        shared = self.root / "usr/local/share/nvdriver"
+        for directory in (shared, shared / "tools"):
+            with self.subTest(directory=directory.name):
+                retained = self.root / ("custom-" + directory.name)
+                directory.rename(retained)
+                directory.symlink_to(retained, target_is_directory=True)
+                result = self.invoke(UNLOAD="0")
+                self.assertEqual(result.returncode, 0, result.stderr)
+                self.assertTrue(directory.is_symlink())
+                for name, target in installed.items():
+                    if name != "nvdriverctl":
+                        self.assertEqual(target.read_bytes(), (self.root / "tools" / name).read_bytes())
+                directory.unlink()
+                retained.rename(directory)
+
+    def test_cleanup_refusal_retains_installed_development_tools(self):
+        installed = self.install_development_tools()
+        self.config["helper_error"] = True
+        result = self.invoke(UNLOAD="0")
+        self.assertNotEqual(result.returncode, 0)
+        self.assertTrue(all(target.exists() for target in installed.values()))
+        self.assertNotIn("== remove matching development tools ==", result.stdout)
+
+    def test_development_tool_removal_error_is_not_reported_as_success(self):
+        installed = self.install_development_tools()
+        self.config["remove_error"] = "usr/local/bin/nvdriverctl"
+        result = self.invoke(UNLOAD="0")
+        self.assertEqual(result.returncode, 9, result.stderr)
+        self.assertTrue(all(target.exists() for target in installed.values()))
+        self.assertNotIn("nvdriver uninstalled.", result.stdout)
 
     def remove_install_markers(self):
         self.unit.unlink()

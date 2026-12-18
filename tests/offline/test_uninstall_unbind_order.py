@@ -201,7 +201,8 @@ def sandbox_works():
     return probe.returncode == 0
 
 # An installed nvdriver lives under these paths; empty them so the script finds nothing to remove.
-INSTALL_DIRS = [d for d in ('/usr/lib/modules', '/usr/local/sbin', '/usr/lib/firmware',
+INSTALL_DIRS = [d for d in ('/usr/lib/modules', '/usr/local/sbin', '/usr/local/bin',
+                          '/usr/local/share', '/usr/lib/firmware',
                           '/usr/local/lib/udev/rules.d')
                 if os.path.isdir(d)]
 
@@ -293,7 +294,7 @@ class UninstallUnbindOrder(unittest.TestCase):
             for name in ('sudo', 'bash', 'lsmod', 'systemctl', 'mountpoint', 'findmnt', 'stat',
                          'dkms', 'fuser', 'tee', 'rmmod', 'umount', 'rm', 'rmdir', 'udevadm'):
                 (work / 'bin' / name).symlink_to('/work/command-wrapper')
-            for name in ('dirname', 'grep', 'cat', 'awk', 'touch', 'python3'):
+            for name in ('dirname', 'grep', 'cat', 'awk', 'touch', 'python3', 'cmp', 'readlink'):
                 executable = Path('/usr/bin') / name
                 if not executable.is_file():
                     self.skipTest('missing sandbox read utility: ' + name)

@@ -440,6 +440,37 @@ if command -v udevadm >/dev/null 2>&1; then
   sudo udevadm control --reload-rules 2>/dev/null || true
 fi
 
+# No installation receipt records older tool contents. Remove only the fixed
+# install.sh destinations that still match this checkout; keep changed tools
+# and paths redirected by a user-owned link for explicit review.
+same_real_path() {
+  local resolved
+  resolved=$(readlink -e -- "$1") && [ "$resolved" = "$1" ]
+}
+
+remove_copied_tool() {
+  local source="$SOURCE_DIR/tools/$1" destination="$2"
+  [ -e "$destination" ] || [ -L "$destination" ] || return 0
+  if [ ! -f "$destination" ] || ! same_real_path "$destination" ||
+     [ -L "$source" ] || [ ! -f "$source" ] || ! cmp -s -- "$source" "$destination"; then
+    echo "WARN: preserving changed or unverified development tool: $destination" >&2
+    return 0
+  fi
+  sudo rm -f -- "$destination" || return "$?"
+  echo "removed $destination"
+}
+
+echo "== remove matching development tools =="
+remove_copied_tool nvdriverctl /usr/local/bin/nvdriverctl
+for script in dev_mode.sh dev_health.sh dev_reload.sh dev_reload_state.py bind_dev_nodes.sh; do
+  remove_copied_tool "$script" "/usr/local/share/nvdriver/tools/$script"
+done
+for directory in /usr/local/share/nvdriver/tools /usr/local/share/nvdriver; do
+  if [ -d "$directory" ] && same_real_path "$directory"; then
+    sudo rmdir -- "$directory" 2>/dev/null || true
+  fi
+done
+
 if [ "$REMOVE_FIRMWARE" = "1" ] && [ -d /lib/firmware/nvidia-rs ]; then
   sudo rm -rf /lib/firmware/nvidia-rs
   echo "removed /lib/firmware/nvidia-rs"
