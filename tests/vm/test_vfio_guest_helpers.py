@@ -848,6 +848,25 @@ class AcpiPr3AndStockKmodsTests(unittest.TestCase):
         import inspect
         self.assertNotIn('"reports/vfio-guest-', inspect.getsource(vfio._main))
 
+    def test_streaming_does_not_forward_host_stdin(self) -> None:
+        with tempfile.TemporaryDirectory() as td, tempfile.TemporaryFile() as inherited:
+            inherited.write(b"host input must not reach the guest")
+            inherited.seek(0)
+            real_popen = subprocess.Popen
+
+            def popen_with_host_input(*args, **kwargs):
+                # Model a caller with readable stdin without changing the test process's fd 0.
+                kwargs.setdefault("stdin", inherited)
+                return real_popen(*args, **kwargs)
+
+            log = Path(td) / "serial.log"
+            cmd = [sys.executable, "-c", "import sys; print(repr(sys.stdin.buffer.read()))"]
+            with mock.patch.object(vfio.subprocess, "Popen", side_effect=popen_with_host_input):
+                out, rc, timed_out = vfio.run_qemu_streaming(cmd, log, 5.0)
+            self.assertEqual((rc, timed_out), (0, False))
+            self.assertEqual(out, "b''\n")
+            self.assertEqual(log.read_text(), out)
+
     def test_stream_log_is_created_exclusively(self) -> None:
         with tempfile.TemporaryDirectory() as td:
             log = Path(td) / "s.log"
@@ -914,6 +933,33 @@ class AcpiPr3AndStockKmodsTests(unittest.TestCase):
                     vfio.lock_pci("0000:00:00.0", sysroot)
             finally:
                 os.close(fd)
+
+    def test_pci_lock_survives_redirected_standard_descriptors(self) -> None:
+        with tempfile.TemporaryDirectory() as td:
+            root = Path(td)
+            device = root / "bus/pci/devices/0000:00:00.0"
+            device.mkdir(parents=True)
+            # Close stdio only in a disposable subprocess, never in the test runner.
+            for closed in (0, 1, 2):
+                with self.subTest(closed=closed):
+                    log = root / f"serial-{closed}.log"
+                    code = (
+                        "import os, sys; sys.path.insert(0, sys.argv[1]); "
+                        "import run_vfio_guest as v; from pathlib import Path; "
+                        "os.close(int(sys.argv[2])); "
+                        "fd = v.lock_pci('0000:00:00.0', Path(sys.argv[3])); "
+                        "child = 'import os,sys; print(os.fstat(int(sys.argv[1])).st_ino)'; "
+                        "out, rc, timed = v.run_qemu_streaming("
+                        "[sys.executable, '-c', child, str(fd)], Path(sys.argv[4]), 5, pass_fds=[fd]); "
+                        "assert (rc, timed) == (0, False); "
+                        "assert out.strip() == str(os.stat(Path(sys.argv[3]) / 'bus/pci/devices/0000:00:00.0').st_ino); "
+                        "assert fd >= 3 and not os.get_inheritable(fd); os.close(fd)"
+                    )
+                    result = subprocess.run(
+                        [sys.executable, "-c", code, str(ROOT / "tools/vm"),
+                         str(closed), td, str(log)], capture_output=True, timeout=15,
+                    )
+                    self.assertEqual(result.returncode, 0, (result.stderr, log.read_text()))
 
     def test_qemu_inherits_the_lock_after_the_runner_is_killed(self) -> None:
         import time as _t
