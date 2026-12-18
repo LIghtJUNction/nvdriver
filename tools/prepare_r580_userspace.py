@@ -17,17 +17,14 @@ import tarfile
 import tempfile
 import urllib.request
 
+from file_digest import sha256_file as digest
+
 
 VERSION = "580.178.04"
 REPOSITORY = "https://developer.download.nvidia.com/compute/cuda/repos/debian12/x86_64/"
 PACKAGES = {"libcuda1", "libnvidia-ml1", "nvidia-driver-cuda", "libnvidia-pkcs11-openssl3"}
 SOURCE = Path(__file__).with_name("r580_userspace_manifest.json")
 CHUNK = 1024 * 1024
-
-
-def digest(path):
-    with path.open("rb") as stream:
-        return hashlib.file_digest(stream, "sha256").hexdigest()
 
 
 def verify_file(path, expected, elf=False):

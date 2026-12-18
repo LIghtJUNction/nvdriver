@@ -7,7 +7,6 @@ It checks metadata for the intended replay; dev_health.sh is still required.
 
 import argparse
 import datetime
-import hashlib
 import json
 import os
 from pathlib import Path
@@ -17,6 +16,7 @@ import struct
 import subprocess
 import sys
 
+from file_digest import sha256_file
 from ioctl_capture.replay_diff import validate_golden
 
 
@@ -111,8 +111,7 @@ def module_metadata(path):
         result["parameter_names"] = sorted({line.split(":", 1)[0].replace("-", "_")
                                             for line in parameters.splitlines() if ":" in line})
     try:
-        with path.open("rb") as stream:
-            result["sha256"] = hashlib.file_digest(stream, "sha256").hexdigest()
+        result["sha256"] = sha256_file(path)
     except OSError as error:
         result["errors"].append(str(error))
     result["build_id"] = elf_build_id(path)

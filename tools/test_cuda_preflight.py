@@ -3,11 +3,13 @@
 
 import importlib.util
 import copy
+import hashlib
 import json
 from pathlib import Path
 import struct
 import tempfile
 import unittest
+from unittest import mock
 
 
 spec = importlib.util.spec_from_file_location("cuda_preflight", Path(__file__).with_name("cuda_preflight.py"))
@@ -41,6 +43,28 @@ def codes(report):
 
 
 class CompatibilityTests(unittest.TestCase):
+    def test_module_digest_without_python311_helper_preserves_read_errors(self):
+        with tempfile.TemporaryDirectory() as temporary:
+            path = Path(temporary) / "fixture.ko"
+            data = bytes(range(256)) * 8193
+            path.write_bytes(data)
+            with mock.patch.dict(hashlib.__dict__), mock.patch.object(
+                preflight, "command", side_effect=[
+                    ("fixture-source", None), ("fixture SMP", None), ("rm_api:uint", None),
+                ],
+            ):
+                hashlib.__dict__.pop("file_digest", None)
+                result = preflight.module_metadata(path)
+            self.assertEqual(result["sha256"], hashlib.sha256(data).hexdigest())
+            self.assertEqual(result["srcversion"], "fixture-source")
+            self.assertEqual(result["errors"], [])
+            with mock.patch.object(preflight, "command", return_value=("", None)), mock.patch.object(
+                preflight, "sha256_file", side_effect=OSError("fixture read failure"),
+            ):
+                unreadable = preflight.module_metadata(path)
+            self.assertIsNone(unreadable["sha256"])
+            self.assertEqual(unreadable["errors"], ["fixture read failure"])
+
     def test_matched_metadata_only_permits_next_probe(self):
         report = preflight.evaluate(matched())
         self.assertEqual(report["status"], "ready_for_bounded_probe")

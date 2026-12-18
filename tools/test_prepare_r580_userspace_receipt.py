@@ -133,6 +133,18 @@ class PreparationReceiptTests(unittest.TestCase):
         self.assertEqual(result["verified_package_bytes"], sum(p["bytes"] for p in self.packages))
         self.assertEqual(result["downloaded_bytes"], 0)
 
+    def test_cached_preparation_without_python311_file_digest(self):
+        for package in self.packages:
+            self.cache_package(package)
+        with mock.patch.dict(hashlib.__dict__):
+            hashlib.__dict__.pop("file_digest", None)
+            result = self.prepare()
+            with self.assertRaises(FileNotFoundError):
+                PREPARE.digest(self.cache / "missing")
+        self.build_opener.assert_not_called()
+        self.assertEqual(result["verified_package_bytes"], sum(p["bytes"] for p in self.packages))
+        self.assertEqual(result["downloaded_bytes"], 0)
+
     def test_downloaded_packages_count_after_real_verification(self):
         opener = self.supply_downloads(self.packages)
         with mock.patch.object(PREPARE, "verify_file", wraps=PREPARE.verify_file) as verify_file:

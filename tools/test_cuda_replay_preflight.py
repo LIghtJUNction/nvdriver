@@ -109,6 +109,7 @@ class ReplayPreflightTests(unittest.TestCase):
         )
         (self.root / "tools/ioctl_capture/replay_diff.py").write_text(diff_source)
         (self.root / "tools/cuda_preflight_impl.py").write_text(PREFLIGHT_SOURCE.read_text())
+        shutil.copyfile(PREFLIGHT_SOURCE.with_name("file_digest.py"), self.root / "tools/file_digest.py")
         (self.root / "tools/cuda_preflight.py").write_text(
             'from cuda_preflight_impl import load_golden, stock_version\n'
             'if __name__ == "__main__":\n'

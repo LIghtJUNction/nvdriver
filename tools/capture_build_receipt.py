@@ -13,6 +13,8 @@ import re
 import shutil
 import subprocess
 
+from file_digest import sha256_file as digest
+
 HEX = re.compile(r"[0-9a-f]{64}\Z")
 COMMIT = re.compile(r"[0-9a-f]{40}\Z")
 CHECKS = frozenset("""
@@ -38,14 +40,6 @@ def pinned_path(root, name):
     path = (root / name).resolve(strict=True)
     require(path.is_file() and path.is_relative_to(root), "build artifact outside evidence root")
     return path
-
-
-def digest(path):
-    with path.open("rb") as f:
-        h = hashlib.sha256()
-        for chunk in iter(lambda: f.read(1024 * 1024), b""):
-            h.update(chunk)
-        return h.hexdigest()
 
 
 def pin(root, name):
