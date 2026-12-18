@@ -631,11 +631,11 @@ class AliasSelectionTests(unittest.TestCase):
         lines.extend(("", "Block devices:", ""))
         (self.root / "proc/devices").write_text("\n".join(lines))
 
-    def invoke(self, *arguments, pass_fds=()):
+    def invoke(self, *arguments, pass_fds=(), timeout=20):
         if self.env.get("NODE_NATIVE_MAJOR") == "1":
             self.write_devices(240, native=True)
         return subprocess.run([self.bash, str(self.script), *arguments],
-                              env=self.env, capture_output=True, text=True, timeout=20, pass_fds=pass_fds)
+                              env=self.env, capture_output=True, text=True, timeout=timeout, pass_fds=pass_fds)
 
     def run_helper(self, *aliases, mode="--bind"):
         return self.invoke(mode, "--only", *aliases)
@@ -846,10 +846,13 @@ class AliasSelectionTests(unittest.TestCase):
 
 
     def test_caps_follow_dynamic_major_and_are_idempotent(self):
+        # Reconciliation can launch over 150 Python command doubles per call.
+        # Allow slower CI runners a bounded fixture-only deadline; keep all
+        # publication and idempotence assertions and the other tests unchanged.
         extra, inode = self.unrelated_caps_link()
         for major in (240, 241):
             self.write_devices(major)
-            result = self.invoke("--reconcile-caps")
+            result = self.invoke("--reconcile-caps", timeout=60)
             self.assertEqual(result.returncode, 0, result.stderr)
             for minor in (1, 2, 4323):
                 target = self.root / "dev/nvidia-caps" / f"nvidia-cap{minor}"
@@ -860,7 +863,7 @@ class AliasSelectionTests(unittest.TestCase):
         before = [path.lstat().st_ino for path in sorted((self.root / "dev/nvidia-caps").glob("nvidia-cap*"))]
         count = len(self.calls("mknod"))
         self.assertEqual(count, 6)
-        result = self.invoke("--reconcile-caps")
+        result = self.invoke("--reconcile-caps", timeout=60)
         self.assertEqual(result.returncode, 0, result.stderr)
         self.assertEqual(len(self.calls("mknod")), count)
         self.assertEqual(before, [path.lstat().st_ino for path in sorted((self.root / "dev/nvidia-caps").glob("nvidia-cap*"))])
