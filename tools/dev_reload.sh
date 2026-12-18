@@ -281,6 +281,18 @@ restore_saved_devices() (
     return "$restore_status"
 )
 
+restore_persistence() {
+    [ "$PERSISTED" -ne 0 ] || return 0
+    # Starting the daemon may open GPU nodes. Recheck passive safety on every
+    # restoration path, including a rollback before any core replacement.
+    sh tools/dev_health.sh pre || return "$?"
+    if ! core_state=$(cat /sys/module/nvidia_rs/initstate 2>/dev/null) || [ "$core_state" != live ]; then
+        echo "nvidia_rs is not live; keeping the recovery journal" >&2
+        return 1
+    fi
+    sudo -n timeout --foreground -k 5 30 systemctl start nvidia-persistenced
+}
+
 restore_before_prepare() (
     rollback_status=0
     if [ "$RELOAD_MODESET" -ne 0 ] && [ ! -e /sys/module/nvidia_rs_modeset ]; then
@@ -311,11 +323,9 @@ restore_before_prepare() (
         echo "failed to restore removed capability device nodes" >&2
         rollback_status=1
     fi
-    if [ "$PERSISTED" -ne 0 ]; then
-        if ! sudo -n timeout --foreground -k 5 30 systemctl start nvidia-persistenced; then
-            echo "failed to restart nvidia-persistenced" >&2
-            rollback_status=1
-        fi
+    if ! restore_persistence; then
+        echo "failed to restart nvidia-persistenced" >&2
+        rollback_status=1
     fi
     # A retry's initial binding may already differ from the original transaction.
     # Its plan remains necessary until the complete reload or explicit unload ends.
@@ -650,14 +660,7 @@ if [ "$UDEV_FAILED" -ne 0 ]; then
     SETTLE_REPLAY_READY=1
     exit 3
 fi
-if [ "$PERSISTED" -ne 0 ]; then
-    sh tools/dev_health.sh pre || exit "$?"
-    if ! core_state=$(cat /sys/module/nvidia_rs/initstate 2>/dev/null) || [ "$core_state" != live ]; then
-        echo "nvidia_rs is not live; keeping the recovery journal" >&2
-        exit 1
-    fi
-    sudo -n timeout --foreground -k 5 30 systemctl start nvidia-persistenced || exit "$?"
-fi
+restore_persistence || exit "$?"
 sudo journalctl -k --no-pager --since "$STAMP" -g 'nvidia_rs' | grep -v 'TRACE' | tail -40
 if [ -e /dev/nvidia-modeset ]; then
     ls -l /dev/nvidiactl /dev/nvidia0 /dev/nvidia-uvm /dev/nvidia-modeset 2>&1

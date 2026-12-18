@@ -283,6 +283,15 @@ def run(name, args):
                 if case == "service_stop_failure":
                     return 5
                 (root / "service-state").write_text("inactive\n")
+                if case == "rollback_health_failure":
+                    (root / "health-became-unsafe").touch()
+                if case.startswith("rollback_core_"):
+                    core = root / "sys/module/nvidia_rs"
+                    state = case.removeprefix("rollback_core_")
+                    if state == "missing":
+                        shutil.rmtree(core)
+                    else:
+                        (core / "initstate").write_text(("" if state == "empty" else state) + "\n")
                 if case in {"late_modeset", "late_drm"}:
                     module = "nvidia_rs_" + case.removeprefix("late_")
                     (root / "sys/module" / module).mkdir()
@@ -356,7 +365,7 @@ def run(name, args):
             return 0
         if args == ["health", "pre"]:
             record("health_pre")
-            return 1 if case == "health_failure" else 0
+            return 1 if case == "health_failure" or (root / "health-became-unsafe").exists() else 0
         if args == ["health", "pre-unbind", bdf]:
             record("health_pre_unbind")
             return 1 if case == "health_pre_unbind_failure" else 0
@@ -839,7 +848,7 @@ class ReloadGateTests(unittest.TestCase):
         self.load_display_modules()
         result, events = self.run_case("prepare_refused")
         self.assertEqual(result.returncode, 5, result.stdout + result.stderr)
-        self.assertEqual(events[-4:], ["prepare", "insmod_nvidia_rs_modeset", "insmod_nvidia_rs_drm", "service_start"])
+        self.assertEqual(events[-5:], ["prepare", "insmod_nvidia_rs_modeset", "insmod_nvidia_rs_drm", "health_pre", "service_start"])
         self.assert_bound(events)
 
     def test_missing_rollback_image_refuses_before_teardown(self) -> None:
@@ -855,8 +864,8 @@ class ReloadGateTests(unittest.TestCase):
         self.load_display_modules()
         result, events = self.run_case("modeset_failure")
         self.assertEqual(result.returncode, 6, result.stdout + result.stderr)
-        self.assertEqual(events[-4:], ["rmmod_nvidia_rs_drm", "rmmod_nvidia_rs_modeset",
-                                      "insmod_nvidia_rs_drm", "service_start"])
+        self.assertEqual(events[-5:], ["rmmod_nvidia_rs_drm", "rmmod_nvidia_rs_modeset",
+                                      "insmod_nvidia_rs_drm", "health_pre", "service_start"])
         self.assert_bound(events)
 
     def test_persistence_restore_is_attempted_when_drm_restore_fails(self) -> None:
@@ -864,7 +873,7 @@ class ReloadGateTests(unittest.TestCase):
         result, events = self.run_case("rollback_failure")
         self.assertEqual(result.returncode, 6, result.stdout + result.stderr)
         self.assertIn("failed (exit 9)", result.stderr)
-        self.assertEqual(events[-2:], ["insmod_nvidia_rs_drm", "service_start"])
+        self.assertEqual(events[-3:], ["insmod_nvidia_rs_drm", "health_pre", "service_start"])
         self.assert_bound(events)
 
     def test_non_ada_alias_failure_rolls_back_partial_unmount(self) -> None:
@@ -872,8 +881,8 @@ class ReloadGateTests(unittest.TestCase):
         self.load_display_modules()
         result, events = self.run_case("alias_failure")
         self.assertEqual(result.returncode, 7, result.stdout + result.stderr)
-        self.assertEqual(events[-5:], ["alias_unbind", "insmod_nvidia_rs_modeset",
-                                      "insmod_nvidia_rs_drm", "alias_bind", "service_start"])
+        self.assertEqual(events[-6:], ["alias_unbind", "insmod_nvidia_rs_modeset",
+                                      "insmod_nvidia_rs_drm", "alias_bind", "health_pre", "service_start"])
         self.assertTrue((self.root / "dev/nvidiactl").exists())
         self.assertTrue({"unbind", "rmmod"}.isdisjoint(events))
 
@@ -935,7 +944,7 @@ class ReloadGateTests(unittest.TestCase):
         result, events = self.run_case("holder")
         self.assertNotEqual(result.returncode, 0)
         self.assertIn("cuda-holder", result.stdout + result.stderr)
-        self.assertEqual(events, ["health_pre", "health_pre_unbind", "service_stop", "service_start"])
+        self.assertEqual(events, ["health_pre", "health_pre_unbind", "service_stop", "health_pre", "service_start"])
         self.assert_bound(events)
         self.assertEqual((self.root / "service-state").read_text(), "active\n")
         self.assertFalse(self.journal.exists())
@@ -946,12 +955,39 @@ class ReloadGateTests(unittest.TestCase):
             with self.subTest(case=case):
                 result, events = self.run_case(case, unload_only=False)
                 self.assertEqual(result.returncode, 1, result.stdout + result.stderr)
-                self.assertEqual(events, ["health_pre", "health_pre_unbind", "service_stop", "service_start"])
+                self.assertEqual(events, ["health_pre", "health_pre_unbind", "service_stop", "health_pre", "service_start"])
                 self.assert_bound(events)
                 self.assertEqual((self.root / "service-state").read_text(), "inactive\n")
                 self.assertTrue(json.loads(self.journal.read_text())["persistence_active"])
                 self.journal.unlink()
                 (self.root / "service-state").write_text("active\n")
+
+    def test_early_rollback_rechecks_health_before_restart(self) -> None:
+        (self.root / "proc/123/fd/7").symlink_to(self.root / "dev/nvidiactl")
+        result, events = self.run_case("rollback_health_failure", unload_only=False)
+        self.assertEqual(result.returncode, 1, result.stdout + result.stderr)
+        self.assertEqual(events, ["health_pre", "health_pre_unbind", "service_stop", "health_pre"])
+        self.assertIn("failed to restart nvidia-persistenced", result.stderr)
+        self.assert_bound(events)
+        self.assertEqual((self.root / "service-state").read_text(), "inactive\n")
+        self.assertEqual(self.journal.read_bytes(), (self.root / "first-origin.json").read_bytes())
+
+    def test_early_rollback_requires_a_live_core_before_restart(self) -> None:
+        (self.root / "proc/123/fd/7").symlink_to(self.root / "dev/nvidiactl")
+        for state in ("coming", "going", "empty", "missing"):
+            with self.subTest(state=state):
+                self.journal.unlink(missing_ok=True)
+                (self.root / "service-state").write_text("active\n")
+                (self.root / "sys/module/nvidia_rs/initstate").write_text("live\n")
+                result, events = self.run_case("rollback_core_" + state, unload_only=False)
+                self.assertEqual(result.returncode, 1, result.stdout + result.stderr)
+                self.assertEqual(events, ["health_pre", "health_pre_unbind", "service_stop", "health_pre"])
+                self.assertIn("nvidia_rs is not live", result.stderr)
+                self.assertTrue((self.driver / BDF).is_symlink())
+                self.assertEqual((self.driver / "unbind").read_text(), "")
+                self.assertEqual((self.root / "dev/nvidiactl").read_text(), "fixture alias\n")
+                self.assertEqual((self.root / "service-state").read_text(), "inactive\n")
+                self.assertEqual(self.journal.read_bytes(), (self.root / "first-origin.json").read_bytes())
 
     def test_holder_refusal_keeps_an_existing_plan_after_service_restoration(self) -> None:
         result, _ = self.run_case("post_health_failure", unload_only=False)
@@ -960,7 +996,7 @@ class ReloadGateTests(unittest.TestCase):
         (self.root / "proc/123/fd/7").symlink_to(self.root / "dev/nvidiactl")
         result, events = self.run_case("holder", unload_only=False)
         self.assertEqual(result.returncode, 1, result.stdout + result.stderr)
-        self.assertEqual(events, ["health_pre", "health_pre_unbind", "service_stop", "service_start"])
+        self.assertEqual(events, ["health_pre", "health_pre_unbind", "service_stop", "health_pre", "service_start"])
         self.assertEqual((self.root / "service-state").read_text(), "active\n")
         self.assertEqual(self.journal.read_bytes(), saved)
 
@@ -992,7 +1028,7 @@ class ReloadGateTests(unittest.TestCase):
             with self.subTest(module=name):
                 result, events = self.run_case("late_" + name, unload_only=False)
                 self.assertEqual(result.returncode, 2, result.stdout + result.stderr)
-                self.assertEqual(events, ["health_pre", "health_pre_unbind", "service_stop", "service_start"])
+                self.assertEqual(events, ["health_pre", "health_pre_unbind", "service_stop", "health_pre", "service_start"])
                 self.assertIn("outside the saved recovery plan", result.stderr)
                 self.assertIn("keeping the plan", result.stderr)
                 self.assert_bound(events)
@@ -1128,7 +1164,7 @@ class ReloadGateTests(unittest.TestCase):
         result, events = self.run_case("holder_inspection_failure")
         self.assertEqual(result.returncode, 1)
         self.assertIn("cannot inspect device holders", result.stderr)
-        self.assertEqual(events, ["health_pre", "health_pre_unbind", "service_stop", "service_start"])
+        self.assertEqual(events, ["health_pre", "health_pre_unbind", "service_stop", "health_pre", "service_start"])
         self.assert_bound(events)
 
     def test_failed_preflight_does_not_prepare_or_stop_service(self) -> None:
@@ -1439,7 +1475,7 @@ class ReloadGateTests(unittest.TestCase):
         result, events = self.run_case("success", unload_only=False)
         self.assertNotEqual(result.returncode, 0)
         self.assertIn("cleanup was interrupted", result.stderr)
-        self.assertEqual(events, ["health_pre", "alias_bind", "service_start"])
+        self.assertEqual(events, ["health_pre", "alias_bind", "health_pre", "service_start"])
         self.assertEqual(self.journal.read_bytes(), saved)
         self.assertFalse((self.root / "dev/nvidia-caps/nvidia-cap2").exists())
 
@@ -1535,7 +1571,7 @@ class ReloadGateTests(unittest.TestCase):
         self.assertFalse((self.root / "pwned").exists())
         result, events = self.run_case("success", unload_only=False)
         self.assertNotEqual(result.returncode, 0)
-        self.assertEqual(events, ["health_pre", "alias_bind", "service_start"])
+        self.assertEqual(events, ["health_pre", "alias_bind", "health_pre", "service_start"])
         self.assertEqual(self.journal.read_bytes(), saved)
 
     def uncertain_caps_rollback(self, case: str) -> tuple[list[str], dict[str, dict[str, str]]]:
@@ -1638,7 +1674,7 @@ class ReloadGateTests(unittest.TestCase):
         result, events = self.run_case("health_pre_unbind_failure", unload_only=False)
         self.assertEqual(result.returncode, 2, result.stdout + result.stderr)
         self.assert_pending_recovery_scope(saved, events)
-        self.assertEqual(events, ["health_pre", "insmod_nvidia_rs_modeset", "insmod_nvidia_rs_drm", "alias_bind", "service_start"])
+        self.assertEqual(events, ["health_pre", "insmod_nvidia_rs_modeset", "insmod_nvidia_rs_drm", "alias_bind", "health_pre", "service_start"])
         for module, parameters in expected.items():
             for name, value in parameters.items():
                 self.assertEqual((self.root / "sys/module" / module / "parameters" / name).read_text(), value + "\n")
@@ -1652,7 +1688,7 @@ class ReloadGateTests(unittest.TestCase):
         result, events = self.run_case("success", unload_only=False)
         self.assertEqual(result.returncode, 2, result.stdout + result.stderr)
         self.assertIn("no usable rollback image", result.stderr)
-        self.assertEqual(events, ["health_pre", "alias_bind", "service_start"])
+        self.assertEqual(events, ["health_pre", "alias_bind", "health_pre", "service_start"])
         self.assert_pending_recovery_scope(saved, events)
         self.assertFalse((self.root / "sys/module/nvidia_rs_modeset").exists())
         self.assertFalse((self.root / "sys/module/nvidia_rs_drm").exists())
@@ -2088,7 +2124,7 @@ class ReloadGateTests(unittest.TestCase):
         self.wait_for_lock_release(done=self.root / "blocked-exited")
         result, events = self.run_case("success", unload_only=False)
         self.assertEqual(result.returncode, 2, result.stdout + result.stderr)
-        self.assertEqual(events, ["health_pre", "alias_bind", "service_start"])
+        self.assertEqual(events, ["health_pre", "alias_bind", "health_pre", "service_start"])
         self.assert_pending_recovery_scope(saved, events)
         self.assertEqual((self.root / "service-state").read_text(), "active\n")
 
