@@ -5,6 +5,7 @@ from __future__ import annotations
 import importlib.util
 import os
 from pathlib import Path
+import re
 import shutil
 import stat
 import subprocess
@@ -14,6 +15,20 @@ import unittest
 from unittest import mock
 
 REPO = Path(__file__).resolve().parents[2]
+BIND_HOST_PATHS = re.compile(r"/run/\.containerenv|/\.dockerenv|/(?:dev|sys|proc)/")
+
+
+def sandboxed_bind_script(root: Path) -> str:
+    """tools/bind_dev_nodes.sh with its fixed host paths moved under the fixture root.
+
+    The container markers move too, so --bind sees the fixture's markers rather than those of
+    the host running the tests (a container CI runner would otherwise trip the namespace guard).
+    One pass, so a fixture root whose own path holds one of these tokens is not rewritten again.
+    """
+    source = (REPO / "tools/bind_dev_nodes.sh").read_text()
+    return BIND_HOST_PATHS.sub(lambda m: f"{root}{m.group(0)}", source)
+
+
 STOCK_OBJ = Path("/usr/src/nvidia-580.178.04/nvidia/nv-kernel.o_binary")
 
 
@@ -171,6 +186,72 @@ class TestDevLoopScripts(unittest.TestCase):
                     expected = explicit + "\n" + ("".join(f"<{arg}>\n" for arg in args) or "<>\n")
                     self.assertEqual((root / "captures/equals.stdout").read_text(), expected)
 
+    def test_capture_restore_finalizes_live_core_without_hiding_reload_failure(self):
+        for reload_rc, state, trigger_rc, health_rc in (
+            (0, "live", 0, 0), (3, "live", 0, 0), (3, "live", 9, 0),
+            (0, "live", 9, 0), (2, None, 0, 0), (1, "live", 0, 0),
+            (7, "live", 0, 0), (3, None, 0, 0), (3, "coming", 0, 0), (3, "going", 0, 0),
+            (3, "live", 0, 1),
+        ):
+            with self.subTest(reload=reload_rc, state=state, trigger=trigger_rc, health=health_rc):
+                with tempfile.TemporaryDirectory() as td:
+                    root = Path(td)
+                    (root / "tools/ioctl_capture").mkdir(parents=True)
+                    (root / "bin").mkdir()
+                    (root / "dev").mkdir()
+                    (root / "dev/nvidia0").touch()
+                    pci = root / "sys/bus/pci/devices/0000:01:00.0"
+                    pci.mkdir(parents=True)
+                    (pci / "vendor").write_text("0x10de\n")
+                    (pci / "class").write_text("0x030000\n")
+                    (root / "kernel-open").mkdir()
+                    (root / "kernel-open/nvidia_rs.ko").touch()
+                    if state is not None:
+                        (root / "sys/module/nvidia").mkdir(parents=True)
+                        module = root / "sys/module/nvidia_rs"
+                        module.mkdir(parents=True)
+                        (module / "initstate").write_text("live\n")
+                    source = (REPO / "tools/ioctl_capture/capture_stock.sh").read_text()
+                    for name in ("sys", "proc", "dev"):
+                        source = source.replace(f"/{name}/", f"{root}/{name}/")
+                    script = root / "tools/ioctl_capture/capture_stock.sh"
+                    script.write_text(source)
+                    reload = f"exit {reload_rc}\n"
+                    if state is not None:
+                        # Model state after the fake reload, not before preflight.
+                        reload = f'printf "%s\\n" {state} > sys/module/nvidia_rs/initstate\n' + reload
+                    (root / "tools/dev_reload.sh").write_text(reload)
+                    (root / "tools/dev_health.sh").write_text(
+                        f'printf "health:%s\\n" "$1"\nexit {health_rc}\n')
+                    for name, body in {
+                        "sync": "exit 0\n",
+                        "modinfo": 'echo "experimental_r620_ada:fixture parameter"\n',
+                        "sudo": 'case "$1" in\n'
+                        'udevadm) printf "misc-replay\\n"; exit "$TRIGGER_STATUS" ;;\n'
+                        'sh) printf "prepare-memory\\n"; exit 0 ;;\n'
+                        'rm|rmmod) echo "cleanup:$*" ;;\n'
+                        '*) exit 97 ;;\nesac\n',
+                    }.items():
+                        path = root / "bin" / name
+                        path.write_text("#!/bin/sh\n" + body)
+                        path.chmod(0o755)
+                    env = dict(os.environ, PATH=f"{root / 'bin'}:{os.defpath}",
+                               NV_RS_DEV_RELOAD_BDF="0000:01:00.0",
+                               TRIGGER_STATUS=str(trigger_rc))
+                    proc = subprocess.run(["sh", str(script), "restore"], env=env,
+                                          capture_output=True, text=True, timeout=5)
+                    self.assertEqual(proc.returncode, reload_rc or trigger_rc, proc.stderr)
+                    self.assertIn("prepare-memory", proc.stdout)
+                    if state is None:
+                        self.assertIn("cleanup:rm", proc.stdout)
+                        self.assertIn(str(root / "dev/nvidia0"), proc.stdout)
+                    else:
+                        self.assertNotIn("cleanup:", proc.stdout)
+                    self.assertEqual("misc-replay" in proc.stdout,
+                                     reload_rc == 0 or (reload_rc == 3 and state == "live" and health_rc == 0))
+                    self.assertEqual("health:pre" in proc.stdout, reload_rc == 3 and state == "live")
+                    self.assertNotIn("health:post", proc.stdout)
+
 
 class TestBindDevNodesArguments(unittest.TestCase):
     def run_script(self, args, uvm_entry=None, node_names=(), unbind_success=False,
@@ -196,11 +277,7 @@ class TestBindDevNodesArguments(unittest.TestCase):
             (root / "proc/devices").write_text("Character devices:\n" + provider + "Block devices:\n")
             # Redirect fixed device paths and trap commands so regressions cannot
             # touch host devices. The stub makes an accidental --unbind observable.
-            source = (REPO / "tools/bind_dev_nodes.sh").read_text()
-            for name in ("dev", "sys", "proc"):
-                source = source.replace(f"/{name}/", f"{root}/{name}/")
-            source = source.replace("/.dockerenv", f"{root}/.dockerenv").replace(
-                "/run/.containerenv", f"{root}/run/.containerenv")
+            source = sandboxed_bind_script(root)
             script = root / "bind_dev_nodes.sh"
             script.write_text(source)
             for name in ("nvidiactl", *node_names):
@@ -334,9 +411,7 @@ class TestSelectedDeviceAliases(unittest.TestCase):
                                  "rw - devtmpfs udev rw")
                 (root / "proc/self").mkdir()
                 (root / "proc/self/mountinfo").write_text("\n".join(lines) + "\n")
-            source = (REPO / "tools/bind_dev_nodes.sh").read_text()
-            for name in ("dev", "sys", "proc"):
-                source = source.replace(f"/{name}/", f"{root}/{name}/")
+            source = sandboxed_bind_script(root)
             # Regular files stand in for devices; actual inode comparisons remain unchanged.
             source = source.replace(" -c ", " -f ")
             script = root / "bind.sh"
