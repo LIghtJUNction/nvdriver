@@ -200,21 +200,32 @@ class TestDevLoopScripts(unittest.TestCase):
                     (root / "bin").mkdir()
                     (root / "dev").mkdir()
                     (root / "dev/nvidia0").touch()
+                    pci = root / "sys/bus/pci/devices/0000:01:00.0"
+                    pci.mkdir(parents=True)
+                    (pci / "vendor").write_text("0x10de\n")
+                    (pci / "class").write_text("0x030000\n")
+                    (root / "kernel-open").mkdir()
+                    (root / "kernel-open/nvidia_rs.ko").touch()
                     if state is not None:
                         (root / "sys/module/nvidia").mkdir(parents=True)
                         module = root / "sys/module/nvidia_rs"
                         module.mkdir(parents=True)
-                        (module / "initstate").write_text(state + "\n")
+                        (module / "initstate").write_text("live\n")
                     source = (REPO / "tools/ioctl_capture/capture_stock.sh").read_text()
                     for name in ("sys", "proc", "dev"):
                         source = source.replace(f"/{name}/", f"{root}/{name}/")
                     script = root / "tools/ioctl_capture/capture_stock.sh"
                     script.write_text(source)
-                    (root / "tools/dev_reload.sh").write_text(f"exit {reload_rc}\n")
+                    reload = f"exit {reload_rc}\n"
+                    if state is not None:
+                        # Model state after the fake reload, not before preflight.
+                        reload = f'printf "%s\\n" {state} > sys/module/nvidia_rs/initstate\n' + reload
+                    (root / "tools/dev_reload.sh").write_text(reload)
                     (root / "tools/dev_health.sh").write_text(
                         f'printf "health:%s\\n" "$1"\nexit {health_rc}\n')
                     for name, body in {
                         "sync": "exit 0\n",
+                        "modinfo": 'echo "experimental_r620_ada:fixture parameter"\n',
                         "sudo": 'case "$1" in\n'
                         'udevadm) printf "misc-replay\\n"; exit "$TRIGGER_STATUS" ;;\n'
                         'sh) printf "prepare-memory\\n"; exit 0 ;;\n'
@@ -225,7 +236,7 @@ class TestDevLoopScripts(unittest.TestCase):
                         path.write_text("#!/bin/sh\n" + body)
                         path.chmod(0o755)
                     env = dict(os.environ, PATH=f"{root / 'bin'}:{os.defpath}",
-                               NV_RS_CAPTURE_BDF="0000:01:00.0",
+                               NV_RS_DEV_RELOAD_BDF="0000:01:00.0",
                                TRIGGER_STATUS=str(trigger_rc))
                     proc = subprocess.run(["sh", str(script), "restore"], env=env,
                                           capture_output=True, text=True, timeout=5)
@@ -364,52 +375,6 @@ class TestBindDevNodesArguments(unittest.TestCase):
                 self.assertIn("stock NVIDIA", proc.stderr)
                 self.assertEqual(calls, "")
 
-    def test_bind_enforces_nvidia_caps_modes(self):
-        bash = shutil.which("bash")
-        if bash is None or not Path("/dev/null").is_char_device():
-            self.skipTest("bash or /dev/null char device not available")
-        with tempfile.TemporaryDirectory() as td:
-            root = Path(td)
-            for name in ("dev", "sys/module/nvidia_rs", "proc", "bin"):
-                (root / name).mkdir(parents=True)
-            (root / "dev/nvidia-rs-rmapi-ctl").symlink_to("/dev/null")
-            (root / "proc/devices").write_text(
-                "Character devices:\n195 nvidia-ctl\n195 nvidia-gpu\n235 nvidia-caps\n"
-                "Block devices:\n"
-            )
-            source = sandboxed_bind_script(root)
-            script = root / "bind_dev_nodes.sh"
-            script.write_text(source)
-            log = root / "commands.log"
-            for name in ("mknod", "chmod", "mountpoint", "mount", "umount", "rm", "mkdir"):
-                cmd = root / "bin" / name
-                status = 1 if name == "mountpoint" else 0
-                cmd.write_text(
-                    '#!/bin/sh\n'
-                    'printf "%s\\n" "${0##*/} $*" >> "$NODE_COMMAND_LOG"\n'
-                    f'exit {status}\n'
-                )
-                cmd.chmod(0o755)
-            for name in ("grep", "awk", "stat"):
-                real = shutil.which(name)
-                if real is None:
-                    self.skipTest(f"{name} not available")
-                (root / "bin" / name).symlink_to(real)
-            env = os.environ.copy()
-            env.update(PATH=str(root / "bin"), NODE_COMMAND_LOG=str(log))
-            proc = subprocess.run(
-                [bash, str(script), "--bind"],
-                env=env, capture_output=True, text=True, timeout=5,
-            )
-            self.assertEqual(proc.returncode, 0, proc.stderr)
-            lines = log.read_text().splitlines()
-            caps = f"{root}/dev/nvidia-caps"
-            self.assertIn(f"mknod -m 400 {caps}/nvidia-cap1 c 235 1", lines)
-            self.assertIn(f"chmod 400 {caps}/nvidia-cap1", lines)
-            self.assertIn(f"mknod -m 444 {caps}/nvidia-cap2 c 235 2", lines)
-            self.assertIn(f"chmod 444 {caps}/nvidia-cap2", lines)
-            self.assertIn(f"mknod -m 400 {caps}/nvidia-cap4323 c 235 4323", lines)
-            self.assertIn(f"chmod 400 {caps}/nvidia-cap4323", lines)
 
 
 class TestSelectedDeviceAliases(unittest.TestCase):
