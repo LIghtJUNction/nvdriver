@@ -116,6 +116,23 @@ FORCE:
                 self.assertFalse(self.output.exists())
                 self.assertFalse(self.saved.exists())
 
+    def test_interrupted_rebuild_invalidates_old_command_metadata(self):
+        args = ("abi=modern", "enabled=y")
+        self.build(*args)
+        self.assertTrue(self.saved.exists())
+        stamp = self.output.stat().st_mtime - 4
+        os.utime(self.output, (stamp, stamp))
+        os.utime(self.source, (stamp + 1, stamp + 1))
+        result = self.build(*args, fail=True)
+        self.assertNotEqual(result.returncode, 0)
+        # Model the copied ELF surviving a crash before Kbuild cleanup.
+        self.output.write_bytes(self.source.read_bytes())
+        self.build(*args)
+        self.assertEqual(len(self.log.read_text().splitlines()), 3)
+        self.assertTrue(self.saved.exists())
+        self.build(*args)
+        self.assertEqual(len(self.log.read_text().splitlines()), 3)
+
     def test_command_tracking_and_objtool_dependency(self):
         for abi in ("legacy", "modern"):
             with self.subTest(abi=abi):
