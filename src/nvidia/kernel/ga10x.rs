@@ -876,6 +876,8 @@ pub(crate) struct Ga10xGpu {
     pub sys: SysPool,
     pub objs: Objects,
     pub scrub: crate::ga10x_scrub::CeScrubber,
+    /// The UVM kernel channel (`uvm_kchan`): replays and cancels of the replayable fault servicer.
+    pub uvm_kchan: crate::uvm_kchan::UvmKchan,
     pub ev: Events,
     pub mem_mapper_next_slot: usize,
     /// One RPC's parameters and reply (`fw::MAX_RPC_PAYLOAD` + header room).
@@ -2315,7 +2317,8 @@ impl Ga10xGpu {
         if hdr.memory != 0 {
             crate::ga10x_objects::reconcile_retained_vas(self, hdr.client, hdr.memory)?;
         }
-        let len = nv_rs_core::gpu::gsp_rpc::ALLOC_MEMORY_HEADER_BYTES + 8;
+        let hdr_bytes = nv_rs_core::gpu::gsp_rpc::AllocMemoryHeader::wire_header_bytes();
+        let len = hdr_bytes + 8;
         let b = self.scratch(len)?;
         hdr.encode(&[phys_addr], b).map_err(|_| EINVAL)?;
         let (res, _) = self.rpc_scratch(nv_rs_core::gpu::gsp_rpc::func::ALLOC_MEMORY, len)?;
@@ -4023,6 +4026,8 @@ impl Ga10xGpu {
         if let Err(e) = crate::ga10x_events::setup(self) {
             ga10x_gsp::error(self.pci, b"events off (error)\0", e as u64, 0, 0, 0);
         }
+        // optional (`uvm_kchan=1`): a failure only leaves the GPU without the UVM kernel channel
+        crate::uvm_kchan::bring_up(self);
         // the best-effort steps above swallow RPC errors; a transport any of them stopped must not be published
         nv_rs_core::gpu::class_list_gmc::boot_transport_check(self.transport_running()).map_err(|_| {
             ga10x_gsp::error(
@@ -5029,6 +5034,7 @@ impl Ga10xGpu {
         crate::ga10x_events::stop(self, true)?;
         // Never issue another scrub RPC after the retryable GSP shutdown starts.
         if !self.scrub_teardown_started {
+            crate::uvm_kchan::tear_down(self);
             let down = crate::ga10x_scrub::teardown(self);
             self.apply_scrub_release(down);
             // GSP shutdown retires the I2C client; clear local tracking without another RPC.
@@ -5054,6 +5060,7 @@ impl Ga10xGpu {
         // Firmware is stopped. Retain the ring descriptor if DMA retirement fails,
         // and retry it before closing its SysPool context.
         self.scrub.free_ring_after_gsp_stop(&mut self.sys)?;
+        crate::uvm_kchan::free_after_gsp_stop(self);
         self.rusd_linked = false;
         self.rusd_may_be_linked = false;
         if !self.objects_released {
@@ -5124,6 +5131,8 @@ impl Ga10xGpu {
         if crate::ga10x_events::stop(self, false).is_err() {
             return false;
         }
+        // The UVM channel owns OS DMA pages outside SysPool. Keep them allocated on abandon.
+        crate::uvm_kchan::abandon(self);
         self.mem.fini();
         let gsp_ptr = self.gsp;
         if !gsp_ptr.is_null() {

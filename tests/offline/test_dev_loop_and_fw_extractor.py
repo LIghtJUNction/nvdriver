@@ -289,7 +289,7 @@ class TestBindDevNodesArguments(unittest.TestCase):
                     (root / "proc" / pid / "ns").mkdir(parents=True)
                     (root / "proc" / pid / "ns" / "mnt").touch()
             log = root / "commands.log"
-            for name in ("mountpoint", "mount", "umount", "mknod", "chmod", "rm", "rmdir",
+            for name in ("mountpoint", "mount", "umount", "mknod", "chmod", "chown", "rm", "rmdir",
                          "mkdir", "touch", "stat", "grep"):
                 command = root / "bin" / name
                 command.write_text(

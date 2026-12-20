@@ -113,6 +113,12 @@ selected() {
     [ "$SELECTIVE" -eq 0 ] || [ -n "${SELECTED[$1]:-}" ]
 }
 
+ALIAS_FAILED=0
+record_alias_failure() {
+    [ "$SELECTIVE" -eq 1 ] || exit 1
+    ALIAS_FAILED=1
+}
+
 # Default device operations must not race either reload transaction or discard
 # its saved state. Recovery uses explicit aliases and removal receipts.
 # Keep independent flock descriptions open until this process and its children
@@ -334,6 +340,107 @@ check_binding_environment() {
 stock_nvidia_modeset_loaded() {
     [ -d /sys/module/nvidia_modeset ] && [ ! /sys/module/nvidia_modeset -ef /sys/module/nvidia_rs_modeset ]
 }
+
+DEVFILE_UID=0
+DEVFILE_GID=0
+DEVFILE_MODE_OCT="0600"
+DEVFILE_POLICY_PRESENT=0
+DEVFILE_POLICY_LOADED=0
+
+is_u32_dec() {
+    local v="$1"
+    local LC_ALL=C
+    [[ "$v" =~ ^[0-9]+$ ]] || return 1
+    v="${v#"${v%%[!0]*}"}"
+    [ -n "$v" ] || return 0
+    [ "${#v}" -lt 10 ] && return 0
+    [ "${#v}" -eq 10 ] && [[ ! "$v" > "4294967295" ]]
+}
+
+ensure_devnode_policy_loaded() {
+    if [ "$DEVFILE_POLICY_LOADED" -eq 1 ]; then
+        return 0
+    fi
+    local params="/proc/driver/nvidia/params"
+    local uid="" gid="" mode_dec="" key val
+    DEVFILE_UID=0
+    DEVFILE_GID=0
+    DEVFILE_MODE_OCT="0600"
+    DEVFILE_POLICY_PRESENT=0
+    if [ ! -e "$params" ]; then
+        DEVFILE_POLICY_LOADED=1
+        return 0
+    fi
+    if [ ! -r "$params" ]; then
+        echo "ABORT: cannot read ${params} for device-file policy." >&2
+        return 1
+    fi
+    while IFS=: read -r key val; do
+        val="${val#"${val%%[![:space:]]*}"}"
+        val="${val%"${val##*[![:space:]]}"}"
+        case "$key" in
+            DeviceFileUID)  uid="$val" ;;
+            DeviceFileGID)  gid="$val" ;;
+            DeviceFileMode) mode_dec="$val" ;;
+        esac
+    done < "$params"
+    # Reject invalid values and the (uid_t)/(gid_t)-1 sentinel (4294967295) that GNU chown rejects.
+    if ! is_u32_dec "$uid" || ! is_u32_dec "$gid" || ! is_u32_dec "$mode_dec" \
+        || [ "$(( 10#$uid ))" -eq 4294967295 ] || [ "$(( 10#$gid ))" -eq 4294967295 ]; then
+        echo "ABORT: incomplete or invalid DeviceFile policy in ${params}." >&2
+        return 1
+    fi
+    DEVFILE_UID="$(( 10#$uid ))"
+    DEVFILE_GID="$(( 10#$gid ))"
+    # Match kernel nv_rs_devnode_initial_mode masking: keep only rw bits (0666).
+    DEVFILE_MODE_OCT=$(printf '%04o' "$(( 10#$mode_dec & 0666 ))")
+    DEVFILE_POLICY_PRESENT=1
+    DEVFILE_POLICY_LOADED=1
+}
+
+# Applies the loaded policy to a major-195 node freshly created via `mknod -m 0000`.
+# Matches kernel-open/nvidia/procfs_params.h (nv_rs_devnode_initial_mode): when procfs params
+# are absent or DeviceFileMode=0 (udev-only provisioning), keep root-only 0:0/0600 rather than
+# widening to 0666, and warn because mknod does not emit a kernel device-add uevent.
+apply_devnode_policy_new() {
+    local dst="$1"
+    local target_uid="$DEVFILE_UID"
+    local target_gid="$DEVFILE_GID"
+    local target_mode="$DEVFILE_MODE_OCT"
+    [ ! -L "$dst" ] && [ -c "$dst" ] || return 1
+    if [ "$DEVFILE_POLICY_PRESENT" -eq 0 ] || [ "$target_mode" = "0000" ]; then
+        target_uid=0
+        target_gid=0
+        target_mode="0600"
+        echo "NOTE: DeviceFile policy absent or mode=0; created ${dst} at 0:0/0600 (manual/udev provisioning required for non-root access)." >&2
+    fi
+    # Explicit || return 1 keeps fail-closed semantics even when called via || record_alias_failure.
+    chown --no-dereference -- "+$target_uid:+$target_gid" "$dst" || return 1
+    chmod "$target_mode" "$dst" || return 1
+}
+
+# Ensures a major-195 char device exists at $1 with minor $2.
+# Pre-existing matching major-195 nodes (e.g. created by compat_chardev_major + udev or an
+# earlier bind) are preserved untouched so administrator/udev permissions are never widened or
+# interrupted in place.
+ensure_major195_node() {
+    local dst="$1"
+    local minor="$2"
+    local hex_minor
+    hex_minor=$(printf '%x' "$minor")
+    if [ ! -L "$dst" ] && [ -c "$dst" ] && [ "$(stat -Lc '%t:%T' "$dst" 2>/dev/null || true)" = "c3:${hex_minor}" ]; then
+        return 0
+    fi
+    ensure_devnode_policy_loaded || return 1
+    unmount_if_mounted "$dst" || return 1
+    rm -f "$dst" || return 1
+    mknod -m 0000 "$dst" c 195 "$minor" || return 1
+    if ! apply_devnode_policy_new "$dst"; then
+        rm -f "$dst" || true
+        return 1
+    fi
+}
+
 
 alias_source() {
     case "$1" in
@@ -1176,13 +1283,9 @@ case "$MODE" in
         # do not shadow them with misc (major 10) nodes because libnvidia-ml checks major==195.
         if selected nvidiactl; then
             if [ "$NATIVE_CTL" -eq 1 ]; then
-                if [ -L /dev/nvidiactl ] || [ ! -c /dev/nvidiactl ] || [ "$(stat -Lc '%t:%T' /dev/nvidiactl 2>/dev/null || true)" != "c3:ff" ]; then
-                    unmount_if_mounted /dev/nvidiactl
-                    rm -f /dev/nvidiactl
-                    mknod -m 666 /dev/nvidiactl c 195 255
-                fi
+                ensure_major195_node /dev/nvidiactl 255 || record_alias_failure
             else
-                bind_one /dev/nvidia-rs-rmapi-ctl /dev/nvidiactl
+                bind_one /dev/nvidia-rs-rmapi-ctl /dev/nvidiactl || record_alias_failure
             fi
         fi
         if [ "$NATIVE_GPU" -eq 1 ]; then
@@ -1190,13 +1293,7 @@ case "$MODE" in
                 [ -c "$src" ] || continue
                 idx="${src#/dev/nvidia-rs-rmapi-gpu}"
                 selected "nvidia${idx}" || continue
-                hex_idx=$(printf '%x' "$idx")
-                dst="/dev/nvidia${idx}"
-                if [ -L "$dst" ] || [ ! -c "$dst" ] || [ "$(stat -Lc '%t:%T' "$dst" 2>/dev/null || true)" != "c3:${hex_idx}" ]; then
-                    unmount_if_mounted "$dst"
-                    rm -f "$dst"
-                    mknod -m 666 "$dst" c 195 "$idx"
-                fi
+                ensure_major195_node "/dev/nvidia${idx}" "$idx" || record_alias_failure
             done
         else
             for src in /dev/nvidia-rs-rmapi-gpu[0-9]*; do
@@ -1217,6 +1314,7 @@ case "$MODE" in
         else
             reconcile_caps || exit 1
         fi
+        exit "$ALIAS_FAILED"
         ;;
     --list-bound)
         declare -a FULL_UNBIND_PATHS=() FULL_UNBIND_MOUNTED=()

@@ -463,8 +463,10 @@ def run():
         return 0
     if name == "chown":
         target = path(args[-1], True)
-        assert args[:2] == ["--no-dereference", "--"] and target.name == "node"
-        if fail_stage("chown"):
+        assert args[:2] == ["--no-dereference", "--"]
+        assert target.name == "node" or (target.parent == root / "dev" and
+                                        (target.name == "nvidiactl" or target.name[6:].isdigit()))
+        if (target.name == "node" and fail_stage("chown")) or target.name == os.environ.get("NODE_CHOWN_FAIL"):
             return 7
         current_mode = attributes(target)["mode"]
         if target.stat().st_nlink == 1:
@@ -809,6 +811,84 @@ class AliasSelectionTests(unittest.TestCase):
         self.assertEqual(before, [(self.root / "dev" / name).lstat().st_ino
                                   for name in ("nvidia0", "nvidia1")])
         self.assertEqual(self.unselected(), self.original)
+
+    def set_native_policy(self, params):
+        self.write_devices(None, native=True)
+        target = self.root / "proc/driver/nvidia/params"
+        target.parent.mkdir(parents=True, exist_ok=True)
+        if params is None:
+            target.unlink(missing_ok=True)
+        else:
+            target.write_text(params)
+
+    def test_native_policy_configured_new_node_preserves_existing(self):
+        self.set_native_policy("DeviceFileUID: 1000\nDeviceFileGID: 44\nDeviceFileMode: 432\n")
+        existing = self.create_fake_char("nvidia0", 195, 0, mode=0o600, uid=42, gid=43,
+                                         directory=self.root / "dev")
+        self.env["NODE_NUMERIC_ACCOUNT_COLLISION"] = "1"
+        result = self.run_helper("nvidiactl", "nvidia0")
+        self.assertEqual(result.returncode, 0, result.stderr)
+        self.assertEqual(self.fake_metadata()[str(self.ctl)], {"mode": 0o660, "uid": 1000, "gid": 44})
+        self.assertEqual(self.fake_metadata()[str(existing)], {"mode": 0o600, "uid": 42, "gid": 43})
+        self.assertTrue(all(str(existing) not in call for call in
+                            self.calls("mknod") + self.calls("chown") + self.calls("chmod")))
+        self.assertEqual(self.calls("mknod")[0][2], "0000")
+
+    def test_native_policy_gpu_node_uses_same_policy(self):
+        self.set_native_policy("DeviceFileUID: 1\nDeviceFileGID: 2\nDeviceFileMode: 511\n")
+        result = self.run_helper("nvidia0")
+        self.assertEqual(result.returncode, 0, result.stderr)
+        self.assertEqual(self.fake_metadata()[str(self.root / "dev/nvidia0")],
+                         {"mode": 0o666, "uid": 1, "gid": 2})
+
+    def test_native_policy_rejects_invalid_and_sentinel_values_without_mutation(self):
+        invalid = ("DeviceFileUID: 1000\nDeviceFileGID: 44\n",
+                   "DeviceFileUID: 4294967296\nDeviceFileGID: 0\nDeviceFileMode: 438\n",
+                   "DeviceFileUID: 4294967295\nDeviceFileGID: 0\nDeviceFileMode: 432\n",
+                   "DeviceFileUID: 0\nDeviceFileGID: 4294967295\nDeviceFileMode: 432\n")
+        for params in invalid:
+            with self.subTest(params=params):
+                self.set_native_policy(params)
+                result = self.run_helper("nvidiactl")
+                self.assertNotEqual(result.returncode, 0)
+                self.assertFalse(self.calls("mknod") + self.calls("rm") +
+                                 self.calls("chown") + self.calls("chmod"))
+                self.assertTrue(self.ctl.is_symlink())
+
+    def test_native_policy_invalid_params_do_not_block_selective_uvm(self):
+        self.set_native_policy("DeviceFileUID: broken\n")
+        result = self.run_helper("nvidia-uvm")
+        self.assertEqual(result.returncode, 0, result.stderr)
+        self.assertEqual(set(self.mounted()), {"nvidia-uvm"})
+
+    def test_native_policy_chown_failure_removes_new_node_but_restores_other_alias(self):
+        self.set_native_policy("DeviceFileUID: 1000\nDeviceFileGID: 44\nDeviceFileMode: 432\n")
+        self.env["NODE_CHOWN_FAIL"] = "nvidiactl"
+        result = self.run_helper("nvidiactl", "nvidia-uvm")
+        self.assertNotEqual(result.returncode, 0)
+        self.assertFalse(self.ctl.exists() or self.ctl.is_symlink())
+        self.assertNotIn(str(self.ctl), self.fake_metadata())
+        self.assertFalse(any(str(self.ctl) in call for call in self.calls("chmod")))
+        self.assertEqual(set(self.mounted()), {"nvidia-uvm"})
+
+    def test_native_policy_absent_defaults_to_root_only(self):
+        self.set_native_policy(None)
+        result = self.run_helper("nvidiactl")
+        self.assertEqual(result.returncode, 0, result.stderr)
+        self.assertEqual(self.fake_metadata()[str(self.ctl)], {"mode": 0o600, "uid": 0, "gid": 0})
+        self.assertIn("0:0/0600", result.stderr)
+
+    def test_native_policy_zero_and_0666_preserve_stricter_existing_nodes(self):
+        existing = self.create_fake_char("nvidia0", 195, 0, mode=0o600, uid=42, gid=43,
+                                         directory=self.root / "dev")
+        for mode, expected in ((0, 0o600), (438, 0o666)):
+            with self.subTest(mode=mode):
+                self.set_native_policy(f"DeviceFileUID: 0\nDeviceFileGID: 0\nDeviceFileMode: {mode}\n")
+                result = self.run_helper("nvidiactl", "nvidia0")
+                self.assertEqual(result.returncode, 0, result.stderr)
+                self.assertEqual(self.fake_metadata()[str(self.ctl)], {"mode": expected, "uid": 0, "gid": 0})
+                self.assertEqual(self.fake_metadata()[str(existing)], {"mode": 0o600, "uid": 42, "gid": 43})
+                self.forget_fake_char(self.ctl)
 
     def test_mountpoint_error_preserves_selected_existing_path(self):
         selected = self.root / "dev/nvidia0"
