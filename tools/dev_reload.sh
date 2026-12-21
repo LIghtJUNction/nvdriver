@@ -85,6 +85,7 @@ RELOAD_DRM=0
 MODESET_ARGS=""
 DRM_ARGS=""
 ALIASES=""
+SAVED_UVM=""
 PERSISTED=0
 RECOVERY=0
 CAPS_REMOVED=""
@@ -99,7 +100,8 @@ if [ -n "$RECOVERY_DATA" ]; then
         IFS= read -r RELOAD_DRM
         IFS= read -r DRM_ARGS
         IFS= read -r ALIASES
-        IFS= read -r PERSISTED
+        IFS= read -r SAVED_UVM
+        IFS= read -r PERSISTED || { echo "refusing: incomplete recovery plan" >&2; exit 2; }
     } <<RECOVERY_PLAN
 $RECOVERY_DATA
 RECOVERY_PLAN
@@ -156,9 +158,13 @@ have_uvm_param=0
 for a in "$@"; do
     case "$a" in uvm_sysfs_compat=*) have_uvm_param=1 ;; esac
 done
-if [ "$have_uvm_param" = 0 ]; then
-    v=$(read_bool_param /sys/module/nvidia_rs/parameters/uvm_sysfs_compat) || exit "$?"
-    [ -z "$v" ] || set -- "uvm_sysfs_compat=$v" "$@"
+# If a previous insertion failed there may be no live core to query. Prefer
+# the original snapshot on retry, with explicit options still taking priority.
+if [ -z "$SAVED_UVM" ] && [ "$have_uvm_param" = 0 ]; then
+    SAVED_UVM=$(read_bool_param /sys/module/nvidia_rs/parameters/uvm_sysfs_compat) || exit "$?"
+fi
+if [ "$have_uvm_param" = 0 ] && [ -n "$SAVED_UVM" ]; then
+    set -- "uvm_sysfs_compat=$SAVED_UVM" "$@"
 fi
 
 check_display_dependencies() {
@@ -483,7 +489,7 @@ fi
 
 if [ "$RECOVERY" -eq 0 ]; then
     state create "$NV_RS_DEV_RELOAD_BDF" "$RELOAD_MODESET" "$MODESET_ARGS" \
-        "$RELOAD_DRM" "$DRM_ARGS" "$ALIASES" "$PERSISTED" || exit "$?"
+        "$RELOAD_DRM" "$DRM_ARGS" "$ALIASES" "$PERSISTED" "$SAVED_UVM" || exit "$?"
 else
     state check-service || exit "$?"
 fi

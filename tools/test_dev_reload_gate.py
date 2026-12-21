@@ -1234,6 +1234,8 @@ class ReloadGateTests(unittest.TestCase):
         self.recovery_after_prepare_failure("prepare_timeout")
 
     def test_second_invocation_recovers_when_core_is_already_absent(self) -> None:
+        param = self.root / "sys/module/nvidia_rs/parameters/uvm_sysfs_compat"
+        param.write_text("N\n")
         saved, expected = self.pending_reload("core_insmod_failure")
         self.assertFalse((self.root / "sys/module/nvidia_rs").exists())
         self.assertFalse((self.root / "dev/nvidiactl").exists())
@@ -1243,6 +1245,17 @@ class ReloadGateTests(unittest.TestCase):
         self.assertNotIn("service_stop", events)
         self.assert_original_plan(saved)
         self.assert_original_restored(expected)
+        self.assertEqual(param.read_text().strip(), "0")
+
+    def test_explicit_uvm_setting_overrides_recovery_snapshot(self) -> None:
+        param = self.root / "sys/module/nvidia_rs/parameters/uvm_sysfs_compat"
+        param.write_text("N\n")
+        saved, expected = self.pending_reload("core_insmod_failure")
+        self.assertIs(json.loads(saved)["uvm_sysfs_compat"], False)
+        result, _ = self.run_case("success", "uvm_sysfs_compat=1", unload_only=False)
+        self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
+        self.assert_original_restored(expected)
+        self.assertEqual(param.read_text().strip(), "1")
 
     def test_normal_success_restores_the_original_active_service(self) -> None:
         expected = self.load_original_display()
@@ -1893,6 +1906,7 @@ class ReloadGateTests(unittest.TestCase):
         variants = []
         for field, value in (("schema", True), ("bdf", "0000:02:00.0"), ("boot_id", "wrong-boot"),
                              ("kernel_release", "other-kernel"), ("persistence_active", 1),
+                             ("uvm_sysfs_compat", 1), ("uvm_sysfs_compat", "0"),
                              ("aliases", ["../escape"]), ("aliases", ["nvidiactl", "nvidiactl"])):
             changed = copy.deepcopy(valid)
             changed[field] = value

@@ -306,7 +306,13 @@ def validate(data, bdf):
     if type(data) is not dict or type(data.get("schema")) is not int or data["schema"] not in (1, 2):
         raise Refusal("unsupported recovery journal schema")
     expected = ("schema", "bdf", "boot_id", "kernel_release", "modules", "aliases", "persistence_active")
-    keys(data, expected + (("capabilities",) if data["schema"] == 2 else ()))
+    if data["schema"] == 2:
+        expected += ("capabilities",)
+        # Earlier snapshots predate the core UVM parameter.
+        if "uvm_sysfs_compat" in data:
+            boolean(data["uvm_sysfs_compat"])
+            expected += ("uvm_sysfs_compat",)
+    keys(data, expected)
     if type(data["bdf"]) is not str or not BDF.fullmatch(data["bdf"]):
         raise Refusal("invalid saved recovery BDF")
     if (data["bdf"], data["boot_id"], data["kernel_release"]) != identity(data["bdf"] if bdf is None else bdf):
@@ -420,6 +426,11 @@ def create_plan(args):
         "persistence_active": args.persisted == "1",
         "capabilities": {"receipts": [], "cleanup_pending": False},
     }
+    uvm = getattr(args, "uvm_sysfs_compat", "")
+    if uvm not in ("", "0", "1"):
+        raise Refusal("invalid UVM compatibility snapshot")
+    if uvm:
+        data["uvm_sysfs_compat"] = uvm == "1"
     check_managed_service()
     write_plan(data, args.bdf)
 
@@ -516,6 +527,7 @@ def print_plan(data):
         print(int(item["loaded"]))
         print(" ".join(f"{key}={value}" for key, value in sorted(item["parameters"].items())))
     print(" ".join(data["aliases"]))
+    print(int(data["uvm_sysfs_compat"]) if "uvm_sysfs_compat" in data else "")
     print(int(data["persistence_active"]))
 
 
@@ -780,6 +792,7 @@ def main():
     create = sub.add_parser("create")
     for name in ("bdf", "modeset", "modeset_args", "drm", "drm_args", "aliases", "persisted"):
         create.add_argument(name)
+    create.add_argument("uvm_sysfs_compat", nargs="?", default="")
     args = parser.parse_args()
     try:
         if args.action == "run":
