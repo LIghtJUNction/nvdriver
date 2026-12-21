@@ -150,9 +150,16 @@ read_bool_param() {
     esac
 }
 
-# Carry the current UVM compatibility alias into the replacement module.
-v=$(read_bool_param /sys/module/nvidia_rs/parameters/uvm_sysfs_compat) || exit "$?"
-[ "$v" != 1 ] || set -- uvm_sysfs_compat=1 "$@"
+# Carry the live UVM sysfs compatibility setting either way (default on, opt-out =0). An
+# explicit uvm_sysfs_compat=... argument overrides it and is not duplicated.
+have_uvm_param=0
+for a in "$@"; do
+    case "$a" in uvm_sysfs_compat=*) have_uvm_param=1 ;; esac
+done
+if [ "$have_uvm_param" = 0 ]; then
+    v=$(read_bool_param /sys/module/nvidia_rs/parameters/uvm_sysfs_compat) || exit "$?"
+    [ -z "$v" ] || set -- "uvm_sysfs_compat=$v" "$@"
+fi
 
 check_display_dependencies() {
     if { [ "$RELOAD_MODESET" -eq 0 ] && [ -e /sys/module/nvidia_rs_modeset ]; } ||

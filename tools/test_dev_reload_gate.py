@@ -628,6 +628,8 @@ def run(name, args):
             name, value = argument.split("=", 1)
             if not re.fullmatch(r"[a-z_]+", name):
                 return refuse("unexpected module parameter")
+            if name == "uvm_sysfs_compat" and (params / name).exists():
+                return refuse("duplicate uvm_sysfs_compat parameter")
             (params / name).write_text(value + "\n")
         if module == "nvidia_rs":
             (root / "caps-registration").write_text("241\n")

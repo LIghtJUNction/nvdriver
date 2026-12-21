@@ -62,7 +62,8 @@ u32 run(unsigned int core, unsigned int width, unsigned int cursor_width, unsign
 }
 """
         disabled = "static u32 nvdisp_cursor_ctrl_disabled("
-        program = "\n".join((MOCK, defines, function(source, "static inline bool nvdisp_core_is_c9_plus("), function(source, "static u32 nvdisp_cursor_size_code("),
+        program = "\n".join((MOCK, defines, function(source, "static inline bool nvdisp_core_is_c9_plus("),
+                             function(source, "static u32 nvdisp_cursor_size_code("),
                              function(source, disabled) if disabled in source else "", cursor, wrapper))
         with tempfile.TemporaryDirectory() as tmp:
             lib = Path(tmp) / "record.so"

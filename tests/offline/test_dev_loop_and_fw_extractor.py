@@ -60,7 +60,7 @@ class TestDevLoopScripts(unittest.TestCase):
             )
             self.assertEqual(proc.returncode, 2, f"expected exit 2 for BDF={bad_bdf!r}")
 
-    def test_dev_reload_keeps_builtin_uvm_discovery(self):
+    def test_dev_reload_forwards_live_uvm_sysfs_compat_value(self):
         # Reuse the current reload fixture so the real supervisor, journal and
         # privilege boundary run together with the module-parameter handling.
         spec = importlib.util.spec_from_file_location(
@@ -68,15 +68,22 @@ class TestDevLoopScripts(unittest.TestCase):
         )
         module = importlib.util.module_from_spec(spec)
         spec.loader.exec_module(module)
-        for arguments, expected in (([], "1"), (["uvm_sysfs_compat=0"], "0")):
-            with self.subTest(arguments=arguments):
+        for live, extra, expected in (
+            ("N\n", (), "0"),
+            ("0\n", (), "0"),
+            ("Y\n", (), "1"),
+            ("1\n", (), "1"),
+            ("N\n", ("uvm_sysfs_compat=1",), "1"),
+            ("Y\n", ("uvm_sysfs_compat=0",), "0"),
+        ):
+            with self.subTest(live=live, extra=extra):
                 fixture = module.ReloadGateTests()
                 fixture.setUp()
                 try:
                     params = fixture.root / "sys/module/nvidia_rs/parameters"
-                    (params / "uvm_sysfs_compat").write_text("Y\n")
+                    (params / "uvm_sysfs_compat").write_text(live)
                     proc = subprocess.run(
-                        ["sh", "tools/dev_reload.sh", "kernel-open/nvidia_rs.ko", *arguments],
+                        ["sh", "tools/dev_reload.sh", "kernel-open/nvidia_rs.ko", *extra],
                         cwd=fixture.root, env=fixture.environment("success"),
                         capture_output=True, text=True, timeout=15,
                     )
