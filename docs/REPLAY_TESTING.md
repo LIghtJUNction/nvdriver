@@ -760,11 +760,13 @@ The comparison does not validate GPU execution or memory contents.
 - `tools/ioctl_capture/nv_ioctl_capture.c`: `LD_PRELOAD` shim; records each `/dev/nvidia*` ioctl
   (top struct before/after, and the RM_CONTROL/RM_ALLOC parameter buffer) as JSONL. It only reads
   memory. Nested pointers inside parameter buffers are not followed. For the CUDA workload's
-  known UVM requests, it records the layout-sized parameter block and the embedded `rm_status`
-  even when the Linux ioctl returns 0. This includes the R580 range-group create
+  known UVM requests, it records up to 512 bytes of each parameter block. On a successful
+  ioctl it reads the embedded `rm_status` even when the field falls outside that prefix. This includes the R580 range-group create
   and destroy calls. Older recordings of these calls contain only the Linux
   result. The capture wrapper selects the loaded module's
   `rm_api`, or 620 for the stock workflow. Set `NV_CAPTURE_UVM_ABI` explicitly to override.
+  Use one client ABI per recording. The FREE and UNREGISTER_CHANNEL status offsets
+  depend on the ABI negotiated for each open file.
   For Event and OS Event allocations, it also captures the 24-byte class parameter block
   when the caller leaves `paramsSize` at zero.
 - `tools/ioctl_capture/capture_stock.sh`: `swap` (nvidia_rs → stock modules), `run NAME -- CMD`
