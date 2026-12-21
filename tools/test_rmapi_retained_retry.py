@@ -150,6 +150,8 @@ typedef struct { int value; } atomic_t;
 struct nv_rs_rmapi_gpu_node {
     struct miscdevice misc;
     bool live, reload_frozen, remove_pending;
+    bool dyn_bar1_runtime_live, dyn_bar1_configured;
+    u64 dyn_bar1_static_end;
     struct pci_dev *pdev;
     struct device *dev;
     struct nv_rs_gpu_owner *owner;
@@ -253,6 +255,14 @@ static int nv_rs_gpu_owner_runtime_start(struct nv_rs_gpu_owner *value) {
     if (during_start) during_start();
     return start_result;
 }
+#define WARN_ON(condition) assert(!(condition))
+static int external_clients;
+static int nv_rs_rmapi_gpu_external_client(void *state, u32 minor, u32 incr) {
+    assert(state == &state_storage && minor == 0 && nv_rs_rmapi_lock.held);
+    assert(incr ? open_count > 0 && !external_clients : open_count == 0 && external_clients == 1);
+    external_clients += incr ? 1 : -1;
+    return 0;
+}
 static int nv_rs_rmapi_gpu_open(void *state, int minor) {
     assert(state == &state_storage && minor == 0 && nv_rs_rmapi_lock.held);
     assert(node()->live && !node()->reload_frozen && !node()->remove_pending);
@@ -280,7 +290,16 @@ static void nv_rs_dmabuf_revoke_pdev(struct pci_dev *pdev, struct nv_rs_dmabuf_r
 static void nv_rs_dmabuf_flush_unpins(void) { assert(!nv_rs_rmapi_lock.held); }
 static void nv_rs_dmabuf_drop_pdev_pins(struct pci_dev *pdev) { assert(pdev == &card && nv_rs_rmapi_lock.held); }
 static void nv_rs_dmabuf_removal_done(struct nv_rs_dmabuf_removal *removal) { assert(removal->active); removal->active = false; }
-static void nv_rs_modeset_unregister_gpu(u32 gpu_id) { assert(gpu_id == 0x100 && !nv_rs_rmapi_lock.held); }
+static bool nv_rs_modeset_unregister_gpu(u32 gpu_id) {
+    assert(gpu_id == 0x100 && !nv_rs_rmapi_lock.held);
+    return true;
+}
+static bool nv_rs_modeset_retire_gpu(u32 gpu_id) {
+    assert(gpu_id == 0x100 && !nv_rs_rmapi_lock.held);
+    return true;
+}
+#define pr_err(...) ((void)0)
+static void msleep(unsigned int ms) { (void)ms; assert(!"unexpected modeset wait"); }
 static int nv_rs_gpu_owner_runtime_stop(struct nv_rs_gpu_owner *value) {
     assert(value == &owner && !nv_rs_rmapi_lock.held && node()->runtime_start_users.value == 0);
     stop_calls++;
@@ -344,7 +363,7 @@ static void reset_case(const char *label) {
 static int open_gpu(bool kernel, bool compat) {
     struct inode inode = { .major = compat ? NV_RS_COMPAT_MAJOR : 10, .minor = 0 };
     struct file file = { .private_data = &node()->misc };
-    int rc = kernel ? nv_rs_rmapi_kernel_open_gpu(0x100) : nv_rs_rmapi_gpu_open_file(&inode, &file);
+    int rc = kernel ? nv_rs_rmapi_kernel_open_gpu(0x100, true) : nv_rs_rmapi_gpu_open_file(&inode, &file);
     if (!kernel) {
         if (!rc) {
             struct nv_rs_rmapi_file *context = file.private_data;
@@ -401,7 +420,9 @@ static void open_remove_interleavings(void) {
         assert(remove_gpu() == -EBUSY);
         nv_rs_rmapi_node_retain_removed_gpu(&card);
         assert(open_gpu(kernel, compat) == -ENODEV);
-        nv_rs_rmapi_kernel_close_gpu(0x100);
+        assert(external_clients == (int)kernel);
+        nv_rs_rmapi_kernel_close_gpu(0x100, kernel);
+        assert(!external_clients);
         assert(open_count == 0 && node()->remove_pending);
         assert(remove_gpu() == 0 && cleanup_calls == 1);
 
@@ -437,7 +458,9 @@ static void open_remove_interleavings(void) {
         node()->owner = NULL;
         assert(open_gpu(kernel, compat) == 0);
         assert(!start_calls && commit_reservations == 1 && open_count == 1);
-        nv_rs_rmapi_kernel_close_gpu(0x100);
+        assert(external_clients == (int)kernel);
+        nv_rs_rmapi_kernel_close_gpu(0x100, kernel);
+        assert(!external_clients);
         assert(open_count == 0);
     }
     reset_case("diagnostic reservation remains paired across removal");
@@ -497,7 +520,7 @@ static void retained_retry_cases(void) {
     nv_rs_rmapi_node_retain_removed_gpu(&card);
     fire_work();
     assert(!work_pending && !stop_calls && !rm_remove_calls && !cleanup_calls);
-    nv_rs_rmapi_kernel_close_gpu(0x100);
+    nv_rs_rmapi_kernel_close_gpu(0x100, false);
     assert(work_pending && work_delay == 0 && open_count == 0);
     fire_work();
     assert(!work_pending && cleanup_calls == 1 && owner_remove_calls == 1);

@@ -34,6 +34,16 @@ class RustKbuildTests(unittest.TestCase):
             "with open(os.environ['NV_RETHUNK_LOG'], 'a') as out: out.write('call\\n')\n"
             "sys.exit(int(os.environ.get('NV_RETHUNK_FAIL', '0')))\n")
         self.tool.chmod(0o755)
+        self.dep = self.root / "objtool-dependency"
+        self.dep.touch()
+        self.failbin = self.root / "failbin"
+        self.failbin.mkdir()
+        for name in ("cp", "objcopy"):
+            wrapper = self.failbin / name
+            wrapper.write_text(
+                f"#!{sys.executable}\nimport shutil, sys\n"
+                "shutil.copyfile(sys.argv[-2], sys.argv[-1])\nsys.exit(9)\n")
+            wrapper.chmod(0o755)
         subprocess.run(["as", "--64", "-o", self.source], input=(
             ".text\n.globl probe\n.type probe,@function\n"
             "probe: jmp __x86_return_thunk\n.size probe,.-probe\n"
@@ -52,7 +62,7 @@ include $(srctree)/scripts/Kbuild.include
 include {KBUILD}
 objtool := $(src)/objtool
 ifeq ($(abi),legacy)
-objtool_dep = $(objtool)
+objtool_dep = $(src)/objtool-dependency
 cmd_objtool = $(if $(enabled),$(objtool) $(tag) $@)
 else ifeq ($(abi),modern)
 cmd_objtool = $(if $(enabled),; $(objtool) $(tag) $@)
@@ -64,12 +74,16 @@ FORCE:
 -include $(obj)/nvidia/.rust-core.o.cmd
 """)
 
-    def build(self, *args, fail=False):
+    def build(self, *args, fail=False, copy_fail=False):
+        env = dict(os.environ, NV_RETHUNK_LOG=str(self.log),
+                   NV_RETHUNK_FAIL="7" if fail else "0")
+        if copy_fail:
+            env["PATH"] = str(self.failbin) + os.pathsep + env["PATH"]
         result = subprocess.run(
             ["make", "-rR", "--no-print-directory", "-f", self.makefile, self.output, *args],
             capture_output=True, text=True,
-            env=dict(os.environ, NV_RETHUNK_LOG=str(self.log), NV_RETHUNK_FAIL="7" if fail else "0"))
-        if not fail:
+            env=env)
+        if not (fail or copy_fail):
             self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
         self.assertEqual(self.source.read_bytes(), self.original)
         return result
@@ -93,6 +107,32 @@ FORCE:
             self.assertFalse(self.saved.exists())
             self.assertEqual(len(self.log.read_text().splitlines()), attempt + 1)
 
+    def test_copy_or_strip_failure_stops_before_objtool(self):
+        for btf in ("", "y"):
+            with self.subTest(btf=btf):
+                result = self.build("abi=modern", "enabled=y", f"BTF={btf}", copy_fail=True)
+                self.assertNotEqual(result.returncode, 0)
+                self.assertFalse(self.log.exists())
+                self.assertFalse(self.output.exists())
+                self.assertFalse(self.saved.exists())
+
+    def test_interrupted_rebuild_invalidates_old_command_metadata(self):
+        args = ("abi=modern", "enabled=y")
+        self.build(*args)
+        self.assertTrue(self.saved.exists())
+        stamp = self.output.stat().st_mtime - 4
+        os.utime(self.output, (stamp, stamp))
+        os.utime(self.source, (stamp + 1, stamp + 1))
+        result = self.build(*args, fail=True)
+        self.assertNotEqual(result.returncode, 0)
+        # Model the copied ELF surviving a crash before Kbuild cleanup.
+        self.output.write_bytes(self.source.read_bytes())
+        self.build(*args)
+        self.assertEqual(len(self.log.read_text().splitlines()), 3)
+        self.assertTrue(self.saved.exists())
+        self.build(*args)
+        self.assertEqual(len(self.log.read_text().splitlines()), 3)
+
     def test_command_tracking_and_objtool_dependency(self):
         for abi in ("legacy", "modern"):
             with self.subTest(abi=abi):
@@ -109,7 +149,17 @@ FORCE:
                     os.utime(path, (stamp + delta, stamp + delta))
                 self.build(*args, "tag=changed")
                 self.assertEqual(len(self.log.read_text().splitlines()), 3)
+                if abi == "legacy":
+                    stamp = self.output.stat().st_mtime - 4
+                    for path, delta in ((self.source, 0), (self.tool, 0),
+                                        (self.output, 1), (self.dep, 2)):
+                        os.utime(path, (stamp + delta, stamp + delta))
+                    self.build(*args, "tag=changed")
+                    self.assertEqual(len(self.log.read_text().splitlines()), 4)
 
 
 if __name__ == "__main__":
-    unittest.main()
+    result = unittest.main(exit=False).result
+    if result.wasSuccessful() and result.testsRun and len(result.skipped) == result.testsRun:
+        sys.exit(77)
+    sys.exit(0 if result.wasSuccessful() and result.testsRun else 1)

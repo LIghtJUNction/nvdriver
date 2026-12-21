@@ -576,6 +576,7 @@ fn reset() {
     assert!(!LOCKED.swap(true, Ordering::SeqCst));
     for slot in SLOTS.iter() {
         drop(unsafe { Heap::from_raw(slot.gpu.swap(ptr::null_mut(), Ordering::SeqCst)) });
+        slot.rusd_session.store(0, Ordering::SeqCst);
         slot.gpu_id.store(0, Ordering::SeqCst);
         slot.state.store(FREE, Ordering::SeqCst);
     }
@@ -633,9 +634,12 @@ fn query_matches_only_ending_for_target_gpu() {
     assert!(!nv_rs_ga10x_runtime_stop_pending(7));
     install(0, 7, BOOTING);
     assert!(!nv_rs_ga10x_runtime_stop_pending(7));
+    SLOTS[0].rusd_session.store(42, Ordering::Release);
     SLOTS[0].state.store(ACTIVE, Ordering::Release);
+    assert_eq!(rusd_session(7), 42);
     assert!(!nv_rs_ga10x_runtime_stop_pending(7));
     SLOTS[0].state.store(ENDING, Ordering::Release);
+    assert_eq!(rusd_session(7), 0);
     assert!(nv_rs_ga10x_runtime_stop_pending(7));
     assert!(!nv_rs_ga10x_runtime_stop_pending(8));
     SLOTS[0].state.store(FREE, Ordering::Release);
@@ -876,7 +880,7 @@ def generate_rust(rust_source: str) -> str:
                          definition(rust_source, 'static SLOTS'),
                          definition(rust_source, 'static GMC_TRIED_ID'),
                          definition(rust_source, 'static GMC_TRIED_DSN')]
-    rust_names = ('gmc_entry', 'gmc_tried_before', 'gmc_rearm', 'prepare_reload', 'end', 'end_with_restore',
+    rust_names = ('rusd_session', 'gmc_entry', 'gmc_tried_before', 'gmc_rearm', 'prepare_reload', 'end', 'end_with_restore',
                   'nv_rs_ga10x_runtime_stop_pending', 'nv_rs_ga10x_retry_runtime_stop')
     rust_code = RUST_FIXTURE.replace('@@RUSD_UNLINK@@', rust_function(rust_source, 'rusd_unlink'))
     rust_code = rust_code.replace('@@RUST_DEFINITIONS@@', '\n'.join(rust_definitions))

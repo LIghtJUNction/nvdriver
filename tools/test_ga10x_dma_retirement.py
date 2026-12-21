@@ -141,7 +141,7 @@ def extract(source: str) -> tuple[str, list[str]]:
     body = source[opening + 1:end - 1]
     body_masked = masked[opening + 1:end - 1]
     methods = []
-    for name in ("alloc_into", "try_free", "free"):
+    for name in ("valid_dma_alignment", "alloc_into", "alloc_into_aligned", "try_free", "free"):
         start, _, end = unique_block(
             body, body_masked,
             rf"^[ \t]*{visibility}fn\s+{name}\s*\(",
@@ -156,6 +156,7 @@ use std::collections::BTreeMap;
 
 const GSP_PAGE: u64 = 4096;
 const EBUSY: i32 = -16;
+const EINVAL: i32 = -22;
 const MAP_ERROR: i32 = -71;
 const UNMAP_ERROR: i32 = -72;
 const RELEASE_ERROR: i32 = -73;
@@ -202,7 +203,7 @@ pub struct LinuxDma {
 impl LinuxDma {
     fn allocate(&mut self, bytes: u64, alignment: u64) -> Result<Backing, DmaError> {
         self.calls.push(Call::Allocate(bytes, alignment));
-        assert_eq!(alignment, GSP_PAGE);
+        assert!(alignment.is_power_of_two() && alignment >= GSP_PAGE);
         assert!(bytes > 0 && bytes % alignment == 0);
         self.next_id += 1;
         assert!(self.owned.insert(self.next_id, false).is_none());
@@ -307,6 +308,18 @@ mod tests {
         assert_eq!(dma.calls.last(), Some(&Call::Release(id)));
         assert_eq!(dma.calls.len(), count + 1);
         assert!(!buffer.live && !buffer.mapped && dma.owned.is_empty());
+    }
+
+    #[test]
+    fn misaligned_mapping_keeps_its_owner_if_cleanup_fails() {
+        let mut dma = LinuxDma { fail_unmap: true, ..Default::default() };
+        let mut buffer = empty_buffer();
+        let large = 2 * GSP_PAGE;
+        assert_eq!(buffer.alloc_into_aligned(&mut dma, large, large), Err(EINVAL));
+        assert!(buffer.live && buffer.mapped);
+        assert_eq!(dma.calls, [Call::Allocate(large, large), Call::Map(1), Call::Unmap(1)]);
+        assert_eq!(buffer.try_free(&mut dma), Ok(()));
+        assert!(dma.owned.is_empty());
     }
 
     #[test]

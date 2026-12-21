@@ -5,6 +5,7 @@
  * gives it the PMC_BOOT_0 of a GV100). Expected values come from the original driver's
  * behaviour as recorded by tools/check_rmapi_binary.py (status codes, handle values,
  * reply layouts). */
+#include <cpuid.h>
 #include <errno.h>
 #include <fcntl.h>
 #include <stdarg.h>
@@ -62,6 +63,14 @@ struct xfer { uint32_t cmd, size; uint64_t pointer; };
 struct memory { uint32_t owner, type, flags, width, height, pitch, attr, attr2, format, compr, zcull, pad; uint64_t range_lo, range_hi, size, alignment, offset, limit, address; uint32_t ctag, space, internal, tag, node, pad2; };
 struct nvos33 { uint32_t client, device, memory, pad; uint64_t offset, length, address; uint32_t status, flags; int32_t fd; uint32_t pad2; };
 struct nvos34 { uint32_t client, device, memory, pad; uint64_t address; uint32_t status, flags; };
+
+/* The EDU runner exposes either KVM (pass-through) or TCG (none). */
+static uint32_t edu_virtualization_mode(void)
+{
+    uint32_t hv[4];
+    __cpuid(0x40000000, hv[0], hv[1], hv[2], hv[3]);
+    return memcmp(hv + 1, "KVMKVMKVM\0\0", 12) == 0;
+}
 
 static int control(int fd, uint32_t client, uint32_t object, uint32_t cmd, void *params, uint32_t size, uint32_t *status)
 {
@@ -525,9 +534,11 @@ int main(void)
         CHECK(make(fd, client, hdev, htsg + 3, 0xc3b5, engine) == 0x36);
         /* Controls that read channel state: no channel can exist. */
         CHECK(control(fd, client, hdev, 0x80170d, &listing, 24, &status) == 0 && status == 0x1f);
-        words[0] = 0x1234;
-        listing.count = 1; listing.handles = (uintptr_t)words;
-        CHECK(control(fd, client, hdev, 0x80170d, &listing, 24, &status) == 0 && status == 0 && words[0] == 0xffffffff);
+        words[0] = 0x1234; words[1] = 0x5678;
+        listing.count = 1; listing.handles = (uintptr_t)words; listing.ids = (uintptr_t)&words[1];
+        /* A failed control (no such hObject) copies nothing out to pChannelList. */
+        CHECK(control(fd, client, 0xbad, 0x80170d, &listing, 24, &status) == 0 && status == 0x57 && words[1] == 0x5678 &&
+              control(fd, client, hdev, 0x80170d, &listing, 24, &status) == 0 && status == 0 && words[1] == 0xffffffff);
         words[0] = 0x1234; words[1] = 0; words[2] = 0; words[3] = 0;
         CHECK(control(fd, client, hsub, 0x20801218, words, 16, &status) == 0 && status == 0x57);
         CHECK(control(fd, client, hdev, 0xa06c0101, words, 3, &status) == 0 && status == 0x56);
@@ -568,7 +579,8 @@ int main(void)
     words[0] = 0xa5a5a5a5;
     CHECK(control(fd, client, hdev, 0x800280, words, 4, &status) == 0 && status == 0 && words[0] == 1);
     memset(words, 0xa5, 8);
-    CHECK(control(fd, client, hdev, 0x800289, words, 8, &status) == 0 && status == 0 && words[0] == 0 && words[1] == 0xa5a5a500);
+    CHECK(control(fd, client, hdev, 0x800289, words, 8, &status) == 0 && status == 0 &&
+          words[0] == edu_virtualization_mode() && words[1] == 0xa5a5a500);
     memset(words, 0xa5, 16);
     CHECK(control(fd, client, hsub, 0x20801701, words, 16, &status) == 0 && status == 0);
     CHECK(words[0] == 0x140 && words[1] == 0 && words[2] == 0xa1 && words[3] == 0);

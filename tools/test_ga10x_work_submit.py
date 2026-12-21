@@ -119,6 +119,7 @@ struct Chan {
     client: u32,
     handle: u32,
     host_retired: bool,
+    alloc_pending: bool,
     err_mem: u32,
     tsg: u32,
     internal_tsg_slot: u32,
@@ -204,7 +205,7 @@ impl Fixture {
             objs: Objects {
                 chan: vec![Chan {
                     client: CLIENT, handle: CHANNEL, tsg: GROUP, internal_tsg_slot: 0,
-                    host_retired: false, err_mem: 1,
+                    host_retired: false, alloc_pending: false, err_mem: 1,
                     chid: 0xabc, err: pointer as usize as u64,
                     err_pa: 0, err_off: 0, err_size: 4096, err_vram: false, notif_index: 1, engine: 0,
                 }],
@@ -342,6 +343,14 @@ mod tests {
         let mut fixture = Fixture::new();
         fixture.gpu.objs.chan[0].err = 0;
         assert_eq!(fixture.token(), Ok(Some(TOKEN)));
+        assert_no_io(&fixture);
+    }
+
+    #[test]
+    fn pending_channel_has_no_token_or_io() {
+        let mut fixture = Fixture::new();
+        fixture.gpu.objs.chan[0].alloc_pending = true;
+        assert_eq!(fixture.token(), Ok(None));
         assert_no_io(&fixture);
     }
 
@@ -544,7 +553,7 @@ mod tests {
 def make_harness(objects: str, route: str, topology: str, gsp: str) -> str:
     _, opening, end = unique_block(objects, mask_rust(objects), r"^[ \t]*impl\s+Objects\b", "impl Objects")
     objects_impl = objects[opening + 1:end - 1]
-    engine_lookup = "\n".join(function(objects_impl, name) for name in ("chan", "live_chan", "chan_tsg", "channel_engine"))
+    engine_lookup = "\n".join(function(objects_impl, name) for name in ("channel_slot", "chan", "live_chan", "chan_tsg", "channel_engine"))
     # Use the actual topology with its mapping and doorbell policy, without
     # pulling in that module's independent test suite.
     topology, sep, _ = topology.partition("#[cfg(test)]\nmod tests")

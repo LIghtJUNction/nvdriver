@@ -315,7 +315,9 @@ struct DeviceMapping { address: u64 }
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 @DMA_BUF@
 impl DmaBuf {
+    @DMA_VALID_ALIGNMENT@
     @DMA_ALLOC@
+    @DMA_ALLOC_ALIGNED@
     @DMA_TRY_FREE@
     @DMA_FREE@
     @DMA_WRITE@
@@ -564,6 +566,9 @@ struct Ga10xGsp {
     ucodes_radix3: Radix3,
     rm_state_monitor: DmaBuf,
     oom_report: DmaBuf,
+    crash_report: DmaBuf,
+    notify_op: DmaBuf,
+    zero_fb_heap: DmaBuf,
     xid: VecDeque<()>,
     radix3_dma: u64,
     elem: *mut u8,
@@ -582,7 +587,8 @@ impl Ga10xGsp {
             rmargs: empty, shm: empty, shm_cpu: ptr::null_mut(), shm_bytes: 0,
             sysmem_flush: empty, fmc: empty, fmc_args: empty, radix3_dma: 0,
             ucodes_radix3: unsafe { core::mem::zeroed() }, rm_state_monitor: empty,
-            oom_report: empty, xid: VecDeque::new(),
+            oom_report: empty, crash_report: empty, notify_op: empty, zero_fb_heap: empty,
+            xid: VecDeque::new(),
             elem: ptr::null_mut(),
         }
     }
@@ -1423,7 +1429,9 @@ def make_harness(source: str, image: str, core: str, pci: str, le: str, firmware
         "@RADIX3@": extract_item(source, r"^pub\(crate\) struct Radix3\b"),
         "@RADIX3_FREE@": extract_item(source, r"^[ \t]*fn free\(&mut self\)"),
         "@DMA_BUF@": extract_item(source, r"^pub\(crate\) struct DmaBuf\b"),
+        "@DMA_VALID_ALIGNMENT@": extract_item(source, r"^[ \t]*pub fn valid_dma_alignment\("),
         "@DMA_ALLOC@": extract_item(source, r"^[ \t]*pub fn alloc_into\("),
+        "@DMA_ALLOC_ALIGNED@": extract_item(source, r"^[ \t]*pub fn alloc_into_aligned\("),
         "@DMA_TRY_FREE@": extract_item(source, r"^[ \t]*pub fn try_free\(&mut self, dma:"),
         "@DMA_FREE@": extract_item(source, r"^[ \t]*pub fn free\(&mut self, dma:"),
         "@DMA_WRITE@": extract_item(source, r"^[ \t]*pub fn write\(&self, dma:"),

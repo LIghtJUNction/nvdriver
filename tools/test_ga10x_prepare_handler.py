@@ -350,6 +350,14 @@ static int nv_rs_gpu_owner_runtime_start(struct nv_rs_gpu_owner *value)
     return start_result;
 }
 
+#define WARN_ON(condition) assert(!(condition))
+static int nv_rs_rmapi_gpu_external_client(void *state, u32 minor, u32 incr)
+{
+    assert(state == &state_storage && minor == 0 && nv_rs_rmapi_lock.held);
+    assert(incr == 1 && open_count > 0 && node()->runtime_start_users.value == 1);
+    return 0;
+}
+
 static int nv_rs_rmapi_gpu_open(void *state, int minor)
 {
     assert(state == &state_storage && minor == 0 && nv_rs_rmapi_lock.held);
@@ -436,7 +444,7 @@ static int open_gpu(bool kernel)
     if (compat_node)
         inode.major = NV_RS_COMPAT_MAJOR;
     if (kernel)
-        result = nv_rs_rmapi_kernel_open_gpu((bus.domain << 16) | ((u32)bus.number << 8) | PCI_SLOT(card.devfn));
+        result = nv_rs_rmapi_kernel_open_gpu((bus.domain << 16) | ((u32)bus.number << 8) | PCI_SLOT(card.devfn), true);
     else {
         result = nv_rs_rmapi_gpu_open_file(&inode, &file);
         if (!result) {
