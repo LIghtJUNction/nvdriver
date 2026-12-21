@@ -242,6 +242,27 @@ class TestVmTools(unittest.TestCase):
                 report = json.loads((root / "reports/vm-rust-object-validation.json").read_text())
                 self.assertFalse(report["checks"]["target_kernel_ibt_flags"])
                 self.assertEqual(mod.main([]), 0)
+                config.unlink()
+                self.assertEqual(mod.main([]), 1)
+                for option, instruction, check in (
+                    ("CONFIG_MITIGATION_RETHUNK", "retq", "no_naked_ret_under_rethunk"),
+                    ("CONFIG_RETHUNK", "repz ret", "no_naked_ret_under_rethunk"),
+                    ("CONFIG_RETPOLINE", "call *%rax", "no_bare_indirect_branch_under_retpoline"),
+                    ("CONFIG_MITIGATION_RETPOLINE", "notrack jmp *%rax", "no_bare_indirect_branch_under_retpoline"),
+                ):
+                    with self.subTest(option=option), patch.object(
+                        mod, "run", return_value=f"0 T vm_rust_backing\n\t{instruction}"
+                    ):
+                        config.write_text(f"{option}=y\n")
+                        self.assertEqual(mod.main([]), 1)
+                        report = json.loads((root / "reports/vm-rust-object-validation.json").read_text())
+                        self.assertFalse(report["checks"][check])
+                        config.write_text(f"# {option}=y\n")
+                        self.assertEqual(mod.main([]), 0)
+                config.write_text("CONFIG_RETHUNK=y\nCONFIG_RETPOLINE=y\n")
+                direct = "0 T vm_rust_backing\n\tjmp __x86_return_thunk\n\tcall __x86_indirect_thunk_rax"
+                with patch.object(mod, "run", return_value=direct):
+                    self.assertEqual(mod.main([]), 0)
 
 
 class TestCaptureOriginalInitKernel(unittest.TestCase):

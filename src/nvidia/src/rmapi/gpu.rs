@@ -3984,11 +3984,8 @@ pub(super) fn gpu_info_v2_for_gpu(
     tesla_brand: bool,
     params: &mut [u8],
 ) -> NvStatus {
-    if params.len() < 4 {
-        return status::INVALID_ARGUMENT;
-    }
-    let max_count = (params.len() - 4) / 8;
-    let count = get(params, 0) as usize;
+    let max_count = params.len().saturating_sub(4) / 8;
+    let count = crate::le::get::u32(params, 0).unwrap_or(0) as usize;
     if count == 0 || count > max_count {
         return status::INVALID_ARGUMENT;
     }
@@ -4120,10 +4117,7 @@ fn bus_info_v2_for_family(
     link_caps: Option<cpu_rm_info::LinkCaps>,
     params: &mut [u8],
 ) -> NvStatus {
-    if params.len() < 4 {
-        return status::INVALID_ARGUMENT;
-    }
-    let count = get(params, 0) as usize;
+    let count = crate::le::get::u32(params, 0).unwrap_or(0) as usize;
     if count == 0 || count > BUS_INFO_MAX_LIST_SIZE || params.len() < 4 + 8 * count {
         return status::INVALID_ARGUMENT;
     }

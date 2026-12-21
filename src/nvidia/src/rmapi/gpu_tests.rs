@@ -7164,14 +7164,14 @@ fn wave9_r620_resized_controls_and_multigen_gsp_ucode_names() {
 
 #[test]
 fn info_v2_short_buffers_are_rejected_without_panic() {
-    for len in [0usize, 1, 3, 4, 11] {
-        let mut storage = [0u8; 12];
-        let buffer = &mut storage[..len];
-        if len >= 4 {
-            buffer[0..4].copy_from_slice(&1u32.to_le_bytes());
-        }
-        assert_eq!(gpu_info_v2(buffer), status::INVALID_ARGUMENT);
-        assert_eq!(bus_info_v2(0, buffer), status::INVALID_ARGUMENT);
+    // A one-entry request needs the count word and a complete index/value pair.
+    let mut storage = [0xa5; 12];
+    storage[..4].copy_from_slice(&1u32.to_le_bytes());
+    for len in 0..storage.len() {
+        let mut params = storage;
+        assert_eq!(gpu_info_v2(&mut params[..len]), status::INVALID_ARGUMENT);
+        assert_eq!(bus_info_v2(0, &mut params[..len]), status::INVALID_ARGUMENT);
+        assert_eq!(params, storage);
     }
 }
 

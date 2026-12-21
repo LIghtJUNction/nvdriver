@@ -146,14 +146,16 @@ pub const SHARE_ASYNC_PREFER_LOWER: u32 = 3;
 pub const MAX_SUBCONTEXTS: u32 = 64;
 pub const LEGACY_SUBCONTEXTS: u32 = 2;
 
-/// Select a free VEID using `kctxshareInitCommon_IMPL` heap ordering.
+/// Pick a free VEID in the heap order of kctxshareInitCommon_IMPL (channel REA Q4.3).
 pub fn select_veid(occupied: u64, limit: u32, flags: u32, requested: u32) -> Result<u32, NvStatus> {
+    // The reservation bitmap represents at most 64 subcontexts.
     let limit = limit.min(MAX_SUBCONTEXTS);
     let free = |veid: u32| veid < limit && occupied >> veid & 1 == 0;
     let veid = match flags {
         SHARE_SYNC => free(0).then_some(0),
         SHARE_ASYNC => (0..limit).rev().find(|veid| free(*veid)),
         SHARE_SPECIFIED => free(requested).then_some(requested),
+        // Try zero only when the preferred nonzero range is full.
         SHARE_ASYNC_PREFER_LOWER => (1..limit)
             .find(|veid| free(*veid))
             .or_else(|| free(0).then_some(0)),

@@ -77,17 +77,22 @@ def main(argv=None):
     flags = args.build_flags if args.build_flags is not None else (O / "rust-flags.txt").read_text().strip()
     compiler_name = (O / "rust-compiler.txt").read_text().strip()
     compiler = resolve_rustc(compiler_name)
-    config_path = Path(os.environ.get("KERNEL_OUTPUT", f"/lib/modules/{os.uname().release}/build")) / ".config"
-    config = config_path.read_text()
-    ibt = "CONFIG_X86_KERNEL_IBT=y" in config
-    rethunk = any(name + "=y" in config for name in ("CONFIG_MITIGATION_RETHUNK", "CONFIG_RETHUNK"))
-    retpoline = any(name + "=y" in config for name in ("CONFIG_MITIGATION_RETPOLINE", "CONFIG_RETPOLINE"))
+    # objdump includes instruction prefixes, for example "repz ret" and "notrack jmp".
+    mnemonic = r"\t(?:[a-z][a-z0-9]*[ \t]+)*"
+    # The selected kernel may differ from the one running the build.
+    output = os.environ.get("KERNEL_OUTPUT", f"/lib/modules/{os.uname().release}/build")
+    config = Path(output) / ".config"
+    checks["target_kernel_config"] = bool(output) and config.is_file()
+    options = set(config.read_text().splitlines()) if checks["target_kernel_config"] else set()
+    ibt = "CONFIG_X86_KERNEL_IBT=y" in options
+    rethunk = options & {"CONFIG_RETHUNK=y", "CONFIG_MITIGATION_RETHUNK=y"}
+    retpoline = options & {"CONFIG_RETPOLINE=y", "CONFIG_MITIGATION_RETPOLINE=y"}
     checks["target_kernel_ibt_flags"] = not ibt or (
         "-Z cf-protection=branch" in flags and "-C jump-tables=no" in flags
     )
-    checks["no_naked_ret_under_rethunk"] = not rethunk or not re.search(r"\tretq?\b", assembly)
+    checks["no_naked_ret_under_rethunk"] = not rethunk or not re.search(mnemonic + r"retq?\b", assembly)
     checks["no_bare_indirect_branch_under_retpoline"] = not retpoline or not re.search(
-        r"\t(?:callq?|jmpq?)\s+\*", assembly
+        mnemonic + r"(?:callq?|jmpq?)\s+\*", assembly
     )
     d = {
         "passed": all(checks.values()),

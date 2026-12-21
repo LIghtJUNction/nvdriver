@@ -1679,19 +1679,26 @@ pub struct PostEvent<'a> {
 
 impl<'a> PostEvent<'a> {
     pub fn decode(payload: &'a [u8]) -> Result<Self, Error> {
-        // The flexible member starts at 29, before the C struct's tail padding.
-        let tail = payload.get(29..).ok_or(Error::BufferTooSmall)?;
-        let data_size = idx::u32(payload, 24) as usize;
-        let event_data = tail.get(..data_size).ok_or(Error::BadLength)?;
+        use crate::gpu::gsp_event::{self, Event};
+
+        // Preserve the strict API for callers that require the entire declared payload.
+        let Event::PostEvent(post) =
+            gsp_event::decode(&gsp_event::base::BASE, event::POST_EVENT, payload)
+        else {
+            return Err(Error::BufferTooSmall);
+        };
+        if post.event_data.len() != post.event_data_size as usize {
+            return Err(Error::BadLength);
+        }
         Ok(Self {
-            client: idx::u32(payload, 0),
-            event: idx::u32(payload, 4),
-            notify_index: idx::u32(payload, 8),
-            data: idx::u32(payload, 12),
-            info: u16::from_le_bytes([payload[16], payload[17]]),
-            status: NvStatus(idx::u32(payload, 20)),
-            notify_list: payload[28] != 0,
-            event_data,
+            client: post.client,
+            event: post.event,
+            notify_index: post.notify_index,
+            data: post.data,
+            info: post.info16,
+            status: NvStatus(post.status),
+            notify_list: post.notify_list,
+            event_data: post.event_data,
         })
     }
 }
