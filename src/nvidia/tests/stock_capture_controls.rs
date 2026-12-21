@@ -28,12 +28,14 @@ fn hex(s: &str) -> u32 {
 
 fn check_stock_controls(table: &str, known: BTreeSet<String>) {
     let mut found = BTreeSet::new();
-    let mut successful = 0;
+    let mut saw_success = false;
     for r in rows(table) {
         if hex(&r[2]) != 0 {
             continue;
         }
-        successful += 1;
+        let count = r[3].parse::<u64>().expect("invalid control count");
+        assert!(count > 0, "control {} has zero occurrences", r[0]);
+        saw_success = true;
         let (cmd, size): (u32, u32) = (hex(&r[0]), r[1].parse().unwrap());
         let problem = if control_size_matches(cmd, size) {
             None
@@ -51,7 +53,7 @@ fn check_stock_controls(table: &str, known: BTreeSet<String>) {
             eprintln!("{problem}");
         }
     }
-    assert!(successful > 0, "{table} has no successful controls");
+    assert!(saw_success, "{table} has no successful controls");
     let new: Vec<_> = found.difference(&known).collect();
     let stale: Vec<_> = known.difference(&found).collect();
     assert!(new.is_empty(), "new deviations from {table}: {new:?}");

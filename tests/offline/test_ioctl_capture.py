@@ -194,25 +194,6 @@ class IoctlCaptureTests(unittest.TestCase):
                     self.assertIn(report, output.getvalue())
                     self.assertEqual(json.loads(baseline.read_text()), accepted)
 
-    def test_control_alignment_distinguishes_inforom_objects(self) -> None:
-        def inforom_step(tag, status, size=5):
-            rec = _make_rm_control_record("/dev/nvidiactl", replay_diff.INFOROM_OBJECT_VERSION, size, status)
-            rec["pin"] = (tag + bytes(size - len(tag))).hex()
-            return replay_diff.step_of(rec)
-
-        obd = inforom_step(b"OBD", 0)
-        pwr = inforom_step(b"PWR", 0x57)
-        extra = inforom_step(b"ECC", 0)
-        self.assertEqual(extra["inforom_object"], "454343")
-        self.assertEqual(
-            replay_diff.diff_workload("smi", [obd, pwr], [obd, extra, pwr]),
-            ["smi: extra in ours: control cmd=0x2080014b inforom_object=454343 status=0 size=5"],
-        )
-        legacy = [{k: v for k, v in step.items() if k != "inforom_object"} for step in [obd, pwr]]
-        self.assertEqual(replay_diff.diff_workload("smi", legacy, [obd, pwr]), [])
-        self.assertEqual(replay_diff.diff_workload("smi", [obd, pwr], legacy), [])
-        self.assertEqual(len(replay_diff.diff_workload("smi", [pwr], [inforom_step(b"PWR", 0x57, 6)])), 2)
-
     def test_control_table_rejects_incomplete_rm_records(self) -> None:
         golden = {"workloads": {"cuda": [{"kind": "control", "cmd": 1, "size": None, "status": 0}]}}
         with self.assertRaisesRegex(ValueError, "cuda: incomplete RM control record"):
@@ -381,6 +362,12 @@ int main(void) {
             "smi: extra in ours: control cmd=0x2080014b inforom_object=454343 status=0 size=5",
         ])
         self.assertEqual(metrics["status_matches"], 2)
+        oversized = _make_rm_control_record("/dev/nvidiactl", replay_diff.INFOROM_OBJECT_VERSION, 6, 0x57)
+        oversized["pin"] = "505752000000"
+        step = replay_diff.step_of(oversized)
+        self.assertNotIn("inforom_object", step)
+        issues, _ = replay_diff.analyze_workload("smi", [pwr], [step])
+        self.assertEqual(len(issues), 2)
         changed = dict(pwr, status=0)
         issues, _ = replay_diff.analyze_workload("smi", gold, [obd, changed])
         self.assertEqual(issues, [

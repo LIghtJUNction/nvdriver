@@ -16,19 +16,18 @@
 
 A step is (kind, key, status): RM_CONTROL keyed by command and params size, RM_ALLOC by class
 and params size, RM_FREE, and every other ioctl keyed by node kind and request number.
-RM_CONTROL aligns by command, size and supported input selector; RM_ALLOC by class and size.
 Opaque handles, addresses and pids are never compared unless explicitly inspected via pout masks.
 """
 import argparse
 import difflib
+from collections import Counter
 import json
 import os
-import shutil
-import tempfile
-from collections import Counter
 import re
+import shutil
 import struct
 import sys
+import tempfile
 from pathlib import Path
 
 NODE = {
@@ -36,11 +35,10 @@ NODE = {
     "nvidia-uvm": "uvm", "nvidia-rs-uvm": "uvm",
     "nvidia-uvm-tools": "uvmtools",
 }
-GPU_NODE_RE = re.compile(r"^(?:nvidia|nvidia-rs-rmapi-gpu)\d+$")
-# NV2080_CTRL_GPU_GET_INFOROM_OBJECT_VERSION_PARAMS: objectType[3], major, minor.
+# GET_INFOROM_OBJECT_VERSION: objectType[3], major, minor.
 INFOROM_OBJECT_VERSION = 0x2080014B
+GPU_NODE_RE = re.compile(r"^(?:nvidia|nvidia-rs-rmapi-gpu)\d+$")
 REPLAY_WORKLOADS = ("nvidia-smi-L", "nvidia-smi", "cuda-basic")
-
 DEFAULT_MASKS_PATH = Path(__file__).resolve().parent / "field_masks.json"
 
 
@@ -127,7 +125,7 @@ def key(step, use_inforom_object=False):
     for f in ("node", "nr", "cmd", "class"):
         if f in step:
             k.append(f"{f}={step[f]:#x}" if isinstance(step[f], int) and f in ("cmd", "class") else f"{f}={step[f]}")
-    if use_inforom_object and is_inforom_object(step) and has_inforom_selector(step):
+    if use_inforom_object and is_inforom_object(step):
         k.append(f"inforom_object={step['inforom_object']}")
     return " ".join(k)
 
@@ -228,7 +226,7 @@ def validate_golden(data):
             if "inforom_object" in step and not isinstance(step["inforom_object"], str):
                 raise ValueError(f"{context} field 'inforom_object' must be a string.")
             try:
-                sig(step, True)
+                sig(step, has_inforom_selector(step))
             except (KeyError, TypeError, ValueError) as error:
                 raise ValueError(f"Golden workload {name!r} step {index} cannot be compared: {error}") from error
     return data
@@ -425,10 +423,6 @@ def analyze_workload(name, gold, cand, *, masks=None, diff_payload=False):
     return issues + payload_issues, metrics
 
 
-def diff_workload(name, gold, cand):
-    return analyze_workload(name, gold, cand)[0]
-
-
 def format_rate(rate):
     return "n/a" if rate is None else f"{rate}%"
 
@@ -606,7 +600,7 @@ def cmd_update_baselines(a):
             candidate = load_raw(Path(a.capture_dir) / (name + ".jsonl"))
             if not candidate:
                 raise ValueError(f"{name}: capture has no ioctl steps")
-            issues = diff_workload(name, golden[name], candidate)
+            issues, _ = analyze_workload(name, golden[name], candidate)
             prepared[name] = sorted(issues)
             print(f"{name}: stock {len(golden[name])} steps, ours {len(candidate)}, divergences {len(issues)}")
         # No baseline path is created or overwritten until every parser and

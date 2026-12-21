@@ -58,6 +58,11 @@ impl PcieSpeed {
             Self::Gen5 => 32_000,
         }
     }
+
+    /// Whole GT/s per lane, rounded down. Use `mega_transfers_per_second` for Gen1's 2.5 GT/s.
+    pub const fn gts(self) -> u8 {
+        (self.mega_transfers_per_second() / 1_000) as u8
+    }
 }
 
 /// Resolves the upstream root port / bridge maximum supported PCIe generation (`PCI_EXP_LNKCAP_SLS`),
@@ -94,6 +99,48 @@ pub fn effective_pcie_gen_for_bdf(
         }
     }
     global_gen
+}
+
+/// Applies an opt-in PCIe link-speed override with upstream bridge coordination:
+/// - Validates `req_gen` in `u32` before narrowing (rejecting out-of-range values like `258`).
+/// - Clamps to `min(device_max, upstream_max)`.
+/// - Saves the upstream bridge's original `PCI_EXP_LNKCTL2_TLS` before raising it, and
+///   restores the saved upstream target if link retraining fails.
+pub fn apply_pcie_gen_override_with_upstream<R: RegisterIo>(
+    req_gen: u32,
+    device_max: PcieSpeed,
+    upstream_raw: u32,
+    get_upstream_tls: impl FnOnce() -> u32,
+    mut set_upstream_tls: impl FnMut(u32) -> i32,
+    io: &mut R,
+    delay_us: impl FnMut(u32),
+) -> Option<(PcieSpeed, PcieSpeed, PcieSpeed)> {
+    let requested = PcieSpeed::from_u32(req_gen)?;
+    if requested < PcieSpeed::Gen2 {
+        return None;
+    }
+    let upstream_max = resolve_upstream_max_speed(upstream_raw, device_max);
+    let effective = requested.min(device_max).min(upstream_max);
+    if effective < PcieSpeed::Gen2 {
+        return None;
+    }
+    let bif = PcieBifState::new(device_max);
+    let before = bif.read_link_status(io).ok()?.speed;
+    if before >= effective {
+        return Some((before, effective, before));
+    }
+    let prev_upstream = get_upstream_tls();
+    let set_rc = set_upstream_tls(effective as u32);
+    match bif.force_link_speed_with_retrain(io, requested, upstream_max, delay_us) {
+        Ok((before, after)) => Some((before, effective, after)),
+        Err(_) => {
+            if set_rc == 0 && (1..=5).contains(&prev_upstream) && prev_upstream != effective as u32
+            {
+                let _ = set_upstream_tls(prev_upstream);
+            }
+            None
+        }
+    }
 }
 
 /// PCIe Active State Power Management (ASPM) mode (`LINK_CONTROL[1:0]`).
@@ -345,6 +392,20 @@ impl PcieBifState {
 mod tests {
     use super::*;
 
+    #[test]
+    fn transfer_rates_preserve_gen1_precision_and_whole_gts() {
+        for (speed, mt_s, gt_s) in [
+            (PcieSpeed::Gen1, 2_500, 2),
+            (PcieSpeed::Gen2, 5_000, 5),
+            (PcieSpeed::Gen3, 8_000, 8),
+            (PcieSpeed::Gen4, 16_000, 16),
+            (PcieSpeed::Gen5, 32_000, 32),
+        ] {
+            assert_eq!(speed.mega_transfers_per_second(), mt_s);
+            assert_eq!(speed.gts(), gt_s);
+        }
+    }
+
     struct MockBifRegs {
         lcs: u32,
         lcs2: u32,
@@ -468,6 +529,28 @@ mod tests {
     }
 
     #[test]
+    fn retrain_register_failure_restores_endpoint_and_bridge_targets() {
+        let mut regs = FaultBifRegs::new(7);
+        let mut bridge_tls = 1u32;
+        let res = apply_pcie_gen_override_with_upstream(
+            3,
+            PcieSpeed::Gen3,
+            3,
+            || 1,
+            |v| {
+                bridge_tls = v;
+                0
+            },
+            &mut regs,
+            |_| {},
+        );
+        assert_eq!(res, None);
+        assert_eq!(bridge_tls, 1);
+        assert_eq!(regs.inner.lcs2, 0xa1);
+        assert_eq!(regs.rollback_writes, 1);
+    }
+
+    #[test]
     fn bif_reads_gen3_x16_switches_speed_and_applies_aspm_war() {
         let mut regs = MockBifRegs {
             lcs: (16 << 20) | (3 << 16), // Gen3 x16
@@ -512,29 +595,42 @@ mod tests {
         }
     }
 
+    struct TrainingRegs {
+        inner: MockBifRegs,
+        negotiated_width: u32,
+        first_write: Option<(u32, u32)>,
+    }
+
+    impl TrainingRegs {
+        fn gen1(width: u32) -> Self {
+            Self {
+                inner: MockBifRegs {
+                    lcs: (width << 20) | (1 << 16),
+                    lcs2: 1,
+                },
+                negotiated_width: width,
+                first_write: None,
+            }
+        }
+    }
+
+    impl RegisterIo for TrainingRegs {
+        fn read32(&mut self, offset: u32) -> Result<u32, NvStatus> {
+            self.inner.read32(offset)
+        }
+
+        fn write32(&mut self, offset: u32, value: u32) -> Result<(), NvStatus> {
+            self.first_write.get_or_insert((offset, value));
+            self.inner.write32(offset, value)?;
+            if offset == NV_XVE_LINK_CONTROL_STATUS && value & LINK_CTRL_RETRAIN_BIT != 0 {
+                self.inner.lcs = (self.negotiated_width << 20) | ((self.inner.lcs2 & 0xf) << 16);
+            }
+            Ok(())
+        }
+    }
+
     #[test]
     fn force_link_speed_accepts_only_a_completed_retrain_at_the_previous_width() {
-        struct TrainingRegs {
-            inner: MockBifRegs,
-            negotiated_width: u32,
-            first_write: Option<(u32, u32)>,
-        }
-        impl RegisterIo for TrainingRegs {
-            fn read32(&mut self, offset: u32) -> Result<u32, NvStatus> {
-                self.inner.read32(offset)
-            }
-
-            fn write32(&mut self, offset: u32, value: u32) -> Result<(), NvStatus> {
-                self.first_write.get_or_insert((offset, value));
-                self.inner.write32(offset, value)?;
-                if offset == NV_XVE_LINK_CONTROL_STATUS && value & LINK_CTRL_RETRAIN_BIT != 0 {
-                    self.inner.lcs =
-                        (self.negotiated_width << 20) | ((self.inner.lcs2 & 0xf) << 16);
-                }
-                Ok(())
-            }
-        }
-
         let bif = PcieBifState::new(PcieSpeed::Gen4);
         for (before, width, expected, target) in [
             (1, 16, Ok((PcieSpeed::Gen1, PcieSpeed::Gen2)), 0x22),
@@ -568,12 +664,137 @@ mod tests {
     }
 
     #[test]
-    fn per_bdf_pcie_gen_map_overrides_global() {
+    fn upstream_cap_clamps_target_and_per_bdf_map_overrides_global() {
+        // Upstream root port advertising Gen2 clamps a Gen4 request safely to Gen2 (#168).
+        let upstream = resolve_upstream_max_speed(2, PcieSpeed::Gen4);
+        assert_eq!(upstream, PcieSpeed::Gen2);
+        assert_eq!(
+            resolve_upstream_max_speed(0, PcieSpeed::Gen3),
+            PcieSpeed::Gen3
+        );
+        assert_eq!(
+            resolve_upstream_max_speed(99, PcieSpeed::Gen3),
+            PcieSpeed::Gen3
+        );
+
+        let mut regs = TrainingRegs::gen1(4);
+        let bif = PcieBifState::new(PcieSpeed::Gen4);
+        let (before, _) = bif
+            .force_link_speed_with_retrain(&mut regs, PcieSpeed::Gen4, upstream, |_| {})
+            .unwrap();
+        assert_eq!(before, PcieSpeed::Gen1);
+        assert_eq!(regs.inner.lcs2 & 0xf, 2);
+
+        // Per-BDF force_pcie_gen_map overrides global setting, including explicit '=0' opt-out.
         let map = b"0000:01:00.0=2, 02:00.0=0, 0001:81:00.0=3";
         assert_eq!(effective_pcie_gen_for_bdf(3, map, 0, 0x01, 0, 0), 2);
         assert_eq!(effective_pcie_gen_for_bdf(3, map, 0, 0x02, 0, 0), 0);
         assert_eq!(effective_pcie_gen_for_bdf(0, map, 1, 0x81, 0, 0), 3);
         assert_eq!(effective_pcie_gen_for_bdf(2, map, 0, 0x03, 0, 0), 2);
+    }
+
+    #[test]
+    fn override_rejects_u32_overflow_and_restores_upstream_tls_on_retrain_timeout() {
+        // Out-of-range u32 (258 -> 2 if truncated to u8) must be rejected without touching regs.
+        let mut regs = MockBifRegs {
+            lcs: (16 << 20) | (1 << 16),
+            lcs2: 1,
+        };
+        let mut upstream_tls = 1u32;
+        let mut writes = 0u32;
+        let init_tls = upstream_tls;
+        let res = apply_pcie_gen_override_with_upstream(
+            258,
+            PcieSpeed::Gen3,
+            3,
+            || init_tls,
+            |v| {
+                upstream_tls = v;
+                writes += 1;
+                0
+            },
+            &mut regs,
+            |_| {},
+        );
+        assert_eq!(res, None);
+        assert_eq!(writes, 0);
+        assert_eq!(upstream_tls, 1);
+        assert_eq!(regs.lcs2, 1);
+
+        // Link already running faster than effective target (e.g. Gen5 with Gen4 device_max)
+        // must not lower the upstream bridge target speed.
+        let mut gen5_regs = MockBifRegs {
+            lcs: (16 << 20) | (5 << 16), // Gen5 x16
+            lcs2: 5,
+        };
+        let mut gen5_upstream_tls = 5u32;
+        let mut gen5_writes = 0u32;
+        let gen5_res = apply_pcie_gen_override_with_upstream(
+            5,
+            PcieSpeed::Gen4,
+            5,
+            || 5,
+            |v| {
+                gen5_upstream_tls = v;
+                gen5_writes += 1;
+                0
+            },
+            &mut gen5_regs,
+            |_| {},
+        );
+        assert_eq!(
+            gen5_res,
+            Some((PcieSpeed::Gen5, PcieSpeed::Gen4, PcieSpeed::Gen5))
+        );
+        assert_eq!(gen5_writes, 0);
+        assert_eq!(gen5_upstream_tls, 5);
+        assert_eq!(gen5_regs.lcs2, 5);
+
+        // Timed-out retrain must roll back both GPU lcs2 and upstream bridge TLS to Gen1.
+        let mut stuck = MockBifRegs {
+            lcs: LINK_STATUS_TRAINING_BIT | (1 << 16),
+            lcs2: 1,
+        };
+        let mut bridge_tls = 1u32;
+        let init_bridge = bridge_tls;
+        let res = apply_pcie_gen_override_with_upstream(
+            3,
+            PcieSpeed::Gen3,
+            3,
+            || init_bridge,
+            |v| {
+                bridge_tls = v;
+                0
+            },
+            &mut stuck,
+            |_| {},
+        );
+        assert_eq!(res, None);
+        assert_eq!(stuck.lcs2 & 0xf, 1);
+        assert_eq!(bridge_tls, 1);
+
+        // Successful retrain retains the new upstream bridge TLS.
+        let mut ok_regs = TrainingRegs::gen1(16);
+        let mut ok_bridge_tls = 1u32;
+        let init_ok_bridge = ok_bridge_tls;
+        let res = apply_pcie_gen_override_with_upstream(
+            3,
+            PcieSpeed::Gen3,
+            3,
+            || init_ok_bridge,
+            |v| {
+                ok_bridge_tls = v;
+                0
+            },
+            &mut ok_regs,
+            |_| {},
+        );
+        assert_eq!(
+            res,
+            Some((PcieSpeed::Gen1, PcieSpeed::Gen3, PcieSpeed::Gen3))
+        );
+        assert_eq!(ok_bridge_tls, 3);
+        assert_eq!(ok_regs.inner.lcs2 & 0xf, 3);
     }
 
     #[test]
