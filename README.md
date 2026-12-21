@@ -263,7 +263,10 @@ The Pascal desktop, workstation, and mining CUDA cells include development-branc
 yay -S nvdriver-git
 ```
 
-The AUR package currently targets NVIDIA R580 (`580.196.07`), with R620 support still in development.
+[nvdriver-git](https://aur.archlinux.org/packages/nvdriver-git) builds this fork's `master` for Arch's `linux` kernel.
+It replaces the stock NVIDIA kernel modules, depends on `nvidia-580xx-utils` for R580 userspace, and bundles
+`580.178.04` GSP firmware. Rebuild the package when you upgrade `linux`.
+
 For a step-by-step distro install guide (Ubuntu/Debian, Arch/CachyOS, Fedora, NixOS, Secure Boot, upgrading, troubleshooting, and rollback), see [docs/INSTALL.md](docs/INSTALL.md).
 
 ### Prerequisites
