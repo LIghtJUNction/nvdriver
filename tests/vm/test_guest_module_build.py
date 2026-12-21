@@ -1,6 +1,7 @@
 """Exercise the EDU module's staging and Kbuild includes without a kernel toolchain."""
 
 import os
+import re
 from pathlib import Path
 import shutil
 import subprocess
@@ -68,7 +69,7 @@ class GuestModuleBuildTests(unittest.TestCase):
     def test_external_target_uses_guest_kernel_header_probes(self):
         with tempfile.TemporaryDirectory() as work:
             scratch = Path(work)
-            checkout, script, kernel, _ = self._setup_checkout(scratch, with_src=False)
+            checkout, script, kernel, external_target = self._setup_checkout(scratch, with_src=False)
 
             # Run the actual staging commands and Makefile, skipping code generation.
             bin_dir = scratch / "bin"
@@ -107,6 +108,32 @@ class GuestModuleBuildTests(unittest.TestCase):
                     result = subprocess.run(["sh", str(script)], env=env, capture_output=True, text=True)
                     self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
                     self.assertEqual(make_log.read_text().splitlines(), ["rust", "kernel"])
+
+            self._check_staged_headers(external_target / "vm-module")
+
+    def _check_staged_headers(self, out):
+        # A new #include "x.h" in a staged source needs x.h in the copy lists (a5b77617 broke guest_build so).
+        # Includes under #if are skipped: those are the host-fixture mocks (dma_mock.h, ...), never staged.
+        def unconditional_includes(text):
+            depth = 0
+            for line in text.splitlines():
+                d = line.strip()
+                if d.startswith("#if"):
+                    depth += 1
+                elif d.startswith("#endif"):
+                    depth -= 1
+                elif depth == 0 and (m := re.match(r'#include "([^"]+)"', d)):
+                    yield m.group(1)
+
+        sources = list(out.glob("*.c"))
+        self.assertIn(out / "rmapi_node.c", sources)
+        missing = sorted(
+            f"{src.name}: {inc}"
+            for src in sources
+            for inc in unconditional_includes(src.read_text(encoding="utf-8"))
+            if not (out / inc).exists()
+        )
+        self.assertEqual(missing, [])
 
     def test_kbuild_jobs_validation_and_forwarding(self):
         with tempfile.TemporaryDirectory() as work:
