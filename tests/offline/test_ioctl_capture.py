@@ -102,6 +102,17 @@ def _make_rm_alloc_48_record(dev: str, cls: int, size: int, status: int) -> dict
 
 
 class IoctlCaptureTests(unittest.TestCase):
+    def test_event_payload_masks_only_opaque_data(self) -> None:
+        masks = replay_diff.load_field_masks()
+        for cls in (0x05, 0x79):
+            stock = dict(kind="alloc", status=0, pout="00" * 24, **{"class": cls})
+            ours = dict(stock, pout="00" * 16 + "ff" * 8)
+            self.assertEqual(replay_diff.compare_step_payload(stock, ours, masks), (16, 16, [], []))
+            ours["pout"] = "00" * 15 + "ff" * 9
+            compared, matched, diffs, volatile = replay_diff.compare_step_payload(stock, ours, masks)
+            self.assertEqual((compared, matched, volatile), (16, 15, []))
+            self.assertEqual([diff["offset"] for diff in diffs], [15])
+
     def test_capture_implicit_event_params(self) -> None:
         with tempfile.TemporaryDirectory() as td:
             root = Path(td)
