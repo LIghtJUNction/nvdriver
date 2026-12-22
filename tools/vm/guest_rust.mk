@@ -3,6 +3,9 @@ ROOT := $(abspath $(dir $(lastword $(MAKEFILE_LIST)))/../..)
 OUT := $(ROOT)/target/vm-module
 .DEFAULT_GOAL := flags
 # EDU tests use the native product and the target kernel mitigation policy.
+# The guest stack and register verifier only understands x86-64.
+override NV_RS_ARCH := x86_64
+override RUST_KERNEL_TARGET := x86_64-unknown-none
 override VGX_BUILD :=
 override VGX_KVM_BUILD :=
 override VGX_DEVICE_VM_BUILD :=

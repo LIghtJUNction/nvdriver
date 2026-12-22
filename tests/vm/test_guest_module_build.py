@@ -104,6 +104,7 @@ class GuestModuleBuildTests(unittest.TestCase):
                 encoding="utf-8",
             )
             make.chmod(0o755)
+            (bin_dir / "rustc").symlink_to(shutil.which("true"))
             for selector in ("KERNEL_OUTPUT", "SYSOUT", "KERNEL_SOURCES", "KDIR", "SYSSRC"):
                 with self.subTest(selector=selector):
                     make_log = scratch / "make-calls.txt"
@@ -115,9 +116,14 @@ class GuestModuleBuildTests(unittest.TestCase):
                         env.pop(name, None)
                     env.pop("NV_RS_KBUILD_JOBS", None)
                     env[selector] = str(kernel)
+                    if selector == "KERNEL_OUTPUT":
+                        env["RUSTC"] = ""
                     result = subprocess.run(["sh", str(script)], env=env, capture_output=True, text=True)
                     self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
                     self.assertEqual(make_log.read_text().splitlines(), ["rust", "kernel"])
+                    if selector == "KERNEL_OUTPUT":
+                        compiler = external_target / "vm-module/rust-compiler.txt"
+                        self.assertEqual(compiler.read_text().strip(), str(bin_dir / "rustc"))
 
             self._check_staged_headers(external_target / "vm-module")
 

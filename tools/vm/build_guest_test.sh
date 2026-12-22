@@ -87,6 +87,8 @@ cd "$ROOT"
 # Match the output-tree and source-tree selectors in utils.mk.
 KERNEL_SOURCES=${KERNEL_SOURCES:-${KDIR:-${SYSSRC:-/lib/modules/${KERNEL_UNAME:-$(uname -r)}/build}}}
 KERNEL_BUILD=${KERNEL_OUTPUT:-${SYSOUT:-$KERNEL_SOURCES}}
+# Treat an exported empty RUSTC like an unset one, as the shell builder did.
+export RUSTC=${RUSTC:-$(command -v rustc || printf '%s/.cargo/bin/rustc' "${HOME:-}")}
 make --no-print-directory -f "$ROOT/tools/vm/guest_rust.mk" KERNEL_OUTPUT="$KERNEL_BUILD" flags
 RUSTC=$(cat "$OUT/rust-compiler.txt")
 RUSTFLAGS=$(cat "$OUT/rust-flags.txt")
