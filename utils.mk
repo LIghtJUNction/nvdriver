@@ -168,8 +168,13 @@ endif
 # Per-configuration content keys isolate shared rlibs and audit intermediates
 # so overlapping builds with different flags or binutils cannot overwrite or
 # reuse each other's outputs.
-RUST_CONFIG_KEY := $(shell printf '%s\n%s\n%s\n' $(call nv_rs_shell_quote,$(RUST_BUILD_PRODUCT_FLAGS)) $(call nv_rs_shell_quote,$(RUST_CALL_PADDING_STATE)) $(call nv_rs_shell_quote,$(RUST_FLAGS_STATE)) | sha256sum | cut -c1-16)
-RUST_BINUTILS_KEY := $(shell printf '%s\n' $(call nv_rs_shell_quote,$(RUST_BINUTILS_STATE)) | sha256sum | cut -c1-16)
+# Minimal guest build hosts may lack coreutils sha256sum. Keep the same key bytes.
+nv_rs_digest_stdin := sha256sum
+ifeq ($(shell command -v sha256sum 2>/dev/null),)
+nv_rs_digest_stdin := python3 -c 'import hashlib, sys; print(hashlib.sha256(sys.stdin.buffer.read()).hexdigest())'
+endif
+RUST_CONFIG_KEY := $(shell printf '%s\n%s\n%s\n' $(call nv_rs_shell_quote,$(RUST_BUILD_PRODUCT_FLAGS)) $(call nv_rs_shell_quote,$(RUST_CALL_PADDING_STATE)) $(call nv_rs_shell_quote,$(RUST_FLAGS_STATE)) | $(nv_rs_digest_stdin) | cut -c1-16)
+RUST_BINUTILS_KEY := $(shell printf '%s\n' $(call nv_rs_shell_quote,$(RUST_BINUTILS_STATE)) | $(nv_rs_digest_stdin) | cut -c1-16)
 ifeq ($(strip $(RUST_CONFIG_KEY)),)
 $(error Cannot compute RUST_CONFIG_KEY)
 endif

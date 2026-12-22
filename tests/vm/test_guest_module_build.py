@@ -20,6 +20,9 @@ class GuestModuleBuildTests(unittest.TestCase):
         shutil.copyfile(ROOT / "tools/vm/guest_rust.mk", script.with_name("guest_rust.mk"))
         (checkout / "utils.mk").write_text(
             "nv_rs_shell_quote = '$(1)'\n"
+            "ifneq ($(NV_RS_ARCH):$(RUST_KERNEL_TARGET),x86_64:x86_64-unknown-none)\n"
+            "$(error unsupported guest architecture)\n"
+            "endif\n"
             "NV_RS_KERNEL_SLS ?= 1\n"
             "ifneq ($(NV_RS_KERNEL_SLS)$(VGX_BUILD)$(VGX_KVM_BUILD)$(VGX_DEVICE_VM_BUILD),1)\n"
             "$(error guest inherited a production override)\n"
@@ -105,7 +108,7 @@ class GuestModuleBuildTests(unittest.TestCase):
                 with self.subTest(selector=selector):
                     make_log = scratch / "make-calls.txt"
                     make_log.write_text("")
-                    env = dict(os.environ, RUSTC="true", EXPECTED_TREE=str(kernel), NV_RS_KERNEL_SLS="0", VGX_BUILD="1",
+                    env = dict(os.environ, RUSTC="true", EXPECTED_TREE=str(kernel), NV_RS_KERNEL_SLS="0", VGX_BUILD="1", NV_RS_ARCH="arm64",
                                EXPECTED_GUEST_MAKEFILE=str(checkout / "tools/vm/guest_rust.mk"),
                                MAKE_LOG=str(make_log), PATH=f"{bin_dir}:{os.environ['PATH']}")
                     for name in ("KERNEL_OUTPUT", "SYSOUT", "KERNEL_SOURCES", "KDIR", "SYSSRC"):
