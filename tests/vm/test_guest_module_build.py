@@ -20,6 +20,13 @@ class GuestModuleBuildTests(unittest.TestCase):
         shutil.copyfile(ROOT / "tools/vm/guest_rust.mk", script.with_name("guest_rust.mk"))
         (checkout / "utils.mk").write_text(
             "nv_rs_shell_quote = '$(1)'\n"
+            "NV_RS_KERNEL_SLS ?= 1\n"
+            "ifneq ($(NV_RS_KERNEL_SLS)$(VGX_BUILD)$(VGX_KVM_BUILD)$(VGX_DEVICE_VM_BUILD),1)\n"
+            "$(error guest inherited a production override)\n"
+            "endif\n"
+            "NV_RS_ARM_SYSROOT_READY := $(OUT)/fixture.ready\n"
+            "$(NV_RS_ARM_SYSROOT_READY):\n"
+            "\t@printf ready > $@\n"
             "RUST_KERNEL_FLAGS := --cfg=guest_fixture\n"
             "export RUSTC_BOOTSTRAP := 1\n",
             encoding="utf-8",
@@ -98,7 +105,7 @@ class GuestModuleBuildTests(unittest.TestCase):
                 with self.subTest(selector=selector):
                     make_log = scratch / "make-calls.txt"
                     make_log.write_text("")
-                    env = dict(os.environ, RUSTC="true", EXPECTED_TREE=str(kernel),
+                    env = dict(os.environ, RUSTC="true", EXPECTED_TREE=str(kernel), NV_RS_KERNEL_SLS="0", VGX_BUILD="1",
                                EXPECTED_GUEST_MAKEFILE=str(checkout / "tools/vm/guest_rust.mk"),
                                MAKE_LOG=str(make_log), PATH=f"{bin_dir}:{os.environ['PATH']}")
                     for name in ("KERNEL_OUTPUT", "SYSOUT", "KERNEL_SOURCES", "KDIR", "SYSSRC"):
@@ -234,7 +241,7 @@ class GuestModuleBuildTests(unittest.TestCase):
                 'exit 0\n',
             )
             py_args = scratch / "python3_args.log"
-            write_stub("python3", f'echo "$*" >> "{py_args}"\nexit 0\n')
+            write_stub("python3", f'if [ "$1" = -c ]; then exec "{shutil.which("python3")}" "$@"; fi\necho "$*" >> "{py_args}"\nexit 0\n')
             for tool in ("ar", "nm", "llvm-ar-stub"):
                 write_stub(tool, f'if [ "${{1:-}}" = "--version" ]; then echo "{tool} (stub) 1.0"; fi\nexit 0\n')
             # Like llvm-nm: the first line is the same for every release, the version follows it.
@@ -354,6 +361,7 @@ class GuestModuleBuildTests(unittest.TestCase):
             result = subprocess.run(["sh", str(script)], env=env, capture_output=True, text=True)
             self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
             out = external_target / "vm-module"
+            self.assertEqual((out / "fixture.ready").read_text(), "ready")
             for name in ("acpi_power_adapter.c", "acpi_power_adapter.h"):
                 self.assertTrue((out / name).is_file(), f"{name} was not staged")
             makefile = (out / "Makefile").read_text(encoding="utf-8")

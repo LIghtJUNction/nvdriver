@@ -28,6 +28,11 @@ if command -v flock >/dev/null 2>&1; then
             sleep 1
         fi
     done
+else
+    # The shell keeps the open file description locked after Python exits.
+    exec 9>>"$OUT/.build.lock"
+    python3 -c 'import fcntl; fcntl.flock(9, fcntl.LOCK_EX)'
+    [ "/proc/$$/fd/9" -ef "$OUT/.build.lock" ] || exit 1
 fi
 
 cleanup_tmp() {
