@@ -425,8 +425,10 @@ non-null allocation parameter pointer, a missing class entry or a `paramsSize`
 different from the class size fails the check. Event classes 0x05 and 0x79
 allow a zero declaration when the release table specifies 24 bytes and all
 24 bytes were captured. The default masks exclude the opaque event data
-at offsets 16–23 from comparison. Keep raw snapshots and custom-mask reports
-private because the stock data can contain a kernel address.
+at offsets 16–23 from comparison. Keep raw snapshots private. When replacing
+the defaults, preserve both event masks or protect reports, standard output
+and collected logs. The score command can print stock address bytes even
+without a JSON report.
 A null pointer is accepted only
 when the candidate's repository-owned resource policy marks the class optional
 and the request declares `paramsSize=0`; a required class with a null pointer
