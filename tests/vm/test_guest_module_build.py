@@ -1,6 +1,7 @@
 """Exercise the EDU module's staging and Kbuild includes without a kernel toolchain."""
 
 import os
+import re
 from pathlib import Path
 import shutil
 import subprocess
@@ -16,6 +17,13 @@ class GuestModuleBuildTests(unittest.TestCase):
         script = checkout / "tools/vm/build_guest_test.sh"
         script.parent.mkdir(parents=True)
         shutil.copyfile(ROOT / "tools/vm/build_guest_test.sh", script)
+        shutil.copyfile(ROOT / "tools/vm/guest_rust.mk", script.with_name("guest_rust.mk"))
+        (checkout / "utils.mk").write_text(
+            "nv_rs_shell_quote = '$(1)'\n"
+            "RUST_KERNEL_FLAGS := --cfg=guest_fixture\n"
+            "export RUSTC_BOOTSTRAP := 1\n",
+            encoding="utf-8",
+        )
         for name in ("abi", "kernel-open"):
             (checkout / name).symlink_to(ROOT / name, target_is_directory=True)
         if with_src:
@@ -61,7 +69,7 @@ class GuestModuleBuildTests(unittest.TestCase):
     def test_external_target_uses_guest_kernel_header_probes(self):
         with tempfile.TemporaryDirectory() as work:
             scratch = Path(work)
-            _, script, kernel, _ = self._setup_checkout(scratch, with_src=False)
+            checkout, script, kernel, external_target = self._setup_checkout(scratch, with_src=False)
 
             # Run the actual staging commands and Makefile, skipping code generation.
             bin_dir = scratch / "bin"
@@ -71,22 +79,61 @@ class GuestModuleBuildTests(unittest.TestCase):
             # Keep failures inside the fixture even if a selector is ignored.
             make = bin_dir / "make"
             make.write_text(
-                '#!/bin/sh\n[ "$1" = -C ] && [ "$2" = "$EXPECTED_TREE" ] || '
+                '#!/bin/sh\n'
+                'if [ "$1" = --no-print-directory ]; then\n'
+                '  [ "$#" = 5 ] && [ "$5" = flags ] && [ "$2" = -f ] && [ "$3" = "$EXPECTED_GUEST_MAKEFILE" ] && '
+                '[ "$4" = "KERNEL_OUTPUT=$EXPECTED_TREE" ] || '
+                '{ echo "unexpected Rust make delegation" >&2; exit 97; }\n'
+                '  printf "rust\\n" >> "$MAKE_LOG"\n'
+                f'  exec "{shutil.which("make")}" "$@"\n'
+                'fi\n'
+                '[ "$1" = -C ] && [ "$2" = "$EXPECTED_TREE" ] || '
                 '{ echo "unexpected kernel tree: $2" >&2; exit 98; }\n'
+                'printf "kernel\\n" >> "$MAKE_LOG"\n'
                 f'exec "{shutil.which("make")}" "$@"\n',
                 encoding="utf-8",
             )
             make.chmod(0o755)
             for selector in ("KERNEL_OUTPUT", "SYSOUT", "KERNEL_SOURCES", "KDIR", "SYSSRC"):
                 with self.subTest(selector=selector):
+                    make_log = scratch / "make-calls.txt"
+                    make_log.write_text("")
                     env = dict(os.environ, RUSTC="true", EXPECTED_TREE=str(kernel),
-                               PATH=f"{bin_dir}:{os.environ['PATH']}")
+                               EXPECTED_GUEST_MAKEFILE=str(checkout / "tools/vm/guest_rust.mk"),
+                               MAKE_LOG=str(make_log), PATH=f"{bin_dir}:{os.environ['PATH']}")
                     for name in ("KERNEL_OUTPUT", "SYSOUT", "KERNEL_SOURCES", "KDIR", "SYSSRC"):
                         env.pop(name, None)
                     env.pop("NV_RS_KBUILD_JOBS", None)
                     env[selector] = str(kernel)
                     result = subprocess.run(["sh", str(script)], env=env, capture_output=True, text=True)
                     self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
+                    self.assertEqual(make_log.read_text().splitlines(), ["rust", "kernel"])
+
+            self._check_staged_headers(external_target / "vm-module")
+
+    def _check_staged_headers(self, out):
+        # A new #include "x.h" in a staged source needs x.h in the copy lists (a5b77617 broke guest_build so).
+        # Includes under #if are skipped: those are the host-fixture mocks (dma_mock.h, ...), never staged.
+        def unconditional_includes(text):
+            depth = 0
+            for line in text.splitlines():
+                d = line.strip()
+                if d.startswith("#if"):
+                    depth += 1
+                elif d.startswith("#endif"):
+                    depth -= 1
+                elif depth == 0 and (m := re.match(r'#include "([^"]+)"', d)):
+                    yield m.group(1)
+
+        sources = list(out.glob("*.c"))
+        self.assertIn(out / "rmapi_node.c", sources)
+        missing = sorted(
+            f"{src.name}: {inc}"
+            for src in sources
+            for inc in unconditional_includes(src.read_text(encoding="utf-8"))
+            if not (out / inc).exists()
+        )
+        self.assertEqual(missing, [])
 
     def test_kbuild_jobs_validation_and_forwarding(self):
         with tempfile.TemporaryDirectory() as work:
@@ -99,7 +146,9 @@ class GuestModuleBuildTests(unittest.TestCase):
             make_args_log = scratch / "make_args.log"
             make = bin_dir / "make"
             make.write_text(
-                f'#!/bin/sh\nprintf "%s\\n" "$*" > "{make_args_log}"\n'
+                '#!/bin/sh\n'
+                f'if [ "$1" = --no-print-directory ]; then exec "{shutil.which("make")}" "$@"; fi\n'
+                f'printf "%s\\n" "$*" > "{make_args_log}"\n'
                 '[ "$1" = -C ] && [ "$2" = "$EXPECTED_TREE" ] || exit 98\n',
                 encoding="utf-8",
             )
@@ -153,6 +202,7 @@ class GuestModuleBuildTests(unittest.TestCase):
             fake_rustc = write_stub(
                 "rustc",
                 'if [ "${1:-}" = "-vV" ]; then echo "rustc 1.100.0-stub"; exit 0; fi\n'
+                '[ "$RUSTC_BOOTSTRAP" = 1 ] && [ "$1" = --cfg=guest_fixture ] || exit 96\n'
                 'crate="" ; out=""\n'
                 'while [ $# -gt 0 ]; do\n'
                 '    case "$1" in\n'
@@ -197,7 +247,11 @@ class GuestModuleBuildTests(unittest.TestCase):
                 f'    cat "{nm_ver_file}"\n'
                 'fi\nexit 0\n',
             )
-            write_stub("make", "exit 0\n")
+            write_stub(
+                "make",
+                f'if [ "$1" = --no-print-directory ]; then exec "{shutil.which("make")}" "$@"; fi\n'
+                'exit 0\n',
+            )
 
             env = dict(
                 os.environ,
@@ -259,7 +313,14 @@ class GuestModuleBuildTests(unittest.TestCase):
             self.assertEqual(run_once(), ["gcc"])
             del env["AR"], env["NM"]
             self.assertEqual(run_once(), ["gcc", "rustc:vm_rust_backing", "ld"])
-            # 7. Without flock, receipts are not reused (all Rust stages rebuild cleanly).
+            # 7. Changing the flags resolved by guest_rust.mk invalidates all three stages.
+            with (checkout / "utils.mk").open("a", encoding="utf-8") as settings:
+                settings.write("RUST_KERNEL_FLAGS += --cfg=another_flag\n")
+            self.assertEqual(
+                run_once(),
+                ["gcc", "rustc:nv_rs_abi", "rustc:nv_rs_core", "rustc:vm_rust_backing", "ld"],
+            )
+            # 8. Without flock, receipts are not reused (all Rust stages rebuild cleanly).
             no_flock_bin = scratch / "no_flock_bin"
             no_flock_bin.mkdir()
             for tool in ("sh", "dirname", "chmod", "uname", "mkdir", "cp", "cmp", "rm", "mv", "cat", "sed", "grep", "head", "nproc", "getconf", "find", "sort", "sha256sum", "ar", "nm", "wc"):
@@ -287,9 +348,6 @@ class GuestModuleBuildTests(unittest.TestCase):
             bin_dir.mkdir()
             for name in ("gcc", "ld", "objcopy", "python3"):
                 (bin_dir / name).symlink_to(shutil.which("true"))
-            make = bin_dir / "make"
-            make.write_text("exit 0\n", encoding="utf-8")
-            make.chmod(0o755)
             env = dict(os.environ, RUSTC="true", KERNEL_OUTPUT=str(kernel),
                        PATH=f"{bin_dir}:{os.environ['PATH']}")
             env.pop("NV_RS_KBUILD_JOBS", None)
