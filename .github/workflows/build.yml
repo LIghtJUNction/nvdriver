@@ -97,7 +97,11 @@ jobs:
       - name: Check workflow security policy
         run: python3 tools/check_workflow_policy.py
       - name: unittest discover tests/offline
+        id: discovery
         run: python3 -m unittest discover -s tests/offline -v
+      - name: nv-nice offline CLI tests
+        if: ${{ !cancelled() && steps.discovery.outcome != 'skipped' }}
+        run: python3 tools/test_nv_nice.py -v
 
   kernel-modules:
     name: kernel module build (nvidia_rs)
