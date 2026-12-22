@@ -229,8 +229,8 @@ int main(void) {
             subprocess.run(["gcc", "-Wall", "-Wextra", "-Werror", "-I", str(ROOT / "tools/ioctl_capture"),
                             "-o", str(probe), str(source), "-ldl", "-pthread"], check=True)
             for abi, expected in (
-                ("580", [(16, 7), (16, 3), (28, 5), (24, 4)]),
-                ("620", [(0, None), (0, None), (12, 3), (16, 3)]),
+                ("580", [(16, 7), (16, 3), (512, None), (512, None)]),
+                ("620", [(512, None)] * 4),
                 ("unknown", [(512, None)] * 4),
             ):
                 trace = root / abi
@@ -242,7 +242,7 @@ int main(void) {
                     self.assertEqual(bytes.fromhex(rows[0]["in"])[8], 3)
                     self.assertEqual(bytes.fromhex(rows[0]["out"])[8], 7)
                 rest = [(512, None)] * 5 if abi == "unknown" else [
-                    (512, 6), (40, None), (20, 4), (512, None), (0, None),
+                    (512, 6), (40, None), (20, 4), (512, None), (512, None),
                 ]
                 self.assertEqual([(len(r["out"]) // 2, r.get("rm_status")) for r in rows],
                                  expected + rest)

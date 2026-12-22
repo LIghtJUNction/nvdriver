@@ -7,8 +7,8 @@
 // Per record: seq, tid, dev, request, nr, rc, errno, "in" (top-level struct before), "out" (after),
 // and for RM_CONTROL (0x2a) / RM_ALLOC (0x2b) the nested parameter buffer "pin"/"pout".
 // Nested pointers inside a parameter buffer are not followed. Set NV_CAPTURE_UVM_ABI
-// to 580 or 620 to capture known UVM blocks and rm_status. Direct callers
-// default to 620. capture_stock.sh selects the running module's ABI.
+// to 580 or 620 to capture known UVM blocks and rm_status. Otherwise keep the
+// original 512-byte fallback for unencoded requests.
 #define _GNU_SOURCE
 #include <dlfcn.h>
 #include <errno.h>
@@ -49,11 +49,9 @@ static struct uvm_layout uvm_layout_for(unsigned long request) {
     case 0x19: return (struct uvm_layout){32, 28}; /* REGISTER_GPU_VASPACE */
     case 0x1a: return (struct uvm_layout){20, 16}; /* UNREGISTER_GPU_VASPACE */
     case 0x1b: return (struct uvm_layout){56, 48}; /* REGISTER_CHANNEL */
-    case 0x1c: /* UNREGISTER_CHANNEL */
-        return uvm_abi == 580 ? (struct uvm_layout){28, 24} : (struct uvm_layout){12, 8};
+    /* FREE and UNREGISTER_CHANNEL can switch layout per open file.
+     * A process-wide ABI setting cannot identify their status offsets. */
     case 0x21: return (struct uvm_layout){9264, 9260}; /* MAP_EXTERNAL_ALLOCATION */
-    case 0x22: /* FREE */
-        return uvm_abi == 580 ? (struct uvm_layout){24, 16} : (struct uvm_layout){16, 8};
     case 0x25: return (struct uvm_layout){40, 36}; /* REGISTER_GPU */
     case 0x26: return (struct uvm_layout){20, 16}; /* UNREGISTER_GPU */
     case 0x27: /* PAGEABLE_MEM_ACCESS */
@@ -75,7 +73,7 @@ static void open_capture_out(void) {
     const char *path = getenv("NV_CAPTURE_OUT");
     const char *abi = getenv("NV_CAPTURE_UVM_ABI");
     if (abi && strcmp(abi, "580") == 0) uvm_abi = 580;
-    if (!abi || !*abi || strcmp(abi, "620") == 0) uvm_abi = 620;
+    if (abi && strcmp(abi, "620") == 0) uvm_abi = 620;
     out = fopen(path ? path : "/dev/stderr", "a");
     if (out) setvbuf(out, NULL, _IOFBF, 1 << 16);
 }
@@ -149,8 +147,8 @@ int ioctl(int fd, unsigned long req, ...) {
     int is_uvm = uvm_abi && (strcmp(dev, "/dev/nvidia-uvm") == 0 ||
                              strcmp(dev, "/dev/nvidia-rs-uvm") == 0);
     struct uvm_layout uvm = is_uvm ? uvm_layout_for(req) : (struct uvm_layout){0};
-    size_t cap = is_uvm ? uvm.size : (is_rm || is_drm || is_nvkms ? size : 512);
-    size_t limit = is_uvm ? UVM_TOP_MAX : RM_TOP_MAX;
+    size_t cap = uvm.size ? uvm.size : (is_rm || is_drm || is_nvkms ? size : 512);
+    size_t limit = uvm.size ? UVM_TOP_MAX : RM_TOP_MAX;
     if (cap > limit) cap = limit;
 
     static __thread unsigned char top_in[RM_TOP_MAX], top_out[RM_TOP_MAX], pin[1 << 16], pout[1 << 16];
