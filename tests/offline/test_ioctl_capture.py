@@ -127,10 +127,18 @@ ssize_t readlink(const char *path, char *buf, size_t n) {
 static int reply(int fd, unsigned long req, ...) {
     (void)fd;
     (void)req;
+    va_list ap;
+    va_start(ap, req);
+    unsigned char *top = va_arg(ap, void *);
+    va_end(ap);
+    uint64_t ptr;
+    memcpy(&ptr, top + 16, 8);
+    if (ptr) *(unsigned char *)(uintptr_t)ptr = 0xa5;
     return 0;
 }
 static void alloc(unsigned size, uint32_t cls, uint32_t len, uint64_t ptr) {
     unsigned char top[48] = {0};
+    if (ptr) *(unsigned char *)(uintptr_t)ptr = 0x5a;
     memcpy(top + 12, &cls, 4);
     memcpy(top + 16, &ptr, 8);
     memcpy(top + (size == 48 ? 32 : 24), &len, 4);
@@ -155,8 +163,9 @@ int main(void) {
             trace = root / "events.jsonl"
             subprocess.run([str(probe)], env=dict(os.environ, NV_CAPTURE_OUT=str(trace)), check=True)
             rows = [json.loads(line) for line in trace.read_text().splitlines()]
-            for field in ("pin", "pout"):
-                self.assertEqual([row.get(field) for row in rows], ["5a" * 24, "5a" * 24, "5a" * 4, None, None])
+            for field, first in (("pin", "5a"), ("pout", "a5")):
+                block = first + "5a" * 23
+                self.assertEqual([row.get(field) for row in rows], [block, block, block[:8], None, None])
 
     def test_multi_gpu_node_kind_and_step_decoding(self) -> None:
         self.assertEqual(replay_diff.node_kind("/dev/nvidiactl"), "ctl")
