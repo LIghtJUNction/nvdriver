@@ -701,6 +701,20 @@ can compare equal when their node kind, request number, and errno match,
 even if their commands, classes, or parameter sizes differ.
 The comparison does not validate GPU execution or memory contents.
 
+## Recording UVM status
+
+Set `NV_CAPTURE_UVM_ABI=580` or `NV_CAPTURE_UVM_ABI=620` on each
+`capture_stock.sh run` invocation to match the client ABI for that recording.
+Leaving it unset keeps the generic capture behavior. When the stock trace
+includes `rm_status`, a missing status in an aligned successful candidate
+call counts as a divergence. An absent field does not establish RM success.
+
+The shim records at most 512 bytes per UVM parameter block. For a known
+layout such as `MAP_EXTERNAL_ALLOCATION`, it can read the trailing status
+word separately after a successful ioctl. Range-group create and destroy
+use the R580 layout only. The shim omits the status for `FREE` and
+`UNREGISTER_CHANNEL` because their layout can vary per open file.
+
 ## Files
 
 - `tools/ioctl_capture/nv_ioctl_capture.c`: `LD_PRELOAD` shim; records each `/dev/nvidia*` ioctl
