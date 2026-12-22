@@ -451,6 +451,23 @@ int main(void) {
             subprocess.run([str(probe_bin)], env=env, check=True)
             self.assertFalse((root / "out.jsonl").exists())
 
+    def test_golden_rejects_duplicate_workload_names_before_writing(self) -> None:
+        with tempfile.TemporaryDirectory() as td:
+            root = Path(td)
+            output = root / "golden.json"
+            output.write_text("previous golden")
+            args = ["golden"]
+            for index in range(2):
+                raw = root / str(index) / "sample.jsonl"
+                raw.parent.mkdir()
+                raw.write_text(json.dumps(_make_rm_control_record("/dev/nvidiactl", 0x20800101, 16, index)))
+                args.append(str(raw))
+            error = io.StringIO()
+            with redirect_stderr(error):
+                self.assertEqual(replay_diff.main([*args, "-o", str(output)]), 2)
+            self.assertIn("duplicate workload 'sample'", error.getvalue())
+            self.assertEqual(output.read_text(), "previous golden")
+
     def test_controls_cli_reproduces_stock_table(self) -> None:
         capture = ROOT / "captures" / "golden" / "stock-620.73.04.json"
         expected = (ROOT / "captures" / "golden" / "controls.tsv").read_text()
