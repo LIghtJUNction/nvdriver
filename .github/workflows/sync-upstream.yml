@@ -1,0 +1,45 @@
+name: Sync upstream master
+on:
+  schedule:
+    - cron: '13,43 * * * *'
+  workflow_dispatch:
+
+permissions: {}
+concurrency:
+  group: sync-nvdriver-master
+  cancel-in-progress: false
+
+jobs:
+  sync:
+    if: github.repository == 'LIghtJUNction/nvdriver' && github.ref == 'refs/heads/overview'
+    runs-on: ubuntu-24.04
+    timeout-minutes: 5
+    permissions:
+      contents: write
+      actions: write
+    env:
+      GH_TOKEN: ${{ github.token }}
+    steps:
+      - name: Merge a pinned upstream commit and dispatch the fork build
+        shell: bash
+        run: |
+          set -euo pipefail
+          repo="repos/$GITHUB_REPOSITORY"
+          upstream=$(gh api repos/nvdriver/nvdriver/commits/master --jq .sha)
+          [[ "$upstream" =~ ^[0-9a-f]{40}$ ]]
+          ahead=$(gh api "$repo/compare/master...$upstream" --jq .ahead_by)
+          [[ "$ahead" =~ ^[0-9]+$ ]]
+          echo "Upstream $upstream has $ahead new commits." >> "$GITHUB_STEP_SUMMARY"
+          if [[ "$ahead" == 0 ]]; then
+            echo "Already synchronized."
+            exit 0
+          fi
+          # The server merges against current master atomically. Never force a ref.
+          if ! merged=$(gh api "$repo/merges" -f base=master -f head="$upstream"             -f commit_message="Merge nvdriver/nvdriver master at $upstream" --jq .sha); then
+            echo "::error::Merge rejected. Check the API error for conflicts or branch restrictions."
+            exit 1
+          fi
+          # HTTP 204 if another sync already merged this revision.
+          [[ -n "$merged" ]] || exit 0
+          echo "Merged $merged into master." >> "$GITHUB_STEP_SUMMARY"
+          gh workflow run build.yml --repo "$GITHUB_REPOSITORY" --ref master
