@@ -12,7 +12,7 @@ yay -S nvdriver-git # tracks https://github.com/LIghtJUNction/nvdriver (master b
 paru -S nvdriver-git
 ```
 
-This repository serves as the upstream source for the `nvdriver-git` package on the AUR. It provides frequent updates, stays synced with the upstream `nvdriver/nvdriver` codebase, and regularly contributes improvements back upstream.
+This repository serves as the upstream source for the [`nvdriver-git` package on the AUR](https://aur.archlinux.org/packages/nvdriver-git). It provides frequent updates, stays synced with the upstream `nvdriver/nvdriver` codebase, and regularly contributes improvements back upstream.
 
 If you are using Arch Linux with NVIDIA GPUs, feel free to test it out and submit pull requests anytime.
 
