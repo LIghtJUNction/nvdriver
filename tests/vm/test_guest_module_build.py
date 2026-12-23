@@ -91,8 +91,8 @@ class GuestModuleBuildTests(unittest.TestCase):
             make.write_text(
                 '#!/bin/sh\n'
                 'if [ "$1" = --no-print-directory ]; then\n'
-                '  [ "$#" = 5 ] && [ "$5" = flags ] && [ "$2" = -f ] && [ "$3" = "$EXPECTED_GUEST_MAKEFILE" ] && '
-                '[ "$4" = "KERNEL_OUTPUT=$EXPECTED_TREE" ] || '
+                '  [ "$#" = 4 ] && [ "$4" = flags ] && [ "$2" = -f ] && [ "$3" = "$EXPECTED_GUEST_MAKEFILE" ] && '
+                '[ "$KERNEL_OUTPUT" = "$EXPECTED_TREE" ] || '
                 '{ echo "unexpected Rust make delegation" >&2; exit 97; }\n'
                 '  printf "rust\\n" >> "$MAKE_LOG"\n'
                 f'  exec "{shutil.which("make")}" "$@"\n'
@@ -160,7 +160,7 @@ class GuestModuleBuildTests(unittest.TestCase):
             shutil.copyfile(ROOT / "utils.mk", checkout / "utils.mk")
             shutil.copyfile(ROOT / "tools/timer-timeout-build-product.py",
                             checkout / "tools/timer-timeout-build-product.py")
-            kernel = scratch / "kernel headers"
+            kernel = checkout / " kernel $headers"
             kernel.mkdir()
             (kernel / ".config").write_text(
                 "CONFIG_X86_KERNEL_IBT=y\nCONFIG_MITIGATION_SLS=y\n"
@@ -179,7 +179,7 @@ class GuestModuleBuildTests(unittest.TestCase):
             args = [
                 "make", "--no-print-directory", "-f",
                 str(script.with_name("guest_rust.mk")),
-                f"KERNEL_OUTPUT={kernel}", "RUSTC=true",
+                "RUSTC=true",
                 "RUST_KERNEL_FLAGS=bad", "RUST_GUEST_FLAGS=bad",
                 f"RUST_RECEIPT_DIR={production}",
                 f"RUST_BUILD_PRODUCT_RECEIPT={sentinel}",
@@ -188,19 +188,20 @@ class GuestModuleBuildTests(unittest.TestCase):
                 f"RUST_BINUTILS_RECEIPT={production / 'binutils.txt'}",
                 "flags",
             ]
+            env = dict(os.environ, KERNEL_OUTPUT=kernel.name)
             # Reject an invocation with no descriptor, and one with an open
             # descriptor of the right inode but no lock, before any receipt.
             for invocation in (
                 args,
                 ["sh", "-c", 'exec 9>>"$1"; shift; exec "$@"', "sh", str(lock), *args],
             ):
-                result = subprocess.run(invocation, capture_output=True, text=True)
+                result = subprocess.run(invocation, cwd=checkout, env=env, capture_output=True, text=True)
                 self.assertNotEqual(result.returncode, 0)
                 self.assertIn("Run build_guest_test.sh", result.stderr)
                 self.assertFalse((out / "build-product").exists())
             result = subprocess.run(
                 ["sh", "-c", 'exec 9>>"$1"; flock -x 9; shift; exec "$@"',
-                 "sh", str(lock), *args], capture_output=True, text=True,
+                 "sh", str(lock), *args], cwd=checkout, env=env, capture_output=True, text=True,
             )
             self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
             flags = (out / "rust-flags.txt").read_text(encoding="utf-8")
@@ -372,10 +373,19 @@ class GuestModuleBuildTests(unittest.TestCase):
                 self.assertEqual(res.returncode, 0, res.stdout + res.stderr)
                 return [line for line in log_file.read_text(encoding="utf-8").splitlines() if line]
 
+            # A caller-selected compiler name is an opaque pathname.
+            literal_rustc = bin_dir / "rustc$literal\n"
+            literal_rustc.symlink_to(fake_rustc)
+            env["RUSTC"] = str(literal_rustc)
+
             # 1. Cold build runs gcc, all 3 Rust stages, and ld.
             self.assertEqual(
                 run_once(),
                 ["gcc", "rustc:nv_rs_abi", "rustc:nv_rs_core", "rustc:vm_rust_backing", "ld"],
+            )
+            self.assertEqual(
+                (external_target / "vm-module/rust-compiler.txt").read_bytes(),
+                os.fsencode(literal_rustc) + b"\n",
             )
             # The archive step gets the default ar and nm when AR and NM are not set.
             def archive_tools():

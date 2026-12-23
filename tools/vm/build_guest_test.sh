@@ -91,8 +91,11 @@ KERNEL_BUILD=${KERNEL_OUTPUT:-${SYSOUT:-$KERNEL_SOURCES}}
 export RUSTC=${RUSTC:-$(command -v rustc || printf '%s/.cargo/bin/rustc' "${HOME:-}")}
 # Do not let outer Make command-line assignments or -e replace the selected
 # compiler and derived flags. The resolver is a single, independent target.
-MAKEFLAGS= MFLAGS= MAKEOVERRIDES= make --no-print-directory -f "$ROOT/tools/vm/guest_rust.mk" KERNEL_OUTPUT="$KERNEL_BUILD" flags
-RUSTC=$(cat "$OUT/rust-compiler.txt")
+# Export the kernel selector rather than passing a Make assignment, which
+# would strip leading whitespace. The resolver freezes both paths literally.
+KERNEL_OUTPUT="$KERNEL_BUILD" MAKEFLAGS= MFLAGS= MAKEOVERRIDES= make --no-print-directory -f "$ROOT/tools/vm/guest_rust.mk" flags
+# Preserve the already selected compiler; command substitution would strip
+# trailing newlines from an explicit executable name.
 RUSTFLAGS=$(cat "$OUT/rust-flags.txt")
 RUSTC_BOOTSTRAP=$(cat "$OUT/rust-bootstrap.txt")
 export RUSTC_BOOTSTRAP

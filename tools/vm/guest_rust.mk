@@ -24,7 +24,18 @@ override RUST_FLAGS_RECEIPT := $(RUST_RECEIPT_DIR)/rust-flags.txt
 override RUST_BINUTILS_RECEIPT := $(RUST_RECEIPT_DIR)/binutils.txt
 override undefine RUST_KERNEL_FLAGS
 override undefine RUST_BUILD_PRODUCT_FLAGS
+# Freeze the shell builder's exact environment values without expanding
+# literal dollar characters as Make expressions. Command-line Make values
+# are supported for locked local fixtures, while the builder uses environment
+# assignments to preserve leading whitespace.
+ifneq ($(origin KERNEL_OUTPUT),undefined)
+override KERNEL_OUTPUT := $(value KERNEL_OUTPUT)
+endif
+ifneq ($(origin RUSTC),undefined)
+override RUSTC := $(value RUSTC)
+endif
 include $(ROOT)/utils.mk
+export RUSTC
 
 override RUST_GUEST_FLAGS := $(filter-out --crate-type=lib --emit=obj,$(RUST_KERNEL_FLAGS)) \
     --cfg=nv_rs_edu_guest -C embed-bitcode=yes \
@@ -35,5 +46,5 @@ override RUST_GUEST_FLAGS := $(filter-out --crate-type=lib --emit=obj,$(RUST_KER
 flags: $(NV_RS_ARM_SYSROOT_READY)
 	@test /proc/self/fd/9 -ef "$(OUT)/.build.lock" || { echo "Run build_guest_test.sh to lock the output directory" >&2; exit 1; }
 	@printf '%s\n' $(call nv_rs_shell_quote,$(RUST_GUEST_FLAGS)) > "$(OUT)/rust-flags.txt"
-	@printf '%s\n' $(call nv_rs_shell_quote,$(RUSTC)) > "$(OUT)/rust-compiler.txt"
+	@printf '%s\n' "$$RUSTC" > "$(OUT)/rust-compiler.txt"
 	@printf '%s\n' $(call nv_rs_shell_quote,$(RUSTC_BOOTSTRAP)) > "$(OUT)/rust-bootstrap.txt"
