@@ -10606,31 +10606,40 @@ fn semsurf_ref_memory_dup_and_kernel_bar1_phys_map() {
         status::PROTECTION_FAULT.0
     );
 
-    // NVOS32_TYPE_DEPTH (kind=1): plain request with attr=0 is refused (0x1f), while
-    // GNOME Shell's 4K Z24S8 depth buffer (attr=0x000a2004, DEPTH_32 + ZS_PACKING=1)
-    // succeeds on GA102 with exact REA'd memmgrChooseKindZ_TU102 PTE kind 0x03 (Z24S8).
-    let mut depth_bad = [0u8; 0xb8];
-    depth_bad[0..4].copy_from_slice(&uclient.to_le_bytes());
-    depth_bad[4..8].copy_from_slice(&0x101u32.to_le_bytes());
-    depth_bad[8..12].copy_from_slice(&2u32.to_le_bytes()); // NVOS32_FUNCTION_ALLOC_SIZE
-    depth_bad[0x28..0x2c].copy_from_slice(&0x474c_0000u32.to_le_bytes());
-    depth_bad[0x2c..0x30].copy_from_slice(&0x188u32.to_le_bytes());
-    depth_bad[0x30..0x34].copy_from_slice(&1u32.to_le_bytes()); // NVOS32_TYPE_DEPTH
-    depth_bad[0x34..0x38].copy_from_slice(&0xc000u32.to_le_bytes());
-    depth_bad[0x58..0x60].copy_from_slice(&0x01fe_0000u64.to_le_bytes());
+    // NVOS32_TYPE_DEPTH (kind=1): a plain request with attr=0 (DEPTH_UNKNOWN, ZS_PACKING_Z24S8)
+    // gets `memmgrChooseKindZ_TU102` kind 0x05 (Z24S8), and GNOME Shell's 4K depth buffer
+    // (attr=0x000a2004, DEPTH_32 + ZS_PACKING_S8Z24) its S8Z24 kinds.
+    let mut depth_plain = [0u8; 0xb8];
+    depth_plain[0..4].copy_from_slice(&uclient.to_le_bytes());
+    depth_plain[4..8].copy_from_slice(&0x101u32.to_le_bytes());
+    depth_plain[8..12].copy_from_slice(&2u32.to_le_bytes()); // NVOS32_FUNCTION_ALLOC_SIZE
+    depth_plain[0x28..0x2c].copy_from_slice(&0x474c_0000u32.to_le_bytes());
+    depth_plain[0x2c..0x30].copy_from_slice(&0x188u32.to_le_bytes());
+    depth_plain[0x30..0x34].copy_from_slice(&1u32.to_le_bytes()); // NVOS32_TYPE_DEPTH
+    depth_plain[0x34..0x38].copy_from_slice(&0xc000u32.to_le_bytes());
+    depth_plain[0x58..0x60].copy_from_slice(&0x01fe_0000u64.to_le_bytes());
     exec(
         &mut node,
         &mut os,
         &mut engine,
         user,
         escape::RM_VID_HEAP_CONTROL,
-        &mut depth_bad,
+        &mut depth_plain,
         &mut [],
         &mut writes,
     );
     assert_eq!(
-        u32::from_le_bytes(depth_bad[20..24].try_into().unwrap()),
-        status::INVALID_ARGUMENT.0
+        u32::from_le_bytes(depth_plain[20..24].try_into().unwrap()),
+        0
+    );
+    assert_eq!(
+        u32::from_le_bytes(depth_plain[0x3c..0x40].try_into().unwrap()),
+        0x05
+    );
+    // depth, compression, layout and packing come back as sent
+    assert_eq!(
+        u32::from_le_bytes(depth_plain[0x38..0x3c].try_into().unwrap()) & 0x007f_ffff,
+        0
     );
 
     let mut depth_ok = [0u8; 0xb8];

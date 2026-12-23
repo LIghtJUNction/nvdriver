@@ -359,7 +359,8 @@ fn resources_for_arch(
     // On pre-Turing (GV100), a depth surface (type 1) needs a valid depth bit-width
     // (`NVOS32_ATTR_DEPTH` in 1..=6, rejecting UNKNOWN=0 and invalid encoding 7; Z24S8 is 4).
     // On Turing+ (`memmgrChooseKindZ_TU102`), depth (1) and stencil (16) select a Turing Z/S PTE
-    // kind from `NVOS32_ATTR_{DEPTH,Z_TYPE,ZS_PACKING}`.
+    // kind from `NVOS32_ATTR_{DEPTH,Z_TYPE,ZS_PACKING}`. No depth is refused there, UNKNOWN included:
+    // `memmgrVerifyDepthSurfaceAttrs_88bc07` is always true (580.178.04 g_mem_mgr_nvoc.h:2584).
     if params.kind > 17 || (!turing_plus && params.kind == 1 && !matches!(params.attr & 0x7, 1..=6))
     {
         return Err(status::INVALID_ARGUMENT);
@@ -433,9 +434,6 @@ fn resources_for_arch(
     // GENERIC_MEMORY (0x06) / GENERIC_MEMORY_COMPRESSIBLE (0x08) / DISABLE_PLC (0x09) otherwise.
     params.format = if turing_plus && matches!(params.kind, 1 | 16) {
         let depth = params.attr & 7;
-        if params.kind == 1 && depth == 0 {
-            return Err(status::INVALID_ARGUMENT);
-        }
         let zformat = (params.attr >> 18) & 1;
         let zspacking = (params.attr >> 19) & 7;
         if effective_compr != 0 {
@@ -10095,6 +10093,53 @@ mod tests {
         assert_eq!(table.video_allocated_bytes(5), Ok(granted.size));
         table.unpin_object(pin, &mut NoOs);
         assert_eq!(table.video_allocated_bytes(5), Ok(0));
+    }
+
+    /// `memmgrChooseKindZ_TU102` / `memmgrChooseKindCompressZ_TU102` (580.178.04
+    /// mem_mgr_tu102.c:46-181) look at the depth only to tell S8 from Z24S8.
+    #[test]
+    fn turing_depth_surface_accepts_every_depth() {
+        let resolve = |attr: u32, space, turing_plus| {
+            let mut params = Params::read(&[0u8; PARAMS]);
+            params.size = 0x0040_0000;
+            params.kind = 1; // NVOS32_TYPE_DEPTH
+            params.attr = attr;
+            resources_for_arch(&mut params, space, turing_plus, space == Space::System)
+                .map(|_| (params.format, params.attr & 0x007f_ffff))
+        };
+        // (ZS_PACKING and Z_TYPE bits, plain kind, compressible kind)
+        let layouts = [
+            (0u32, 0x05u32, 0x0eu32),        // Z24S8
+            (1 << 19, 0x03, 0x0c),           // S8Z24
+            (3 << 19, 0x05, 0x0e),           // Z24X8
+            (4 << 19, 0x03, 0x0c),           // X8Z24
+            (7 << 19, 0x01, 0x0b),           // Z16
+            (2 << 19 | 1 << 18, 0x06, 0x09), // Z32
+            (5 << 19 | 1 << 18, 0x04, 0x0d), // Z32_X24S8
+        ];
+        for (layout, plain, compressible) in layouts {
+            for depth in 0..=7 {
+                let (plain, compressible) = match (layout, depth) {
+                    (0, 1) => (0x02, 0x0a), // S8
+                    _ => (plain, compressible),
+                };
+                let attr = layout | depth;
+                for space in [Space::Framebuffer, Space::Virtual, Space::System] {
+                    assert_eq!(resolve(attr, space, true), Ok((plain, attr)), "{attr:#x}");
+                }
+                // COMPR_ANY comes back as COMPR_REQUIRED
+                assert_eq!(
+                    resolve(attr | 2 << 12, Space::Framebuffer, true),
+                    Ok((compressible, attr | 1 << 12)),
+                    "{attr:#x}"
+                );
+            }
+        }
+        // Before Turing the plain request stays refused, as recorded on GV100.
+        assert_eq!(
+            resolve(0, Space::Framebuffer, false),
+            Err(status::INVALID_ARGUMENT)
+        );
     }
 
     #[test]
