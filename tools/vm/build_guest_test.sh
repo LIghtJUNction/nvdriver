@@ -89,7 +89,9 @@ KERNEL_SOURCES=${KERNEL_SOURCES:-${KDIR:-${SYSSRC:-/lib/modules/${KERNEL_UNAME:-
 KERNEL_BUILD=${KERNEL_OUTPUT:-${SYSOUT:-$KERNEL_SOURCES}}
 # Treat an exported empty RUSTC like an unset one, as the shell builder did.
 export RUSTC=${RUSTC:-$(command -v rustc || printf '%s/.cargo/bin/rustc' "${HOME:-}")}
-make --no-print-directory -f "$ROOT/tools/vm/guest_rust.mk" KERNEL_OUTPUT="$KERNEL_BUILD" flags
+# Do not let outer Make command-line assignments or -e replace the selected
+# compiler and derived flags. The resolver is a single, independent target.
+MAKEFLAGS= MFLAGS= MAKEOVERRIDES= make --no-print-directory -f "$ROOT/tools/vm/guest_rust.mk" KERNEL_OUTPUT="$KERNEL_BUILD" flags
 RUSTC=$(cat "$OUT/rust-compiler.txt")
 RUSTFLAGS=$(cat "$OUT/rust-flags.txt")
 RUSTC_BOOTSTRAP=$(cat "$OUT/rust-bootstrap.txt")

@@ -118,14 +118,100 @@ class GuestModuleBuildTests(unittest.TestCase):
                     env[selector] = str(kernel)
                     if selector == "KERNEL_OUTPUT":
                         env["RUSTC"] = ""
-                    result = subprocess.run(["sh", str(script)], env=env, capture_output=True, text=True)
+                        # The public Make target exports command-line variables
+                        # (including explicitly empty values) through MAKEFLAGS.
+                        result = subprocess.run(
+                            [shutil.which("make"), "-f", "-", "RUSTC=",
+                             "RUST_KERNEL_FLAGS=bad", "RUST_GUEST_FLAGS=bad"],
+                            input=f'all:\n\t@sh "{script}"\n',
+                            env=env, capture_output=True, text=True,
+                        )
+                    else:
+                        result = subprocess.run(["sh", str(script)], env=env, capture_output=True, text=True)
                     self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
                     self.assertEqual(make_log.read_text().splitlines(), ["rust", "kernel"])
                     if selector == "KERNEL_OUTPUT":
                         compiler = external_target / "vm-module/rust-compiler.txt"
                         self.assertEqual(compiler.read_text().strip(), str(bin_dir / "rustc"))
+                        flags = compiler.with_name("rust-flags.txt").read_text()
+                        self.assertIn("--cfg=guest_fixture", flags)
+                        self.assertNotIn("bad", flags)
+                        # Also exercise an environment-preference override.
+                        make_log.write_text("")
+                        result = subprocess.run(
+                            [shutil.which("make"), "-e", "-f", "-"],
+                            input=f'all:\n\t@sh "{script}"\n',
+                            env=dict(env, RUST_KERNEL_FLAGS="bad", RUST_GUEST_FLAGS="bad"),
+                            capture_output=True, text=True,
+                        )
+                        self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
+                        self.assertEqual(make_log.read_text().splitlines(), ["rust", "kernel"])
+                        self.assertEqual(compiler.read_text().strip(), str(bin_dir / "rustc"))
+                        flags = compiler.with_name("rust-flags.txt").read_text()
+                        self.assertIn("--cfg=guest_fixture", flags)
+                        self.assertNotIn("bad", flags)
 
             self._check_staged_headers(external_target / "vm-module")
+
+    def test_real_guest_flags_require_lock_and_keep_kernel_policy(self):
+        with tempfile.TemporaryDirectory() as work:
+            scratch = Path(work)
+            checkout, script, _, external_target = self._setup_checkout(scratch)
+            shutil.copyfile(ROOT / "utils.mk", checkout / "utils.mk")
+            shutil.copyfile(ROOT / "tools/timer-timeout-build-product.py",
+                            checkout / "tools/timer-timeout-build-product.py")
+            kernel = scratch / "kernel headers"
+            kernel.mkdir()
+            (kernel / ".config").write_text(
+                "CONFIG_X86_KERNEL_IBT=y\nCONFIG_MITIGATION_SLS=y\n"
+                "CONFIG_MITIGATION_RETHUNK=y\nCONFIG_CALL_PADDING=y\n"
+                "CONFIG_FUNCTION_PADDING_BYTES=32\n",
+                encoding="utf-8",
+            )
+            out = external_target / "vm-module"
+            out.mkdir()
+            lock = out / ".build.lock"
+            lock.touch()
+            production = external_target / "build-product"
+            production.mkdir()
+            sentinel = production / "config.json"
+            sentinel.write_text("untouched", encoding="utf-8")
+            args = [
+                "make", "--no-print-directory", "-f",
+                str(script.with_name("guest_rust.mk")),
+                f"KERNEL_OUTPUT={kernel}", "RUSTC=true",
+                "RUST_KERNEL_FLAGS=bad", "RUST_GUEST_FLAGS=bad",
+                f"RUST_RECEIPT_DIR={production}",
+                f"RUST_BUILD_PRODUCT_RECEIPT={sentinel}",
+                f"RUST_CALL_PADDING_RECEIPT={production / 'call-padding.txt'}",
+                f"RUST_FLAGS_RECEIPT={production / 'rust-flags.txt'}",
+                f"RUST_BINUTILS_RECEIPT={production / 'binutils.txt'}",
+                "flags",
+            ]
+            # Reject an invocation with no descriptor, and one with an open
+            # descriptor of the right inode but no lock, before any receipt.
+            for invocation in (
+                args,
+                ["sh", "-c", 'exec 9>>"$1"; shift; exec "$@"', "sh", str(lock), *args],
+            ):
+                result = subprocess.run(invocation, capture_output=True, text=True)
+                self.assertNotEqual(result.returncode, 0)
+                self.assertIn("Run build_guest_test.sh", result.stderr)
+                self.assertFalse((out / "build-product").exists())
+            result = subprocess.run(
+                ["sh", "-c", 'exec 9>>"$1"; flock -x 9; shift; exec "$@"',
+                 "sh", str(lock), *args], capture_output=True, text=True,
+            )
+            self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
+            flags = (out / "rust-flags.txt").read_text(encoding="utf-8")
+            for expected in ("--target=x86_64-unknown-none", "cf-protection=branch",
+                             "+harden-sls-ret,+harden-sls-ijmp", "function-return=thunk-extern",
+                             "patchable-function-entry=32,32"):
+                self.assertIn(expected, flags)
+            self.assertNotIn("bad", flags)
+            self.assertEqual(sentinel.read_text(), "untouched")
+            self.assertEqual(list(production.iterdir()), [sentinel])
+            self.assertTrue((out / "build-product/config.json").is_file())
 
     def _check_staged_headers(self, out):
         # A new #include "x.h" in a staged source needs x.h in the copy lists (a5b77617 broke guest_build so).
