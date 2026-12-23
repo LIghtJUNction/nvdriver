@@ -18,8 +18,7 @@ use crate::ga10x_gsp::{
 use crate::ga10x_mem::Ga10xMem;
 use crate::ga10x_objects::{GoldenTemps, Objects, SysPool};
 use crate::pci::{
-    boot_dma_invalidated_for, nv_rs_pci_is_suspend_dma_revoked,
-    nv_rs_pci_store_u32_release_for_gen, nv_rs_pci_suspend_dma_gen,
+    boot_dma_invalidated_for, nv_rs_pci_store_u32_release_for_gen, nv_rs_pci_suspend_dma_gen,
 };
 use nv_rs_core::gpu::ga10x_gsp::{self as fw, function};
 use nv_rs_core::gpu::gsp_xid::ChannelProcess;
@@ -1027,6 +1026,8 @@ pub(crate) struct Ga10xGpu {
     /// Runlist of each RM engine type (`NV2080_ENGINE_TYPE`: GR0 1, COPY0.. 9..), from GSP-RM's device info.
     pub runlist: [u8; 0x40],
     pub runlist_valid: [bool; 0x40],
+    // Do not repeat client teardown RPCs behind a pending firmware shutdown.
+    client_teardown_attempted: bool,
     scrub_teardown_started: bool,
     objects_released: bool,
     teardown_done: bool,
@@ -5708,9 +5709,7 @@ impl Ga10xGpu {
             .effective_laptop_tgp_policy_idx()
             .unwrap_or(self.laptop_tgp_env.arb_policy_idx);
         // SAFETY: `self.pci` is a live `struct nv_rs_pci *` or null; both helpers accept null.
-        let transport_dead = unsafe {
-            nv_rs_pci_is_suspend_dma_revoked(self.pci) || nv_rs_pci_is_removed(self.pci)
-        };
+        let transport_dead = unsafe { crate::ga10x_mem::pci_gone(self.pci) };
         if self.mem.info.client == 0
             || self.mem.info.subdevice == 0
             || self.gsp.is_null()
@@ -5836,6 +5835,18 @@ impl Ga10xGpu {
         // must not publish another control behind an already pending suspend.
         self.rusd_unlink();
         rusd_session_end(self.gpu_id);
+        if !self.client_teardown_attempted {
+            self.client_teardown_attempted = true;
+            // Publish errors before releasing firmware clients or memory. This follows upstream
+            // #2292 (stock divergence SD-48); retries must not reissue a client free.
+            // SAFETY: teardown runs under the RM API node lock, without a reference to the node.
+            unsafe {
+                crate::rmapi_node::fail_channels_locked(
+                    self, crate::gsp_route::ChannelsEnd::Teardown,
+                )
+            };
+            crate::gsp_route::free_firmware_clients(self);
+        }
         crate::ga10x_events::stop(self, true)?;
         // Never issue another scrub RPC after the retryable GSP shutdown starts.
         if !self.scrub_teardown_started {
@@ -5925,6 +5936,8 @@ impl Ga10xGpu {
             self.restore_laptop_tgp_override_locked();
         }
         self.publish_laptop_tgp_teardown_status_locked();
+        // SAFETY: quarantine runs under the same RM API node lock as teardown.
+        unsafe { crate::rmapi_node::fail_channels_locked(self, crate::gsp_route::ChannelsEnd::Lost) };
         unsafe {
             let _ = crate::rmapi_node::ga10x_hold_video(self.gpu_id);
             crate::rmapi_node::ga10x_disarm_scrub(self.gpu_id);
@@ -6740,7 +6753,7 @@ pub(crate) fn open(pci: *mut c_void, level: u32) -> Result<(), i32> {
         // BAR1 mapping records under `nv_rs_rmapi_node_lock` before tearing down GSP-RM.
         // SAFETY: `pci` is a live PCI adapter handle owned by this runtime-open call.
         let pm_lost = matches!(park_err, EIO | ENODEV)
-            || unsafe { nv_rs_pci_is_removed(pci) || nv_rs_pci_is_suspend_dma_revoked(pci) };
+            || unsafe { crate::ga10x_mem::pci_gone(pci) };
         // SAFETY: Called with `nv_rs_rmapi_node_lock` and `nv_rs_rm_api_lock` unlocked, matching C lock order.
         unsafe { crate::rmapi_node::revoke_runtime_bar1(gpu_id, pm_lost) };
         unsafe { nv_rs_rmapi_node_lock() };

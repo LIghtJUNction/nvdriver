@@ -829,6 +829,17 @@ pub(crate) unsafe fn release_bar1_mappings_locked(gpu_id: u32) {
     }
 }
 
+/// Tells the channels of every program that its GPU goes away ([`crate::gsp_route::fail_channels`]).
+///
+/// # Safety
+/// The caller holds `nv_rs_rmapi_node_lock` and no reference to the node.
+#[cfg(not(nv_rs_edu_guest))]
+pub(crate) unsafe fn fail_channels_locked(g: &mut crate::ga10x::Ga10xGpu, why: crate::gsp_route::ChannelsEnd) {
+    // SAFETY: the caller's contract
+    let node = unsafe { live_rmapi_node_mut() };
+    crate::gsp_route::fail_channels(g, node.map(|n| &n.classes), why);
+}
+
 #[cfg(not(nv_rs_edu_guest))]
 pub(crate) fn bar1_dynamic_stats(gpu_id: u32) -> Option<(u64, u64)> {
     unsafe {

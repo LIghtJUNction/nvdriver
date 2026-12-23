@@ -3765,6 +3765,134 @@ fn nvml_client_escapes_and_rm_controls() {
     );
 }
 
+/// `0x20800403` (`_nv058661rm`, NV2080_CTRL_CMD_TIMER_GET_TIME) answers the live PTIMER time
+/// of the engine, read on every call: after the clock advances the second call returns a
+/// larger time. `0x20800404` (TIMER_GET_REGISTER_OFFSET) keeps its reply, and `0x20800401`
+/// (TIMER_SCHEDULE) keeps its honest refusal.
+#[test]
+fn timer_get_time_returns_the_live_ptimer_time() {
+    use super::channel_tests::RecordingEngine;
+
+    let mut node = Box::new(Node::new());
+    node.gpus.add(v100(0)).unwrap();
+    node.gpu_open(0).unwrap();
+    let who = caller(0, false, 1);
+    let owner = root(&mut node, &who);
+    let (rc, device) = alloc(&mut node, &who, owner, CLASS_DEVICE, &device_block(owner));
+    assert_eq!(rc, 0);
+    let (rc, subdevice) = alloc(&mut node, &who, device, CLASS_SUBDEVICE, &[0; 4]);
+    assert_eq!(rc, 0);
+    let call = Call {
+        caller: who,
+        escape: escape::RM_CONTROL,
+        control_node: true,
+    };
+
+    let mut engine = RecordingEngine::default();
+    let get_time = |node: &mut Node, engine: &mut RecordingEngine, params: &mut [u8]| {
+        capability_control(
+            node,
+            engine,
+            &call,
+            [owner, subdevice],
+            0x2080_0403,
+            params,
+            &mut [],
+        )
+    };
+    let mut first = [0u8; 8];
+    assert_eq!(get_time(&mut node, &mut engine, &mut first), 0);
+    assert_eq!(u64::from_le_bytes(first), 0x1122_3344_5566_7788);
+    engine.time = 0x1122_3344_5566_77ff;
+    let mut second = [0u8; 8];
+    assert_eq!(get_time(&mut node, &mut engine, &mut second), 0);
+    assert!(u64::from_le_bytes(second) > u64::from_le_bytes(first));
+
+    let mut offset = [0u8; 4];
+    assert_eq!(
+        capability_control(
+            &mut node,
+            &mut engine,
+            &call,
+            [owner, subdevice],
+            0x2080_0404,
+            &mut offset,
+            &mut [],
+        ),
+        0
+    );
+    assert_eq!(word(&offset, 0), 0x9000);
+
+    // Any length but 8 is INVALID_ARGUMENT before the copy and before the handler, as
+    // `_rmapiRmControl` answers: no PTIMER read (a read would give `ptimer_error`), no write.
+    // `control_plan` answers these first; the check in the handler is a second barrier.
+    engine.ptimer_error = Some(crate::gpu::stage::GPU_IS_LOST);
+    for len in [0usize, 1, 4, 7, 9, 12, 16, 24] {
+        let mut wrong = [0xa5u8; 24];
+        assert_eq!(
+            get_time(&mut node, &mut engine, &mut wrong[..len]),
+            status::INVALID_ARGUMENT.0,
+            "{len} bytes"
+        );
+        assert_eq!(wrong, [0xa5u8; 24], "{len} bytes");
+        let mut top = [0u8; 32];
+        top[0..4].copy_from_slice(&owner.to_le_bytes());
+        top[4..8].copy_from_slice(&subdevice.to_le_bytes());
+        top[8..12].copy_from_slice(&0x2080_0403u32.to_le_bytes());
+        top[16..24].copy_from_slice(&0x1000u64.to_le_bytes());
+        top[24..28].copy_from_slice(&(len as u32).to_le_bytes());
+        assert!(
+            matches!(node.prepare(&call, &mut top), Step::Finish(0)),
+            "{len} bytes"
+        );
+        assert_eq!(word(&top, 28), status::INVALID_ARGUMENT.0, "{len} bytes");
+    }
+    engine.ptimer_error = None;
+
+    // A failed PTIMER read is not an OK: the status comes back and the time is ~0 (stock's
+    // tmrGetCurrentTimeEx sets *pTime = ~0 before it fails).
+    engine.ptimer_error = Some(crate::gpu::stage::GPU_IS_LOST);
+    let mut failed = [0u8; 8];
+    assert_eq!(
+        get_time(&mut node, &mut engine, &mut failed),
+        crate::gpu::stage::GPU_IS_LOST.0
+    );
+    assert_eq!(failed, [0xffu8; 8]);
+    engine.ptimer_error = None;
+
+    // No engine for the GPU: the provider refuses instead of answering time 0.
+    let mut none = [0xa5u8; 8];
+    assert_eq!(
+        capability_control(
+            &mut node,
+            &mut super::channel::NoEngine,
+            &call,
+            [owner, subdevice],
+            0x2080_0403,
+            &mut none,
+            &mut [],
+        ),
+        status::NOT_SUPPORTED.0
+    );
+    assert_eq!(none, [0xffu8; 8]);
+
+    // 0x20800401 TIMER_SCHEDULE is not implemented on the pre-GSP path: the honest refusal,
+    // never an OK for a schedule that did not happen.
+    let mut schedule = [0xa5u8; 16];
+    assert_eq!(
+        capability_control(
+            &mut node,
+            &mut engine,
+            &call,
+            [owner, subdevice],
+            0x2080_0401,
+            &mut schedule,
+            &mut [],
+        ),
+        status::NOT_SUPPORTED.0
+    );
+}
+
 #[test]
 fn nvml_complete_parity_controls() {
     use super::nvml_ctrl;
