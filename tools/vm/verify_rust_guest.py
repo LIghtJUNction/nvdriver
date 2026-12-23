@@ -79,10 +79,13 @@ def main(argv=None):
     mnemonic = r"\t(?:[a-z][a-z0-9]*[ \t]+)*"
     # The selected kernel may differ from the one running the build.
     output = os.environ.get("KERNEL_OUTPUT")
-    if output is not None:
-        config = Path(output) / ".config"
-        checks["target_kernel_config"] = bool(output) and config.is_file()
-        options = set(config.read_text().splitlines()) if checks["target_kernel_config"] else set()
+    # A standalone verification without the target configuration cannot
+    # establish which mitigations the guest kernel requires. Do not guess
+    # from the running host, or omit the check and report a pass.
+    config = Path(output) / ".config" if output else None
+    checks["target_kernel_config"] = config is not None and config.is_file()
+    if checks["target_kernel_config"]:
+        options = set(config.read_text().splitlines())
         if "CONFIG_X86_KERNEL_IBT=y" in options:
             flags = args.build_flags or ""
             checks["target_kernel_ibt_flags"] = (

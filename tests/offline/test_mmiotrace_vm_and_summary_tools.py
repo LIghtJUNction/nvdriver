@@ -241,6 +241,15 @@ class TestVmTools(unittest.TestCase):
                 config.write_text("CONFIG_X86_KERNEL_IBT=y\n")
                 self.assertEqual(mod.main([f"--build-flags={actual}"]), 1)
                 self.assertEqual(mod.main([f"--build-flags={actual} -C jump-tables=no"]), 0)
+                with patch.dict(os.environ, {}, clear=True):
+                    self.assertEqual(mod.main([]), 1)
+                    report = json.loads((root / "reports/vm-rust-object-validation.json").read_text())
+                    self.assertFalse(report["checks"]["target_kernel_config"])
+                    self.assertFalse(report["passed"])
+                with patch.dict(os.environ, {"KERNEL_OUTPUT": ""}):
+                    self.assertEqual(mod.main([]), 1)
+                    report = json.loads((root / "reports/vm-rust-object-validation.json").read_text())
+                    self.assertFalse(report["checks"]["target_kernel_config"])
                 config.unlink()
                 self.assertEqual(mod.main([]), 1)
                 for option, instruction, check in (
