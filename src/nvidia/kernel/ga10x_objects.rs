@@ -3598,7 +3598,7 @@ pub(crate) fn rc_all_channels(
             handler_615: true,
             ..Default::default()
         };
-        rc.engine = chan_engine_nv2080(g, i).unwrap_or(1);
+        rc.engine = g.objs.channel_engine(i).unwrap_or(ENGINE_GR0);
         let missed = core::cell::Cell::new(false);
         let woken = |st: u32| {
             missed.set(missed.get() || st != 0);

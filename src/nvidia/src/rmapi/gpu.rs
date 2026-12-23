@@ -2491,6 +2491,9 @@ pub struct FbTopology {
     pub ram_type: u32,
     pub fbp_count: u32,
     pub fbp_mask: u32,
+    /// `NV2080_CTRL_FB_INFO_INDEX_PARTITION_MASK` (`0x14`), the present-FBPA mask.
+    /// `NV2080_CTRL_FB_INFO_INDEX_PARTITION_COUNT` (`0x4`) is its popcount.
+    pub partition_mask: u32,
     pub ltc_count: u32,
     pub ltc_mask: u32,
     pub lts_count: u32,
@@ -2512,6 +2515,11 @@ pub struct FbGeometry {
     pub fbp_count: u32,
     /// `NV2080_CTRL_FB_INFO_INDEX_FBP_MASK` (`0x1a`).
     pub fbp_mask: u32,
+    /// `NV2080_CTRL_FB_INFO_INDEX_PARTITION_MASK` (`0x14`), the present-FBPA mask: what
+    /// `_nv030402rm` returns, the complement of fuse `0xff000033` masked to
+    /// `NV_PTOP_SCAL_NUM_FBPAS` bits. `NV2080_CTRL_FB_INFO_INDEX_PARTITION_COUNT`
+    /// (`0x4`) is its popcount (`_nv045244rm`).
+    pub partition_mask: u32,
     /// `NV2080_CTRL_FB_INFO_INDEX_L2CACHE_SIZE` (`0x1b`), in bytes.
     pub l2_cache_bytes: u32,
     /// `NV2080_CTRL_FB_INFO_INDEX_LTC_COUNT` (`0x22`).
@@ -2543,6 +2551,7 @@ impl FbGeometry {
             ram_type: 0x0f,
             fbp_count: 8,
             fbp_mask: 0xff,
+            partition_mask: 0xffff,
             l2_cache_bytes: 0x60_0000,
             ltc_count: 0x10,
             lts_count: 0x40,
@@ -2665,6 +2674,7 @@ impl FbGeometry {
             ram_type,
             fbp_count,
             fbp_mask,
+            partition_mask: fbio_mask,
             l2_cache_bytes,
             ltc_count,
             lts_count,
@@ -4256,7 +4266,11 @@ fn fb_info_index_val(
 ) -> Result<u32, NvStatus> {
     let val = match idx {
         0x10 | 0x17 | 0x18 | 0x30 | 0x32 | 0x33 | 0x34 | 0x36 | 0x3a => 0,
-        0x4 | 0x19 => match topology {
+        0x4 => match topology {
+            Some(t) => t.partition_mask.count_ones(),
+            None => return Err(status::NOT_SUPPORTED),
+        },
+        0x19 => match topology {
             Some(t) => t.fbp_count,
             None => return Err(status::NOT_SUPPORTED),
         },
@@ -4281,7 +4295,18 @@ fn fb_info_index_val(
         0x11 => heap_base_kib,
         0x12 => largest_free_kib,
         0x13 => largest_base_kib,
-        0x14 | 0x1a => match topology {
+        0x14 => match topology {
+            Some(t) => t.partition_mask,
+            None => return Err(status::NOT_SUPPORTED),
+        },
+        // PARTITION_MASK_1, the high 32 bits of the same FBPA mask: no chip has more than
+        // 32 FBPAs, so stock answers 0 wherever 0x14 is answered. LTC_MASK_1 (0x38) is the
+        // high half of LTC_MASK (0x2b) in the same way.
+        0x37 | 0x38 => match topology {
+            Some(_) => 0,
+            None => return Err(status::NOT_SUPPORTED),
+        },
+        0x1a => match topology {
             Some(t) => t.fbp_mask,
             None => return Err(status::NOT_SUPPORTED),
         },
@@ -4345,6 +4370,7 @@ fn fb_topology_from_geometry(geo: FbGeometry) -> FbTopology {
         ram_type: geo.ram_type,
         fbp_count: geo.fbp_count,
         fbp_mask: geo.fbp_mask,
+        partition_mask: geo.partition_mask,
         ltc_count: geo.ltc_count,
         ltc_mask,
         lts_count: geo.lts_count,

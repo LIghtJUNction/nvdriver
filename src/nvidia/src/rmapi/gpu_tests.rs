@@ -16566,6 +16566,7 @@ mod pr10_tests {
             ram_type: 16,
             fbp_count: 3,
             fbp_mask: 0x7,
+            partition_mask: 0x7,
             ltc_count: 6,
             ltc_mask: 0x3f,
             lts_count: 24,
@@ -20055,6 +20056,7 @@ mod pr10_tests {
             ram_type: 0xf,
             fbp_count: 8,
             fbp_mask: 0xff,
+            partition_mask: 0xffff,
             ltc_count: 16,
             ltc_mask: 0xffff,
             lts_count: 64,
@@ -22886,7 +22888,7 @@ mod pr10_tests {
         };
         for bad_idx in [
             0x0u32, 0x1, 0x2, 0x3, 0xc, 0xe, 0xf, 0x15, 0x1c, 0x1e, 0x21, 0x24, 0x29, 0x2a, 0x2c,
-            0x2f, 0x31, 0x35, 0x37, 0x38, 0x39,
+            0x2f, 0x31, 0x35, 0x39,
         ] {
             let mut fb_params = [0u8; 12];
             fb_params[0..4].copy_from_slice(&1u32.to_le_bytes());
@@ -22896,6 +22898,18 @@ mod pr10_tests {
                 status::INVALID_ARGUMENT,
                 "unbacked FB_GET_INFO index {bad_idx:#x} must return INVALID_ARGUMENT"
             );
+        }
+        // PARTITION_MASK_1 (0x37) and LTC_MASK_1 (0x38) are answered: 0, the high halves (stock [E]).
+        for high_half in [0x37u32, 0x38] {
+            let mut fb = [0u8; 12];
+            fb[0..4].copy_from_slice(&1u32.to_le_bytes());
+            fb[4..8].copy_from_slice(&high_half.to_le_bytes());
+            fb[8..12].fill(0xaa);
+            assert_eq!(
+                fb_info_v2_with_heap(&bars, 0x2_0000_0000, None, 0, &mut fb),
+                status::OK
+            );
+            assert_eq!(u32::from_le_bytes(fb[8..12].try_into().unwrap()), 0);
         }
         let mut fb_78 = [0u8; 20];
         fb_78[0..4].copy_from_slice(&2u32.to_le_bytes());
@@ -27945,6 +27959,7 @@ fn fb_info_v2_gsp_gpu_without_topology_does_not_guess_gv100_hbm2() {
         ram_type: 0x09,
         fbp_count: 12,
         fbp_mask: 0xfff,
+        partition_mask: 0xfff,
         ltc_count: 12,
         ltc_mask: 0xfff,
         lts_count: 96,
@@ -28039,6 +28054,128 @@ fn gp100_offers_no_core_voltage_before_a_reading() {
         assert_eq!(
             (other.valid_mask & VALID_VOLT, other.volt_mv),
             (VALID_VOLT, 830)
+        );
+    }
+}
+
+#[test]
+fn v100_partition_count_and_mask_are_fbpa_not_fbp() {
+    use super::node::ATTACH_REGISTERS;
+    let (mut node, call, owner, _device, subdevice) = pre_gsp_caps_node(0x1400_00a1, 0x1db5_10de);
+    // GV100 (V100) attach words: first values of the b3 BAR0 trace; registers the trace lacks read 0.
+    let mut values = [0u32; ATTACH_REGISTERS.len()];
+    values[0] = 0xa;
+    values[1] = 1;
+    values[13] = 6;
+    values[14] = 7;
+    values[20] = 1;
+    values[22] = 0x111;
+    for v in values[23..29].iter_mut() {
+        *v = 0x890a_0003;
+    }
+    values[30] = 8;
+    values[31] = 0x10;
+    values[35] = 0x10;
+    values[36] = 0x401c_0062;
+    values[37] = 0x0004_0060;
+    values[39] = 0xd07;
+    values[41] = 1;
+    node.gpu_attach_registers(0, &values).unwrap();
+    node.gpus.facts_mut(0xb300).unwrap().bars = Some(PciBars {
+        bar0: 0,
+        bar0_size: 16 << 20,
+        bar1: 0,
+        bar1_size: 256 << 20,
+        bar2: 0,
+        bar2_size: 32 << 20,
+    });
+    let mut engine = super::channel::NoEngine;
+    let mut nested = std::vec![0u8; 0x10000];
+    // One call with 0x4, 0x14 and 0x37 on V2 and on V1: PARTITION_MASK_1 (0x37) is 0 (stock [E]).
+    let mut params = std::vec![0u8; 1028];
+    params[0..4].copy_from_slice(&3u32.to_le_bytes());
+    for (i, idx) in [0x4u32, 0x14, 0x37].iter().enumerate() {
+        params[4 + i * 8..8 + i * 8].copy_from_slice(&idx.to_le_bytes());
+    }
+    let st = capability_control(
+        &mut node,
+        &mut engine,
+        &call,
+        [owner, subdevice],
+        0x20801303,
+        &mut params,
+        &mut nested,
+    );
+    assert_eq!(st, 0);
+    let v2: [u32; 3] = core::array::from_fn(|i| {
+        u32::from_le_bytes(params[8 + i * 8..12 + i * 8].try_into().unwrap())
+    });
+    assert_eq!(v2, [0x10, 0xffff, 0]);
+    let mut v1 = std::vec![0u8; 16];
+    v1[0..4].copy_from_slice(&3u32.to_le_bytes());
+    v1[8..12].copy_from_slice(&0x1000u32.to_le_bytes());
+    let mut list = std::vec![0u8; 24];
+    for (i, idx) in [0x4u32, 0x14, 0x37].iter().enumerate() {
+        list[i * 8..i * 8 + 4].copy_from_slice(&idx.to_le_bytes());
+    }
+    let st = capability_control(
+        &mut node,
+        &mut engine,
+        &call,
+        [owner, subdevice],
+        0x20801301,
+        &mut v1,
+        &mut list,
+    );
+    assert_eq!(st, 0);
+    let v1v: [u32; 3] = core::array::from_fn(|i| {
+        u32::from_le_bytes(list[4 + i * 8..8 + i * 8].try_into().unwrap())
+    });
+    assert_eq!(v1v, [0x10, 0xffff, 0]);
+    let mut query = |node: &mut Box<Node>, idx: u32| {
+        let mut params = std::vec![0u8; 1028];
+        params[0..4].copy_from_slice(&1u32.to_le_bytes());
+        params[4..8].copy_from_slice(&idx.to_le_bytes());
+        let st = capability_control(
+            node,
+            &mut engine,
+            &call,
+            [owner, subdevice],
+            0x20801303,
+            &mut params,
+            &mut nested,
+        );
+        assert_eq!(st, 0, "index {idx:#x}");
+        u32::from_le_bytes(params[8..12].try_into().unwrap())
+    };
+    // Stock's reply for each index, read offline from 0x20801303 on the GV100 world [E].
+    for (idx, stock) in [
+        (0x04u32, 0x10u32),
+        (0x14, 0xffff),
+        (0x19, 8),
+        (0x1a, 0xff),
+        (0x0b, 0x1000),
+        (0x0d, 0xf),
+        (0x1b, 0x60_0000),
+        (0x22, 0x10),
+        (0x23, 0x40),
+        (0x2b, 0xffff),
+    ] {
+        assert_eq!(
+            query(&mut node, idx),
+            stock,
+            "index {idx:#x}: nvdriver against stock"
+        );
+    }
+    // FBPAs fused off (`NV_FUSE_STATUS_OPT_FBIO` 0x5): stock answers 0x04 = 0xe, 0x14 = 0xfffa,
+    // 0x19 = 8 and 0x1a = 0xff [E], so the partition values follow the fuse and the FBP ones do not.
+    values[33] = 0x5;
+    node.gpu_attach_registers(0, &values).unwrap();
+    for (idx, stock) in [(0x04u32, 0xeu32), (0x14, 0xfffa), (0x19, 8), (0x1a, 0xff)] {
+        assert_eq!(
+            query(&mut node, idx),
+            stock,
+            "fused index {idx:#x}: nvdriver against stock"
         );
     }
 }
