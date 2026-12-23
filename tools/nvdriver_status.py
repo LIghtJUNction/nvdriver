@@ -10,7 +10,7 @@ import subprocess
 import sys
 
 MODULE = Path("/sys/module/nvidia_rs")
-KEYS = ("rm_api", "driver_version", "gsp_abi", "ga10x_gsp")
+KEYS = ("driver_version", "gsp_abi", "ga10x_gsp", "ga10x_gsp_rm")
 VALUE = re.compile(r"[a-zA-Z0-9_.+-]+")
 
 
@@ -30,6 +30,9 @@ def module_options(config):
             key, separator, value = option.partition("=")
             key = key.replace("-", "_")
             if key not in KEYS:
+                continue
+            if not separator and key == "ga10x_gsp":
+                yield key, None  # Kernel boolean options can be given as a bare flag.
                 continue
             if not separator or not VALUE.fullmatch(value):
                 raise ValueError(f"invalid {key} option in modprobe output at line {n}")
@@ -52,8 +55,8 @@ def show_status(module=MODULE, runner=subprocess.run, out=None):
     env.pop("MODPROBE_OPTIONS", None)
     result = runner(["modprobe", "-c"], check=True, capture_output=True, text=True, timeout=5, env=env)
     options = list(module_options(result.stdout))
-    print("Configured version options: " + (
-        ", ".join(f"{key}={value}" for key, value in options) or "(module defaults)"
+    print("Version options reported by kmod (not resolved): " + (
+        ", ".join(key if value is None else f"{key}={value}" for key, value in options) or "(none reported)"
     ), file=out)
 
 

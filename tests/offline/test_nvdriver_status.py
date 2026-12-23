@@ -23,10 +23,11 @@ class NvdriverStatusTests(unittest.TestCase):
             params.mkdir(parents=True)
             (params / "driver_version").write_text("615.71.09\n")
             (params / "gsp_abi").write_text("(null)\n")
+            (params / "ga10x_gsp_rm").write_text("615.71.09\n")
             config = """
-options unrelated rm_api=123456 # not nvdriver
-options nvidia-rs rm-api=580 driver-version="580.178.04" # older file
-options nvidia_rs rm_api=620 driver_version=620.85.02 private_key=never-print
+options unrelated ga10x_gsp_rm=123456 # not nvdriver
+options nvidia-rs ga10x-gsp ga10x-gsp-rm=580.178.04 driver-version="580.178.04" # older file
+options nvidia_rs rm_api=620 ga10x_gsp_rm=620.85.02 driver_version=620.85.02 private_key=never-print
 """
             out = io.StringIO()
             with patch.dict(status.os.environ, {"MODPROBE_OPTIONS": "-C /private/path"}), \
@@ -38,7 +39,9 @@ options nvidia_rs rm_api=620 driver_version=620.85.02 private_key=never-print
                 "nvidia_rs: loaded",
                 "  loaded driver_version=615.71.09",
                 "  loaded gsp_abi=(module default)",
-                "Configured version options: rm_api=580, driver_version=580.178.04, rm_api=620, driver_version=620.85.02",
+                "  loaded ga10x_gsp_rm=615.71.09",
+                "Version options reported by kmod (not resolved): ga10x_gsp, ga10x_gsp_rm=580.178.04, "
+                "driver_version=580.178.04, ga10x_gsp_rm=620.85.02, driver_version=620.85.02",
             ])
 
     def test_missing_module_and_no_key_values(self):
@@ -49,10 +52,10 @@ options nvidia_rs rm_api=620 driver_version=620.85.02 private_key=never-print
                 return subprocess.CompletedProcess([], 0, "")
 
             status.show_status(Path(root) / "missing-module", runner, out)
-            self.assertEqual(out.getvalue(), "nvidia_rs: not loaded\nConfigured version options: (module defaults)\n")
+            self.assertEqual(out.getvalue(), "nvidia_rs: not loaded\nVersion options reported by kmod (not resolved): (none reported)\n")
 
     def test_malformed_nvdriver_lines_fail_without_disclosing_values(self):
-        for line in ("options nvidia_rs driver_version", "options nvidia_rs rm_api='private/path"):
+        for line in ("options nvidia_rs driver_version", "options nvidia_rs ga10x_gsp_rm='private/path"):
             with self.subTest(line=line):
                 with self.assertRaisesRegex(ValueError, r"line 1$") as error:
                     list(status.module_options(line))
@@ -65,7 +68,7 @@ options nvidia_rs rm_api=620 driver_version=620.85.02 private_key=never-print
             with patch.object(status.subprocess, "run", side_effect=FileNotFoundError) as run:
                 with self.assertRaises(FileNotFoundError):
                     status.show_status(Path(root) / "missing", run, out)
-            self.assertNotIn("(module defaults)", out.getvalue())
+            self.assertNotIn("(none reported)", out.getvalue())
 
     def test_cli_usage_is_hardware_independent(self):
         result = subprocess.run([sys.executable, str(SOURCE), "--help"], check=True, text=True,
