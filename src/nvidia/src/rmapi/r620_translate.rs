@@ -156,6 +156,40 @@ pub const SIZE_610_PMGR_PWR_MONITOR_GET_STATUS: usize = 79_936;
 pub const CMD_PMGR_PWR_POLICY_GET_CONTROL: u32 = 0x2080_a61a;
 pub const SIZE_580_PMGR_PWR_POLICY_GET_CONTROL: usize = 4_432;
 pub const SIZE_610_PMGR_PWR_POLICY_GET_CONTROL: usize = 13_840;
+/// 610.43.03 thermal device/channel info (`nvidia-smi -q` captures on a CMP 50HX):
+/// 580 has 32 entries (`0x38` B / `0x2c` B) after a `0x14` / `0x30` header; 610 keeps the
+/// same field offsets per entry but widens the count to 255 (`0x64` B / `0x3c` B) after a
+/// `0x34` header. The first 32 entries and the 580 header fields carry over unchanged.
+///
+/// Derivation:
+/// - R580 side is the `nvml_ctrl::thermal_device_info` / `nvml_ctrl::thermal_channel_info`
+///   layout (header `0x14`/`0x30`, 32 entries, `0x38`/`0x2c` B stride; total 1,812 / 1,456 B;
+///   `priChIdx` word at header `+0x24` with the memory-channel byte at `+0x27`, channel 28
+///   maximum at `0x30 + 28*0x2c + 0xc = 0x50c`).
+/// - R610 sizes close exactly with a 52-byte header and 255 entries:
+///   `0x34 + 255*0x64 = 25,552` (`0x2080_8536`) and `0x34 + 255*0x3c = 15,352`
+///   (`0x2080_853a`).
+/// - The stock 610.43.03 reply capture on the CMP 50HX shows the same header words
+///   (`+0x04 = 0x27f` deviceMask; `+0x24 = 0xffff_0100` → memory index `+0x27 = 0xff`,
+///   no named memory channel; `+0x04 = 0x7c3fff` channel mask), device entries at
+///   `0x34 + i*0x64` (`dev_type` at `+0`, `param` at `+5`) and channel entries at
+///   `0x34 + i*0x3c` with the same per-entry offsets as R580.
+pub const CMD_THERMAL_DEVICE_GET_INFO: u32 = 0x2080_8536;
+pub const SIZE_580_THERMAL_DEVICE_INFO: usize = 1_812;
+pub const SIZE_610_THERMAL_DEVICE_INFO: usize = 25_552;
+const THERMAL_DEVICE_HDR_580: usize = 0x14;
+const THERMAL_DEVICE_HDR_610: usize = 0x34;
+const THERMAL_DEVICE_COUNT: usize = 32;
+const THERMAL_DEVICE_ENTRY_580: usize = 0x38;
+const THERMAL_DEVICE_ENTRY_610: usize = 0x64;
+pub const CMD_THERMAL_CHANNEL_GET_INFO: u32 = 0x2080_853a;
+pub const SIZE_580_THERMAL_CHANNEL_INFO: usize = 1_456;
+pub const SIZE_610_THERMAL_CHANNEL_INFO: usize = 15_352;
+const THERMAL_CHANNEL_HDR_580: usize = 0x30;
+const THERMAL_CHANNEL_HDR_610: usize = 0x34;
+const THERMAL_CHANNEL_COUNT: usize = 32;
+const THERMAL_CHANNEL_ENTRY_580: usize = 0x2c;
+const THERMAL_CHANNEL_ENTRY_610: usize = 0x3c;
 const CLK_DOMAIN_COUNT: usize = 10;
 const CLK_DOMAIN_ENTRY_610: usize = 0x180;
 
@@ -353,6 +387,12 @@ pub const fn target_580_size(cmd: u32, params_len: usize) -> Option<usize> {
         (CMD_PERF_PSTATES_GET_STATUS, SIZE_610_PERF_PSTATES_GET_STATUS) => {
             Some(SIZE_580_PERF_PSTATES_GET_STATUS)
         }
+        (CMD_THERMAL_DEVICE_GET_INFO, SIZE_610_THERMAL_DEVICE_INFO) => {
+            Some(SIZE_580_THERMAL_DEVICE_INFO)
+        }
+        (CMD_THERMAL_CHANNEL_GET_INFO, SIZE_610_THERMAL_CHANNEL_INFO) => {
+            Some(SIZE_580_THERMAL_CHANNEL_INFO)
+        }
         (CMD_BINARY_API_108, SIZE_620_BINAPI_108) => Some(SIZE_580_BINAPI_108),
         _ => None,
     }
@@ -545,6 +585,20 @@ pub fn encode_single_req(cmd: u32, r620_in: &[u8], v580_out: &mut [u8]) -> Resul
             // Request selects the pstate/domain mask at +0x04 (0x49 on nvidia-smi);
             // the 580 request carries the same input word.
             copy(&mut v580_out[..12], &r620_in[..12]);
+            Ok(())
+        }
+        CMD_THERMAL_DEVICE_GET_INFO
+            if r620_in.len() == SIZE_610_THERMAL_DEVICE_INFO
+                && v580_out.len() == SIZE_580_THERMAL_DEVICE_INFO =>
+        {
+            // Output-only control.
+            Ok(())
+        }
+        CMD_THERMAL_CHANNEL_GET_INFO
+            if r620_in.len() == SIZE_610_THERMAL_CHANNEL_INFO
+                && v580_out.len() == SIZE_580_THERMAL_CHANNEL_INFO =>
+        {
+            // Output-only control.
             Ok(())
         }
         CMD_NVLINK_GET_PLATFORM_INFO
@@ -961,6 +1015,48 @@ pub fn decode_single_reply(cmd: u32, v580_in: &[u8], r620_out: &mut [u8]) -> Res
             );
             Ok(())
         }
+        CMD_THERMAL_DEVICE_GET_INFO
+            if v580_in.len() == SIZE_580_THERMAL_DEVICE_INFO
+                && r620_out.len() == SIZE_610_THERMAL_DEVICE_INFO =>
+        {
+            zero(r620_out);
+            copy(
+                &mut r620_out[..THERMAL_DEVICE_HDR_580],
+                &v580_in[..THERMAL_DEVICE_HDR_580],
+            );
+            let mut i = 0usize;
+            while i < THERMAL_DEVICE_COUNT {
+                let s = THERMAL_DEVICE_HDR_580 + i * THERMAL_DEVICE_ENTRY_580;
+                let d = THERMAL_DEVICE_HDR_610 + i * THERMAL_DEVICE_ENTRY_610;
+                copy(
+                    &mut r620_out[d..d + THERMAL_DEVICE_ENTRY_580],
+                    &v580_in[s..s + THERMAL_DEVICE_ENTRY_580],
+                );
+                i += 1;
+            }
+            Ok(())
+        }
+        CMD_THERMAL_CHANNEL_GET_INFO
+            if v580_in.len() == SIZE_580_THERMAL_CHANNEL_INFO
+                && r620_out.len() == SIZE_610_THERMAL_CHANNEL_INFO =>
+        {
+            zero(r620_out);
+            copy(
+                &mut r620_out[..THERMAL_CHANNEL_HDR_580],
+                &v580_in[..THERMAL_CHANNEL_HDR_580],
+            );
+            let mut i = 0usize;
+            while i < THERMAL_CHANNEL_COUNT {
+                let s = THERMAL_CHANNEL_HDR_580 + i * THERMAL_CHANNEL_ENTRY_580;
+                let d = THERMAL_CHANNEL_HDR_610 + i * THERMAL_CHANNEL_ENTRY_610;
+                copy(
+                    &mut r620_out[d..d + THERMAL_CHANNEL_ENTRY_580],
+                    &v580_in[s..s + THERMAL_CHANNEL_ENTRY_580],
+                );
+                i += 1;
+            }
+            Ok(())
+        }
         CMD_BINARY_API_108
             if v580_in.len() == SIZE_580_BINAPI_108 && r620_out.len() == SIZE_620_BINAPI_108 =>
         {
@@ -1332,6 +1428,22 @@ mod tests {
         assert_eq!(target_580_size(CMD_FAN_COOLER_GET_INFO, 528), None);
         assert_eq!(target_580_size(CMD_FAN_COOLER_GET_STATUS, 844), Some(776));
         assert_eq!(target_580_size(CMD_FAN_COOLER_GET_STATUS, 776), None);
+        assert_eq!(
+            target_580_size(CMD_THERMAL_DEVICE_GET_INFO, SIZE_610_THERMAL_DEVICE_INFO),
+            Some(SIZE_580_THERMAL_DEVICE_INFO)
+        );
+        assert_eq!(
+            target_580_size(CMD_THERMAL_DEVICE_GET_INFO, SIZE_580_THERMAL_DEVICE_INFO),
+            None
+        );
+        assert_eq!(
+            target_580_size(CMD_THERMAL_CHANNEL_GET_INFO, SIZE_610_THERMAL_CHANNEL_INFO),
+            Some(SIZE_580_THERMAL_CHANNEL_INFO)
+        );
+        assert_eq!(
+            target_580_size(CMD_THERMAL_CHANNEL_GET_INFO, SIZE_580_THERMAL_CHANNEL_INFO),
+            None
+        );
         assert_eq!(
             target_580_size(CMD_PMGR_PWR_POLICY_GET_INFO, 20_512),
             Some(8_620)
@@ -2144,5 +2256,123 @@ mod tests {
         // An index CXL (0x48) is not part of the 610 interface.
         wr32(&mut r610, 4 + 71 * 8, 0x48);
         assert!(gpu_info_v2_plan(&r610).is_err());
+    }
+
+    #[test]
+    fn thermal_device_and_channel_info_translate_between_r580_and_r610() {
+        // 610 layout sizes: 52-byte header + 255 entries; 580: 20/48-byte header + 32 entries.
+        assert_eq!(
+            THERMAL_DEVICE_HDR_610 + 255 * THERMAL_DEVICE_ENTRY_610,
+            SIZE_610_THERMAL_DEVICE_INFO
+        );
+        assert_eq!(
+            THERMAL_CHANNEL_HDR_610 + 255 * THERMAL_CHANNEL_ENTRY_610,
+            SIZE_610_THERMAL_CHANNEL_INFO
+        );
+
+        // 0x2080_8536: header word0/word1 (valid, deviceMask) and entries at +0 type / +5 param.
+        let mut v580 = vec![0u8; SIZE_580_THERMAL_DEVICE_INFO];
+        wr32(&mut v580, 0, 1);
+        wr32(&mut v580, 4, 0x27f);
+        for (i, (ty, param)) in [(1u8, 0x90u8), (2, 0), (2, 1), (2, 5), (3, 0)]
+            .into_iter()
+            .enumerate()
+        {
+            let base = THERMAL_DEVICE_HDR_580 + i * THERMAL_DEVICE_ENTRY_580;
+            v580[base] = ty;
+            v580[base + 5] = param;
+        }
+        let mut r610 = vec![0u8; SIZE_610_THERMAL_DEVICE_INFO];
+        let mut req580 = vec![0u8; SIZE_580_THERMAL_DEVICE_INFO];
+        encode_single_req(CMD_THERMAL_DEVICE_GET_INFO, &r610, &mut req580).unwrap();
+        assert!(req580.iter().all(|&b| b == 0));
+        decode_single_reply(CMD_THERMAL_DEVICE_GET_INFO, &v580, &mut r610).unwrap();
+        assert_eq!(rd32(&r610, 0), 1);
+        assert_eq!(rd32(&r610, 4), 0x27f);
+        for (i, (ty, param)) in [(1u8, 0x90u8), (2, 0), (2, 1), (2, 5), (3, 0)]
+            .into_iter()
+            .enumerate()
+        {
+            let base = THERMAL_DEVICE_HDR_610 + i * THERMAL_DEVICE_ENTRY_610;
+            assert_eq!(r610[base], ty);
+            assert_eq!(r610[base + 5], param);
+        }
+        // The widened 610 entries beyond the 580 count and the tail stay zeroed.
+        assert!(
+            r610[THERMAL_DEVICE_HDR_610 + THERMAL_DEVICE_COUNT * THERMAL_DEVICE_ENTRY_610..]
+                .iter()
+                .all(|&b| b == 0)
+        );
+
+        // 0x2080_853a: header + priChIdx bytes and channel entries at +0..+0x2b.
+        let mut v580 = vec![0u8; SIZE_580_THERMAL_CHANNEL_INFO];
+        wr32(&mut v580, 0, 1);
+        wr32(&mut v580, 4, 0x7c3fff);
+        wr32(&mut v580, 0x24, 0xffff_0100);
+        wr32(&mut v580, 0x28, 0xff);
+        for i in [0usize, 1, 28] {
+            let base = THERMAL_CHANNEL_HDR_580 + i * THERMAL_CHANNEL_ENTRY_580;
+            wr32(&mut v580, base, 1);
+            wr32(&mut v580, base + 8, 0xffff_d800);
+            wr32(&mut v580, base + 0xc, 0x9600);
+        }
+        let mut r610 = vec![0u8; SIZE_610_THERMAL_CHANNEL_INFO];
+        let mut req580 = vec![0u8; SIZE_580_THERMAL_CHANNEL_INFO];
+        encode_single_req(CMD_THERMAL_CHANNEL_GET_INFO, &r610, &mut req580).unwrap();
+        assert!(req580.iter().all(|&b| b == 0));
+        decode_single_reply(CMD_THERMAL_CHANNEL_GET_INFO, &v580, &mut r610).unwrap();
+        assert_eq!(rd32(&r610, 4), 0x7c3fff);
+        assert_eq!(rd32(&r610, 0x24), 0xffff_0100);
+        assert_eq!(rd32(&r610, 0x28), 0xff);
+        for i in [0usize, 1, 28] {
+            let base = THERMAL_CHANNEL_HDR_610 + i * THERMAL_CHANNEL_ENTRY_610;
+            assert_eq!(rd32(&r610, base), 1);
+            assert_eq!(rd32(&r610, base + 8), 0xffff_d800);
+            assert_eq!(rd32(&r610, base + 0xc), 0x9600);
+        }
+        assert!(r610
+            [THERMAL_CHANNEL_HDR_610 + THERMAL_CHANNEL_COUNT * THERMAL_CHANNEL_ENTRY_610..]
+            .iter()
+            .all(|&b| b == 0));
+    }
+
+    #[test]
+    fn r580_thermal_info_reply_lands_at_captured_r610_offsets() {
+        // Independent check of the captured R610 offsets: feed the R580 580.178.04
+        // generators from `nvml_ctrl` through the translation and assert the fields at
+        // the offsets the stock 610.43.03 capture showed (`0x34` header, device entries
+        // at `0x34 + i*0x64`, channel entries at `0x34 + i*0x3c`).
+        let mut v580 = vec![0u8; SIZE_580_THERMAL_DEVICE_INFO];
+        assert_eq!(
+            crate::rmapi::nvml_ctrl::thermal_device_info(&mut v580),
+            crate::rmapi::status::OK
+        );
+        let mut r610 = vec![0u8; SIZE_610_THERMAL_DEVICE_INFO];
+        decode_single_reply(CMD_THERMAL_DEVICE_GET_INFO, &v580, &mut r610).unwrap();
+        // Stock 610 capture: header word +0x04 (deviceMask 0x27f on the CMP 50HX; the
+        // 580 GV100 generator below carries 0xfa7f), device 0 type 1 at 0x34, device 2
+        // type 2 at 0x34 + 2*0x64 = 0xfc; the extra 610 header bytes 0x14..0x34 stay zero.
+        assert_eq!(rd32(&r610, 0x04), 0xfa7f);
+        assert_eq!(r610[0x34], 1);
+        assert_eq!(r610[0x34 + 2 * 0x64], 2);
+        assert!(r610[0x08..0x34].iter().all(|&b| b == 0));
+
+        let mut v580 = vec![0u8; SIZE_580_THERMAL_CHANNEL_INFO];
+        assert_eq!(
+            crate::rmapi::nvml_ctrl::thermal_channel_info(&mut v580),
+            crate::rmapi::status::OK
+        );
+        let mut r610 = vec![0u8; SIZE_610_THERMAL_CHANNEL_INFO];
+        decode_single_reply(CMD_THERMAL_CHANNEL_GET_INFO, &v580, &mut r610).unwrap();
+        // Stock capture: header priChIdx at +0x24 (memory index byte at +0x27 = 0xff on a
+        // CMP 50HX without a named memory channel); the GV100 580 reply names channel 28, so
+        // the translated byte is 0x1c, and channel 28's maximum lands at
+        // 0x34 + 28*0x3c + 0xc = 0x6d0 (580: 0x30 + 28*0x2c + 0xc = 0x50c).
+        assert_eq!(rd32(&r610, 0x24), rd32(&v580, 0x24));
+        assert_eq!(r610[0x27], 0x1c);
+        assert_eq!(rd32(&r610, 0x28), 0xff);
+        assert_eq!(rd32(&v580, 0x30 + 28 * 0x2c + 0xc), 0x7f00);
+        assert_eq!(rd32(&r610, 0x34 + 28 * 0x3c + 0xc), 0x7f00);
+        assert_eq!(r610[0x34], 1);
     }
 }

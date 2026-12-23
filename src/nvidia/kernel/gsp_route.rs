@@ -138,11 +138,17 @@ fn post_os_file_data(
 /// the notifier memory busy stays at the head for a later pass, with the TSG members it finished (they are not
 /// written or notified again); any other outcome completes it (a stop is traced: the record names no channel nvidia_rs
 /// holds, or a notifier could not be written). Records stay in order:
-/// a later RC of the same channel must not be overwritten by an earlier one.
+/// a later RC of the same channel must not be overwritten by an earlier one. An `ECC_NOTIFIER_WRITE_ACK` GSP-RM asked
+/// for between records is sent once the ones before the request are handled, busy later ones or not.
 ///
 /// Whether the GPU's Xid lines may print now: stock writes the notifier before the Xid is reported, so the lines wait
 /// while the head record is busy, for a bounded time counted from the first busy pass whichever records are busy in
 /// turn ([`crate::ga10x_gsp::RcXidHold::busy`]); a pass that writes every record ends the wait.
+///
+/// stock divergence SD-32 (docs/STOCK_DIVERGENCES.md): a busy head also holds the later records of the GPU, those
+/// of other channels and clients included, and their channel, client and subdevice notifications wait with it.
+/// Stock has no busy state (it writes and notifies when the record arrives); letting later records pass would
+/// reorder the subdevice notifications and hand a SINGLE action to a later fault, so the queue keeps one order.
 #[must_use]
 fn write_rc_notifiers<const N: usize, A: nv_rs_core::rmapi::slab::RmAlloc>(
     g: &mut Ga10xGpu,
@@ -170,6 +176,7 @@ fn write_rc_notifiers<const N: usize, A: nv_rs_core::rmapi::slab::RmAlloc>(
                 );
             }
             g.keep_rc_notify(rc);
+            g.flush_new_ecc_acks();
             schedule_events_later();
             return !hold;
         }
@@ -193,6 +200,7 @@ fn write_rc_notifiers<const N: usize, A: nv_rs_core::rmapi::slab::RmAlloc>(
         }
     }
     g.rc_not_busy();
+    g.flush_new_ecc_acks();
     true
 }
 
@@ -2416,16 +2424,26 @@ fn gsp_vf_voltage_control(cmd: u32) -> bool {
 /// A GSP-RM `NV_ERR_NOT_SUPPORTED` that is final (no CPU-RM fallback): the hardware PMGR
 /// power policy/monitor controls (except `0x2080_a613`, which can use CPU-RM's recorded
 /// live-power responder), the clock-domain VF offset controls, the V/F-point & voltage
-/// controls, and the clock-lock controls. The pre-GSP answers are GV100-only defaults
-/// (300 W; `INVALID_STATE`; a local NOT_SUPPORTED for `0x2080_e0af`; a local OK for the
-/// 12-byte `0x2080_206f`) and must not replace GSP-RM's status or copyback.
+/// controls, the clock-lock controls, `0x2080_1322` (`FB_GET_OFFLINED_PAGES`, whose
+/// CPU-RM fallback answers OK zeros; stock GSP-RM 610 answers 56 on a CMP 50HX and R610
+/// NVML then prints `Retired Pages: N/A`, while the zero fallback printed `0/0/No`), and
+/// `NV2080_CTRL_CMD_CE_GET_CE_PCE_MASK` (`0x2080_2a02`): its flags (`0x30349`) carry
+/// `RMCTRL_FLAGS_ROUTE_TO_PHYSICAL`, so stock serializes it to GSP-RM on a firmware client
+/// (`rmresControlSerialization_Prologue_IMPL`, `resource.c:220`) and returns GSP-RM's status as
+/// is: `NOT_SUPPORTED` for a copy engine GSP-RM does not expose (COPY4..7 on AD102). The pre-GSP
+/// answer is the GV100 table in `ctrl_ext3`, which would report Volta PCE masks for them.
+/// The pre-GSP answers are GV100-only defaults (300 W; `INVALID_STATE`; a local NOT_SUPPORTED
+/// for `0x2080_e0af`; a local OK for the 12-byte `0x2080_206f`) and must not replace GSP-RM's
+/// status or copyback.
 #[inline]
 fn gsp_not_supported_is_final(class: u32, cmd: u32) -> bool {
     ((0x2080_a610..=0x2080_a61f).contains(&cmd) && cmd != 0x2080_a613)
         || (class == 0x2080
-            && (gsp_clock_offset_control(cmd)
+            && (cmd == 0x2080_1322
+                || gsp_clock_offset_control(cmd)
                 || gsp_clock_lock_control(cmd)
-                || gsp_vf_voltage_control(cmd)))
+                || gsp_vf_voltage_control(cmd)
+                || cmd == nv_rs_core::rmapi::ctrl_ext3::CMD_CE_2A02))
 }
 
 /// NVIDIA's kernel-side checks for a control before it goes to GSP-RM. `Err(status)` to answer with.
@@ -3733,6 +3751,12 @@ pub(crate) fn pre(
     } else {
         cmd
     };
+    // Preserve the requested thermal event id before the GSP-RM call can touch `params`.
+    let thermal_event = if cmd == 0x2080_8546 && params.len() >= 24 {
+        params[0]
+    } else {
+        0
+    };
     let mut r = g.rm_control_with_copyback_staged(client, object, wire_cmd, params);
     let mut remapped_policy_idx = None;
     if matches!(r, Ok((ST_NOT_SUPPORTED, _))) {
@@ -3790,6 +3814,44 @@ pub(crate) fn pre(
             if matches!(r, Ok((0, false))) {
                 wr(top, 28, 0);
                 return Some(0);
+            }
+        }
+    }
+    // R610 NVML asks `0x2080_8546` event `0x15` for GPU Shutdown Temp; R580 GSP-RM answers
+    // that event (and `0x16`) with NOT_SUPPORTED. Answer it from the thermal limits the
+    // `0x2080_852a`/`0x2080_852c` policy reply already carries (e.g. 94 C on a CMP 50HX).
+    if !g.gmc()
+        && m.class == 0x2080
+        && cmd == 0x2080_8546
+        && params.len() >= 24
+        && matches!(r, Ok((ST_NOT_SUPPORTED, _)))
+    {
+        let event = thermal_event;
+        if event == 0x15 || event == 0x16 {
+            if let Some(tc_mc) = g.thermal_shutdown_mc() {
+                if nv_rs_core::rmapi::nvml_ctrl::fill_thermal_event_temp_reply(
+                    params,
+                    event,
+                    (tc_mc / 1000) as u32,
+                ) {
+                    // Publish the cached shutdown limit to hwmon even when the poll is
+                    // passive (`hwmon_poll_ms=0`): with no `poll_hwmon` cycle nothing else
+                    // sets the valid bit and sysfs `temp1_crit` would read -ENODATA. Record
+                    // the cached millidegrees (not `tc * 1000`, which would truncate
+                    // `94500` mC to `94000` mC) through the same sample path
+                    // `sync_hwmon_from_gsp_reply` uses for event `0x16`.
+                    use nv_rs_core::gpu::hwmon_telemetry as ht;
+                    let mut sample = ht::HwmonSample::default();
+                    sample.temp_crit_mc = tc_mc;
+                    sample.valid_mask |= ht::VALID_TEMP_CRIT;
+                    #[cfg(not(test))]
+                    unsafe {
+                        nv_rs_hwmon_update_sample(m.gpu, &sample);
+                    }
+                    let _ = (m.gpu, sample);
+                    wr(top, 28, 0);
+                    return Some(0);
+                }
             }
         }
     }
@@ -4044,11 +4106,19 @@ fn forward_r620_resized_gsp(
         err(r.map(|(st, _)| st).map_err(|(e, _)| e)),
     );
     let mut r620_pwr_rails = None;
+    let mut r620_therm_map = None;
     let st = match fw::route_control_reply(r) {
         Some(Ok(v580)) => {
             if cmd == nv_rs_core::gpu::hwmon_telemetry::CMD_PMGR_PWR_MONITOR_GET_INFO {
                 r620_pwr_rails =
                     Some(nv_rs_core::gpu::hwmon_12vhpwr::parse_pwr_monitor_rail_channels(v580));
+            } else if cmd == nv_rs_core::gpu::hwmon_telemetry::CMD_THERMAL_CHANNEL_GET_INFO
+                && v580.len() == nv_rs_core::gpu::hwmon_telemetry::LEN_THERMAL_CHANNEL_GET_INFO
+            {
+                // Record channel discovery from the translated R580 reply, as the
+                // non-translated route does before mirroring the same control.
+                r620_therm_map =
+                    Some(nv_rs_core::gpu::hwmon_telemetry::parse_thermal_channels(v580));
             }
             let st = match r620::decode_single_reply(cmd, v580, params) {
                 Ok(()) => 0,
@@ -4078,6 +4148,11 @@ fn forward_r620_resized_gsp(
     };
     if let Some(rails) = r620_pwr_rails {
         g.record_hwmon_pwr_rails(rails);
+    }
+    if let Some(map) = r620_therm_map {
+        if !map.is_empty() {
+            g.record_hwmon_therm_map(map);
+        }
     }
     wr(top, 28, st);
     Some(0)
@@ -18721,6 +18796,88 @@ mod tests {
         });
     }
 
+    /// Each `ECC_NOTIFIER_WRITE_ACK` request is acked once, after the RCs before it and whatever comes after it.
+    #[test]
+    fn ecc_acks_wait_for_the_rcs_before_their_request_only() {
+        use crate::ga10x_gsp::RcNotify;
+        unsafe extern "C" {
+            fn nv_rs_test_kernel_write_status(status: u32);
+        }
+        let gpu = 1u32;
+        let node = Node::new();
+        let rc = RcNotify {
+            engine: 1,
+            chid: 7,
+            handler_615: true,
+            tsg_limit: u64::MAX,
+            ..RcNotify::default()
+        };
+        crate::ga10x_gsp::with_test_rm_replies(&[], |gsp| {
+            let pass = |gsp: &mut crate::ga10x_gsp::Ga10xGsp, write_status: u32| {
+                let before = gsp.test_cmdq_writes();
+                unsafe { nv_rs_test_kernel_write_status(write_status) };
+                ga10x::with_test_control_gpu(gpu, gsp, || {
+                    let g = ga10x::get(gpu).unwrap();
+                    g.test_report_engine(1);
+                    g.objs.test_add_backed_chan(0, 0xc1d0_0001, 7);
+                    let _ = write_rc_notifiers(g, gpu, &node.classes);
+                });
+                unsafe { nv_rs_test_kernel_write_status(0) };
+                gsp.test_cmdq_writes() - before
+            };
+            // no RC before them: sent without an event pass
+            let before = gsp.test_cmdq_writes();
+            gsp.test_owe_ecc_ack();
+            gsp.test_owe_ecc_ack();
+            gsp.flush_async();
+            assert_eq!(gsp.test_cmdq_writes() - before, 2);
+
+            // a VF record (done at once), a request, the channel's record, two requests
+            gsp.test_push_rc_notify(RcNotify { gfid: 1, ..rc });
+            gsp.test_owe_ecc_ack();
+            gsp.test_push_rc_notify(rc);
+            gsp.test_owe_ecc_ack();
+            gsp.test_owe_ecc_ack();
+            let before = gsp.test_cmdq_writes();
+            gsp.flush_async();
+            assert_eq!(gsp.test_cmdq_writes(), before);
+            // the channel's notifier memory is busy: only the request before that record is acked
+            assert_eq!(pass(gsp, ST_BUSY_RETRY), 1);
+            assert_eq!(pass(gsp, 0), 2);
+            assert!(!gsp.has_rc_notify() && !gsp.ecc_ack_owed());
+
+            // a new channel takes the ChID: its records go, the acks wait for the ones before them or are owed
+            gsp.test_push_rc_notify(rc);
+            gsp.test_owe_ecc_ack();
+            assert!(!gsp.ecc_ack_owed());
+            gsp.purge_rc_notify(7, 0);
+            assert!(!gsp.has_rc_notify() && gsp.ecc_ack_owed());
+            gsp.test_push_rc_notify(RcNotify { chid: 8, ..rc });
+            gsp.test_push_rc_notify(rc);
+            gsp.test_owe_ecc_ack();
+            gsp.purge_rc_notify(7, 0);
+            assert_eq!(gsp.peek_rc_notify().map(|rc| (rc.chid, rc.acks_after)), Some((8, 1)));
+        });
+    }
+
+    /// After a failed send, handling more RCs in the same pass does not try again; the deferred pass does.
+    #[test]
+    fn a_failed_ecc_ack_is_tried_once_per_pass() {
+        crate::ga10x_gsp::with_test_rm_replies(&[], |gsp| {
+            let before = gsp.test_cmdq_writes();
+            gsp.test_owe_ecc_ack();
+            gsp.test_ecc_ack_failed();
+            gsp.flush_new_ecc_acks();
+            assert!(gsp.ecc_ack_owed());
+            assert_eq!(gsp.test_cmdq_writes(), before);
+            gsp.flush_async();
+            assert!(!gsp.ecc_ack_owed());
+            gsp.test_owe_ecc_ack();
+            gsp.flush_new_ecc_acks();
+            assert_eq!(gsp.test_cmdq_writes() - before, 2);
+        });
+    }
+
     #[test]
     fn set_error_notifier_notifies_ctxdma_index0_listeners_only_on_success() {
         use nv_rs_core::rmapi::channel::NoEngine;
@@ -20095,6 +20252,20 @@ mod tests {
         assert!(gsp_not_supported_is_final(0x2080, 0x2080_a610));
         assert!(gsp_not_supported_is_final(0x2080, 0x2080_a61f));
         assert!(!gsp_not_supported_is_final(0x2080, 0x2080_a613));
+        // GSP-RM's NOT_SUPPORTED for FB_GET_OFFLINED_PAGES is final so R610 NVML shows
+        // Retired Pages as N/A (stock) instead of the CPU-RM zero fallback (0/0/No).
+        assert!(gsp_not_supported_is_final(0x2080, 0x2080_1322));
+        assert!(!gsp_not_supported_is_final(0x0080, 0x2080_1322));
+    }
+
+    #[test]
+    fn gsp_not_supported_for_a_ce_pce_mask_is_final() {
+        // stock returns GSP-RM's NOT_SUPPORTED for an unexposed copy engine; no GV100 table answer
+        assert!(gsp_not_supported_is_final(0x2080, 0x2080_2a02));
+        assert!(!gsp_not_supported_is_final(0x0080, 0x2080_2a02));
+        // the neighbouring CE controls keep their fallback
+        assert!(!gsp_not_supported_is_final(0x2080, 0x2080_2a03));
+        assert!(!gsp_not_supported_is_final(0x2080, 0x2080_2a0a));
     }
 
     #[test]

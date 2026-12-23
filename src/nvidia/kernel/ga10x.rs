@@ -2332,8 +2332,8 @@ impl Ga10xGpu {
         !self.gsp.is_null() && unsafe { (*self.gsp).ecc_ack_owed() }
     }
 
-    /// Sends an owed `ECC_NOTIFIER_WRITE_ACK` now (`Ga10xGsp::flush_async`, with its retry limit and fatal guard): the
-    /// deferred pass of a GPU whose events are off, where no GSP slot is posted to send it.
+    /// Sends the owed `ECC_NOTIFIER_WRITE_ACK`s now (`Ga10xGsp::flush_async`, with its retry limit and fatal guard): the
+    /// deferred pass of a GPU whose events are off, where no GSP slot is posted to send them.
     pub(crate) fn flush_ecc_ack(&self) {
         if !self.gsp.is_null() {
             // SAFETY: a non-null `self.gsp` is this GPU's `Ga10xGsp`, freed by teardown only after it set the pointer
@@ -2341,6 +2341,14 @@ impl Ga10xGpu {
             // (`ga10x_events::retry`, under `nv_rs_rmapi_node_lock`) holds no other reference to it, so the unique
             // borrow `flush_async` takes lasts only for the call.
             unsafe { (*self.gsp).flush_async() };
+        }
+    }
+
+    /// Sends the acks whose RCs were just handled (`Ga10xGsp::flush_new_ecc_acks`).
+    pub(crate) fn flush_new_ecc_acks(&mut self) {
+        if !self.gsp.is_null() {
+            // SAFETY: as in `pop_rc_notify`.
+            unsafe { (*self.gsp).flush_new_ecc_acks() };
         }
     }
 
@@ -2353,6 +2361,12 @@ impl Ga10xGpu {
         nv_rs_core::gpu::gsp_engine_topology::EngineTopology::new(
             &self.runlist, &self.runlist_valid, &self.mem.info.engine_caps,
         )
+    }
+
+    /// Reports a runlist for `NV2080_ENGINE_TYPE_*` `engine`.
+    #[cfg(test)]
+    pub(crate) fn test_report_engine(&mut self, engine: usize) {
+        self.runlist_valid[engine] = true;
     }
 
     pub fn boot_id(&self) -> nv_rs_core::gpu::chip_arch::BootId {
@@ -3314,6 +3328,33 @@ impl Ga10xGpu {
                 .then_some(self.hwmon_therm_hotspot_ch),
             vram_junc: ((self.hwmon_therm_valid_bits & (1 << 2)) != 0)
                 .then_some(self.hwmon_therm_mem_ch),
+        }
+    }
+
+    /// Shutdown temperature in millidegrees Celsius from the cached thermal limits, running the
+    /// lazy hwmon probe when the limits are still pending. On R580 GSP-RM
+    /// `0x2080_8546` answers the shutdown event with `NOT_SUPPORTED`; the
+    /// `0x2080_852a`/`0x2080_852c` policy fallback supplies the threshold (94 C on a
+    /// CMP 50HX). The probe honours the shared `HwmonDiscovery::should_probe()` retry
+    /// schedule so a transient failure backs off instead of repeating discovery RPCs on
+    /// every query; the first request (no backoff yet) probes immediately. Callers encoding
+    /// the `0x2080_8546` event reply (whole degrees) divide by 1000; the hwmon sample keeps
+    /// the cached millidegrees so it matches what ordinary polling publishes (`94500` mC is
+    /// not truncated to `94000` mC).
+    pub(crate) fn thermal_shutdown_mc(&mut self) -> Option<i32> {
+        use nv_rs_core::gpu::hwmon_telemetry as ht;
+        let pending = self.hwmon_disc.temp_crit_state == ht::PROBE_PENDING
+            || (self.hwmon_disc.temp_crit_state != ht::PROBE_READY
+                && self.hwmon_disc.therm_pol_state == ht::PROBE_PENDING);
+        if pending && self.hwmon_disc.should_probe() {
+            self.probe_hwmon_static();
+        }
+        if self.hwmon_disc.temp_crit_state == ht::PROBE_READY
+            && (30_000..=150_000).contains(&self.hwmon_temp_crit_mc)
+        {
+            Some(self.hwmon_temp_crit_mc)
+        } else {
+            None
         }
     }
 
