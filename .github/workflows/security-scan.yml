@@ -111,10 +111,17 @@ jobs:
 
           scan() {
             local tree=$1 status=0
-            ./osv-scanner scan source --config osv-config.toml --format json \
+            ./osv-scanner scan source --config osv-config.toml --format json --verbosity error \
               --all-packages --all-vulns --no-resolve --no-call-analysis=rust \
               --lockfile "$tree/Cargo.lock" --lockfile "$tree/requirements.txt" \
-              > "$tree.json" || status=$?
+              > "$tree.json" 2> "$tree.stderr" || status=$?
+            # v2.8.0 can report findings (exit 1) before checking logged errors,
+            # including incomplete OSV queries. Error-only logging is on stderr.
+            if [[ -s "$tree.stderr" ]]; then
+              cat "$tree.stderr"
+              echo "::error::OSV-Scanner reported errors for $tree"
+              return 1
+            fi
             # OSV returns 1 for findings; other nonzero exits are scanner failures.
             if (( status != 0 && status != 1 )); then
               echo "::error::OSV-Scanner failed for $tree (status $status)"
