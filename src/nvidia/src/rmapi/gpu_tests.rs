@@ -10520,8 +10520,7 @@ fn semsurf_ref_memory_dup_and_kernel_bar1_phys_map() {
     assert_eq!(u32::from_le_bytes(unmap_top[24..28].try_into().unwrap()), 0);
     assert_eq!(os.unmapped_io, 0);
 
-    // Kernel-mode NVOS64 with a null/undersized parameter block must answer
-    // INVALID_PARAM_STRUCT, not index the empty slice while deriving attrs.
+    // Kernel-mode NVOS64 without the required parameter block (`rmapiParamsCopyInit`): INVALID_ARGUMENT.
     let mut short_alloc = [0u8; 48];
     short_alloc[0..4].copy_from_slice(&uclient.to_le_bytes());
     short_alloc[4..8].copy_from_slice(&0x101u32.to_le_bytes());
@@ -10543,7 +10542,7 @@ fn semsurf_ref_memory_dup_and_kernel_bar1_phys_map() {
     );
     assert_eq!(
         u32::from_le_bytes(short_alloc[40..44].try_into().unwrap()),
-        status::INVALID_PARAM_STRUCT.0
+        status::INVALID_ARGUMENT.0
     );
 
     // Class 0x3f (NV01_MEMORY_LOCAL_PRIVILEGED): a non-admin client may allocate it

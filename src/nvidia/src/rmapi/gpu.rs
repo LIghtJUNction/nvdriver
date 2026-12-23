@@ -10816,6 +10816,34 @@ impl<const N: usize, A: RmAlloc> Bound<'_, N, A> {
         status::OK
     }
 
+    /// `sysmemCtrlCmdGetSurfaceNumPhysPages_IMPL` and `sysmemCtrlCmdGetSurfacePhysPages_IMPL`, for kernel
+    /// callers only: `pPages` (+0) is a kernel address, `numPages` (+8) its capacity and the count stored.
+    fn surface_phys_pages(&mut self, object: &ObjectRef, cmd: u32, params: &mut [u8]) -> NvStatus {
+        let Some(Backing::System { pages, .. } | Backing::UserPages { pages, .. }) = self
+            .classes
+            .memory
+            .find(object.client, object.handle)
+            .map(|memory| memory.backing)
+        else {
+            return status::NOT_SUPPORTED;
+        };
+        let (out, max, at) = if cmd == ctrl_ext10::CMD_CLS_003E_0102 {
+            (0, u32::MAX, 0)
+        } else {
+            (quad(params, 0), get(params, 8), 8)
+        };
+        if at != 0 && out == 0 {
+            return status::INVALID_ARGUMENT;
+        }
+        match self.os.page_structs(pages, out, max) {
+            Ok(count) => {
+                put(params, at, count);
+                status::OK
+            }
+            Err(error) => error,
+        }
+    }
+
     /// 0x503c0104 and 0x503c0105 on a ThirdPartyP2P object: the registration of a video
     /// memory object. Only the workload's form is established: a video memory object of
     /// the client, registered once, then unregistered.
@@ -13170,6 +13198,12 @@ impl<const N: usize, A: RmAlloc> Objects for Bound<'_, N, A> {
                 });
             params[0..8].copy_from_slice(&page.to_le_bytes());
             return status::OK;
+        }
+        if matches!(
+            method.id,
+            ctrl_ext10::CMD_CLS_003E_0102 | ctrl_ext10::CMD_CLS_003E_0103
+        ) {
+            return self.surface_phys_pages(object, method.id, params);
         }
         let gsp_short_name = self.gpus.gpu_short_name(entry.gpu_id);
         let Some(gpu) = self.gpus.facts_mut(entry.gpu_id) else {

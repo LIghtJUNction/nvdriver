@@ -4822,27 +4822,6 @@ impl<const C: usize, const R: usize, A: RmAlloc> ControlNode<C, R, A> {
         let result: NvStatus = match escape {
             escape::RM_ALLOC => {
                 let legacy = top.len() == 0x20;
-                // A memory class allocated through NV_ESC_RM_ALLOC carries
-                // NV_MEMORY_ALLOCATION_PARAMS. Its constructor derives the attribute words
-                // from the request's flags (`_nv015907rm` -> `_nv000741rm`) instead of
-                // trusting the caller's `attr`/`attr2`. A kernel client (nvidia-modeset)
-                // leaves display-engine values there, so translate them the way the
-                // constructor does before `system_memory`/`video_memory` read the block.
-                let derived = if kernel
-                    && !legacy
-                    && matches!(class, memory::CLASS_SYSTEM | memory::CLASS_VIDEO)
-                {
-                    // The kernel adapter may hand an empty/undersized block when
-                    // the caller's parameter pointer is null. Never index it
-                    // before the constructor's own size validation.
-                    if params.len() < memory::PARAMS {
-                        Err(status::INVALID_PARAM_STRUCT)
-                    } else {
-                        memory::derive_attrs(params, class, word(params, 8))
-                    }
-                } else {
-                    Ok(())
-                };
                 let mut request = Alloc {
                     root: word(top, 0),
                     parent: word(top, 4),
@@ -4857,16 +4836,16 @@ impl<const C: usize, const R: usize, A: RmAlloc> ControlNode<C, R, A> {
                         descriptor.internal_class == event::EVENT_CLASS_ID
                     })
                 };
-                let fixed = match derived {
-                    Err(st) => st,
-                    Ok(()) if is_event(class) => event::fixup(
+                let fixed = if is_event(class) {
+                    event::fixup(
                         request.root,
                         &mut request.parent,
                         &mut request.class,
                         params,
                         &is_event,
-                    ),
-                    Ok(()) => status::OK,
+                    )
+                } else {
+                    status::OK
                 };
                 // a shadow RUSD buffer's 620 layout is offered to R620 userspace only (`rusd::Table::r620_caller`)
                 let r620_rusd = class == rusd::CLASS
