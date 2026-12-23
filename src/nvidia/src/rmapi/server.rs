@@ -386,18 +386,24 @@ pub const fn r610_resized_control(cmd: u32) -> Option<u32> {
         0x2080_a613 => Some(79_936),
         0x2080_a618 => Some(20_000),
         0x2080_a61a => Some(13_840),
+        0x2080_8536 => Some(25_552),
+        0x2080_853a => Some(15_352),
         _ => None,
     }
 }
 
 /// R595 (595.112.07) resized RM controls that `r620_translate` maps onto the 580.178.04 layout:
 /// sizes from the 595 `nv-kernel.o_binary` export table, equal to `libcuda.so.595.112.07`'s
-/// paramsSize immediates. Other 595 resizes stay refused (no verified translation).
+/// paramsSize immediates; the fan and power policy ones are from a stock `nvidia-smi` capture
+/// (#2264). Other 595 resizes stay refused (no verified translation).
 pub const fn r595_resized_control(cmd: u32) -> Option<u32> {
     match cmd {
         0x2080_012f => Some(1_664),
         0x2080_019f => Some(400),
         0x2080_3002 => Some(13_864),
+        0x2080_852e => Some(596),
+        0x2080_a618 => Some(8_632),
+        0x2080_a61a => Some(6_356),
         _ => None,
     }
 }
@@ -2636,13 +2642,15 @@ impl<const C: usize, const R: usize, A: RmAlloc> Server<C, R, A> {
         if !abi::native_body_applies(active, request.cmd, request.params_size) {
             return status::NOT_SUPPORTED;
         }
-        // R610-only parameter sizes are translated onto the 580 layout by the GSP route
+        // R610-only parameter sizes (and the 595 fan and power policy ones) are translated onto the 580 layout by the GSP route
         // (`r620_translate::target_580_size`). A request that reaches a native (pre-GSP) body has
         // no translation: the 580 handler would answer OK in the 580 layout, which a 610 reader
         // cannot parse (for example `0x2080_a613` power status at `+0x1558`). Refuse it here
         // instead, keeping the plan admission that lets the GSP route translate it.
         if active == abi::Abi::R580
-            && r610_resized_control(request.cmd) == Some(request.params_size)
+            && (r610_resized_control(request.cmd) == Some(request.params_size)
+                || matches!(request.cmd, 0x2080_852e | 0x2080_a618 | 0x2080_a61a)
+                    && r595_resized_control(request.cmd) == Some(request.params_size))
             && !control_info(request.cmd).is_some_and(|m| m.param_size == request.params_size)
         {
             return status::NOT_SUPPORTED;
@@ -2681,6 +2689,9 @@ impl<const C: usize, const R: usize, A: RmAlloc> Server<C, R, A> {
             client::CMD_BOOST_GROUP_INFO => client::boost_group_info(params),
             client::CMD_GET_ACCOUNTING_STATE => client::get_accounting_state(system, params),
             client::CMD_GET_ACCOUNTING_PIDS => client::get_accounting_pids(system, params),
+            client::CMD_GET_PROC_ACCOUNTING_INFO => {
+                client::get_proc_accounting_info(system, params)
+            }
             client::CMD_MEMOP_ENABLE => client::memop_enable(system, params),
             client::CMD_FABRIC_STATUS => client::fabric_status(system, params),
             client::CMD_P2P_GET_CAPS_V2 | client::CMD_P2P_GET_CAPS_V2_EXT => {

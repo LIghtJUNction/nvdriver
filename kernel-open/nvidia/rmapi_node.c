@@ -1473,8 +1473,27 @@ static void nv_rs_caps_chrdev_exit(void)
     nv_rs_caps_registered = false;
 }
 
+static unsigned int nv_rs_parse_major_version(const char *s);
+
+/* The driver version the module serves, as /proc/driver/nvidia/version reports it: RM's own version when it
+ * answers, else the profile picked at probe, else the gsp_abi default. `ver` holds `len` bytes. */
+static void nv_rs_active_driver_version(char *ver, size_t len)
+{
+    size_t got = 0;
+
+    memset(ver, 0, len);
+    if (nv_rs_rmapi_state) {
+        nv_rs_rmapi_lock_acquire();
+        got = nv_rs_rmapi_get_driver_version(ver, len);
+        mutex_unlock(&nv_rs_rmapi_lock);
+    }
+    if (got == 0 || ver[0] == '\0')
+        strscpy(ver, nv_rs_client_version(), len);
+}
+
 static int nv_rs_proc_params_show(struct seq_file *m, void *v)
 {
+    char ver[64];
     struct nv_rs_proc_params_live live = {
         .device_file_uid = device_file_uid,
         .device_file_gid = device_file_gid,
@@ -1486,6 +1505,9 @@ static int nv_rs_proc_params_show(struct seq_file *m, void *v)
     };
 
     (void)v;
+    /* The table of the release /proc/driver/nvidia/version reports, so the two files always agree. */
+    nv_rs_active_driver_version(ver, sizeof(ver));
+    live.profile_major = nv_rs_parse_major_version(ver);
     live.enable_msi = nv_rs_registry_msi_options(&live.registry_dwords, &live.registry_dwords_per_device);
     nv_rs_proc_params_render(m, &live);
     return 0;
@@ -1509,17 +1531,9 @@ static int nv_rs_proc_registry_show(struct seq_file *m, void *v)
 static int nv_rs_proc_version_show(struct seq_file *m, void *v)
 {
     char ver[64];
-    size_t len = 0;
 
     (void)v;
-    memset(ver, 0, sizeof(ver));
-    if (nv_rs_rmapi_state) {
-        nv_rs_rmapi_lock_acquire();
-        len = nv_rs_rmapi_get_driver_version(ver, sizeof(ver));
-        mutex_unlock(&nv_rs_rmapi_lock);
-    }
-    if (len == 0 || ver[0] == '\0')
-        strscpy(ver, nv_rs_client_version(), sizeof(ver));
+    nv_rs_active_driver_version(ver, sizeof(ver));
     seq_printf(m, "NVRM version: NVIDIA UNIX Open Kernel Module for x86_64  %s  Release Build  (nvdriver clean-room Rust)\n", ver);
     seq_printf(m, "GCC version:  %s\n", NV_RS_COMPILER_STRING);
     return 0;
@@ -2531,7 +2545,8 @@ static inline bool nv_rs_boot0_uses_gsp_rm(u32 boot0)
     return architecture >= 0x160U;
 }
 
-#ifndef NV_RS_PCI_TEST_EDU
+/* Defined here, next to the WB pool rules that also read it (tests/offline/test_rmapi_wb_ho_pool.py extracts this
+ * region); /proc/driver/nvidia/params, above, reads it through the declaration before nv_rs_proc_params_show. */
 static unsigned int nv_rs_parse_major_version(const char *s)
 {
     unsigned int major = 0;
@@ -2546,7 +2561,6 @@ static unsigned int nv_rs_parse_major_version(const char *s)
     }
     return major;
 }
-#endif
 
 static bool nv_rs_wb_ho_r620_auto_active(void)
 {
@@ -5060,8 +5074,9 @@ u32 nv_rs_rmapi_os_lock_user_pages(u64 address, u64 count, bool writable, u64 *t
 #ifdef lockdep_assert_not_held
     lockdep_assert_not_held(&nv_rs_rmapi_lock);
 #endif
-#ifdef FOLL_LONGTERM
-    /* Match stock 580.178.04 os-mlock.c: long-term GPU DMA pins must migrate out of CMA/movable zones. */
+#ifdef CONFIG_X86
+    /* As stock (os-mlock.c, x86 only): a pin held this long must not sit in CMA or a movable zone, and pages the pin
+     * faults in come from the unmovable free lists. FOLL_LONGTERM is an enum constant, so #ifdef cannot test for it. */
     gup_flags |= FOLL_LONGTERM;
 #endif
 
@@ -11918,6 +11933,7 @@ struct nv_rs_dyn_bar1_map {
     unsigned long pgoff;
     u32 protection;
     bool revoked;
+    bool wc_registered; /* every segment of sc is registered as write-combined */
     struct nv_rs_io_scatter *sc;
 };
 
@@ -12032,10 +12048,34 @@ void nv_rs_rmapi_bar1_static_clear(u32 gpu_id)
     mutex_unlock(&nv_rs_dyn_bar1_revoke_lock);
 }
 
+/* On x86 a page that a fault handler inserts gets the memory type registered for its address, not the one in
+ * vm_page_prot, and uncached when none is registered. Stock maps in mmap() (620.85.02 nv-mmap.c:548), where
+ * remap_pfn_range() registers a range that fills the VMA; nv_rs_dyn_bar1_fault inserts pages later, so register here.
+ * Returns false with nothing registered when the kernel refuses a range: the mapping works, but writes are slow. The
+ * kernel also accepts a range that overlaps an uncached one and keeps it uncached, without telling us. */
+static bool nv_rs_dyn_bar1_register_wc(const struct nv_rs_io_scatter *sc)
+{
+    u32 i;
+
+    for (i = 0; i < sc->count; i++) {
+        if (arch_io_reserve_memtype_wc(sc->segs[i].io_phys, sc->segs[i].io_bytes)) {
+            while (i--)
+                arch_io_free_memtype_wc(sc->segs[i].io_phys, sc->segs[i].io_bytes);
+            pr_warn_ratelimited("nvidia_rs: BAR1 mapping not registered as write-combined; CPU writes will be slow\n");
+            return false;
+        }
+    }
+    return true;
+}
+
 static void nv_rs_dyn_bar1_free(struct kref *kref)
 {
     struct nv_rs_dyn_bar1_map *map = container_of(kref, struct nv_rs_dyn_bar1_map, refcount);
+    u32 i;
 
+    if (map->wc_registered)
+        for (i = 0; i < map->sc->count; i++)
+            arch_io_free_memtype_wc(map->sc->segs[i].io_phys, map->sc->segs[i].io_bytes);
     kvfree(map->sc);
     kfree(map);
 }
@@ -12164,6 +12204,7 @@ u32 nv_rs_rmapi_os_map_video_dyn(u32 gpu_id, const struct nv_rs_extent *extents,
         nv_rs_dyn_bar1_next_pgoff += pages;
         map->protection = read_only ? 1 : 3;
         map->sc = sc;
+        map->wc_registered = nv_rs_dyn_bar1_register_wc(sc);
         list_add_tail(&map->link, &nv_rs_dyn_bar1_maps);
         context->dyn_bar1_map = map;
         *address = first_user_addr;

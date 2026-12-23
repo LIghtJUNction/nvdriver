@@ -479,8 +479,10 @@ non-null allocation parameter pointer, a missing class entry or a `paramsSize`
 different from the class size fails the check. Event classes 0x05 and 0x79
 allow a zero declaration when the release table specifies 24 bytes and all
 24 bytes were captured. The default masks exclude the opaque event data
-at offsets 16–23 from comparison. Keep raw snapshots and custom-mask reports
-private because the stock data can contain a kernel address.
+at offsets 16–23 from comparison. Keep raw snapshots private. When replacing
+the defaults, preserve both event masks or protect reports, standard output
+and collected logs. The score command can print stock address bytes even
+without a JSON report.
 A null pointer is accepted only
 when the candidate's repository-owned resource policy marks the class optional
 and the request declares `paramsSize=0`; a required class with a null pointer
@@ -761,6 +763,20 @@ ioctl step: its command or class and parameter size are omitted. Such calls
 can compare equal when their node kind, request number, and errno match,
 even if their commands, classes, or parameter sizes differ.
 The comparison does not validate GPU execution or memory contents.
+
+## Recording UVM status
+
+Set `NV_CAPTURE_UVM_ABI=580` or `NV_CAPTURE_UVM_ABI=620` on each
+`capture_stock.sh run` invocation to match the client ABI for that recording.
+Leaving it unset keeps the generic capture behavior. When the stock trace
+includes `rm_status`, a missing status in an aligned successful candidate
+call counts as a divergence. An absent field does not establish RM success.
+
+The shim records at most 512 bytes per UVM parameter block. For a known
+layout such as `MAP_EXTERNAL_ALLOCATION`, it can read the trailing status
+word separately after a successful ioctl. Range-group create and destroy
+use the R580 layout only. The shim omits the status for `FREE` and
+`UNREGISTER_CHANNEL` because their layout can vary per open file.
 
 ## Files
 

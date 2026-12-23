@@ -135,10 +135,9 @@ run)
     if [ -z "$capture_abi" ] && [ -r /sys/module/nvidia_rs/parameters/rm_api ]; then
         capture_abi=$(cat /sys/module/nvidia_rs/parameters/rm_api) || exit 2
     fi
-    capture_abi=${capture_abi:-620}
     case "$capture_abi" in
-        580|620) ;;
-        *) echo "NV_CAPTURE_UVM_ABI must be 580 or 620" >&2; exit 2 ;;
+        ""|580|620) ;;
+        *) echo "NV_CAPTURE_UVM_ABI must be 580 or 620 when supplied" >&2; exit 2 ;;
     esac
     mkdir -p "$CAPTURE_ROOT" "$BUILD_ROOT"
     SHIM_DIR=$(mktemp -d "$BUILD_ROOT/run.XXXXXX") || {

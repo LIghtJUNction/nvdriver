@@ -20,6 +20,16 @@ class GuestModuleBuildTests(unittest.TestCase):
         shutil.copyfile(ROOT / "tools/vm/guest_rust.mk", script.with_name("guest_rust.mk"))
         (checkout / "utils.mk").write_text(
             "nv_rs_shell_quote = '$(1)'\n"
+            "ifneq ($(NV_RS_ARCH):$(RUST_KERNEL_TARGET),x86_64:x86_64-unknown-none)\n"
+            "$(error unsupported guest architecture)\n"
+            "endif\n"
+            "NV_RS_KERNEL_SLS ?= 1\n"
+            "ifneq ($(NV_RS_KERNEL_SLS)$(VGX_BUILD)$(VGX_KVM_BUILD)$(VGX_DEVICE_VM_BUILD),1)\n"
+            "$(error guest inherited a production override)\n"
+            "endif\n"
+            "NV_RS_ARM_SYSROOT_READY := $(OUT)/fixture.ready\n"
+            "$(NV_RS_ARM_SYSROOT_READY):\n"
+            "\t@printf ready > $@\n"
             "RUST_KERNEL_FLAGS := --cfg=guest_fixture\n"
             "export RUSTC_BOOTSTRAP := 1\n",
             encoding="utf-8",
@@ -81,8 +91,8 @@ class GuestModuleBuildTests(unittest.TestCase):
             make.write_text(
                 '#!/bin/sh\n'
                 'if [ "$1" = --no-print-directory ]; then\n'
-                '  [ "$#" = 5 ] && [ "$5" = flags ] && [ "$2" = -f ] && [ "$3" = "$EXPECTED_GUEST_MAKEFILE" ] && '
-                '[ "$4" = "KERNEL_OUTPUT=$EXPECTED_TREE" ] || '
+                '  [ "$#" = 4 ] && [ "$4" = flags ] && [ "$2" = -f ] && [ "$3" = "$EXPECTED_GUEST_MAKEFILE" ] && '
+                '[ "$KERNEL_OUTPUT" = "$EXPECTED_TREE" ] || '
                 '{ echo "unexpected Rust make delegation" >&2; exit 97; }\n'
                 '  printf "rust\\n" >> "$MAKE_LOG"\n'
                 f'  exec "{shutil.which("make")}" "$@"\n'
@@ -94,22 +104,115 @@ class GuestModuleBuildTests(unittest.TestCase):
                 encoding="utf-8",
             )
             make.chmod(0o755)
+            (bin_dir / "rustc").symlink_to(shutil.which("true"))
             for selector in ("KERNEL_OUTPUT", "SYSOUT", "KERNEL_SOURCES", "KDIR", "SYSSRC"):
                 with self.subTest(selector=selector):
                     make_log = scratch / "make-calls.txt"
                     make_log.write_text("")
-                    env = dict(os.environ, RUSTC="true", EXPECTED_TREE=str(kernel),
+                    env = dict(os.environ, RUSTC="true", EXPECTED_TREE=str(kernel), NV_RS_KERNEL_SLS="0", VGX_BUILD="1", NV_RS_ARCH="arm64",
                                EXPECTED_GUEST_MAKEFILE=str(checkout / "tools/vm/guest_rust.mk"),
                                MAKE_LOG=str(make_log), PATH=f"{bin_dir}:{os.environ['PATH']}")
                     for name in ("KERNEL_OUTPUT", "SYSOUT", "KERNEL_SOURCES", "KDIR", "SYSSRC"):
                         env.pop(name, None)
                     env.pop("NV_RS_KBUILD_JOBS", None)
                     env[selector] = str(kernel)
-                    result = subprocess.run(["sh", str(script)], env=env, capture_output=True, text=True)
+                    if selector == "KERNEL_OUTPUT":
+                        env["RUSTC"] = ""
+                        # The public Make target exports command-line variables
+                        # (including explicitly empty values) through MAKEFLAGS.
+                        result = subprocess.run(
+                            [shutil.which("make"), "-f", "-", "RUSTC=",
+                             "RUST_KERNEL_FLAGS=bad", "RUST_GUEST_FLAGS=bad"],
+                            input=f'all:\n\t@sh "{script}"\n',
+                            env=env, capture_output=True, text=True,
+                        )
+                    else:
+                        result = subprocess.run(["sh", str(script)], env=env, capture_output=True, text=True)
                     self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
                     self.assertEqual(make_log.read_text().splitlines(), ["rust", "kernel"])
+                    if selector == "KERNEL_OUTPUT":
+                        compiler = external_target / "vm-module/rust-compiler.txt"
+                        self.assertEqual(compiler.read_text().strip(), str(bin_dir / "rustc"))
+                        flags = compiler.with_name("rust-flags.txt").read_text()
+                        self.assertIn("--cfg=guest_fixture", flags)
+                        self.assertNotIn("bad", flags)
+                        # Also exercise an environment-preference override.
+                        make_log.write_text("")
+                        result = subprocess.run(
+                            [shutil.which("make"), "-e", "-f", "-"],
+                            input=f'all:\n\t@sh "{script}"\n',
+                            env=dict(env, RUST_KERNEL_FLAGS="bad", RUST_GUEST_FLAGS="bad"),
+                            capture_output=True, text=True,
+                        )
+                        self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
+                        self.assertEqual(make_log.read_text().splitlines(), ["rust", "kernel"])
+                        self.assertEqual(compiler.read_text().strip(), str(bin_dir / "rustc"))
+                        flags = compiler.with_name("rust-flags.txt").read_text()
+                        self.assertIn("--cfg=guest_fixture", flags)
+                        self.assertNotIn("bad", flags)
 
             self._check_staged_headers(external_target / "vm-module")
+
+    def test_real_guest_flags_require_lock_and_keep_kernel_policy(self):
+        with tempfile.TemporaryDirectory() as work:
+            scratch = Path(work)
+            checkout, script, _, external_target = self._setup_checkout(scratch)
+            shutil.copyfile(ROOT / "utils.mk", checkout / "utils.mk")
+            shutil.copyfile(ROOT / "tools/timer-timeout-build-product.py",
+                            checkout / "tools/timer-timeout-build-product.py")
+            kernel = checkout / " kernel $headers"
+            kernel.mkdir()
+            (kernel / ".config").write_text(
+                "CONFIG_X86_KERNEL_IBT=y\nCONFIG_MITIGATION_SLS=y\n"
+                "CONFIG_MITIGATION_RETHUNK=y\nCONFIG_CALL_PADDING=y\n"
+                "CONFIG_FUNCTION_PADDING_BYTES=32\n",
+                encoding="utf-8",
+            )
+            out = external_target / "vm-module"
+            out.mkdir()
+            lock = out / ".build.lock"
+            lock.touch()
+            production = external_target / "build-product"
+            production.mkdir()
+            sentinel = production / "config.json"
+            sentinel.write_text("untouched", encoding="utf-8")
+            args = [
+                "make", "--no-print-directory", "-f",
+                str(script.with_name("guest_rust.mk")),
+                "RUSTC=true",
+                "RUST_KERNEL_FLAGS=bad", "RUST_GUEST_FLAGS=bad",
+                f"RUST_RECEIPT_DIR={production}",
+                f"RUST_BUILD_PRODUCT_RECEIPT={sentinel}",
+                f"RUST_CALL_PADDING_RECEIPT={production / 'call-padding.txt'}",
+                f"RUST_FLAGS_RECEIPT={production / 'rust-flags.txt'}",
+                f"RUST_BINUTILS_RECEIPT={production / 'binutils.txt'}",
+                "flags",
+            ]
+            env = dict(os.environ, KERNEL_OUTPUT=kernel.name)
+            # Reject an invocation with no descriptor, and one with an open
+            # descriptor of the right inode but no lock, before any receipt.
+            for invocation in (
+                args,
+                ["sh", "-c", 'exec 9>>"$1"; shift; exec "$@"', "sh", str(lock), *args],
+            ):
+                result = subprocess.run(invocation, cwd=checkout, env=env, capture_output=True, text=True)
+                self.assertNotEqual(result.returncode, 0)
+                self.assertIn("Run build_guest_test.sh", result.stderr)
+                self.assertFalse((out / "build-product").exists())
+            result = subprocess.run(
+                ["sh", "-c", 'exec 9>>"$1"; flock -x 9; shift; exec "$@"',
+                 "sh", str(lock), *args], cwd=checkout, env=env, capture_output=True, text=True,
+            )
+            self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
+            flags = (out / "rust-flags.txt").read_text(encoding="utf-8")
+            for expected in ("--target=x86_64-unknown-none", "cf-protection=branch",
+                             "+harden-sls-ret,+harden-sls-ijmp", "function-return=thunk-extern",
+                             "patchable-function-entry=32,32"):
+                self.assertIn(expected, flags)
+            self.assertNotIn("bad", flags)
+            self.assertEqual(sentinel.read_text(), "untouched")
+            self.assertEqual(list(production.iterdir()), [sentinel])
+            self.assertTrue((out / "build-product/config.json").is_file())
 
     def _check_staged_headers(self, out):
         # A new #include "x.h" in a staged source needs x.h in the copy lists (a5b77617 broke guest_build so).
@@ -234,7 +337,7 @@ class GuestModuleBuildTests(unittest.TestCase):
                 'exit 0\n',
             )
             py_args = scratch / "python3_args.log"
-            write_stub("python3", f'echo "$*" >> "{py_args}"\nexit 0\n')
+            write_stub("python3", f'if [ "$1" = -c ]; then exec "{shutil.which("python3")}" "$@"; fi\necho "$*" >> "{py_args}"\nexit 0\n')
             for tool in ("ar", "nm", "llvm-ar-stub"):
                 write_stub(tool, f'if [ "${{1:-}}" = "--version" ]; then echo "{tool} (stub) 1.0"; fi\nexit 0\n')
             # Like llvm-nm: the first line is the same for every release, the version follows it.
@@ -270,10 +373,19 @@ class GuestModuleBuildTests(unittest.TestCase):
                 self.assertEqual(res.returncode, 0, res.stdout + res.stderr)
                 return [line for line in log_file.read_text(encoding="utf-8").splitlines() if line]
 
+            # A caller-selected compiler name is an opaque pathname.
+            literal_rustc = bin_dir / "rustc$literal\n"
+            literal_rustc.symlink_to(fake_rustc)
+            env["RUSTC"] = str(literal_rustc)
+
             # 1. Cold build runs gcc, all 3 Rust stages, and ld.
             self.assertEqual(
                 run_once(),
                 ["gcc", "rustc:nv_rs_abi", "rustc:nv_rs_core", "rustc:vm_rust_backing", "ld"],
+            )
+            self.assertEqual(
+                (external_target / "vm-module/rust-compiler.txt").read_bytes(),
+                os.fsencode(literal_rustc) + b"\n",
             )
             # The archive step gets the default ar and nm when AR and NM are not set.
             def archive_tools():
@@ -354,6 +466,7 @@ class GuestModuleBuildTests(unittest.TestCase):
             result = subprocess.run(["sh", str(script)], env=env, capture_output=True, text=True)
             self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
             out = external_target / "vm-module"
+            self.assertEqual((out / "fixture.ready").read_text(), "ready")
             for name in ("acpi_power_adapter.c", "acpi_power_adapter.h"):
                 self.assertTrue((out / name).is_file(), f"{name} was not staged")
             makefile = (out / "Makefile").read_text(encoding="utf-8")
@@ -362,13 +475,15 @@ class GuestModuleBuildTests(unittest.TestCase):
             self.assertIn("acpi_power_adapter.o", objects.split())
 
     def test_guest_backing_exports_and_anchors_the_ga10x_power_symbols(self):
-        # acpi_power_adapter.c's CONFIG_ACPI && CONFIG_X86 branch calls two GA10x power hooks
-        # that src/nvidia/kernel/lib.rs answers with -19 in the nv_rs_edu_guest build. The EDU
-        # module links rust_backing.o, not that crate root, so tests/vm/rust_backing.rs must
-        # export both stubs and the ld -r --gc-sections line must keep them with -u anchors.
+        # The EDU module links rust_backing.o, so it needs stubs for the GA10x hooks called by
+        # the adapter's CONFIG_ACPI && CONFIG_X86 branch and -u anchors to retain them.
         script_text = (ROOT / "tools/vm/build_guest_test.sh").read_text(encoding="utf-8")
         backing_text = (ROOT / "tests/vm/rust_backing.rs").read_text(encoding="utf-8")
-        for symbol in ("nv_rs_ga10x_set_power_source", "nv_rs_ga10x_set_aux_power_state"):
+        for symbol in (
+            "nv_rs_ga10x_set_power_source",
+            "nv_rs_ga10x_set_aux_power_state",
+            "nv_rs_ga10x_nvpcf_event",
+        ):
             self.assertIn(f"-u {symbol}", script_text, f"{symbol} has no -u anchor")
             self.assertRegex(
                 backing_text,
