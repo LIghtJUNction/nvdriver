@@ -54,6 +54,17 @@ a new entry starts at SD-26.
 - **Code**: `src/nvidia/src/gpu/fan_cooler/ownership.rs` (`PmuFanOwnership::transition`, `PmuFanOwnership::on_topology_change`, comment `stock divergence SD-30`).
 - **Status**: Open.
 
+### SD-36 — Transport-level `VOLT_RAIL` SET fixed-surface ownership, live `VOLT_SET_VOLTAGE` unretired tracking, and late partial-retirement retention
+
+- **Stock**: 580.178.04 `nv-kernel.o_binary` (SHA256 `5269a23ffba19a17fe16f076463e7ad4151254659441d1711bee6c6221ff6f4b`; `_nv012207rm` `0x941cc4`–`0x941d5d`, `_nv017944rm` `0x94246f`–`0x9424a0`, `_nv060974rm` `0x9c5fbc`–`0x9c5ff0`, `_nv052461rm` `0xa06515`, `_nv052441rm` `0xa07230`–`0xa0729f`, `_nv028625rm` `0x5726f2`, `_nv028653rm` `0x571fc0`–`0x572001`, `_nv013403rm` `0x5735f4`–`0x57363d` / `0x573678`–`0x5736f5` / `0x5737b0`–`0x573818` and length gate `0x5736fc`–`0x573708`, `_nv052433rm` `0xa076fa`–`0xa07709`, `_nv028656rm` `0x571de4` / `0x571dfd` / `0x571e20`–`0x571e41`, `_nv028651rm` `0x571cd0`–`0x571cfa`). In these observed functions, only a reply-wait timeout (`0x65`) with a lookup hit transitions a sequence to untyped phase 3 via `_nv028625rm` (non-`0x65` wait errors at `_nv052441rm` `0xa07230` leave phase 2), with no `0x1e5770` fixed-surface lock (`_nv017944rm` clears `+0xa8` on return) and no per-RPC-kind unretired query for live `0x0e/0x02` (`_nv060974rm`); `_nv013403rm` logs MSGQ message-number and checksum mismatches (`0x5735f4`–`0x57363d`, `0x573678`–`0x5736f5`, `0x5737b0`–`0x573818`) and stores the wire number plus one at `0x5736e7`–`0x5736f5` before the subsequent length gate (`0x5736fc`–`0x573708`), copy, and reply matching/retirement; on the phase-3 path `_nv052433rm` (`0xa076fa`–`0xa07709`) ignores `_nv028653rm`'s return status and calls `_nv028656rm` unconditionally, where `_nv028656rm` clears the sequence entry (`0x571dfd`) unless its PMU-mode guard (`0x571de4`, `0x571e20`–`0x571e41`, matching `_nv028651rm` lookup at `0x571cd0`–`0x571cfa`) rejects when `PMU+0x56c` is set; and `_nv028653rm` ignores command-heap release status.
+- **nvdriver**: `pmu_fbq::Transport` adds `FixedSurface::VoltRailSet` and tracks all cancelled live `0x0e/0x02` sequence IDs via `cancelled_volt_set_mask` (`Transport::has_unretired_voltage_set`, classified from the original outbound request before any wait or copy). Disjointness between `VoltRailSet`, `VoltRailStatus`, and live `0x0e/0x02` relies on the caller-tagging precondition: group `VOLT_RAIL` `CMD_SET` callers must explicitly pass `FixedSurface::VoltRailSet` (an unscoped group timeout leaves the `VoltRailSet` owner unset), and live `0x0e/0x02` callers must remain unscoped (scoping a live `0x0e/0x02` as `VoltRailSet` records both the `VoltRailSet` owner and the `cancelled_volt_set_mask` bit). `Transport::receive()` checks per-element MSGQ framing validity (`message.number == expected && checksum_ok`, independent of the saturating `irregular_messages` counter) before matching or retiring a mutating voltage owner (`VoltRailSet` or live `0x0e/0x02`): an active mutating voltage match refuses with `Err(INVALID_STATE)` before completing `pending`, while a corrupt late frame naming a cancelled mutating voltage owner is never retired or released — inside any `Transport::poll()` waiting pass (memory, queue, reply, or public `wait`, including its post-expiry pass; scope restored on every exit including errors), `receive()` retains the cancelled owner, keeps `ExecuteOutcome::irregular == true` (so `FAN_LOAD`/SD-28 still classifies as `Uncertain`, with no false ACK), and continues draining so clean replies and events (such as unload `DETACHED`) for other waiters complete normally, whereas direct `receive()`, IRQ service, and `try_acquire_*` refuse immediately with `Err(INVALID_STATE)`. Same-object reinit requires expected continuation `next_number` and refuses restarted-at-1 voltage replies. A generic `next_number` reset on `shut_down()` is held independently pending firmware/stock evidence. On clean-framed late reply, `cancelled_mask` clears before `retire()` while fixed voltage surfaces (`VoltRailSet` and `VoltRailStatus`) and live-voltage tracking release only after `retire()` succeeds, so a late partial-retirement failure retains ownership (`VoltRailSet`, `VoltRailStatus`, or live `0x0e/0x02`) and keeps the retained sequence ID reserved in `sequence_in_use()` across 64-sequence wrap. Fan cooler and THERM surfaces release when the cancelled entry is taken, before `retire()`. `has_unretired_voltage_set() == false` does not prove retirement across `shut_down` or a replacement `Transport`, and does not resolve FBQ wire stale-sequence aliases (`+0x14` carries no wire generation/cookie).
+  For any MSGQ frame with a bad checksum, advance the previous expected message number by one after `MSGQ_TAIL` advances successfully. A rejected frame that stays queued leaves the expectation available for its next read. A checksum-valid frame still supplies its wire number for resynchronization.
+- **Why**: Prevent host overwrites of `SS_OFF_VOLT_RAIL_SET` (`0x1e5770`) while a cancelled `VOLT_RAIL` `CMD_SET` remains unretired, prevent a corrupt MSGQ element (whose checksum or sequence number is invalid and whose `+0x14` sequence byte may alias another owner) from falsely completing or retiring a mutating voltage command without aborting unrelated waiting passes (including `execute*` and public `wait`) on that consumed frame, expose exact per-sequence retirement visibility for live `0x0e/0x02` voltage mutations without inferring release from counters, queue movement, or matching GET samples, and avoid clearing fixed-surface (`VoltRailSet`/`VoltRailStatus`) or live-voltage ownership on a failed late retirement while preserving generic reply matching, `FAN_LOAD` irregularity evidence, and `VoltRailStatus` reply validation. Counting a checksum-bad frame only after tail advancement lets a subsequent clean voltage reply match even after corrupted unrelated traffic.
+- **Stock's likely reason**: Guess: stock relies on upper-layer RM serialization rather than transport-level fixed-surface or per-RPC-kind cancellation tracking, and treats MSGQ framing mismatches and queue-tail retirement errors as diagnostic-only.
+- **Suspect it when**: `try_acquire_fixed_surface(VoltRailSet)` or `execute_with_scratch_for_fixed_surface(..., VoltRailSet)` returns `STATE_IN_USE` after a timed-out `VOLT_RAIL` SET, `has_unretired_voltage_set()` remains `true` after a timed-out `0x0e/0x02` SET until a clean-framed late reply retires, direct `Transport::receive()` / `try_acquire_*` / an active mutating voltage `execute*` returns `Err(INVALID_STATE)` on an irregular MSGQ frame (bad checksum or unexpected message number) naming a mutating voltage owner, a waiting `execute*` or `wait()` pass drains a corrupt late voltage frame with `irregular == true` while the voltage owner stays held, or a late retirement with an unreadable queue head or invalid heap offset keeps `VoltRailSet`/`VoltRailStatus`/live-voltage tracking held and its sequence ID reserved while refusing duplicate re-retirement.
+- **Code**: `src/nvidia/src/gpu/pmu_fbq.rs` (`FixedSurface::VoltRailSet`, `Pending::is_mutating_voltage`, `Transport::has_unretired_voltage_set`, `Transport::is_cancelled_mutating_voltage_owner`, `Transport::poll`, `Transport::receive`, `Transport::sequence_in_use`, comments `stock divergence SD-36`).
+- **Status**: Open.
+
 ### SD-54 — GV100 PMGR encoder admission and host routing state
 
 - **Stock**: The 580.178.04 `nv-kernel.o_binary` builds the I²C host group in `_nv060134rm` and `_nv015177rm` selects eligible slots for PMU upload. The SET callbacks `_nv015175rm` and `_nv015176rm` use configured OBJI2C routing, speed flags and registry overrides. `_nv000252rm` dispatches PWR_DEVICE table layouts v1, v2 and v3. The v2 parser `_nv013043rm` accepts additional row descriptors and sensor classes, including translated I²C types `0x30` and `0x4c`. `_nv051512rm` checks the effective PMU subclass capability. `_nv059375rm` resolves the INA3221 selector through the configured GPIO domains, including event `0x800` and dynamically installed routes.
@@ -488,6 +499,17 @@ a new entry starts at SD-26.
   `kernel-open/nvidia-drm/nvidia_rs_drm.c` (`nv_rs_drm_register_gpu`).
 - **Status:** open.
 
+### SD-88: from window class C97E on, the primary plane scans out an imported buffer with one DMA segment
+- **Stock:** on a GPU with video memory, a framebuffer outside it gets no NVKMS surface (580.178.04
+  `nvidia-drm-fb.c:167-169`, `236-238`), and the plane check returns `-EINVAL` (`nvidia-drm-crtc.c:1178-1181`).
+- **nvdriver:** the same refusal up to Ada, and for the cursor plane on every class. From C97E (Blackwell) on, the
+  primary plane shows a dma-buf with one DMA segment by its DMA address.
+- **Why:** the window takes an address there instead of a context DMA, and this path existed before the refusal.
+- **Stock's likely reason:** guess: system memory may not meet the display's bandwidth and latency needs.
+- **Suspect it when:** a Blackwell screen underflows or shows garbage while a compositor shows another GPU's buffers.
+- **Code:** `kernel-open/nvidia-drm/nvidia_rs_drm.c` (`nv_rs_import_scannable`).
+- **Status:** open.
+
 ## RM API objects
 
 ### SD-66: a copied context DMA binds to the memory its handle names in the copy's client
@@ -572,6 +594,18 @@ a new entry starts at SD-26.
   (`release_retained_store`, comment `stock divergence SD-49`), `src/nvidia/src/gpu/ga10x_gsp.rs` (`gsp_after_reset`).
 - **Status:** open.
 
+## VBIOS Fan 2.x admission
+
+### SD-85 — Fan Cooler Table extent is checked before classification
+
+- **Stock**: 580.178.04 `_nv000199rm` dispatches to `_nv013029rm`, which reads entries individually, skips non-cooler types and attempts insertion at each active entry's slot (loop at `0x2b4402`, insertion at `0x2b43f0`).
+- **nvdriver**: Rejects an extent outside the PROM window before inspecting entries. A fully bounded table is confirmed passive at any count when every entry type was read successfully and none is active. A failed PROM read or a table above 32 rows with an active type returns unknown.
+- **Why**: An active prefix cannot establish a valid cooler group from an oversized or truncated declaration. Confirmed passivity suppresses the legacy PWM fallback.
+- **Stock's likely reason**: The stock loop constructs objects as it reads them and can report failures during the walk.
+- **Suspect it when**: A truncated table or an oversized table with an active entry falls back to unclassified fan capability.
+- **Code**: `src/nvidia/src/rmapi/nvml_ctrl.rs` (`PerfGroupTable::fan_coolers_built`).
+- **Status**: Open.
+
 ## PMGR power policy
 
 ### SD-75 — GV100 class 0x29 SET uses initial host policy state
@@ -583,3 +617,35 @@ a new entry starts at SD-26.
 - **Suspect it when**: Policy counts differ after reconfiguration or an extended envelope or GPIO route refuses replay.
 - **Code**: `src/nvidia/src/gpu/gv100_pmu_tables.rs` (`pwr_policy`, `pwr_policy_gpio`, `visit_pmgr_gpio`).
 - **Status**: Open. The full class 0x29 payload matches all three ROM-matched stock captures.
+
+## FIFO and PBDMA
+
+### SD-80: a PBDMA count readback that is a PRI error addresses no PBDMA
+
+- **Stock:** `KernelFifo+0x288` returns `0x2004 & 0xff` before the engine list exists (`_nv040335rm`, 580.178.04
+  `0x0668b860`), so a PRI-error readback such as `0xbadf_5040` gives a count of `0x40`. GM107 and GM108 bind
+  `_nv040334rm`, a constant 2. `_nv028346rm`/`_nv027909rm` access a PBDMA only below the count.
+- **nvdriver:** `fifo::init::clear_pending_pbdma_interrupts` uses the constant 2 on GM107 and GM108 too. On the other
+  chips it reads `0x2004`: a PRI-fault word addresses no PBDMA, and a count above 16 is capped at 16
+  (`mmu::engine_discovery` refuses above 16). The walk also stops at a PBDMA whose `INTR_0` word is a PRI fault.
+  If only `INTR_1` is a PRI fault, it is not written back and the walk goes on. Stock's accessors do not test the words.
+- **Why:** the low byte of an error word is part of the error code, not a count; a walk of `0x40` or `0xff` units would
+  read and write back error words at registers that may not exist.
+- **Stock's likely reason:** guess: stock never expects this register read to fail.
+- **Suspect it when:** a chip's `0x2004` readback is a PRI-fault word and the PBDMA interrupt clear touches no unit, or
+  a chip reports more than 16 PBDMAs and units above 15 are not cleared.
+- **Code:** `src/nvidia/src/fifo/init.rs` (`clear_pending_pbdma_interrupts`).
+- **Status:** open.
+
+## VBIOS BIT token admission
+
+### SD-87 — BIT directory entries with `data_ptr == 0` are skipped
+
+- **Stock**: 580.178.04 `nv-kernel.o_binary` `_nv037435rm` (`0x262690..0x2626a8`) passes a token's raw `data_ptr` straight to `_nv060179rm` -> `_nv000068rm` (`0x24d519..0x24d54e`), which checks `data_ptr + packed_size <= image_size` without testing `data_ptr == 0`.
+- **nvdriver**: Shared `BitDirHeader::find_token` skips a matching entry with `data_ptr == 0` when selecting a payload for a VBIOS slice or a checked PROM consumer. **Why**: Offset `0` of every PCI option ROM is the `0x55 0xaa` ROM header, never a valid BIT token payload; rejecting `0` prevents a zeroed/unpopulated directory pointer from aliasing the ROM header. **Stock's likely reason**: The VBIOS builder is expected to supply a populated pointer. **Suspect it when**: A synthetic or corrupted ROM places a BIT token payload at image offset `0` and both slice and PROM parsers skip it.
+- **Code**: `src/nvidia/src/gpu/rom_bit.rs` (`BitDirHeader::find_token`, comment `Stock divergence SD-87`). **Status**: Open.
+
+### SD-86 — BIT admission requires the full declared token payload
+
+- **Stock**: `_nv037435rm` chooses an unpack format by token size. `_nv000068rm` checks the packed size of that format against the image end.
+- **nvdriver**: `BitDirHeader::find_token` requires the whole declared span to fit. This treats an incomplete declaration as malformed even when the requested slot fits. **Stock's likely reason**: The format reader only needs the bytes it decodes. **Suspect it when**: A usable prefix of a truncated BIT token is skipped. **Code**: `src/nvidia/src/gpu/rom_bit.rs` (`BitDirHeader::find_token`). **Status**: Open.
