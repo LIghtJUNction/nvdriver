@@ -3670,13 +3670,16 @@ fn nvml_client_escapes_and_rm_controls() {
     assert_eq!(ctrl(&mut node, CMD_GPU_GET_FBC_STATS, &mut fbc), 0);
     assert_eq!(fbc, [0u8; 12]);
 
-    // 0x20801813 & 0x20801819 PCIe error counters & throughput
+    // 0x20801813 PEX counters: this node has no engine (no bus-interface object), so no
+    // BAR0 read is possible and the dispatch answers NOT_SUPPORTED instead of a zero
+    // reading; the reply keeps the caller's bytes.
     let mut perr = [0xa5u8; 76];
     assert_eq!(
         ctrl(&mut node, CMD_BUS_GET_PCIE_ERROR_COUNTERS, &mut perr),
-        0
+        0x56
     );
-    assert_eq!(&perr[4..76], &[0u8; 72]);
+    assert_eq!(perr, [0xa5u8; 76]);
+    // 0x20801819 throughput
     let mut ptp = [0xa5u8; 32];
     assert_eq!(ctrl(&mut node, CMD_BUS_GET_PCIE_THROUGHPUT, &mut ptp), 0);
     assert_eq!(&ptp[4..32], &[0u8; 28]);
@@ -7169,6 +7172,7 @@ fn wave9_r620_resized_controls_and_multigen_gsp_ucode_names() {
             ctxdma_flags: 0,
             ctxdma_offset: 0,
             ctxdma_limit: 0,
+            ctxdma_memory_id: 0,
             is_notifier: false,
         })
         .unwrap();
@@ -7193,6 +7197,7 @@ fn wave9_r620_resized_controls_and_multigen_gsp_ucode_names() {
             ctxdma_flags: 0,
             ctxdma_offset: 0,
             ctxdma_limit: 0,
+            ctxdma_memory_id: 0,
             is_notifier: false,
         })
         .unwrap();
@@ -7232,6 +7237,7 @@ fn wave9_r620_resized_controls_and_multigen_gsp_ucode_names() {
             ctxdma_flags: 0,
             ctxdma_offset: 0,
             ctxdma_limit: 0,
+            ctxdma_memory_id: 0,
             is_notifier: false,
         })
         .unwrap();
@@ -8397,6 +8403,7 @@ fn gsp_forwarded_subdevice_answers_host_side_fabric_probe() {
             ctxdma_flags: 0,
             ctxdma_offset: 0,
             ctxdma_limit: 0,
+            ctxdma_memory_id: 0,
             is_notifier: false,
         })
         .unwrap();
@@ -8421,6 +8428,7 @@ fn gsp_forwarded_subdevice_answers_host_side_fabric_probe() {
             ctxdma_flags: 0,
             ctxdma_offset: 0,
             ctxdma_limit: 0,
+            ctxdma_memory_id: 0,
             is_notifier: false,
         })
         .unwrap();
@@ -8482,6 +8490,7 @@ fn gsp_forwarded_subdevice_answers_host_side_fabric_probe() {
             ctxdma_flags: 0,
             ctxdma_offset: 0,
             ctxdma_limit: 0,
+            ctxdma_memory_id: 0,
             is_notifier: false,
         })
         .unwrap();
@@ -12167,6 +12176,7 @@ fn first_subdevice_for_gpu_matches_gpu_id_zero_exactly() {
             ctxdma_flags: 0,
             ctxdma_offset: 0,
             ctxdma_limit: 0,
+            ctxdma_memory_id: 0,
             is_notifier: false,
         })
         .unwrap();
@@ -12202,6 +12212,7 @@ fn first_subdevice_for_gpu_matches_gpu_id_zero_exactly() {
             ctxdma_flags: 0,
             ctxdma_offset: 0,
             ctxdma_limit: 0,
+            ctxdma_memory_id: 0,
             is_notifier: false,
         })
         .unwrap();
@@ -27418,6 +27429,7 @@ fn host_side_control_resolves_a_classes_only_device_and_subdevice() {
                 ctxdma_flags: 0,
                 ctxdma_offset: 0,
                 ctxdma_limit: 0,
+                ctxdma_memory_id: 0,
                 is_notifier: false,
                 resource_locks: [0; 3],
             })
