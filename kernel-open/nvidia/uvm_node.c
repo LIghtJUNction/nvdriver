@@ -5,6 +5,7 @@
 #include <linux/dma-mapping.h>
 #include <linux/file.h>
 #include <linux/fs.h>
+#include <linux/log2.h>
 #include <linux/miscdevice.h>
 #include <linux/version.h>
 #include <linux/mm.h>
@@ -37,7 +38,9 @@ struct nv_rs_external_map_diagnostic {
 #define NV_RS_WARN_NOTHING_TO_DO 0x00010006
 
 extern size_t nv_rs_uvm_file_size(void);
+extern void nv_rs_uvm_set_module_config(u32 bits);
 extern size_t nv_rs_uvm_file_align(void);
+extern const void *nv_rs_uvm_file_template(void);
 extern int nv_rs_uvm_file_init(void *file);
 extern int nv_rs_uvm_route_size(u32 command, size_t *size);
 extern int nv_rs_uvm_route_status_offset(u32 command, size_t *offset);
@@ -49,7 +52,7 @@ extern int nv_rs_uvm_file_ioctl(void *file, u32 command, u8 *block, size_t lengt
 extern int nv_rs_uvm_file_tools_copy(void *file, u32 command, u8 *block, size_t length);
 extern int nv_rs_uvm_file_mmap(void *file, void *vma, u64 start, u64 end,
                                u64 offset, bool shared_rw, bool same_mm);
-extern void nv_rs_uvm_file_vma_closed(void *file, u64 start);
+extern void nv_rs_uvm_file_vma_closed(void *file, u64 start, bool exiting);
 extern void nv_rs_uvm_file_release(void *file);
 extern void nv_rs_uvm_node_cleanup(void);
 extern void nv_rs_uvm_retire_gpu_page_trees(struct device *dev);
@@ -78,12 +81,39 @@ void nv_rs_rmapi_node_unlock(void);
 bool nv_rs_uvm_drain_deferred_work(void);
 extern void nv_rs_uvm_queue_backing_reclaim(bool retry);
 
+/* Both locks, in the order above. A managed mmap can hold nv_rs_uvm_lock for seconds, so wait for it without
+ * the RM node lock: holding that one meanwhile would stop every RM ioctl of every process. After a few lost
+ * races, wait with it held so that the caller always gets through. */
+static int nv_rs_uvm_lock_with_node(bool interruptible)
+{
+    u32 tries;
+
+    for (tries = 0; tries < 8; tries++) {
+        nv_rs_rmapi_node_lock();
+        if (mutex_trylock(&nv_rs_uvm_lock))
+            return 0;
+        nv_rs_rmapi_node_unlock();
+        if (!interruptible)
+            mutex_lock(&nv_rs_uvm_lock);
+        else if (mutex_lock_interruptible(&nv_rs_uvm_lock))
+            return -ERESTARTSYS;
+        mutex_unlock(&nv_rs_uvm_lock);
+    }
+    nv_rs_rmapi_node_lock();
+    if (!interruptible) {
+        mutex_lock(&nv_rs_uvm_lock);
+    } else if (mutex_lock_interruptible(&nv_rs_uvm_lock)) {
+        nv_rs_rmapi_node_unlock();
+        return -ERESTARTSYS;
+    }
+    return 0;
+}
+
 bool nv_rs_uvm_drain_deferred_work(void)
 {
     bool pending;
 
-    nv_rs_rmapi_node_lock();
-    mutex_lock(&nv_rs_uvm_lock);
+    nv_rs_uvm_lock_with_node(false);
     pending = nv_rs_uvm_drain_deferred_frees();
     mutex_unlock(&nv_rs_uvm_lock);
     nv_rs_rmapi_node_unlock();
@@ -151,6 +181,7 @@ void nv_rs_uvm_zero64_batch_for_dev(void *dev_ptr, void *cpu_ptr, u64 dma_addr,
                                     bool coherent, u32 first_offset, u32 count);
 void nv_rs_uvm_write32(void *cpu_ptr, u32 offset, u32 val);
 int nv_rs_uvm_insert_page(void *vma_ptr, u64 addr, void *cpu_ptr);
+int nv_rs_uvm_alloc_insert_pages(void *vma_ptr, u64 addr, void **cpu_out, u32 count);
 void *nv_rs_uvm_kvzalloc(size_t size);
 void nv_rs_uvm_kvfree(void *ptr);
 void nv_rs_uvm_cond_resched(void);
@@ -734,12 +765,8 @@ void nv_rs_uvm_zero64_batch_for_dev(void *dev_ptr, void *cpu_ptr, u64 dma_addr,
                                     first_offset, NULL, count);
 }
 
-int nv_rs_uvm_insert_page(void *vma_ptr, u64 addr, void *cpu_ptr)
+static void nv_rs_uvm_preset_dirty(struct vm_area_struct *vma)
 {
-    struct vm_area_struct *vma = vma_ptr;
-    struct page *page;
-    if (!vma || !cpu_ptr)
-        return -EINVAL;
 #ifdef CONFIG_X86
     /* Pre-set hardware _PAGE_DIRTY on writable anonymous UVM CPU PTEs (safe: _PAGE_RW is set
      * so x86 pfn_pte shadow-stack checks pass, and alloc_page() has mapping == NULL) to avoid
@@ -753,8 +780,78 @@ int nv_rs_uvm_insert_page(void *vma_ptr, u64 addr, void *cpu_ptr)
                        __pgprot(pgprot_val(cur_prot) | _PAGE_DIRTY));
     }
 #endif
+}
+
+int nv_rs_uvm_insert_page(void *vma_ptr, u64 addr, void *cpu_ptr)
+{
+    struct vm_area_struct *vma = vma_ptr;
+    struct page *page;
+    if (!vma || !cpu_ptr)
+        return -EINVAL;
+    nv_rs_uvm_preset_dirty(vma);
     page = virt_to_page(cpu_ptr);
     return vm_insert_page(vma, (unsigned long)addr, page);
+}
+
+/* Most pages one nv_rs_uvm_alloc_insert_pages call takes (the Rust caller's chunk). */
+#define NV_RS_UVM_INSERT_BATCH 64u
+
+/* Up to this size a mapping is filled from single pages: they come from the per-CPU lists, while splitting
+ * blocks and merging them again costs more than it saves (measured on a TU102 at 2 and 4 MiB; blocks win at 16). */
+#define NV_RS_UVM_SINGLE_PAGES_MAX (8ul << 20)
+
+/* `count` zeroed order-0 pages into cpu_out (all NULL on entry), inserted at `addr`. A mapping over
+ * NV_RS_UVM_SINGLE_PAGES_MAX takes high-order blocks. They are split, so each page is freed on its own by
+ * nv_rs_uvm_free_pt_page(); a block that is not free at once is not waited for (no reclaim or compaction),
+ * a smaller one is taken. On error the pages already in cpu_out stay the caller's. */
+int nv_rs_uvm_alloc_insert_pages(void *vma_ptr, u64 addr, void **cpu_out, u32 count)
+{
+    struct vm_area_struct *vma = vma_ptr;
+    struct page *pages[NV_RS_UVM_INSERT_BATCH];
+    bool blocks;
+    u32 done = 0, i;
+
+    if (!vma || !cpu_out || !count || count > NV_RS_UVM_INSERT_BATCH)
+        return -EINVAL;
+    blocks = vma->vm_end - vma->vm_start > NV_RS_UVM_SINGLE_PAGES_MAX;
+    while (done < count) {
+        unsigned int order = blocks ? ilog2(count - done) : 0;
+        struct page *head = NULL;
+
+        for (; order > 0; order--) {
+            head = alloc_pages(((GFP_KERNEL_ACCOUNT | __GFP_ZERO) & ~__GFP_DIRECT_RECLAIM) | __GFP_NOWARN,
+                               order);
+            if (head) {
+                split_page(head, order);
+                break;
+            }
+        }
+        if (!head)
+            head = alloc_page(GFP_KERNEL_ACCOUNT | __GFP_ZERO);
+        if (!head)
+            return -ENOMEM;
+        for (i = 0; i < (1u << order); i++, done++) {
+            pages[done] = head + i;
+            cpu_out[done] = page_address(head + i);
+        }
+    }
+    nv_rs_uvm_preset_dirty(vma);
+#ifdef NV_RS_HAVE_VM_INSERT_PAGES
+    {
+        unsigned long remaining = count;
+        int rc = vm_insert_pages(vma, (unsigned long)addr, pages, &remaining);
+
+        return rc ? rc : remaining ? -EAGAIN : 0;
+    }
+#else
+    for (i = 0; i < count; i++) {
+        int rc = vm_insert_page(vma, (unsigned long)addr + i * PAGE_SIZE, pages[i]);
+
+        if (rc)
+            return rc;
+    }
+    return 0;
+#endif
 }
 
 struct nv_rs_uvm_handle {
@@ -772,11 +869,12 @@ static int nv_rs_uvm_open(struct inode *inode, struct file *file)
     handle = kzalloc(sizeof(*handle), GFP_KERNEL_ACCOUNT);
     if (!handle)
         return -ENOMEM;
-    handle->state = kvzalloc(nv_rs_uvm_file_size(), GFP_KERNEL_ACCOUNT);
+    handle->state = kvmalloc(nv_rs_uvm_file_size(), GFP_KERNEL_ACCOUNT);
     if (!handle->state) {
         kfree(handle);
         return -ENOMEM;
     }
+    memcpy(handle->state, nv_rs_uvm_file_template(), nv_rs_uvm_file_size());
     nv_rs_rmapi_node_lock();
     err = nv_rs_uvm_file_init(handle->state);
     nv_rs_rmapi_node_unlock();
@@ -795,8 +893,7 @@ static int nv_rs_uvm_release(struct inode *inode, struct file *file)
     (void)inode;
     if (!handle)
         return 0;
-    nv_rs_rmapi_node_lock();
-    mutex_lock(&nv_rs_uvm_lock);
+    nv_rs_uvm_lock_with_node(false);
     nv_rs_uvm_file_release(handle->state);
     mutex_unlock(&nv_rs_uvm_lock);
     nv_rs_rmapi_node_unlock();
@@ -954,11 +1051,8 @@ static long nv_rs_uvm_ioctl(struct file *file, unsigned int cmd, unsigned long a
         }
     }
     need_rm_lock = nv_rs_uvm_cmd_needs_rm_lock(cmd);
-    if (need_rm_lock)
-        nv_rs_rmapi_node_lock();
-    if (mutex_lock_interruptible(&nv_rs_uvm_lock)) {
-        if (need_rm_lock)
-            nv_rs_rmapi_node_unlock();
+    rc = need_rm_lock ? nv_rs_uvm_lock_with_node(true) : mutex_lock_interruptible(&nv_rs_uvm_lock);
+    if (rc) {
         if (target_file)
             fput(target_file);
         if (buf != stack_buf)
@@ -1028,7 +1122,9 @@ static void nv_rs_uvm_vma_close(struct vm_area_struct *vma)
     if (!handle)
         return;
     mutex_lock(&nv_rs_uvm_lock);
-    nv_rs_uvm_file_vma_closed(handle->state, (u64)vma->vm_start);
+    /* mm_users is 0 in exit_mmap() of a dying process */
+    nv_rs_uvm_file_vma_closed(handle->state, (u64)vma->vm_start,
+                              atomic_read(&vma->vm_mm->mm_users) == 0);
     mutex_unlock(&nv_rs_uvm_lock);
 }
 
@@ -1106,12 +1202,57 @@ MODULE_PARM_DESC(uvm_sysfs_compat,
                  "Expose /sys/module/nvidia_uvm for built-in UVM when nvidia_rs owns major 195 (default 1; set 0 to disable)");
 static bool nv_rs_sysfs_nvidia_uvm_linked;
 
+/*
+ * The stock open module's switches for the VA space's mm and HMM (OGKM 615.71.09 uvm_va_space_mm.c:159,
+ * uvm_hmm.c:29), same names, types and defaults, so a modprobe.d line written for stock loads unchanged. They count
+ * only with a 6xx driver profile, and only for what the kernel side implements (uvm_node.rs: HMM_SUPPORT); while
+ * that is nothing, a non-default value is accepted and reported as having no effect (nv_rs_uvm_node_init).
+ */
+static int uvm_enable_va_space_mm = 1;
+module_param(uvm_enable_va_space_mm, int, 0444);
+MODULE_PARM_DESC(uvm_enable_va_space_mm,
+                 "Set to 0 to disable UVM from using mmu_notifiers to create an association between a UVM VA space "
+                 "and a process. This will also disable pageable memory access via either ATS or HMM.");
+static bool uvm_disable_hmm;
+module_param(uvm_disable_hmm, bool, 0444);
+MODULE_PARM_DESC(uvm_disable_hmm, "Force-disable HMM functionality in the UVM driver. Default: false.");
+
+/* ModuleConfig bits (nv_rs_core::uvm::va_space). */
+#define NV_RS_UVM_CFG_MMU_NOTIFIERS      0x1u
+#define NV_RS_UVM_CFG_CONFIG_HMM         0x2u
+#define NV_RS_UVM_CFG_ENABLE_VA_SPACE_MM 0x4u
+#define NV_RS_UVM_CFG_DISABLE_HMM        0x8u
+
+static u32 nv_rs_uvm_module_config(void)
+{
+    u32 bits = 0;
+
+    /* UVM_CAN_USE_MMU_NOTIFIERS() (uvm_linux.h:121-125) */
+    if (IS_ENABLED(CONFIG_MMU_NOTIFIER))
+        bits |= NV_RS_UVM_CFG_MMU_NOTIFIERS;
+    /* UVM_IS_CONFIG_HMM() (uvm_linux.h:90-94); migrate_device_range() probed by kernel-open/compat_probes.mk */
+#if defined(CONFIG_HMM_MIRROR) && defined(CONFIG_DEVICE_PRIVATE) && defined(NV_RS_HAVE_MIGRATE_DEVICE_RANGE)
+    bits |= NV_RS_UVM_CFG_CONFIG_HMM;
+#endif
+    if (uvm_enable_va_space_mm)
+        bits |= NV_RS_UVM_CFG_ENABLE_VA_SPACE_MM;
+    if (uvm_disable_hmm)
+        bits |= NV_RS_UVM_CFG_DISABLE_HMM;
+    return bits;
+}
+
 int nv_rs_uvm_node_init(void)
 {
     struct kobject *module = &THIS_MODULE->mkobj.kobj;
     int status;
 
     nv_rs_uvm_device.mode = nv_rs_device_file_initial_mode();
+    nv_rs_uvm_set_module_config(nv_rs_uvm_module_config());
+    /* no HMM step reads the switches yet (HMM_SUPPORT): say so rather than ignore a non-default value */
+    if (uvm_enable_va_space_mm != 1 || uvm_disable_hmm)
+        pr_notice("nvidia_rs: UVM: uvm_enable_va_space_mm=%d uvm_disable_hmm=%d accepted as the stock module's "
+                  "switches; no effect until the VA space's mm and HMM are implemented\n",
+                  uvm_enable_va_space_mm, (int)uvm_disable_hmm);
     status = misc_register(&nv_rs_uvm_device);
 
     if (status)

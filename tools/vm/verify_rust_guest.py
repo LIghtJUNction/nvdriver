@@ -94,6 +94,16 @@ def main(argv=None):
     checks["no_bare_indirect_branch_under_retpoline"] = not retpoline or not re.search(
         mnemonic + r"(?:callq?|jmpq?)\s+\*", assembly
     )
+    if options & {"CONFIG_SLS=y", "CONFIG_MITIGATION_SLS=y"}:
+        # Later target-feature entries can disable an earlier hardening flag.
+        features = {}
+        for group in re.findall(r"(?:^|\s)-C\s*target-feature=([^\s]+)", flags):
+            for flag in group.split(","):
+                if flag.startswith(("+", "-")):
+                    features[flag[1:]] = flag[0] == "+"
+        checks["target_kernel_sls_flags"] = all(
+            features.get(name) for name in ("harden-sls-ret", "harden-sls-ijmp")
+        )
     d = {
         "passed": all(checks.values()),
         "checks": checks,

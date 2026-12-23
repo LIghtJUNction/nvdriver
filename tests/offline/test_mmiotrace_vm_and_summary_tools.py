@@ -237,6 +237,13 @@ class TestVmTools(unittest.TestCase):
                         resolve.assert_called_with("recorded-compiler")
 
                 # The target kernel, not the host, determines mitigation requirements.
+                for option in ("CONFIG_SLS", "CONFIG_MITIGATION_SLS"):
+                    config.write_text(f"{option}=y\n")
+                    both = "-C target-feature=+harden-sls-ret,+harden-sls-ijmp"
+                    for flags, rc in (("", 1), ("-Ctarget-feature=+harden-sls-ret", 1),
+                                      (both, 0), (both + " -Ctarget-feature=-harden-sls-ijmp", 1)):
+                        with self.subTest(option=option, flags=flags):
+                            self.assertEqual(mod.main([f"--build-flags={flags}"]), rc)
                 config.write_text("CONFIG_X86_KERNEL_IBT=y\n")
                 self.assertEqual(mod.main([f"--build-flags={override_flags}"]), 1)
                 report = json.loads((root / "reports/vm-rust-object-validation.json").read_text())

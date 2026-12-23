@@ -18,8 +18,8 @@ use nv_rs_core::uvm::replayable_faults::{CoalescedFault, FaultMapResult, FaultPa
 use nv_rs_core::uvm::status;
 use nv_rs_core::uvm::va_space::{
     Backend, ChannelInfo, ChannelResource, ChannelStop, Environment, ExternalHostMapFailure,
-    GpuProperties, KernelFile, ManagedUnmapReason, Protection, QuarantineOutcome, RmUserObject,
-    TreeHold, UnmapOutcome, Vma, FILE_CHANNELS, FILE_RANGES,
+    GpuProperties, HmmSupport, KernelFile, ManagedUnmapReason, ModuleConfig, Protection, QuarantineOutcome,
+    RmUserObject, TreeHold, UnmapOutcome, Vma, FILE_CHANNELS, FILE_RANGES,
 };
 use nv_rs_core::uvm::{mmu_v2, mmu_v3, tools};
 
@@ -79,6 +79,12 @@ unsafe extern "C" {
     );
     fn nv_rs_uvm_write32(cpu_ptr: *mut c_void, offset: u32, val: u32);
     fn nv_rs_uvm_insert_page(vma: *mut c_void, addr: u64, cpu_ptr: *mut c_void) -> i32;
+    fn nv_rs_uvm_alloc_insert_pages(
+        vma: *mut c_void,
+        addr: u64,
+        cpu_out: *mut *mut c_void,
+        count: u32,
+    ) -> i32;
     fn nv_rs_uvm_kvzalloc(size: usize) -> *mut c_void;
     fn nv_rs_uvm_kvfree(ptr: *mut c_void);
     fn nv_rs_uvm_cond_resched();
@@ -2543,6 +2549,8 @@ fn v3_tables(_gpu_id: u32) -> bool {
 static mut PAGE_TREES: KernelVec<SysmemPageTree> = KernelVec::new();
 static mut PT_DMA_SCRATCH: [u64; 512] = [0; 512];
 static mut PENDING_TREE_RETRY_CURSOR: usize = 0;
+/// Pages per `nv_rs_uvm_alloc_insert_pages` call (`NV_RS_UVM_INSERT_BATCH` in uvm_node.c).
+const MANAGED_INSERT_BATCH: usize = 64;
 const PENDING_TREE_RETRY_BATCH: usize = 8;
 
 /// Owner of a kept page tree or semaphore pool once its file is gone (`nv_rs_uvm_file_release`): no file has this
@@ -3534,6 +3542,32 @@ impl KernelUvmBackend {
 }
 
 impl Backend for KernelUvmBackend {
+    fn table<T: 'static>(
+        &mut self,
+        len: usize,
+        fill: impl Fn() -> T,
+    ) -> Option<&'static mut [T]> {
+        let bytes = len.checked_mul(mem::size_of::<T>())?;
+        // SAFETY: a `GFP_KERNEL_ACCOUNT` allocation; UVM file operations hold mutexes only.
+        let table = unsafe { nv_rs_uvm_kvzalloc(bytes) }.cast::<T>();
+        if table.is_null() {
+            return None;
+        }
+        for i in 0..len {
+            // black_box on the index: keep the fill a loop, not a `memset` or `memcpy` call the
+            // kernel audit rejects. `fill` builds each entry in place.
+            // SAFETY: `i < len` entries fit the allocation, which is aligned for any kernel type.
+            unsafe { table.add(core::hint::black_box(i)).write(fill()) };
+        }
+        // SAFETY: `len` initialized entries that nothing else refers to until `free_table`.
+        Some(unsafe { slice::from_raw_parts_mut(table, len) })
+    }
+
+    fn free_table<T: 'static>(&mut self, table: &'static mut [T]) {
+        // SAFETY: `table` is what `table` returned, and the caller gave up its only reference.
+        unsafe { nv_rs_uvm_kvfree(table.as_mut_ptr().cast()) };
+    }
+
     fn retain_gpu(
         &mut self,
         uuid: &[u8; 16],
@@ -4583,45 +4617,46 @@ impl Backend for KernelUvmBackend {
         {
             // SAFETY: caller holds `nv_rs_uvm_lock`; borrow ends before `rollback_managed_map_cpu_gpu`.
             let trees = unsafe { &mut *ptr::addr_of_mut!(PAGE_TREES) };
-            for i in 0..pages {
-                if (i & 0x3ff) == 0x3ff {
-                    unsafe { nv_rs_uvm_cond_resched() };
-                }
-                let mut phys = 0u64;
-                let mut cpu: *mut c_void = ptr::null_mut();
-                if unsafe { nv_rs_uvm_alloc_pt_page(&mut phys, &mut cpu) } != 0 {
-                    failed = true;
-                    break;
-                }
-                unsafe { ptr::write(ptr_array.add(i), cpu) };
-                allocated = i + 1;
-                let va = base + (i as u64) * PAGE_4K;
-                if unsafe { nv_rs_uvm_insert_page(vma, va, cpu) } != 0 {
-                    failed = true;
-                    break;
-                }
-                for tree in trees.iter_mut() {
-                    if takes_eager_managed_mappings(tree, owner) {
-                        let dma = unsafe { nv_rs_uvm_cpu_to_dma(tree.gpu_id, cpu) };
-                        if dma == 0 {
-                            failed = true;
-                            break;
-                        }
-                        mapped_any_gpu = true;
-                        if !tree.map_page_4k_in(
-                            va,
-                            dma,
-                            Protection::ReadWriteAtomic,
-                            false,
-                            SplitTlb::TryLock,
-                        ) {
-                            failed = true;
-                            break;
+            // Allocation and CPU insertion go a chunk at a time; GPU PTEs stay one per page.
+            while allocated < pages && !failed {
+                unsafe { nv_rs_uvm_cond_resched() };
+                let first = allocated;
+                let n = (pages - first).min(MANAGED_INSERT_BATCH);
+                // SAFETY: `first + n <= pages`, the zeroed array's length.
+                let rc = unsafe {
+                    nv_rs_uvm_alloc_insert_pages(
+                        vma,
+                        base + (first as u64) * PAGE_4K,
+                        ptr_array.add(first),
+                        n as u32,
+                    )
+                };
+                // a failed chunk may have filled some entries; the rollback skips the null ones
+                allocated = first + n;
+                failed = rc != 0;
+                for i in first..allocated {
+                    let cpu = unsafe { ptr::read(ptr_array.add(i)) };
+                    let va = base + (i as u64) * PAGE_4K;
+                    for tree in trees.iter_mut() {
+                        if !failed && takes_eager_managed_mappings(tree, owner) {
+                            let dma = unsafe { nv_rs_uvm_cpu_to_dma(tree.gpu_id, cpu) };
+                            if dma == 0 {
+                                failed = true;
+                                break;
+                            }
+                            mapped_any_gpu = true;
+                            failed = !tree.map_page_4k_in(
+                                va,
+                                dma,
+                                Protection::ReadWriteAtomic,
+                                false,
+                                SplitTlb::TryLock,
+                            );
                         }
                     }
-                }
-                if failed {
-                    break;
+                    if failed {
+                        break;
+                    }
                 }
             }
         }
@@ -5445,6 +5480,35 @@ mod r620_table {
     pub(super) fn va_space_gone(_: u32, _: u64) {}
 }
 
+/// The kernel configuration and stock module parameters `uvm_node.c` reported at load
+/// ([`ModuleConfig::from_bits`]); 0 until then.
+static MODULE_CONFIG: core::sync::atomic::AtomicU32 = core::sync::atomic::AtomicU32::new(0);
+
+/// The HMM steps of `reports/hmm-rea/README.md` §6 this kernel side implements. Neither H2 (the VA
+/// space's mm) nor H3 (GPU faults on pageable addresses) is here yet, so every VA space keeps the
+/// 580.178.04 behaviour (`UVM_PAGEABLE_MEM_ACCESS` 0, `UVM_MM_INITIALIZE` `NV_WARN_NOTHING_TO_DO`)
+/// whatever the profile and kernel would give stock; each step switches its half on here. Until then the stock
+/// switches `uvm_enable_va_space_mm` and `uvm_disable_hmm` are accepted (a modprobe.d line written for stock loads)
+/// and have no effect, which `uvm_node.c` reports for a non-default value.
+const HMM_SUPPORT: HmmSupport = HmmSupport::NONE;
+
+/// Called once by `nv_rs_uvm_node_init` before the device node exists: the `ModuleConfig` bits.
+#[unsafe(no_mangle)]
+pub extern "C" fn nv_rs_uvm_set_module_config(bits: u32) {
+    MODULE_CONFIG.store(bits, core::sync::atomic::Ordering::Release);
+}
+
+/// The environment of every UVM request: what the stock module of the active release has on this
+/// kernel with these parameters ([`Environment::stock`]; 580.178.04 without a driver profile),
+/// limited to [`HMM_SUPPORT`].
+fn environment() -> Environment {
+    let config = ModuleConfig::from_bits(
+        MODULE_CONFIG.load(core::sync::atomic::Ordering::Acquire),
+        nv_rs_core::profile::active().is_some(),
+    );
+    Environment::stock(config).limited_to(HMM_SUPPORT)
+}
+
 #[unsafe(no_mangle)]
 pub extern "C" fn nv_rs_uvm_file_size() -> usize {
     mem::size_of::<UvmFile>()
@@ -5455,19 +5519,20 @@ pub extern "C" fn nv_rs_uvm_file_align() -> usize {
     mem::align_of::<UvmFile>()
 }
 
+/// The initial contents of a `UvmFile`, `nv_rs_uvm_file_size()` bytes. Its tables are allocated on first use.
+#[unsafe(no_mangle)]
+pub extern "C" fn nv_rs_uvm_file_template() -> *const UvmFile {
+    ptr::addr_of!(EMPTY)
+}
+
 /// # Safety
-/// `file` is exclusive writable storage of `nv_rs_uvm_file_size()` bytes; caller holds
+/// `file` is an exclusive copy of `nv_rs_uvm_file_template()`; caller holds
 /// `nv_rs_rmapi_node_lock()` so the process's negotiated RM version can be latched once.
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn nv_rs_uvm_file_init(file: *mut UvmFile) -> i32 {
     unsafe {
         if !valid(file) {
             return EINVAL;
-        }
-        let src = ptr::addr_of!(EMPTY).cast::<mem::MaybeUninit<u8>>();
-        let dst = file.cast::<mem::MaybeUninit<u8>>();
-        for i in 0..mem::size_of::<UvmFile>() {
-            ptr::write_volatile(dst.add(i), ptr::read_volatile(src.add(i)));
         }
         #[cfg(not(nv_rs_edu_guest))]
         let pid = {
@@ -5617,7 +5682,7 @@ pub unsafe extern "C" fn nv_rs_uvm_file_ioctl(
             match (&mut *file).ioctl(
                 &Environment {
                     client_abi: client_abi(),
-                    ..Environment::PROPRIETARY_BUILD
+                    ..environment()
                 },
                 &mut backend,
                 command,
@@ -5822,7 +5887,7 @@ pub unsafe extern "C" fn nv_rs_uvm_file_mmap(
             shared_rw,
             same_mm,
         };
-        let rc = match (&mut *file).mmap(&Environment::PROPRIETARY_BUILD, &mut backend, &desc) {
+        let rc = match (&mut *file).mmap(&environment(), &mut backend, &desc) {
             Ok(rc) => rc,
             Err(_) => EOPNOTSUPP,
         };
@@ -5835,14 +5900,14 @@ pub unsafe extern "C" fn nv_rs_uvm_file_mmap(
 /// # Safety
 /// `file` was initialized.
 #[unsafe(no_mangle)]
-pub unsafe extern "C" fn nv_rs_uvm_file_vma_closed(file: *mut UvmFile, start: u64) {
+pub unsafe extern "C" fn nv_rs_uvm_file_vma_closed(file: *mut UvmFile, start: u64, exiting: bool) {
     unsafe {
         if !valid(file) {
             return;
         }
         *ptr::addr_of_mut!(CURRENT_UVM_FILE) = file as usize;
         let mut backend = KernelUvmBackend::default();
-        (&mut *file).vma_closed(&mut backend, start);
+        (&mut *file).vma_closed(&mut backend, start, exiting);
         *ptr::addr_of_mut!(CURRENT_UVM_FILE) = 0;
     }
 }
@@ -6113,6 +6178,25 @@ fn retire_page_trees(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// HMM H1 end to end: whatever `uvm_node.c` reports (every ModuleConfig bit, `nv_rs_uvm_set_module_config`) and
+    /// whether a driver profile is active, [`environment`] keeps the 580.178.04 behaviour (no VA-space mm, no pageable
+    /// access) while no HMM step is implemented, and is exactly the stock mapping limited to that.
+    #[test]
+    fn environment_keeps_the_580_behaviour_while_no_hmm_step_is_implemented() {
+        for profile in [None, Some(0)] {
+            nv_rs_core::profile::select(profile);
+            for bits in 0..16 {
+                nv_rs_uvm_set_module_config(bits);
+                let env = environment();
+                assert!(!env.va_space_mm && !env.pageable_memory, "profile {profile:?} bits {bits:#x}");
+                let config = ModuleConfig::from_bits(bits, nv_rs_core::profile::active().is_some());
+                assert_eq!(env, Environment::stock(config).limited_to(HmmSupport::NONE));
+            }
+        }
+        nv_rs_core::profile::select(None);
+        nv_rs_uvm_set_module_config(0);
+    }
 
     std::thread_local! {
         static PT_ALLOC_OOM: core::cell::Cell<bool> = const { core::cell::Cell::new(false) };
@@ -7946,6 +8030,18 @@ mod tests {
             "unconfirmed flush cleared pending backing"
         );
         assert!(retry);
+    }
+
+    #[test]
+    fn a_file_table_is_filled_and_an_allocation_failure_gives_none() {
+        let mut backend = KernelUvmBackend::default();
+        {
+            let _oom = crate::kernel_vec::test_oom::FailAfterGuard::fail_after(0);
+            assert!(backend.table(4, || 7u64).is_none());
+        }
+        let table = backend.table(16384, || Some(7u64)).unwrap();
+        assert!(table.len() == 16384 && table.iter().all(|entry| *entry == Some(7)));
+        backend.free_table(table);
     }
 
     static mut FILE_CLOSE_FIXTURE: UvmFile = UvmFile::new();
@@ -10202,6 +10298,95 @@ mod tests {
         let freed = unsafe { (*ptr::addr_of!(MANAGED_RANGES)).as_slice()[slot_idx] };
         assert!(!freed.pending_free && freed.cpu_pages.is_null());
         assert!(!TLB_FLUSH_PENDING.load(core::sync::atomic::Ordering::Acquire));
+    }
+
+    #[test]
+    fn managed_map_allocates_in_chunks_and_rolls_back_a_partial_chunk() {
+        unsafe extern "C" {
+            static mut test_uvm_insert_calls: u32;
+            static mut test_uvm_insert_fail_call: u32;
+        }
+        let page_trees = PageTreesTestGuard::lock();
+        const OWNER: usize = 0x77a;
+        const GPU_TU106: u32 = 0x0000_2904;
+        const PAGES: u64 = 130;
+        let base = 0x0000_7fd5_8800_0000u64;
+
+        let mut tree = SysmemPageTree::new();
+        tree.active = true;
+        tree.token = 0x111;
+        tree.gpu_id = GPU_TU106;
+        tree.owner = OWNER;
+        assert_eq!(tree.alloc_page(0), Some(0));
+        page_trees.push(tree);
+        let _fb = EagerFaultBufferGuard::set(GPU_TU106, false);
+        TLB_FLUSH_OK.with(|ok| ok.set(true));
+
+        let pte = |va: u64| {
+            // SAFETY: serialized under `PageTreesTestGuard`.
+            let tree = unsafe { &(*ptr::addr_of!(PAGE_TREES)).as_slice()[0] };
+            let (p0, i0) = tree.pde0_of(va).expect("directories");
+            let pt = tree.find_child(p0, i0).expect("4 KiB table");
+            tree.read64(pt, u32::from(tree.indices(va).4) * 8).unwrap()
+        };
+        let live_ranges = || unsafe {
+            (*ptr::addr_of!(MANAGED_RANGES))
+                .iter()
+                .filter(|r| r.active || r.pending_free)
+                .count()
+        };
+
+        let mut dummy_vma = 0u8;
+        // SAFETY: serialized under `PageTreesTestGuard`; restored below.
+        let (prev_file, prev_vma) = unsafe {
+            (*ptr::addr_of_mut!(MANAGED_RANGES)).clear_and_free();
+            let prev = (
+                *ptr::addr_of!(CURRENT_UVM_FILE),
+                *ptr::addr_of!(CURRENT_MMAP_VMA),
+            );
+            *ptr::addr_of_mut!(CURRENT_UVM_FILE) = OWNER;
+            *ptr::addr_of_mut!(CURRENT_MMAP_VMA) = (&mut dummy_vma as *mut u8).cast::<c_void>();
+            test_uvm_insert_calls = 0;
+            test_uvm_insert_fail_call = 0;
+            prev
+        };
+        let mut backend = KernelUvmBackend::default();
+
+        assert_eq!(
+            backend.managed_map_cpu_gpu(base, PAGES * PAGE_4K),
+            Ok(status::OK)
+        );
+        assert_eq!(unsafe { test_uvm_insert_calls }, 3);
+        for i in 0..PAGES {
+            assert_ne!(
+                pte(base + i * PAGE_4K) & mmu_v2::PTE_VALID_TRUE,
+                0,
+                "page {i}"
+            );
+        }
+        assert_eq!(backend.managed_unmap(base), Ok(()));
+        assert_eq!(pte(base + (PAGES - 1) * PAGE_4K), 0);
+        assert_eq!(live_ranges(), 0);
+
+        // The second chunk fails half filled: everything allocated so far goes back.
+        unsafe {
+            test_uvm_insert_calls = 0;
+            test_uvm_insert_fail_call = 2;
+        }
+        assert_eq!(
+            backend.managed_map_cpu_gpu(base, PAGES * PAGE_4K),
+            Ok(status::NO_MEMORY)
+        );
+        assert_eq!(unsafe { test_uvm_insert_calls }, 2);
+        assert_eq!(pte(base), 0);
+        assert_eq!(live_ranges(), 0);
+
+        unsafe {
+            test_uvm_insert_fail_call = 0;
+            *ptr::addr_of_mut!(CURRENT_UVM_FILE) = prev_file;
+            *ptr::addr_of_mut!(CURRENT_MMAP_VMA) = prev_vma;
+            (*ptr::addr_of_mut!(MANAGED_RANGES)).clear_and_free();
+        }
     }
 
     #[test]
