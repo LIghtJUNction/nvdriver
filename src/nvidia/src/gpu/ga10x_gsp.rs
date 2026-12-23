@@ -9509,14 +9509,32 @@ mod tests {
     fn kernel_open_and_close_stay_on_one_binding() {
         let rmapi = include_str!("../../../../kernel-open/nvidia/rmapi_node.c");
         let open = c_code(glue_fn(rmapi, "int nv_rs_rmapi_kernel_open_gpu("));
+        // Validation can release the node lock on early return. Follow the
+        // admitted binding path from the PCI reference, not those exits.
+        let binding = open.find("pci = nv_rs_gpu_owner_pci_get(owner);").unwrap();
+        let binding = open[..binding].rfind('\n').unwrap();
         assert_glue_order(
             &open,
             [
+                "nv_rs_rmapi_lock_acquire();",
+                "node = &nv_rs_rmapi_gpu_nodes[minor];",
+                "owner = node->owner;",
+                "generation = node->generation;",
                 "pci = nv_rs_gpu_owner_pci_get(owner);",
+            ],
+            4,
+        );
+        assert_glue_order(
+            &open[binding..],
+            [
+                "pci = nv_rs_gpu_owner_pci_get(owner);",
+                "atomic_inc(&node->runtime_start_users);",
                 "mutex_unlock(&nv_rs_rmapi_lock);",
                 "nv_rs_pci_power_get(pci)",
+                "nv_rs_rmapi_lock_acquire();",
                 "nv_rs_rmapi_node_is_same(node, owner, generation)",
                 "nv_rs_rmapi_gpu_open(",
+                "nv_rs_rmapi_owner_open_end(minor);",
             ],
             0,
         );
