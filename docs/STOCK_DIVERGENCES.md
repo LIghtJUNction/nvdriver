@@ -80,6 +80,7 @@ a new entry starts at SD-26.
 
 - **Stock**: 580.178.04 `nv-kernel.o_binary` (SHA256 `5269a23ffba19a17fe16f076463e7ad4151254659441d1711bee6c6221ff6f4b`) submits live `VOLT_SET_VOLTAGE` from `_nv060974rm` (`0x9c5fbc..0x9c5fef`) and the group SET from `_nv012207rm` (`0x941d00..0x941d62`, see SD-46) via synchronous queue-1 RPCs through `_nv052461rm`. The local upload path in `_nv060700rm` (`0x9d6cc0..0x9d6d9e`) dispatches device, rail and policy uploads without a combined outstanding-SET check or post-retirement PWM resample.
 - **nvdriver**: `runtime_pmu_volt_load` validates `VID0_PWM_0/1` before transport service. Admission checks unretired live `0x0e/0x02` SETs, unretired `VoltRailSet` commands and sticky same-session loss of voltage authority. A held mutation permits at most one nonblocking service pass. Successful acquisition after a held mutation requires a second valid register pair. The resulting period and floor-clamped boot voltage feed staging. Initial or fresh invalid PWM returns `(0x80, 0x80)`. Admission refusal keeps the first-rail diagnostic and performs no BAR2 staging writes or LPQ posts.
+  - **Strict replies:** a live voltage SET (`0x0e/0x02`) or reading (`0x0e/0x04`) counts only from a published reply that was copied to the caller in full and had a regular message frame (`pmu_exec_volt_rpc_strict`). Stock takes the status byte of any matched reply (`_nv052461rm` `0xa065ab`): a short reply leaves that byte as sent (`_nv052433rm` `0xa07828..0xa07858`), and a wrong frame number or checksum is only logged (`_nv013403rm` `0x573608..0x5736e1`, `0x5737b0..0x573818`). Symptom: the PMU VOLT log line shows `get=0x40` or `set=0x40`.
 - **Why**: Retiring a prior SET can change the live PWM while a retry is waiting. Early refusal protects both voltage mutation paths and prevents staging from using the earlier PWM sample.
 - **Stock's likely reason**: Stock may rely on outer perf/sequencer dependencies and PMU serialization. The cited local routines leave that ordering unresolved.
 - **Suspect it when**: A startup or unloaded restore retry returns `(0x63, 0x6300)` while a live SET is outstanding, or returns `(0x80, 0x80)` when a late reply retires the mutation but the fresh pair is invalid.
@@ -1335,7 +1336,8 @@ a new entry starts at SD-26.
   `EEN` object and a VBIOS bit (`_nv057868rm`). UVM is told ECC is on only if `0x2080012f` shows a supported unit and
   all of those enabled (`_nv046795rm`). No stock test of bit 0 of `0x9a050c` was found. `0x20800133` is NOT_SUPPORTED
   without `EEN`. On a virtual GPU (`_nv057869rm`) it is NOT_SUPPORTED, or the ECC state set for the guest and 1.
-- **nvdriver:** only `0x2080012f` uses `0x409660`: all six units on if all six bits are set and those checks pass, or
+- **nvdriver:** only `0x2080012f` and, for units 8 and 9, `0x2080b402` use `0x409660`:
+  all six units on if all six bits are set and those checks pass, or
   all off if none is set, the gate is open and `EEN` is valid. `EEN` is put together from its blocks like `IMG` and
   `OBD` (SD-104), so with overlapping blocks the answer can be OK with ECC off where stock says NOT_SUPPORTED, or the
   reverse. In every other state, after a failed read, with all ones or `0xbadxxxxx` in the word that holds the gate, and
@@ -1343,9 +1345,11 @@ a new entry starts at SD-26.
   `0x9a050c` decides for all six together: on, or NOT_SUPPORTED. Stock then shows, with some bits set, a state for each
   unit; with all set but bit 4 clear, units 3 to 6 on and 0 and 1 zero; with a unit on but the gate closed,
   NOT_SUPPORTED, as with none on and no open gate or valid `EEN`. The retired pages and the ECC counters
-  always use bit 0. UVM is always told that ECC is on, except with `disable_ecc=1`. The parameter also clears the stored
-  bit 0 at the first open, after activation. A later activation (system resume, runtime resume with `rtd3_enable`, open
-  after a PCIe error) stores it as read; then only UVM is told off.
+  always use bit 0, except `0x2080b402` on a physical GV100: it refuses L2 and DRAM (units 8 and 9) while `0x2080012f`
+  shows no unit on, where stock refuses each of the two by its own unit there (`_nv044862rm`). Stock tests ECC in
+  neither `0x2080b400` nor `0xc3e10101`. UVM is always told that ECC is on, except with `disable_ecc=1`. The
+  parameter also clears the stored bit 0 at the first open, after activation. A later activation (system resume, runtime
+  resume with `rtd3_enable`, open after a PCIe error) stores it as read; then only UVM is told off.
   `0x20800133` answers as stock on GV100 and on a Pascal board with a mounted InfoROM (Pascal: static reading only).
   Overlapping `EEN` blocks can change this answer too. A failed read, all ones or `0xbadxxxxx` in the word of either
   VBIOS byte, and on GV100 a full InfoROM slot table also give NOT_SUPPORTED. A successful GSP-RM reply goes
@@ -1359,10 +1363,11 @@ a new entry starts at SD-26.
 - **Stock's likely reason:** not known.
 - **Suspect it when:** `nvidia-smi` shows another ECC mode than stock on a GV100 or Pascal board, or N/A for the current
   and the pending mode (NVML fails the whole call when `0x20800133` fails), or ECC counters while the mode is Disabled,
-  or UVM checks for ECC errors on a GV100 with ECC off.
-- **Code:** `src/nvidia/src/rmapi/gpu.rs` (`CMD_GPU_ECC_STATUS`, `CMD_GPU_QUERY_ECC_CONFIGURATION`),
-  `src/nvidia/src/rmapi/nvml_ctrl.rs` (`read_gv100_ecc_units`, `read_ecc_modes`), `src/nvidia/kernel/rmapi_node.rs`
-  (`finish_runtime_activation`, `refresh_ecc_modes`), `src/nvidia/kernel/uvm_interface_ffi.rs` (`register_live_gv100`).
+  or N/A for the L2 or DRAM counts while that unit is on, or UVM checks for ECC errors on a GV100 with ECC off.
+- **Code:** `src/nvidia/src/rmapi/gpu.rs` (`CMD_GPU_ECC_STATUS`, `CMD_GPU_QUERY_ECC_CONFIGURATION`,
+  `CMD_ECC_GET_DETAILED_ERROR_COUNTS`), `src/nvidia/src/rmapi/nvml_ctrl.rs` (`read_gv100_ecc_units`, `read_ecc_modes`),
+  `src/nvidia/kernel/rmapi_node.rs` (`finish_runtime_activation`, `refresh_ecc_modes`),
+  `src/nvidia/kernel/uvm_interface_ffi.rs` (`register_live_gv100`).
 - **Status:** open.
 
 ### SD-126: the video decoder capabilities have no VBIOS part, and an unreadable register is an error
@@ -1377,6 +1382,19 @@ a new entry starts at SD-26.
 - **Stock's likely reason:** guess: its next start of the decoder builds the table from good reads.
 - **Suspect it when:** `cuvidGetDecoderCaps` fails, or names another set of codecs than stock on the same board.
 - **Code:** `src/nvidia/src/rmapi/providers/nvdec_caps.rs` (comment `stock divergence SD-126`).
+- **Status:** open.
+
+### SD-150: the ECC mode cannot be changed on a chip without GSP-RM
+- **Stock:** `0x20800134` (`nvidia-smi -e`) takes 0 or 1 and puts a changed mode into the `EEN` object (`_nv057900rm`,
+  `_nv037402rm`), which goes to the InfoROM flash (`_nv013827rm`). Other values give INVALID_ARGUMENT, and no `EEN`
+  gives NOT_SUPPORTED.
+- **nvdriver:** answers NOT_SUPPORTED, or INVALID_ARGUMENT for `0xffffffff`, and writes nothing. A chip with GSP-RM
+  sends the request to GSP-RM instead.
+- **Why:** nvdriver does not write the flash of the InfoROM.
+- **Stock's likely reason:** not applicable: it has the feature.
+- **Suspect it when:** `nvidia-smi -e 0` or `-e 1` fails with Not Supported. Stock can change the mode; nvdriver then
+  follows it.
+- **Code:** `src/nvidia/src/rmapi/ctrl_ext5.rs` (`gpu_0134`).
 - **Status:** open.
 
 ### SD-66: a copied context DMA binds to the memory its handle names in the copy's client
@@ -1778,6 +1796,23 @@ a new entry starts at SD-26.
   `src/nvidia/kernel/rmapi_node.rs`, `CMD_PERF_GET_CAPS` in `src/nvidia/src/rmapi/gpu.rs`.
 - **Status:** open.
 
+### SD-151: the PMU table walk checks only the rows of the application it looks for
+
+- **Stock:** 580.178.04 `_nv037435rm` checks the descriptor header of every row of an application it knows, whatever the
+  target (`0x262178`, `0x2621c8`): the first word must be readable; a header with bit 0 clear needs a descriptor size of
+  0x30 in the table header; one with bit 0 set needs a version from 1 to 6 and a size that fits it. For target 1 it then
+  reads the descriptor, of devinit only in version 1 (`0x26394d`, `0x263ae1`). Any failure ends the walk with an error.
+  It does not check the sizes in the descriptor.
+- **nvdriver:** reads the image behind every row of the application it looks for with target 1 and returns the first
+  error. It does not read other rows or the table's descriptor size. It refuses three things stock lets pass: a stored
+  size of 0, an odd first word (stock's versioned header), and code or data that ends past the ROM.
+- **Why:** each lookup needs one application, and a bad size would read past the ROM. The eight GV100 ROMs we have list
+  each application once, and both images parse in all of them.
+- **Stock's likely reason:** guess: it fills one record for all applications while it walks.
+- **Suspect it when:** a cold start works here with a ROM that stock refuses, or fails here with one that stock takes.
+- **Code:** `src/nvidia/src/gpu/vbios_devinit.rs` (`find_pmu_ucode`), comment `stock divergence SD-151`.
+- **Status:** open.
+
 ## System memory release
 
 ### SD-70: the L2 eviction at system-memory release on Maxwell, Pascal and Volta
@@ -2019,6 +2054,23 @@ a new entry starts at SD-26.
   (runtime tick), `src/nvidia/src/rmapi/nvml_ctrl.rs` (`perf_clocks_throttle_reasons_counters`).
 - **Status:** open.
 
+### SD-147: Maxwell answers a temperature limit only without the sensor offset
+
+- **Stock:** 580.178.04 `_nv016237rm` (control `0x20808546`) adds or takes off a sensor offset (thermal object
+  `+0x7044` or `+0x7320`) when byte `0x8` (add the offset) and byte `0x14` (the temperature has the offset) of the
+  request ask for it. On Maxwell the first value comes from the VBIOS thermal table or from `_nv059296rm`. A GTX 750 Ti
+  has 9 C: executed offline, event 6 gives 96 C without the offset and 105 C with it.
+- **nvdriver:** answers only a request with both bytes 0, and `NOT_SUPPORTED` for the others. An event register with 0 C
+  is also `NOT_SUPPORTED`; stock answers 0.
+- **Why:** nvdriver does not read this offset. Without it, the answer would be a wrong limit. 0 C is an event register
+  that nothing has set.
+- **Stock's likely reason:** the limits of some sensors are for the hottest place of the chip, and a client can ask for
+  the limit at the sensor or at that place.
+- **Suspect it when:** a client other than `nvidia-smi` finds no slowdown or shutdown limit on Maxwell, or a trace shows
+  `0x20808546` with byte `0x8` or byte `0x14` set.
+- **Code:** `src/nvidia/src/rmapi/maxwell_therm.rs` (`event_temperature`), comment `stock divergence SD-147`.
+- **Status:** open, until the offset is read from the VBIOS.
+
 ### SD-124: a kernel caller cannot send an engine or class list above 1 MiB
 - **Stock:** `embeddedParamCopyIn` (580.178.04, `embedded_param_copy.c`) returns first for a kernel caller, so the
   lists of `0x20800123` and `0x20800124` have no size limit there. A user caller gets `INVALID_ARGUMENT`.
@@ -2049,6 +2101,28 @@ a new entry starts at SD-26.
   under 620 userspace on the 580 firmware, or `0x9096_0102` succeeds where stock refuses it.
 - **Code:** `src/nvidia/src/rmapi/r620_translate.rs` (`zbc_table_size_reply_r620`),
   `src/nvidia/kernel/gsp_route.rs` (`r620_reply_on_580`).
+- **Status:** open.
+
+### SD-146: `vaRangeLo` of `0x801806` after a device's default space was set is GSP-RM's
+- **Stock:** CPU-RM answers `NV0080_CTRL_CMD_DMA_ADV_SCHED_GET_VA_CAPS` itself (no ROUTE_TO_PHYSICAL;
+  `deviceCtrlCmdDmaAdvSchedGetVaCaps_IMPL`, `dma.c:603`). With `hVASpace` 0 it describes the GPU group's global
+  space, or the device's own once it has one; the global space and a device-made one start at the 1 MiB reserved
+  base (`vaStart` 0), but a default set by `NV0080_CTRL_CMD_DMA_SET_DEFAULT_VASPACE` (`0x801812`, privileged) is a
+  0x90f1 object's space and starts at that object's `vaBase`.
+- **nvdriver:** on the GSP-RM route `vaRangeLo` for `hVASpace` 0 is 1 MiB, except on a device that has had a
+  `0x801812` that may have applied (GSP-RM accepted it, or its outcome was lost after the request was posted) and
+  on a duplicate of such a device made afterwards: there GSP-RM's answer stays. GSP-RM starts a space made without
+  a base at 64 MiB, so when the default was set from a 0x90f1 made without `vaBase` and without
+  `NV_VASPACE_ALLOCATION_FLAGS_ALLOW_ZERO_ADDRESS`, ours says 64 MiB where stock says 1 MiB (with that flag stock
+  starts the space at 0, `gpu_vaspace.c:1029`; GSP-RM's answer for that case is not established). A device that shares (`hClientShare`) another client's device whose default was set, and a duplicate
+  made before a set through its source (or the source after a set through the duplicate), is answered 1 MiB.
+- **Why:** the kernel side does not follow which 0x90f1 a `0x801812` names, share chains, or which mirrors are
+  duplicates of one device, on this route.
+- **Stock's likely reason:** not applicable (CPU-RM owns these objects).
+- **Suspect it when:** a kernel client (UVM) that sets a device default space sees a different `vaRangeLo` than
+  under stock, or allocates VA below 64 MiB on stock and not on ours.
+- **Code:** `src/nvidia/kernel/gsp_route.rs` (`answer_cpu_rm_device_dma`, `mark_default_vaspace_set`,
+  `Mirror::default_vaspace_set`, `post_dup_object`).
 - **Status:** open.
 
 ### SD-132: only the fan policy's thermal channel comes from the ROM
@@ -2101,18 +2175,38 @@ a new entry starts at SD-26.
   SD-142`.
 - **Status:** open.
 
-### SD-135: the fan of a GV100 belongs to one PMU session, which ends with the confirmed PMU stop
+### SD-135: the fan of a GV100 belongs to one PMU session, and no later open knows what that session sent
 
 - **Stock:** 580.178.04 builds its cooler and policy objects once from the ROM (`_nv027043rm`, `_nv027079rm`) and
   makes the closing groups from them, so it needs no ROM image at close. It keeps no record of posted fan commands or
   missing answers. The fan client runs if the PMU is in mode 0 (`_nv052305rm`, PMU+0xd8c) and the setup flag
   `OBJFAN+0x139` is set (`_nv027063rm` `0x45e7fb`, `0x45e804`).
+  The close `_nv027074rm` (`0x45dc70`) sends FAN_LOAD(0) and looks only at its status. A failure skips the closing
+  SETs (`0x45dcc3`). A failed cooler SET (`0x45df8a`) does not stop the policy SET (`0x45dfea`), and no failure stops
+  the unload. A third group (class 0x18, `0x45debe`) needs `OBJPMU+0x91b`, which GV100's `_nv052503rm` does not set.
+  After a first open that failed, stock skips the unload pass. Whether its object cleanup still reaches the fan close
+  is not known. Its open stops at the first failed SET (`0x45d9a3`), so it sends no policies after refused coolers.
 - **nvdriver:** a fan session holds the two register words read at open and whether a fan group was posted. It keeps
   the VBIOS image (1 MiB) in memory until `cleanup`, not only during start-up. `cleanup` forgets the session only if
   the ACR unload confirmed the PMU stop. A board whose ROM tables rule out a fan that we can drive gets no session
   and no register read.
+  `teardown_gv100_pmu_fan` sends stock's three commands before the PMU detach if a fan group was sent or the fan load
+  may be on, also after a GPU open that failed later. An unclean reply to FAN_LOAD(0) is a failure (SD-28): no SET
+  follows. A closing SET whose area the PMU may still read (SD-142) is not sent, nor is the policy SET if the PMU
+  accepted no cooler SET; stock's close has no such check. No failure stops the detach or the PMU stop.
+  The record ends with the bring-up in any case. A later open with a region still set only runs the ACR unload (SD-116).
+- **A failed FAN_LOAD(0) keeps no memory:** the PMU mappings go by the confirmed stop alone (SD-116). That stop means
+  that the engine reset was seen on both edges and that the ACR image, loaded after it, halted (`wait_acr_stop`). The
+  firmware that ran the fan loop and read the mappings is gone then, whatever it answered.
+- **Not sent:** three THERM commands of stock's unload, which are not part of its fan close. The THERM client sends
+  them in its own unload `_nv059143rm` (`0xa68fe0`): function 4 (`_nv016256rm` `0xa67870`), function `0x0a`
+  (`_nv016253rm` `0xa67740`) and function 3 (`_nv016358rm` `0xa6a940`). This driver has never sent them.
 - **Why:** both groups are staged from the ROM rows each time. A PMU that did not stop may still drive the fan.
+  A failed open may leave the PMU fan loop running, and its card must get its fan settings back. What the PMU does
+  with policies for coolers that it does not have is not known.
 - **Stock's likely reason:** guess: its objects also serve fan queries and settings while the driver runs.
-- **Suspect it when:** a GV100 with a fan uses 1 MiB more kernel memory than one without.
-- **Code:** `src/nvidia/kernel/pmu_bringup.rs` (`FanSession`, `cleanup`), comments `stock divergence SD-135`.
+- **Suspect it when:** a GV100 with a fan uses 1 MiB more kernel memory than one without. The fan of a GV100
+  keeps its last speed after an unload, and the stage 12 line of the PMU power log has a value other than 0.
+- **Code:** `src/nvidia/kernel/pmu_bringup.rs` (`FanSession`, `pmu_fan_group_set`, `teardown_gv100_pmu_fan`,
+  `cleanup`), comments `stock divergence SD-135`.
 - **Status:** open. Nothing starts a fan session yet.

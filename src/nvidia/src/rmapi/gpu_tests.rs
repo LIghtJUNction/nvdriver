@@ -4189,6 +4189,110 @@ fn gv100_ecc_status_follows_the_unit_states() {
     }
 }
 
+/// `0x2080b402`: stock refuses L2 (unit 8) and DRAM (unit 9) with ECC off on GV100, and no graphics unit [O]. Here
+/// both follow units 1 and 0 of our own `0x2080012f` answer, on a physical GV100 only.
+#[test]
+fn gv100_ecc_detailed_counts_follow_the_unit_states() {
+    use crate::gpu::gp100_inforom::Gp100InfoRom;
+    static EEN: Gp100InfoRom = Gp100InfoRom {
+        found: true,
+        een_valid: true,
+        ..Gp100InfoRom::EMPTY
+    };
+    // A VBIOS with an open ECC gate.
+    let mut prom = [0u8; 0x100];
+    prom[..12].copy_from_slice(b"\xff\xb8BIT\0\0\0\x0c\x06\x01\0");
+    prom[12..18].copy_from_slice(&[b'i', 2, 0x44, 0, 0x40, 0]);
+    prom[0x83] = 1;
+    let units = |disable_ecc, readout| {
+        crate::rmapi::nvml_ctrl::read_gv100_ecc_units(disable_ecc, |addr: u64| match addr {
+            0x40_9660 => Some(readout),
+            0x9a_050c => Some(0x111),
+            _ => Some(addr.wrapping_sub(0x30_0000) as usize)
+                .map(|at| prom.get(at..at + 4).map_or(0, |b| word(b, 0))),
+        })
+    };
+    // Status and word 0x10 of a reply. Nothing else but the request and the counts of `COUNTED` may be set.
+    const COUNTED: [u32; 3] = [9, 15, 0];
+    let ask = |chip: (u32, u16), at: [u32; 3], set: &dyn Fn(&mut GpuFacts)| {
+        let mut params: Vec<u8> = at.iter().flat_map(|word| word.to_le_bytes()).collect();
+        params.resize(56, 0);
+        let mut want = params.clone();
+        let cmd = CMD_ECC_GET_DETAILED_ERROR_COUNTS;
+        let (st, reply) = subdevice_control_with(chip.0, chip.1, set, cmd, params);
+        want[0x10] = reply[0x10];
+        if at == COUNTED && st == 0 {
+            (want[0x18], want[0x28]) = (7, 3);
+        }
+        assert_eq!(reply, want, "{at:?}");
+        (st, word(&reply, 0x10))
+    };
+    const GV100: (u32, u16) = (0x1400_00a1, 0x1db5);
+    const GP100: (u32, u16) = (0x1300_00a1, 0x1db5);
+    const GR: [[u32; 3]; 4] = [[0, 0, 0], [1, 0, 0], [3, 0, 0], [4, 0, 0]];
+    const FB: [[u32; 3]; 5] = [[8, 0, 0], [9, 0, 0], [9, 0, 1], [9, 15, 0], [9, 15, 1]];
+    let (on, off) = (units(false, 0x3_f100), units(false, 0x100));
+    assert_eq!((on, off), (Some(true), Some(false)));
+    let (mixed, disabled) = (units(false, 0x2_f100), units(true, 0x3_f100));
+    for (state, een, bit0, gate, fb_on) in [
+        (on, true, true, true, true),
+        (on, true, false, true, true),
+        (off, true, true, true, false), // cards `04` and `06` with ECC off
+        (off, true, false, true, false),
+        (off, false, true, true, true), // no `EEN`: bit 0 decides, as for `0x2080012f`
+        (off, false, false, true, false),
+        (mixed, true, true, true, true),
+        (mixed, true, false, true, false),
+        (mixed, true, true, false, false),
+        (disabled, true, false, true, false),
+    ] {
+        let set = |f: &mut GpuFacts| {
+            f.gv100_ecc_units = state;
+            f.gp100_inforom = een.then_some(&EEN);
+            f.ecc_enabled = bit0;
+            f.vbios_ecc_capable = Some(gate);
+            f.live_ecc_per_fbpa_sbe[15] = 7;
+            f.live_ecc_per_fbpa_dbe[15] = 3;
+        };
+        // Units off with an `EEN` are an answer too. Every other row without ECC gets NOT_SUPPORTED.
+        let want = if fb_on || (state == off && een) {
+            0
+        } else {
+            0x56
+        };
+        let (st, status) = ecc_status_reply(GV100.0, GV100.1, set);
+        assert_eq!(
+            (st, status[0], status[0x28]),
+            (want, u8::from(fb_on), u8::from(fb_on))
+        );
+        for at in FB {
+            let want = if fb_on { (0, 1) } else { (0x56, 0) };
+            assert_eq!(ask(GV100, at, &set), want, "{state:?} {een} {bit0}");
+        }
+        // L2 is refused at every location. Stock's answer there with ECC on was not recorded.
+        for at in [[8, 1, 0], [8, 0, 1]].into_iter().filter(|_| !fb_on) {
+            assert_eq!(ask(GV100, at, &set), (0x56, 0));
+        }
+        for at in GR {
+            assert_eq!(ask(GV100, at, &set), (0, 3));
+        }
+    }
+    // Other chips, and virtual or simulated GPUs, keep the answer of `ecc_enabled`.
+    for (chip, special) in [(GP100, 9), (GV100, 0), (GV100, 3), (GV100, 4)] {
+        for bit0 in [false, true] {
+            let reply = ask(chip, [9, 0, 0], &|f| {
+                f.props.is_virtual = special == 0;
+                f.props.simulation[3] = special == 3;
+                f.props.simulation[4] = special == 4;
+                f.gv100_ecc_units = off;
+                f.gp100_inforom = Some(&EEN);
+                f.ecc_enabled = bit0;
+            });
+            assert_eq!(reply, (0, u32::from(bit0)), "{special}");
+        }
+    }
+}
+
 /// `0x2080012f` on the Tesla P100 PCIe 16 GB (10de:15f8) with ECC on: stock 580.178.04 flags
 /// the unit records 0, 1, 3, 7 and 8 and nothing else in the 1464-byte reply [O]. With ECC
 /// off nothing is flagged; the 12 GB board (10de:15f7, not observed) and GV100 keep the
@@ -17342,6 +17446,78 @@ fn p106_090_thermal_thresholds_match_stock_and_gv100_is_unchanged() {
             );
             assert_eq!(word(&params, 4), temp << 8);
         }
+    }
+}
+
+/// Expected replies: stock 580.178.04 (`_nv016237rm`) executed offline for GM107 with the register
+/// words of a stock trace of a GTX 750 Ti. Its `nvidia-smi` shows 101 C (shutdown, event 3) and
+/// 96 C (slowdown, the lowest of events 5 and 6).
+#[test]
+fn maxwell_thermal_limits_match_stock() {
+    use crate::rmapi::{gpu::CMD_THERMAL_EVENT_TEMP, maxwell_therm::MaxwellThermalLimits};
+    const WORDS: [u32; 6] = [0x1e65, 0xf7, 0x0e63, 0x0260, 0x5d, 0x58]; // 0x2070c to 0x20720
+    let read = |architecture, enabled: u32, words: [u32; 6]| {
+        MaxwellThermalLimits::read(architecture, |offset| match offset {
+            0x2_0798 => Some(enabled),
+            0x2_070c..=0x2_0720 => Some(words[(offset as usize - 0x2_070c) / 4]),
+            _ => panic!("{offset:#x}"),
+        })
+    };
+    // The request is all 0xaa, except the event and the two words that ask for a sensor offset.
+    let ask = |sub: &mut Gp100Subdevice, event: u8, offset: u8, state: u8| {
+        let mut params = std::vec![0xaau8; 24];
+        (params[0], params[8], params[0x14]) = (event, offset, state);
+        let sent = params.clone();
+        let rc = sub.control(CMD_THERMAL_EVENT_TEMP, &mut params);
+        if rc != 0 {
+            assert_eq!(
+                (rc, &params),
+                (status::NOT_SUPPORTED.0, &sent),
+                "{event:#x}"
+            );
+            return None;
+        }
+        for kept in [0..4, 8..12, 20..24] {
+            assert_eq!(params[kept.clone()], sent[kept], "{event:#x}");
+        }
+        Some([4, 0xc, 0x10].map(|at| word(&params, at)))
+    };
+    // GTX 750 Ti (GM107), Tesla M60 (GM204): the same stock functions.
+    for (boot0, pci) in [(0x1170_00a2, 0x1380_10de), (0x1240_00a1, 0x13f2_10de)] {
+        let mut sub = Gp100Subdevice::with_chip(boot0, pci);
+        let architecture = sub.facts().arch()[0];
+        for event in 0..=u8::MAX {
+            assert_eq!(ask(&mut sub, event, 0, 0), None, "not read: {event:#x}");
+        }
+        sub.facts().maxwell_thermal_limits = read(architecture, 0x268, WORDS);
+        for event in 0..=u8::MAX {
+            let want = match event {
+                3 => Some([0x6500, 0x10, 0x100]),
+                5 => Some([0x6300, 0x20, 0x100]),
+                6 => Some([0x6000, 0x80, 0x100]),
+                _ => None, // Events 4, 7 and 8 have a word, but are not enabled
+            };
+            assert_eq!(ask(&mut sub, event, 0, 0), want, "{pci:#x} {event:#x}");
+        }
+        // With a sensor offset (SD-147).
+        assert_eq!(ask(&mut sub, 6, 1, 0), None);
+        assert_eq!(ask(&mut sub, 6, 0, 1), None);
+        // The enable word decides. Set by hand, also for stock: 7 is enabled and 5 is not.
+        sub.facts().maxwell_thermal_limits = read(architecture, 0x1d8, WORDS);
+        assert_eq!(ask(&mut sub, 5, 0, 0), None);
+        assert_eq!(ask(&mut sub, 7, 0, 0), Some([0x5d00, 0x100, 0x100]));
+        // A fault word, a lost GPU and an empty register are not a temperature.
+        let words = [0xbadf_1100, 0xf7, u32::MAX, 0, 0x5d, 0x58];
+        sub.facts().maxwell_thermal_limits = read(architecture, 0x268, words);
+        for event in [3, 5, 6] {
+            assert_eq!(ask(&mut sub, event, 0, 0), None, "{event}");
+        }
+        assert_eq!(read(architecture, 0xbadf_1100, WORDS), None);
+        assert_eq!(read(architecture, u32::MAX, WORDS), None);
+        assert_eq!(MaxwellThermalLimits::read(architecture, |_| None), None);
+    }
+    for architecture in [0x130, 0x140, 0x160] {
+        assert_eq!(read(architecture, 0x268, WORDS), None);
     }
 }
 
@@ -31544,6 +31720,17 @@ fn gp100_offers_no_core_voltage_before_a_reading() {
             (VALID_VOLT, 830)
         );
     }
+}
+
+#[test]
+fn only_gv100_reads_an_unconfirmed_voltage_from_its_rail_pwm() {
+    let pwm = |off| if off == 0x2_0340 { 0xa0 } else { 0x43 };
+    let facts = |boot0| GpuFacts::new(boot0, 0x1db1_10de, 0, 0xa1);
+    assert_eq!(facts(0x1400_00a1).gv100_rail_pwm_uv(pwm), Some(718_750));
+    assert_eq!(facts(0x1400_00a1).gv100_rail_pwm_uv(|_| u32::MAX), Some(0));
+    let unsettled = |off| if off == 0x2_0340 { 0xa0 } else { 0x8000_0043 };
+    assert_eq!(facts(0x1400_00a1).gv100_rail_pwm_uv(unsettled), Some(0));
+    assert_eq!(facts(0x1300_00a1).gv100_rail_pwm_uv(pwm), None);
 }
 
 /// Stock 580.178.04 `0x20803001` reply (48 bytes, zeroed request) on a Quadro RTX 6000 (TU102,

@@ -3,6 +3,8 @@ include $(ROOT)/version.mk
 include $(ROOT)/utils.mk
 # TARGET_STOCK_ABI=580|620|<release> (or NV_RS_TARGET_STOCK_ABI) selects the stock release the bridge checks conform to.
 TARGET_STOCK_ABI_ARG := $(if $(TARGET_STOCK_ABI),--target-stock-abi $(TARGET_STOCK_ABI))
+# NV_RS_UVM_ABI_620 (620 bridge layouts) is derived once in utils.mk from this
+# same selection plus NV_RS_TARGET_STOCK_ABI, validated by tools/stock_abi.py.
 .PHONY: all modules marker-shims uvm-bridge modeset-bridge modules_install clean help
 all: modules
 # Opt in to the nvidia.ko/nvidia_uvm.ko sysfs presence markers (they collide with stock modules).
@@ -17,7 +19,7 @@ modules:
 marker-shims:
 	$(MAKE) NV_RS_BUILD_MARKER_SHIMS=1 modules
 uvm-bridge: modules
-	$(MAKE) -C $(KERNEL_OUTPUT) $(if $(LLVM),LLVM=$(LLVM)) M=$(ROOT)/kernel-open/uvm_bridge KBUILD_EXTRA_SYMBOLS=$(ROOT)/kernel-open/Module.symvers modules
+	$(MAKE) -C $(KERNEL_OUTPUT) $(if $(LLVM),LLVM=$(LLVM)) M=$(ROOT)/kernel-open/uvm_bridge NV_RS_UVM_ABI_620=$(NV_RS_UVM_ABI_620) KBUILD_EXTRA_SYMBOLS=$(ROOT)/kernel-open/Module.symvers modules
 	cd $(ROOT) && python3 tools/check_uvm_symbol_conformance.py $(TARGET_STOCK_ABI_ARG) $(UVM_CONFORMANCE_ARGS)
 # NV_RS_MODESET_RELEASE: release of the stock nvidia-modeset.ko the bridge serves (580.x or a driver profile's).
 # Unset, the target stock ABI decides: a full release is used as given; the 580 major gives REFERENCE_DRIVER_VERSION,
@@ -49,6 +51,7 @@ help:
 	@echo "make modeset-bridge [NV_RS_MODESET_RELEASE=615.71.09]: build nvidia_rs and the nvidia_rs_modeset_bridge module"
 	@echo "make uvm-bridge|modeset-bridge TARGET_STOCK_ABI=580|620|<release>: conform to that stock release (default: the installed one); modeset-bridge builds for it unless NV_RS_MODESET_RELEASE is set"
 	@echo "make test: run the Rust workspace tests on the host"
+	@echo "make test-620: run the Rust workspace tests and clippy with the 620.73.04 UVM layouts"
 	@echo "make modules_install INSTALL_MOD_PATH=/absolute/staging: stage only"
 	@echo "make clean; override KERNEL_UNAME/KERNEL_SOURCES/KERNEL_OUTPUT as needed"
 
@@ -61,6 +64,10 @@ RMAPI_CAPTURES ?= $(RMAPI_CAPTURE_DIR)/cuda-compute-exact-allocation-ioctl-paylo
 # Run from repository root so rustup selects the pinned toolchain.
 test:
 	cd $(ROOT) && $(CARGO) test --workspace
+.PHONY: test-620
+test-620:
+	cd $(ROOT) && RUSTFLAGS="--cfg nv_rs_uvm_abi_620" $(CARGO) test --workspace
+	cd $(ROOT) && RUSTFLAGS="--cfg nv_rs_uvm_abi_620" $(CARGO) clippy --workspace --all-targets -- -D warnings
 .PHONY: native-hello test-native-hello
 native-hello: $(ROOT)/target/hardware-hello/native-hello $(ROOT)/target/hardware-hello/native_hello.sm70.cubin
 $(ROOT)/target/hardware-hello/native-hello: $(ROOT)/tests/hardware/native_hello.rs

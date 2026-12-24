@@ -31,11 +31,15 @@ FUNCTIONS = [
     "runtime_pmu_therm_load",
     "pmu_fan_session_open",
     "pmu_fan_group_set",
+    "teardown_gv100_pmu_fan",
     "pmu_surface_at",
     "pmu_read_claimed_surface",
     "runtime_pmu_volt_rail_status",
-    "runtime_pmu_volt_get_live_uv",
-    "pmu_exec_live_volt_set",
+    "pmu_transport_unavailable",
+    "pmu_volt_raw_status",
+    "pmu_exec_volt_rpc_strict",
+    "pmu_exec_volt_set_strict",
+    "runtime_pmu_volt_get_live_uv_status",
     "runtime_pmu_volt_step_live",
     "runtime_pmu_volt_ask",
     "runtime_pmu_volt_load",
@@ -73,13 +77,17 @@ def extract_production(bringup_path: Path) -> str:
     start = source.index("    let mut io = PmuIo { registers, parts };\n", start)
     entry = source[source.index("\n", start):source.index("    let state =", start)]
     chunks.append("fn unload_entry(io: &mut PmuIo<'_, '_>) {" + entry + "}")
+    # The whole unload. The fixture's PmuIo is borrowed, not built here.
+    whole = source[start:source.index("\n}", start) + 2].split("\n", 1)[1]
+    chunks.append(f"fn pmu_unload_step(io: &mut PmuIo<'_, '_>) -> Unloaded {{\n{whole}".replace("&mut io", "io"))
     start = source.index("impl fan_cooler::PmuFanIo for PmuIo")
     identity = "#[allow(unused_unsafe)]\n" + source[start:source.index("\n}", start) + 2]
     own = "unsafe { &raw const (*self.parts.persist.as_ptr()).transport }"
     chunks.append(identity.replace(own, "self.state.transport.as_ptr()"))
     assert "(&raw mut (*place).fan).write(None);" in source
-    start = source.index("struct FanSession {")
-    chunks.append(source[start:source.index("\n}", start) + 2])
+    for marker in ("#[derive(Clone, Copy, Default)]\nstruct Unloaded {", "struct FanSession {"):
+        start = source.index(marker)
+        chunks.append(source[start:source.index("\n}", start) + 2])
     start = source.index("    if field!(io, fan).is_none() {")
     chunks.append("fn startup_end(io: &mut PmuIo<'_, '_>) {\n" + source[start:source.index("    if let Some((mask", start)] + "}")
 
