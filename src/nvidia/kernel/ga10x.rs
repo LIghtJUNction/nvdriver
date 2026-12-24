@@ -89,6 +89,10 @@ unsafe extern "C" {
     fn nv_rs_acpi_invalidate_gpu(gpu_id: u32);
     /// Retires the UVM page tables in the GPU's kernel-side video memory (uvm_node.c); before `mem.fini`.
     fn nv_rs_uvm_vid_area_ending(gpu_id: u32);
+    /// `uvm_node.c`: waits for an HMM invalidation still using the GPU's record, after it left its slot.
+    fn nv_rs_uvm_gpu_unpublished(gpu_id: u32);
+    /// `uvm_node.c`: the GPU's DMA is confirmed stopped; the HMM pages held for its lost page trees go.
+    fn nv_rs_uvm_hmm_gpu_quiesced(gpu_id: u32);
     fn nv_rs_acpi_request_dnotifier(pci: *mut c_void);
     #[cfg(not(any(test, feature = "host")))]
     fn nv_rs_pci_bdf(
@@ -6945,6 +6949,8 @@ fn end_with_restore(
         if matches!(state, ACTIVE | ENDING) {
             s.state.store(ENDING, Ordering::Release);
             unsafe { nv_rs_uvm_vid_area_ending(gpu_id) };
+            // an HMM invalidation that got `p` before is done with it before it goes
+            unsafe { nv_rs_uvm_gpu_unpublished(gpu_id) };
             // ENDING hides the slot from get(); drain lock-decoupled semsurf
             // pins before teardown while retaining ownership for a failed retry.
             crate::gsp_route::unpublish_fast_semsurf_gpu(gpu_id);
@@ -6955,8 +6961,18 @@ fn end_with_restore(
                     result = Err(error);
                     continue;
                 }
+                let poll_on = crate::uvm_r620::take_fault_poll(g);
+                }
                 // RUSD and other retained node objects may be retired only now.
                 unsafe { crate::rmapi_node::on_ga10x_dma_quiesced(gpu_id) };
+                // the pageable pages its blocks still held may go now (HMM H3); without this confirmation they
+                // stay held
+                // SAFETY: under the RM API node lock, as the caller holds; it takes `nv_rs_uvm_lock` itself.
+                unsafe { nv_rs_uvm_hmm_gpu_quiesced(gpu_id) };
+                // Stop the R620 fault poll worker only after quiescence was reported.
+                if poll_on {
+                    crate::uvm_node::fault_poll_r620(false);
+                }
                 if g.gmc_rearm_on_clean_stop {
                     gmc_rearm(gpu_id, g.gmc_dsn);
                     ga10x_gsp::note(
@@ -7019,6 +7035,8 @@ pub(crate) fn mark_suspend_teardown_skipped(gpu_id: u32) {
         {
             unsafe { nv_rs_uvm_vid_area_ending(gpu_id) };
             let p = s.gpu.swap(ptr::null_mut(), Ordering::AcqRel);
+            // an HMM invalidation that got `p` before is done with it before it goes
+            unsafe { nv_rs_uvm_gpu_unpublished(gpu_id) };
             // Drain every in-flight lock-decoupled fast semsurf pin on `gpu_id` before
             // quarantining/retiring `Ga10xGpu`.
             crate::gsp_route::unpublish_fast_semsurf_gpu(gpu_id);
