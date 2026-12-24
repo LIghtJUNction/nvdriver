@@ -234,6 +234,83 @@ a new entry starts at SD-26.
 - **Code:** `src/nvidia/src/rmapi/providers/bif.rs` (`pex_counters`).
 - **Status:** open.
 
+## Timer
+
+### SD-71: a GPU time that cannot be read is an error, not OK
+
+- **Stock:** `subdeviceCtrlCmdTimerGetTime_IMPL` (580.178.04 `subdevice_ctrl_timer_kernel.c`, `0x20800403`) ignores the
+  status of `tmrGetCurrentTime` and returns OK. The time is then ~0 for a lost GPU or a GPU in reset. When TIME_0 has
+  bad low bits three times, `tmrGetTimeEx_GM107` starts PTIMER again and the time is 0.
+- **nvdriver:** the control returns `GPU_IS_LOST` for a failed read, and `INVALID_STATE` for bad TIME_0 bits or a high
+  word that does not settle in eight tries. A pre-GSP GPU without an active engine has no PTIMER access and gets
+  `NOT_SUPPORTED`. The time is ~0 in each case. PTIMER is not started again. This applies to a pre-GSP GPU and to the
+  default GSP path (`gsp_route.rs`). The older session path (`gsp_bringup::forward_escape`, for example with
+  `ga10x_gsp=0`) sends the control to GSP-RM.
+- **Why:** a caller cannot tell ~0 or 0 with OK from a time.
+- **Stock's likely reason:** guess: the wrapper has always returned OK, and its callers do not check the time.
+- **Suspect it when:** a program that asks for the GPU time gets RM status `0xf` or `0x40`, or `0x56` on a pre-GSP GPU
+  that is not active.
+- **Code:** `src/nvidia/src/rmapi/providers/tmr.rs`, `src/nvidia/src/rmapi/gpu.rs`, `src/nvidia/kernel/gsp_route.rs`.
+- **Status:** open.
+
+### SD-72: TIMER_SCHEDULE is refused
+
+- **Stock:** `subdeviceCtrlCmdTimerSchedule_IMPL` (580.178.04 `subdevice_ctrl_timer_kernel.c`, `0x20800401`) runs in
+  CPU-RM, also on a GSP GPU (flags `0x8`, no `ROUTE_TO_PHYSICAL`). It starts an OS timer that calls the client's
+  `NV2080_NOTIFIERS_TIMER` event one time. Without a kernel callback event on the subdevice, or when a timer is already
+  scheduled, it returns `INVALID_STATE`.
+- **nvdriver:** the control returns `NOT_SUPPORTED` and does not change the parameters. The default GSP path
+  (`gsp_route.rs`) does not send it to GSP-RM. The older session path (`gsp_bringup::forward_escape`, for example with
+  `ga10x_gsp=0`) does.
+- **Why:** nvdriver has no timer that notifies this event. An OK would report a callback that never comes.
+- **Stock's likely reason:** none needed; stock implements the control.
+- **Suspect it when:** a kernel client that schedules a subdevice timer gets RM status `0x56`, or waits for a
+  `NV2080_NOTIFIERS_TIMER` event.
+- **Code:** `src/nvidia/kernel/gsp_route.rs` (`0x2080_0401`), `src/nvidia/src/rmapi/ctrl_ext7.rs` (`CMD_SUBDEV_0401`).
+- **Status:** open.
+
+## System sleep and teardown
+
+### SD-48: system sleep ends the programs' GPU work instead of saving it
+
+- **Stock**: `gpuPowerManagementEnter` (580.178.04 `gpu_suspend.c`) unloads the state with `GPU_STATE_FLAGS_PRESERVING`
+  and sends `UNLOADING_GUEST_DRIVER` with `bInPMTransition` 1. GSP-RM's state and the driver's own video memory are
+  saved, and the channels exist again after the resume. The contents of ordinary client video memory are not kept by
+  default in 580.178.04; 620.85.02 keeps them.
+- **nvdriver**: a full teardown. Every program's channel gets `ROBUST_CHANNEL_PREEMPTIVE_REMOVAL` (45) in its error
+  notifier and its listeners are woken, then GSP-RM's clients are freed, then GSP-RM is unloaded with `bInPMTransition`
+  0. After the resume GSP-RM boots anew: OpenGL reports a guilty reset, CUDA returns an error, programs must start over.
+  A busy notifier (an overlapping DMA unmap) is waited for at most 100 ms over all channels (`RC_ALL_BUSY_MS`); then
+  the channel's listeners are woken without an error code. In normal operation the wait has no limit (SD-32).
+- **Why**: nothing saves GSP-RM's state or the video memory yet.
+- **Stock's likely reason**: users expect their programs to survive a sleep.
+- **Suspect it when**: a program loses its GPU context or stops with Xid 45 in its notifiers after a system sleep.
+- **Code**: `gsp_route::fail_channels`, `gsp_route::free_firmware_clients`, called by `Ga10xGpu::teardown`.
+- **Status**: Open.
+
+### SD-56: programs are told of a lost GPU only on the quarantine paths, and not all of them
+
+- **Stock**: `osHandleGpuLost` (580.178.04 `osinit.c`) runs wherever a register read finds the GPU gone. It logs
+  Xid 79, posts `GPU_UNAVAILABLE` to the subdevices, writes `ROBUST_CHANNEL_GPU_HAS_FALLEN_OFF_THE_BUS` to every
+  channel and wakes its listeners, whether the write worked or not. Callbacks of kernel clients run at once.
+- **nvdriver**: the same notifications (`ChannelsEnd::Lost`), with these differences:
+  - only where a lost GPU is quarantined: it was lost during a suspend, was found removed or revoked when the runtime
+    ends, or had a PCIe error while its diagnostic node was open. An ordinary frozen PCIe error goes through the normal
+    teardown: code 45, with access to the GPU;
+  - no Xid 79 line;
+  - a notifier in video memory is not written; the channel's listeners are woken all the same;
+  - the driver's own copy channels (`uvm_kchan`, `ga10x_scrub`) get no code: nothing reads their notifiers, and a
+    quarantined GPU takes no more work;
+  - callbacks of kernel clients are queued, and normally dropped with the GPU's event state before they run;
+  - a busy notifier is waited for as in SD-48: at most 100 ms over all channels, then the listeners are woken without
+    an error code.
+- **Why**: the quarantine is the one place that knows of the loss and may not touch the GPU; callbacks cannot run under
+  the RM API node lock, which it holds.
+- **Stock's likely reason**: every program should hear of the loss as soon as anything notices it.
+- **Suspect it when**: a program hangs, or reports Xid 45, after its GPU fell off the bus.
+- **Code**: `gsp_route::fail_channels`, `ga10x_objects::write_notifier_slot`, `Ga10xGpu::quarantine_skipped_teardown`.
+- **Status**: Open.
+
 ## DisplayPort link training
 
 ### SD-19: SET_MANUAL_DISPLAYPORT is not sent when a DP connector is probed

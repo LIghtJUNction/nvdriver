@@ -8945,18 +8945,18 @@ mod tests {
 
     #[test]
     fn gsp_dynamic_bar1_teardown_avoids_lost_gpu_mmio_and_releases_on_all_pm_paths() {
-        let hw_live = glue_fn(
-            include_str!("../../kernel/ga10x_mem.rs"),
-            "pub fn bar1_hw_live(",
-        );
+        let mem = include_str!("../../kernel/ga10x_mem.rs");
+        let gone = glue_fn(mem, "unsafe fn pci_gone(");
         assert_glue_order(
-            hw_live,
+            gone,
             [
-                "nv_rs_pci_is_removed(self.regs.0)",
-                "nv_rs_pci_is_suspend_dma_revoked(self.regs.0)",
+                "nv_rs_pci_is_removed(pci)",
+                "nv_rs_pci_is_suspend_dma_revoked(pci)",
             ],
             1,
         );
+        let hw_live = glue_fn(mem, "pub fn bar1_hw_live(");
+        assert_glue_order(hw_live, ["!self.hw_gone()", "pci_gone(self.regs.0)"], 1);
         let open_body = glue_fn(include_str!("../../kernel/ga10x.rs"), "pub(crate) fn open(");
         let (lost_arm, live_arm) = open_body
             .split_once("} else {")

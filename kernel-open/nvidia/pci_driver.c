@@ -171,6 +171,12 @@ static int nv_rs_probe(struct pci_dev *pdev, const struct pci_device_id *id)
                  pdev->subsystem_vendor, pdev->subsystem_device);
         return -ENODEV;
     }
+    /* Stock 580.178.04 nv_pci_probe ignores VFs unless built as a vGPU host. A VF shares
+     * its PF's bus, and often its slot: the GPU ID, which leaves out the function. */
+    if (pdev->is_virtfn) {
+        dev_info(&pdev->dev, "nvdriver: ignoring probe of SR-IOV virtual function\n");
+        return -ENODEV;
+    }
     error = nv_rs_pci_open(pdev, &lease);
     if (error) return error;
     nv_rs_sriov_maybe_unhide_msix(pdev);

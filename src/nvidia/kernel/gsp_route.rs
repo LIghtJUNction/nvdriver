@@ -353,6 +353,8 @@ fn nonstall_action_fits(gpu: u32, client: u32, source: u32, ev_idx: u32) -> bool
 
 /// `NV2080_NOTIFIERS_RC_ERROR` (`cl2080_notification.h`).
 const NV2080_NOTIFIERS_RC_ERROR: u32 = 37;
+/// `NV2080_NOTIFIERS_GPU_UNAVAILABLE` (`cl2080_notification.h`).
+const NV2080_NOTIFIERS_GPU_UNAVAILABLE: u32 = 191;
 /// `NV2080_CTRL_EVENT_SET_NOTIFICATION_ACTION_*`.
 const NOTIFY_ACTION_DISABLE: u32 = 0;
 const NOTIFY_ACTION_SINGLE: u32 = 1;
@@ -1702,6 +1704,98 @@ pub(crate) fn forget_gpu(gpu: u32, gpu_nice: Option<&mut nv_rs_core::gpu_nice::G
         None => unsafe { crate::rmapi_node::on_gsp_gpu_teardown(gpu) },
     }
 }
+/// Why [`fail_channels`] ends the channels.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum ChannelsEnd {
+    /// A teardown frees them next. `ROBUST_CHANNEL_PREEMPTIVE_REMOVAL`, the code GSP-RM 580.178.04 writes itself for a
+    /// channel it removes with work on it. The display module's channels are left out, as stock's
+    /// `bSkipKernelChannels`: it hears of the suspend on its own.
+    Teardown,
+    /// The GPU does not answer any more (`osHandleGpuLost`): `NV2080_NOTIFIERS_GPU_UNAVAILABLE` to the subdevices,
+    /// then `ROBUST_CHANNEL_GPU_HAS_FALLEN_OFF_THE_BUS` to every channel, the display module's too. No access to the
+    /// GPU: a notifier in video memory counts as not told, and callbacks of kernel clients are dropped with the GPU's
+    /// event state (stock divergence SD-56).
+    Lost,
+}
+
+/// Each channel gets an error, or its program would wait for ever, or take what it reads for the result of work that
+/// was cut off. Without `classes` (the RM API node is gone) only the listeners are not woken; the errors are written
+/// all the same.
+pub(crate) fn fail_channels<const N: usize, A: nv_rs_core::rmapi::slab::RmAlloc>(
+    g: &mut Ga10xGpu,
+    classes: Option<&nv_rs_core::rmapi::gpu::GpuClasses<N, A>>,
+    why: ChannelsEnd,
+) {
+    let gpu = g.gpu_id;
+    let lost = why == ChannelsEnd::Lost;
+    let xid = if lost {
+        nv_rs_core::gpu::rc_recovery::xid::GPU_FALLEN_OFF_BUS
+    } else {
+        nv_rs_core::gpu::gsp_xid::XID_PREEMPTIVE_REMOVAL
+    };
+    if lost && let Some(c) = classes {
+        notify_subdevices(g, gpu, c, NV2080_NOTIFIERS_GPU_UNAVAILABLE, (xid, 0));
+    }
+    let (told, failed, unwoken) = objs::rc_all_channels(
+        g,
+        xid,
+        |client| {
+            !lost && find_root(gpu, client).is_some_and(|r| r.owner == KERNEL_MODESET_OWNER)
+        },
+        |g, client, ctxdma, id| {
+            classes.map_or(0, |c| notify_error_notifier_listeners(g, gpu, c, client, ctxdma, id))
+        },
+        |g, client, channel| {
+            classes.map_or(0, |c| notify_object_events(g, gpu, c, client, channel, 0, (0, 0)))
+        },
+    );
+    if told != 0 {
+        crate::ga10x_gsp::note(
+            g.pci,
+            b"channels ended with an error (count, code)\0",
+            u64::from(told),
+            u64::from(xid),
+            0,
+            0,
+        );
+    }
+    if failed != 0 || unwoken != 0 {
+        crate::ga10x_gsp::error(
+            g.pci,
+            b"channels ended, programs may miss it (without an error in the notifier, not woken, code)\0",
+            u64::from(failed),
+            u64::from(unwoken),
+            u64::from(xid),
+            0,
+        );
+    }
+}
+
+/// Frees every client that GSP-RM still has on this GPU, for a teardown with open files (system sleep, AER, removal).
+/// `UNLOADING_GUEST_DRIVER` with `bInPMTransition` 0 is stock's unload after its last client went; with a client left
+/// GSP-RM 580.178.04 does not answer it, and its channels would run on in memory the teardown has released. The mirrors
+/// stay for [`forget_gpu`]. A refused free is passed over; an RPC error ends the walk, and so does a GPU that is gone.
+#[inline(never)]
+pub(crate) fn free_firmware_clients(g: &mut Ga10xGpu) {
+    let gpu = g.gpu_id;
+    for root in active_roots().iter().filter(|r| r.used && r.gpu == gpu) {
+        if g.mem.regs.rd(0) == u32::MAX {
+            return;
+        }
+        let r = g.rm_free(root.client, 0, root.client);
+        trace(
+            b"teardown: free client (client, gpu, status)\0",
+            root.client,
+            root.gpu,
+            err(r),
+            0,
+        );
+        if r.is_err() {
+            return;
+        }
+    }
+}
+
 #[inline(never)]
 fn ensure_client(g: &mut Ga10xGpu, client: u32, owner: u64) -> bool {
     if let Some(root) = find_root(g.gpu_id, client) {
@@ -3358,12 +3452,33 @@ pub(crate) fn pre(
                 return Some(0);
             }
         }
-        // NV2080_CTRL_CMD_TIMER_GET_TIME (16 B: u64 time_nsec @ +0): host-side BAR0 PTIMER read
-        // (`subdeviceCtrlCmdTimerGetTime_IMPL` -> `tmrGetCurrentTime_IMPL`), avoiding GSP-RM RPCs.
-        0x2080_0401 if params.len() >= 8 => {
-            let t = objs::ptimer(g);
+        // NV2080_CTRL_CMD_TIMER_GET_TIME (0x2080_0403, 8 B: u64 time_nsec @ +0): host-side BAR0
+        // PTIMER read (`subdeviceCtrlCmdTimerGetTime_IMPL` -> `tmrGetCurrentTime` ->
+        // `tmrGetTimeEx_GM107`), avoiding GSP-RM RPCs. Stock CPU-RM runs it on the host even on a
+        // GSP system: its flags (0x10118) carry no ROUTE_TO_PHYSICAL. `validate` refuses any other
+        // length first; the same check here keeps the control off GSP-RM without it.
+        0x2080_0403 if m.class == 0x2080 => {
+            if params.len() != 8 {
+                wr(top, 28, ST_INVALID_ARGUMENT);
+                return Some(0);
+            }
+            // stock divergence SD-71: a time that could not be read is an error here; stock
+            // answers OK with ~0 or 0.
+            let r = g.mem.regs;
+            let (t, st) = match nv_rs_core::rmapi::providers::tmr::time_ns(|reg| r.try_rd(reg).ok())
+            {
+                Ok(t) => (t, 0),
+                Err(st) => (u64::MAX, st.0),
+            };
             let _ = fw::wr64(params, 0, t);
-            wr(top, 28, 0);
+            wr(top, 28, st);
+            return Some(0);
+        }
+        // NV2080_CTRL_CMD_TIMER_SCHEDULE (0x2080_0401, 16 B): stock CPU-RM runs it too (flags
+        // 0x8), with an OS timer that notifies the client's TIMER event. Neither exists here, so
+        // refuse it, as the pre-GSP path does (stock divergence SD-72).
+        0x2080_0401 if m.class == 0x2080 => {
+            wr(top, 28, nv_rs_core::rmapi::status::NOT_SUPPORTED.0);
             return Some(0);
         }
         // NV2080_CTRL_CMD_TIMER_GET_GPU_CPU_TIME_CORRELATION_INFO: GSP-RM cannot read the CPU's clocks
@@ -14418,6 +14533,149 @@ mod tests {
         assert_eq!(require_copyback(Err(ETIMEDOUT)), Err(ETIMEDOUT));
     }
 
+    /// `0x20800403` (TIMER_GET_TIME, 8 B) is answered on the host from PTIMER like stock
+    /// CPU-RM does on a GSP system (its flags 0x10118 carry no ROUTE_TO_PHYSICAL); a failed
+    /// PTIMER read is not an OK, and `0x20800401` (TIMER_SCHEDULE) is refused.
+    #[test]
+    fn timer_get_time_stays_host_side_and_timer_schedule_is_refused() {
+        use nv_rs_core::rmapi::channel::NoEngine;
+
+        unsafe extern "C" {
+            fn fixture_gsp_regs(on: bool);
+        }
+        struct RegsFixture;
+        impl Drop for RegsFixture {
+            fn drop(&mut self) {
+                // SAFETY: test-only register fixture state, read only inside this test.
+                unsafe { fixture_gsp_regs(false) };
+            }
+        }
+
+        let gpu = 0x0007_0e03u32;
+        let client = 0xc1e0_0e03u32;
+        let subdev = 0x2080_0e03u32;
+        let owner = 0x1736_0003u64;
+        let mut node = Node::new();
+        // No GSP-RM reply: a control that reaches the RPC fails with ENODEV, so `pre` returns
+        // `None` for it and the transport's cmdq-write check stays at zero.
+        crate::ga10x_gsp::with_test_enodev_transport(false, |gsp| {
+            ga10x::with_test_control_gpu(gpu, gsp, || {
+                assert!(add(Mirror {
+                    gpu,
+                    owner,
+                    client,
+                    object: client,
+                    ..EMPTY
+                }));
+                assert!(add(Mirror {
+                    gpu,
+                    owner,
+                    client,
+                    parent: client,
+                    object: subdev,
+                    class: 0x2080,
+                    ..EMPTY
+                }));
+                // SAFETY: test-only register fixture, reset by `_fixture`.
+                unsafe { fixture_gsp_regs(true) };
+                let _fixture = RegsFixture;
+                let g = ga10x::get(gpu).expect("test gpu");
+                let mut get_time = |node: &mut Node, params: &mut [u8; 8]| {
+                    let mut top = [0u8; 32];
+                    wr(&mut top, 0, client);
+                    wr(&mut top, 4, subdev);
+                    wr(&mut top, 8, 0x2080_0403);
+                    wr(&mut top, 24, 8);
+                    assert_eq!(
+                        pre(
+                            node,
+                            &mut NoEngine,
+                            owner,
+                            true,
+                            0x2a,
+                            &mut top,
+                            params,
+                            &mut []
+                        ),
+                        Some(0),
+                        "0x20800403 is answered on the host"
+                    );
+                    rd(&top, 28)
+                };
+                g.mem.regs.wr(0x9410, 0);
+                g.mem.regs.wr(0x9400, 0x1000);
+                let mut first = [0u8; 8];
+                assert_eq!(get_time(&mut node, &mut first), 0);
+                assert_eq!(u64::from_le_bytes(first), 0x1000);
+                g.mem.regs.wr(0x9400, 0x2000);
+                let mut second = [0u8; 8];
+                assert_eq!(get_time(&mut node, &mut second), 0);
+                assert!(u64::from_le_bytes(second) > u64::from_le_bytes(first));
+                // A PRI error sentinel is a failure, not a time.
+                g.mem.regs.wr(0x9410, u32::MAX);
+                let mut bad = [0u8; 8];
+                assert_eq!(get_time(&mut node, &mut bad), 0xf);
+                assert_eq!(bad, [0xffu8; 8]);
+                // 0x20800401: refused, with the parameters untouched.
+                let mut params = [0xa5u8; 16];
+                let mut top = [0u8; 32];
+                wr(&mut top, 0, client);
+                wr(&mut top, 4, subdev);
+                wr(&mut top, 8, 0x2080_0401);
+                wr(&mut top, 24, 16);
+                wr(&mut top, 28, ST_BUSY_RETRY);
+                assert_eq!(
+                    pre(
+                        &mut node,
+                        &mut NoEngine,
+                        owner,
+                        true,
+                        0x2a,
+                        &mut top,
+                        &mut params,
+                        &mut []
+                    ),
+                    Some(0)
+                );
+                assert_eq!(rd(&mut top, 28), 0x56);
+                assert_eq!(params, [0xa5u8; 16]);
+                // Any other length is INVALID_ARGUMENT, as `_rmapiRmControl` answers: refused here,
+                // not sent to GSP-RM (`None`), with the parameters untouched. `validate` answers these
+                // first; the check in the arm is a second barrier that this test cannot separate.
+                for (cmd, len) in [0usize, 1, 4, 7, 9, 12, 16, 24]
+                    .map(|len| (0x2080_0403u32, len))
+                    .into_iter()
+                    .chain([0usize, 8, 15, 17, 24].map(|len| (0x2080_0401, len)))
+                {
+                    let mut params = std::vec![0xa5u8; len];
+                    let mut top = [0u8; 32];
+                    wr(&mut top, 0, client);
+                    wr(&mut top, 4, subdev);
+                    wr(&mut top, 8, cmd);
+                    wr(&mut top, 24, len as u32);
+                    wr(&mut top, 28, ST_BUSY_RETRY);
+                    assert_eq!(
+                        pre(
+                            &mut node,
+                            &mut NoEngine,
+                            owner,
+                            true,
+                            0x2a,
+                            &mut top,
+                            &mut params,
+                            &mut []
+                        ),
+                        Some(0),
+                        "{cmd:#x} with {len} bytes"
+                    );
+                    assert_eq!(rd(&top, 28), 0x1f, "{cmd:#x} with {len} bytes");
+                    assert!(params.iter().all(|&b| b == 0xa5), "{cmd:#x} with {len} bytes");
+                }
+                drop_client(gpu, client);
+            });
+        });
+    }
+
     #[test]
     fn dispatch_scheduling_enodev_respects_publication() {
         use nv_rs_core::rmapi::channel::{NoEngine, CMD_SET_TIMESLICE, ENGINE_GR0};
@@ -14897,6 +15155,137 @@ mod tests {
         drop_client(gpu, client);
         drop_client(gpu, other_client);
         drop_client(other_gpu, client);
+    }
+
+    /// A lost GPU: every channel with a notifier in system memory gets "fallen off the bus", the display module's too,
+    /// and the GPU is not touched: the kernel-unit adapter aborts on a register access through a real handle.
+    #[test]
+    fn channels_of_a_lost_gpu_are_told_without_touching_it() {
+        unsafe extern "C" {
+            fn fixture_pci_create() -> *mut core::ffi::c_void;
+            fn fixture_pci_remove(pci: *mut core::ffi::c_void);
+            fn fixture_pci_close(pci: *mut core::ffi::c_void) -> i32;
+            fn fixture_kernel_write_log(on: bool);
+            fn fixture_kernel_write_take(i: u32, at: *mut u64, bytes: *mut u8) -> u32;
+        }
+        use nv_rs_core::rmapi::event::{Request, Source, CLASS_OS_EVENT};
+        let (gpu, user, display) = (0xd1d1, 0xc1d1_0001u32, 0xc1d1_0002u32);
+        let (sub, file) = (0xceef_00d1u32, 0xbbbb_00d1u64);
+        let mut node = Node::new();
+        // the program listens for the loss of its GPU on its subdevice
+        insert_test_entry(&mut node.classes, user, gpu, sub, nv_rs_core::rmapi::gpu::Kind::Subdevice);
+        let mut esc = [0u8; 16];
+        (wr(&mut esc, 0, user), wr(&mut esc, 4, 0x0080_0001), wr(&mut esc, 8, 20));
+        node.classes.events.alloc_os_event(file, &mut esc).unwrap();
+        let mut p = [0u8; 24];
+        for (at, v) in [(0, user), (4, sub), (8, CLASS_OS_EVENT), (12, NV2080_NOTIFIERS_GPU_UNAVAILABLE), (16, 20)] {
+            wr(&mut p, at, v);
+        }
+        let mut req = Request {
+            client: user,
+            handle: 0x6001_00d1,
+            class: CLASS_OS_EVENT,
+            kernel: false,
+            kernel_cb_ex: None,
+            params: &mut p,
+        };
+        assert_eq!(node.classes.events.construct(&mut req, &|_| Some((Source::Subdevice, gpu))).0, 0);
+        assert_eq!(record_subdevice_action(gpu, user, sub, NV2080_NOTIFIERS_GPU_UNAVAILABLE, 2), 0);
+        let _ = take_posted_event_data();
+        crate::ga10x_gsp::with_test_running_no_send_transport(|gsp| {
+            ga10x::with_test_control_gpu(gpu, gsp, || {
+                assert!(add(Mirror {
+                    gpu,
+                    owner: KERNEL_MODESET_OWNER,
+                    client: display,
+                    object: display,
+                    class: CLASS_ROOT,
+                    ..EMPTY
+                }));
+                let g = ga10x::get(gpu).unwrap();
+                g.runlist_valid[1] = true;
+                // SAFETY: the fixture's handle is owned here until the close below; the write log is a switch of the
+                // single-threaded test adapter.
+                let pci = unsafe { fixture_pci_create() };
+                g.mem.regs = crate::ga10x_gsp::Regs(pci);
+                unsafe {
+                    fixture_pci_remove(pci);
+                    fixture_kernel_write_log(true);
+                }
+                objs::test_seed_notifiers(g, &[(user, 0x51), (display, 0x52), (user, 0)]);
+                fail_channels(g, Some(&node.classes), ChannelsEnd::Lost);
+                let mut got = std::vec::Vec::new();
+                let (mut at, mut bytes) = (0u64, [0u8; 16]);
+                // SAFETY: `at` and `bytes` have the sizes the adapter fills.
+                while got.len() < unsafe {
+                    fixture_kernel_write_take(got.len() as u32, &mut at, bytes.as_mut_ptr())
+                } as usize
+                {
+                    got.push((at >> 32, at as u32, [0, 4, 8].map(|i| rd(&bytes, i))));
+                }
+                // stock's time of a GPU that is gone and the code first, then the engine (info16) and the status on their own
+                let of = |token| [(token, 0, [u32::MAX, u32::MAX, 79]), (token, 12, [0xffff_0001, 0, 0])];
+                assert_eq!(got, [of(0x51), of(0x52)].concat());
+                assert_eq!(
+                    take_posted_event_data(),
+                    [(file, 0x6001_00d1, NV2080_NOTIFIERS_GPU_UNAVAILABLE, 79, 0)]
+                );
+                clear_nonstall_actions(|a| a.gpu == gpu);
+                g.mem.regs = crate::ga10x_gsp::Regs(core::ptr::null_mut());
+                drop_client(gpu, display);
+                // SAFETY: nothing holds the handle any more.
+                unsafe {
+                    fixture_kernel_write_log(false);
+                    assert_eq!(fixture_pci_close(pci), 0);
+                }
+            });
+        });
+    }
+
+    #[test]
+    fn teardown_frees_every_client_of_its_gpu_until_an_rpc_error() {
+        unsafe extern "C" {
+            fn fixture_gsp_regs(on: bool);
+        }
+        let gpu = 0xd1d0;
+        let clients = [0xc1d0_0031, 0xc1d0_0032, 0xc1d0_0033];
+        let refused = {
+            let mut b = [0u8; 16];
+            wr(&mut b, 12, nv_rs_core::rmapi::status::BUSY_RETRY.0);
+            b
+        };
+        // SAFETY: a fixture switch; the kernel-unit tests run on one thread
+        unsafe { fixture_gsp_regs(true) };
+        // the first free is refused, the second gets a reply too short to be one
+        let replies: [(u32, &[u8]); 2] = [(fw::function::FREE, &refused), (fw::function::FREE, &[])];
+        crate::ga10x_gsp::with_test_rm_replies(&replies, |gsp| {
+            ga10x::with_test_control_gpu(gpu, gsp, || {
+                let other = (gpu + 1, 0xc1d0_0030);
+                for (gpu, client) in [other].into_iter().chain(clients.map(|c| (gpu, c))) {
+                    assert!(add(Mirror {
+                        gpu,
+                        owner: 1,
+                        client,
+                        object: client,
+                        class: CLASS_ROOT,
+                        ..EMPTY
+                    }));
+                }
+                free_firmware_clients(ga10x::get(gpu).unwrap());
+                for client in clients {
+                    assert!(find_root(gpu, client).is_some(), "the mirrors are forget_gpu's");
+                    drop_client(gpu, client);
+                }
+                drop_client(other.0, other.1);
+            });
+            assert_eq!(gsp.test_cmdq_writes(), 2);
+            for (page, client) in [(0, clients[0]), (1, clients[1])] {
+                let sent = gsp.test_cmdq_payload(page, 12);
+                assert_eq!([rd(&sent, 0), rd(&sent, 4), rd(&sent, 8)], [client, 0, client]);
+            }
+        });
+        // SAFETY: as above
+        unsafe { fixture_gsp_regs(false) };
     }
 
     #[test]
@@ -18877,12 +19266,23 @@ mod tests {
         gpu: u32,
         handle: u32,
     ) -> u64 {
+        insert_test_entry(classes, client, gpu, handle, nv_rs_core::rmapi::gpu::Kind::ContextDma);
+        classes.context_dma_object_id(client, handle).unwrap()
+    }
+
+    fn insert_test_entry<const N: usize, A: nv_rs_core::rmapi::slab::RmAlloc>(
+        classes: &mut nv_rs_core::rmapi::gpu::GpuClasses<N, A>,
+        client: u32,
+        gpu: u32,
+        handle: u32,
+        kind: nv_rs_core::rmapi::gpu::Kind,
+    ) {
         classes
             .insert_entry(nv_rs_core::rmapi::gpu::Entry {
                 client,
                 handle,
                 parent: client,
-                kind: nv_rs_core::rmapi::gpu::Kind::ContextDma,
+                kind,
                 gpu_id: gpu,
                 instance: 0,
                 cache_instance: None,
@@ -18902,7 +19302,6 @@ mod tests {
                 resource_locks: [0; 3],
             })
             .unwrap();
-        classes.context_dma_object_id(client, handle).unwrap()
     }
 
     #[test]
