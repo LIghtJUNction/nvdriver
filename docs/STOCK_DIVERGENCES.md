@@ -461,6 +461,64 @@ a new entry starts at SD-26.
 - **Code**: `Ga10xGsp::rpc_timed_out` in `src/nvidia/kernel/ga10x_gsp.rs`.
 - **Status**: Open.
 
+### SD-59: GSP-RM's `NOT_SUPPORTED` for the ECC status is remembered
+
+- **Stock:** 580.178.04 asks GSP-RM on every call. `0x2080_012f` (`QUERY_ECC_STATUS`) has flags `0x50158`
+  (`g_subdevice_nvoc.c`): `ROUTE_TO_PHYSICAL`, neither `CACHEABLE` nor `CACHEABLE_BY_INPUT`, so
+  `rmresControl_Prologue_IMPL` sends it. The control cache stores successful replies only (`rmapiControlCacheSet` is
+  reached with `rmStatus == NV_OK`, `control.c`).
+- **nvdriver:** the first `NV_ERR_NOT_SUPPORTED` (`0x56`) is remembered per GPU and per `flags` (< 8,
+  `grRouteInfo == 0`, clean padding, and one of the three block sizes the releases send: 1,464, 1,664 or 1,824 bytes)
+  until the driver state is torn down or GSP-RM answers any later `0x2080_012f` request successfully. Equal requests
+  are answered `0x56` without an RPC until then. The cache never holds refusals and successful ECC replies (SD-60)
+  together: an answer of one kind drops the other. The rule is the same on every route to GSP-RM, the 615+ pass-through
+  included. A refusal of any other request is not remembered; its status is GSP-RM's as well. That includes thermal events (`0x2080_8546`):
+  nothing shows that their support stays the same for the session.
+- **Why:** NVML, Vulkan and CUDA start-up repeat the query, and each one costs a GSP round trip. ECC support does not
+  change without a GPU reset.
+- **Stock's likely reason:** guess: a refusal is not a cacheable result in its design, and the answer is GSP-RM's.
+- **Suspect it when:** `nvidia-smi` or NVML reports ECC as not supported for the whole session although stock reports a
+  value, above all when the first query came early during bring-up.
+- **Code:** `src/nvidia/src/gpu/rm_ctrl_cache.rs` (`lookup`, `note_answer`, `note_ecc_answer`),
+  `src/nvidia/kernel/gsp_route.rs` (`pre`, `forward_r620_resized_gsp`, `finish_gmc_pass_through`).
+- **Status:** open.
+
+### SD-60: successful GR info, class list and all-disabled ECC replies are reused
+
+- **Stock:** 580.178.04 marks none of these commands `CACHEABLE` (`0x400`) or `CACHEABLE_BY_INPUT` (`0x20000`):
+  `0x2080_1201` / `0x2080_1228` (`GR_GET_INFO`, `_V2`) have flags `0x118` / `0x10118`, `0x0080_0292`
+  (`GPU_GET_CLASSLIST_V2`) `0x1010b`, `0x2080_012f` (`QUERY_ECC_STATUS`) `0x50158`
+  (`src/nvidia/src/rmapi/control_table.rs`). Its handlers run on every call; the ECC query goes to GSP-RM
+  (`ROUTE_TO_PHYSICAL`).
+- **nvdriver:** the first complete successful GSP-RM reply is kept per GPU until the driver state is torn down and
+  answers later equal requests without an RPC:
+  - GR info per index, only for the default route (`grRouteInfo == 0` in the request and in the reply) and only once
+    MIG is confirmed to be off; dropped, and no longer kept, once MIG becomes active. While the MIG state is unknown
+    every request is asked, because with MIG the default route names the client's own GR instance. MIG is off when it
+    does not exist on the GPU, which boot decides as stock does (`PDB_PROP_GPU_MIG_SUPPORTED`: the chip list in
+    `g_gpu_nvoc.c`, then `bIsMigSupported` of GSP-RM's static info, `gpuValidateMIGSupport_KERNEL`), or when a
+    client's `GPU_SMC_MODE` query (`0x2080_0102` index `0x2a`, in the 580, 610 or 620 size) is answered unsupported or
+    disabled;
+  - the class list, shared by `0x0080_0201` and `0x0080_0292`; not dropped when MIG becomes active;
+  - ECC status per `flags` (< 8) and buffer size (1,464, 1,664 and 1,824 B, so also the resized 595 and 620 requests), only
+    when every unit reports ECC disabled with zero counters. With ECC enabled each request is asked. A refusal, or a
+    reply that reports ECC enabled or a count, or a success without a readable reply, drops every ECC reply kept so
+    far, whatever its size and `flags`. So does a reply whose `flags` or `grRouteInfo` are not those of a request that
+    could be kept (`flags` < 8, default route, output bytes zero): stock's handler (`_nv057872rm` / `_nv031075rm`)
+    writes neither, so it answers something else. It goes to the caller and is not kept. For any other request of one
+    of these sizes the two fields are not compared: its reply is never kept, and an all-disabled one leaves the older
+    all-disabled replies in place. A successful reply of any other size drops them.
+- **Why:** Vulkan, CUDA and NVML start-up repeat these queries, and each one costs a GSP round trip. The replies
+  describe the chip, or a state (ECC) that changes only with a GPU reset.
+- **Stock's likely reason:** guess: its own handlers for GR info and the class list are cheap, and ECC counters are live.
+- **Suspect it when:** a GR unit count or the class list differs from stock or stays the same after a configuration
+  change without a driver reload, or ECC is still reported as disabled after it was enabled.
+- **Code:** `src/nvidia/src/gpu/rm_ctrl_cache.rs` (`try_get`, `try_get_info`, `note_answer`, `mig_allows_info`,
+  `ecc_status_all_disabled`, `ecc_block_key`), `src/nvidia/src/gpu/chip_arch.rs` (`may_have_mig`),
+  `src/nvidia/kernel/ga10x.rs` (`static_info`), `src/nvidia/kernel/gsp_route.rs` (`gr_info_v2_cached`,
+  `class_list_v2`, `forward_r620_resized_gsp`).
+- **Status:** open.
+
 ### SD-93: with `ga10x_gsp=0`, MAP_MEMORY_DMA is forwarded to GSP-RM
 
 - **Stock:** on a GSP GPU, CPU-RM writes the page tables itself (`virtmemMapTo_IMPL`). It sends the RPC
@@ -1047,4 +1105,20 @@ a new entry starts at SD-26.
 - **Code:** `src/nvidia/kernel/rmapi_engine.rs` (`evict_sysmem_from_l2`, `uflush_checked_pci`),
   `src/nvidia/src/rmapi/memory.rs` (`release`, the eviction's only caller, through the engine the
   caller holds).
+
+## RM control translation
+
+### SD-100: the 595/610 clock and power replies are rebuilt from the 580 ones
+- **Stock:** its own driver answers `0x2080_9019` (12,336 B), `0x2080_a0a7` (17,676 B), `0x2080_a613`
+  (79,936 B), `0x2080_90b0` (1,056 B) and `0x2080_a0a8` (23,180 B) in the caller's layout (recorded from 595.112.07 on a Quadro RTX 6000).
+- **nvdriver:** asks 580 GSP-RM and copies each record to its place at the wider stride. Only the part of a record
+  (and of the `0x2080_a613` tail) seen populated in both layouts is copied: bytes past it are left zero and the
+  reply is still `OK`. In `0x2080_a613`, if channel 9 is empty, `+0x1558` holds the board total from the header.
+- **Why:** the layouts are not in the open headers, and only one card's replies are recorded.
+- **Stock's likely reason:** not applicable.
+- **Suspect it when:** `nvidia-smi` of 595 or 610 shows N/A or an error for power, energy or clocks on a card
+  other than a TU102, or a different board power than 580 on the same card. A field missing on another card is
+  the first thing to suspect: check the 580 reply for non-zero bytes past the copied part.
+- **Code:** `src/nvidia/src/rmapi/r620_translate.rs` (`widen_records`, `decode_single_reply`).
+
 - **Status:** open.
