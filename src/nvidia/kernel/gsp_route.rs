@@ -4733,7 +4733,7 @@ fn forward_r620_resized_gsp(
             }
             start = end;
         }
-        r620::gpu_info_v2_fill_r620_only(&plan, params);
+        r620::gpu_info_v2_fill_r620_only(&plan, params, g.uptime_s());
         answer_cpu_rm_entries(g, cmd, params);
         wr(top, 28, 0);
         return Some(0);
