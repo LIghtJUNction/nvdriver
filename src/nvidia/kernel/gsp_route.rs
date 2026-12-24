@@ -12832,7 +12832,7 @@ fn fast_semsurf_control_with(
                         }
                         i += 1;
                     }
-                    if let Some(s) = slot {
+                    if slot.is_some() {
                         let kcb_reserved = if callback_fn != 0 {
                             if !crate::ga10x_events::SEMSURF_KCB
                                 .try_reserve(RM_DEFERRED_KCB_RESERVE)
@@ -15334,7 +15334,7 @@ mod tests {
                 unsafe { fixture_gsp_regs(true) };
                 let _fixture = RegsFixture;
                 let g = ga10x::get(gpu).expect("test gpu");
-                let mut get_time = |node: &mut Node, params: &mut [u8; 8]| {
+                let get_time = |node: &mut Node, params: &mut [u8; 8]| {
                     let mut top = [0u8; 32];
                     wr(&mut top, 0, client);
                     wr(&mut top, 4, subdev);

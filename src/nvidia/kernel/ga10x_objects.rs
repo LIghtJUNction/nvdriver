@@ -3521,13 +3521,14 @@ fn set_error_notifier_with(
         return ST_OBJECT_NOT_FOUND;
     };
     let engine = g.objs.channel_engine(c).unwrap_or(ENGINE_GR0);
+    let mut all = TsgMembers::ALL;
     write_error_notifiers(
         g,
         c,
         each_in_tsg,
         fw::ROBUST_CHANNEL_GR_EXCEPTION,
         engine,
-        &mut TsgMembers::ALL,
+        &mut all,
         0,
         sample_time,
         write_slot,
