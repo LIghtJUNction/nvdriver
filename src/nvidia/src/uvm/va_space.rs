@@ -5471,8 +5471,11 @@ impl<const R: usize, const C: usize> VaSpace<R, C> {
             }
             ioctl::UVM_UNMAP_EXTERNAL => self.unmap_external(backend, block)?,
             ioctl::UVM_FREE => {
-                let length = (environment.client_abi == ClientAbi::R580).then(|| get64(block, 8));
-                self.free(backend, get64(block, 0), length)?
+                if environment.client_abi == ClientAbi::R580 {
+                    self.free(backend, block)?
+                } else {
+                    self.free_615(backend, block)?
+                }
             }
             ioctl::UVM_VALIDATE_VA_RANGE => self.validate_va_range(block),
             ioctl::UVM_MAP_DYNAMIC_PARALLELISM_REGION => {
