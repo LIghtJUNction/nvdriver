@@ -3410,8 +3410,7 @@ fn engine_class_list_matches_stock_on_gm107_and_gp102() {
     const LIST: u64 = 0x2000;
 
     type Lists = &'static [(u32, &'static [u32])];
-    // Types 0x22, 0x26 and 0x27 of GM107 are left out: there `class_db` itself (0x800292 too)
-    // does not hold the stock classes.
+    // Type 0x27 of GM107 is left out: `class_db` has another channel class there (SD-117).
     let gm107: Lists = &[
         (0x1, &[0x902d, 0xa140, 0xb097, 0xb0c0]),
         (0x2, &[]),
@@ -3421,6 +3420,8 @@ fn engine_class_list_matches_stock_on_gm107_and_gp102() {
         (0x13, &[0xa0b0]),
         (0x1b, &[0xc0b7]),
         (0x1c, &[]),
+        (0x22, &[0x9072, 0x9074, 0x40, 0x7d, 0x5080]),
+        (0x26, &[0x95a1]),
         (0x29, &[0x85b6]),
         (0x40, &[0xb0b5]),
         (0x41, &[]),
@@ -3549,8 +3550,6 @@ fn engine_class_list_matches_stock_on_gm107_and_gp102() {
                 let short = query(engine, 1, LIST);
                 assert_eq!(short, (0x3a, 1, std::vec![list[0]]), "{at}");
             }
-            // `class_db` also gives graphics the Volta class 0xc365 on GM107.
-            list.retain(|&class| boot != 0x1170_00a2 || class != 0xc365);
             assert_eq!(list, classes, "{at}");
             if count != 0 && engine < 0x27 {
                 present.push(engine);
@@ -6476,10 +6475,10 @@ fn wave6_live_fbpa_ecc_controls_and_truthful_telemetry() {
     assert_eq!(word(&agg, 0x188), 0); // DRAM uncorrectedUniqueCounts
 
     // 2. 0x2080b402 detailed per-partition DRAM SBE/DBE counts (unit 9 = DRAM, subloc 0 only)
-    let mut per_sbe = [0u16; 16];
-    let mut per_dbe = [0u16; 16];
-    per_sbe[3] = 7;
-    per_dbe[3] = 1;
+    let mut per_sbe = [0u64; 16];
+    let mut per_dbe = [0u64; 16];
+    per_sbe[3] = 0x1_0001_0007;
+    per_dbe[3] = 0x2_0002_0001;
     let mut det = [0u8; 56];
     det[0..4].copy_from_slice(&9u32.to_le_bytes()); // unit = DRAM (9)
     det[4..8].copy_from_slice(&3u32.to_le_bytes()); // location = partition 3
@@ -6489,9 +6488,10 @@ fn wave6_live_fbpa_ecc_controls_and_truthful_telemetry() {
         status::OK
     );
     assert_eq!(word(&det, 0x10), 0x1);
-    assert_eq!(word(&det, 0x18), 7); // correctedTotalCounts (SBE)
+    assert_eq!(word(&det, 0x18), 0x0001_0007); // correctedTotalCounts (SBE)
+    assert_eq!((word(&det, 0x1c), word(&det, 0x2c)), (1, 2)); // upper halves
     assert_eq!(word(&det, 0x20), 0); // correctedUniqueCounts
-    assert_eq!(word(&det, 0x28), 1); // uncorrectedTotalCounts (DBE)
+    assert_eq!(word(&det, 0x28), 0x0002_0001); // uncorrectedTotalCounts (DBE)
     assert_eq!(word(&det, 0x30), 0); // uncorrectedUniqueCounts
 
     // Sublocation 1 must return 0 so NVML summing sublocations 0+1 does not double-count,
@@ -6525,14 +6525,17 @@ fn wave6_live_fbpa_ecc_controls_and_truthful_telemetry() {
     assert_eq!(word(&fb, 0x08), 16);
     assert_eq!(word(&fb, 0x0c), 0);
     let part3_off = (5 + 3 * 6) * 16;
-    assert_eq!(word(&fb, part3_off), 1); // +0x00 = uncorrected (DBE)
-    assert_eq!(word(&fb, part3_off + 8), 7); // +0x08 = corrected (SBE)
+    assert_eq!(word(&fb, part3_off), 0x0002_0001); // +0x00 = uncorrected (DBE)
+    assert_eq!(word(&fb, part3_off + 8), 0x0001_0007); // +0x08 = corrected (SBE)
+    assert_eq!(word(&fb, part3_off + 4), 2); // upper halves
+    assert_eq!(word(&fb, part3_off + 12), 1);
     assert_eq!(word(&fb, 16), 0); // L2 slot zeroed, not 0xAAAAAAAA
 
     // 3b. Session-volatile baseline: sticky FBPA latches from prior loads start at 0,
     //     only new errors increment volatile counts, and external hardware clears reset baseline.
     //     Each row is one poll of partition 9: subpartitions read, raw sums, and the counts published afterwards.
-    let both_read_at_start: &[(u32, [u16; 2], (u64, u64))] = &[
+    const WRAP: u64 = 1 << 32;
+    let both_read_at_start: &[(u32, [u64; 2], (u64, u64))] = &[
         (3, [2305, 1830], (0, 0)),
         (3, [2308, 1831], (3, 1)),
         // A poll that cannot read the partition, or one subpartition of it, changes nothing.
@@ -6542,7 +6545,26 @@ fn wave6_live_fbpa_ecc_controls_and_truthful_telemetry() {
         // Hardware latch cleared externally -> subsequent counts report directly from 0.
         (3, [2, 0], (2, 0)),
     ];
-    let unread_at_start: &[(u32, [u16; 2], (u64, u64))] = &[
+    // Single-bit: 100 old errors and no overflow bit. Double-bit: one subpartition starts with its overflow bit set and
+    // the word 0xffff_fff0, the other one with 500,000 old errors.
+    let overflow: &[(u32, [u64; 2], (u64, u64))] = &[
+        (3, [100, 2 * WRAP - 16 + 500_000], (0, 0)),
+        (3, [100 + 0x1_0002, 2 * WRAP - 6 + 500_000], (0x1_0002, 10)),
+        // First overflow of the single-bit count: exact, also around a failed read.
+        (3, [WRAP + 3, 2 * WRAP - 6 + 500_000], (WRAP - 97, 10)),
+        (0, [0, 0], (WRAP - 97, 10)),
+        (
+            3,
+            [2 * WRAP - 2, 2 * WRAP - 6 + 500_000],
+            (2 * WRAP - 102, 10),
+        ),
+        // Second overflow of both: too low from here on, but no old error is published.
+        (3, [WRAP + 3, WRAP + 4 + 500_000], (WRAP + 3, 10)),
+        (3, [WRAP + 4, WRAP + 5 + 500_000], (WRAP + 4, 11)),
+        // The largest sum a poll can give.
+        (3, [4 * WRAP - 4; 2], (4 * WRAP - 4, 3 * WRAP - 499_998)),
+    ];
+    let unread_at_start: &[(u32, [u64; 2], (u64, u64))] = &[
         (0, [0, 0], (0, 0)),
         (1, [500, 60], (0, 0)),
         (1, [501, 62], (1, 2)),
@@ -6552,7 +6574,7 @@ fn wave6_live_fbpa_ecc_controls_and_truthful_telemetry() {
         (3, [900, 100], (1, 2)),
         (3, [901, 101], (2, 3)),
     ];
-    let fall_at_first_read: &[(u32, [u16; 2], (u64, u64))] = &[
+    let fall_at_first_read: &[(u32, [u64; 2], (u64, u64))] = &[
         (1, [500, 60], (0, 0)),
         // A poll without a new error changes nothing.
         (1, [500, 60], (0, 0)),
@@ -6562,7 +6584,7 @@ fn wave6_live_fbpa_ecc_controls_and_truthful_telemetry() {
         (3, [4, 5], (4, 2)),
         (3, [6, 5], (6, 2)),
     ];
-    let falls: &[(u32, [u16; 2], (u64, u64))] = &[
+    let falls: &[(u32, [u64; 2], (u64, u64))] = &[
         (3, [900, 100], (0, 0)),
         (3, [910, 104], (10, 4)),
         // A fall that stays above the start value.
@@ -6576,6 +6598,7 @@ fn wave6_live_fbpa_ecc_controls_and_truthful_telemetry() {
         unread_at_start,
         fall_at_first_read,
         falls,
+        overflow,
     ] {
         let mut facts = GpuFacts::new(0x1400_00a1, 0x1db1_10de, 0x1249_10de, 0xa1);
         for &(subps, [sbe, dbe], published) in polls {
@@ -6585,8 +6608,8 @@ fn wave6_live_fbpa_ecc_controls_and_truthful_telemetry() {
             facts.update_live_ecc_snapshot(&snap);
             let total = (facts.live_ecc_dram_sbe, facts.live_ecc_dram_dbe);
             assert_eq!(total, published, "{subps} {sbe} {dbe}");
-            assert_eq!(u64::from(facts.live_ecc_per_fbpa_sbe[9]), published.0);
-            assert_eq!(u64::from(facts.live_ecc_per_fbpa_dbe[9]), published.1);
+            assert_eq!(facts.live_ecc_per_fbpa_sbe[9], published.0);
+            assert_eq!(facts.live_ecc_per_fbpa_dbe[9], published.1);
         }
     }
 
@@ -29820,6 +29843,109 @@ fn nvenc_sw_session_update_info_skips_the_pairing_check_for_kernel_callers() {
             let (rc, top) = escape_call(&mut node, &call, &req, &mut params);
             assert_eq!(rc, 0);
             assert_eq!(word(&top, 28), expected.0, "{owner:#x} on {object:#x}");
+        }
+    }
+}
+
+/// `embeddedParamCopyIn` also returns first for a kernel caller of `0x20800123` and `0x20800124`.
+/// What it refuses for a user reaches the control, which looks at the list pointer. A list above
+/// 1 MiB stays refused for both (SD-124).
+#[test]
+fn engine_and_class_lists_skip_the_pairing_check_for_kernel_callers() {
+    use super::ctrl_ext3::{CMD_GPU_0123 as ENGINES, CMD_GPU_0124 as CLASSES};
+    const BAD: u32 = 0xbadf_1000;
+    const LIST: u64 = 0x2000;
+    const SHARED: u32 = 1 << 30;
+    // GP102 (Tesla P40): ten engines, five classes on the graphics engine, none on engine type 2.
+    let mut registers = [BAD; super::node::ATTACH_REGISTERS.len()];
+    registers[..6].copy_from_slice(&[8, 1, 2, 3, 0xf, 0xf]);
+    registers[11..13].copy_from_slice(&[SHARED | 2, SHARED | 3]);
+    let (ok, refused) = (status::OK, status::INVALID_ARGUMENT);
+    let (small, short) = (status::BUFFER_TOO_SMALL, status::INVALID_PARAM_STRUCT);
+    // Control, engine type, count, list, then status and count for a user and for the kernel.
+    for (cmd, engine, count, list, user, kernel) in [
+        (ENGINES, 0, 64, 0, (refused, 64), (ok, 10)),
+        (ENGINES, 0, u32::MAX, 0, (refused, u32::MAX), (ok, 10)),
+        (ENGINES, 0, 0, LIST, (refused, 0), (small, 0)),
+        (CLASSES, 1, 64, 0, (refused, 64), (ok, 5)),
+        (CLASSES, 1, u32::MAX, 0, (refused, u32::MAX), (ok, 5)),
+        (CLASSES, 1, 0, LIST, (refused, 0), (short, 0)),
+        (CLASSES, 2, 0, LIST, (refused, 0), (ok, 0)),
+        // The same for both.
+        (ENGINES, 0, 0, 0, (ok, 10), (ok, 10)),
+        (ENGINES, 0, 9, LIST, (small, 9), (small, 9)),
+        (ENGINES, 0, 10, LIST, (ok, 10), (ok, 10)),
+        (
+            ENGINES,
+            0,
+            0x4_0001,
+            LIST,
+            (refused, 0x4_0001),
+            (refused, 0x4_0001),
+        ),
+        (CLASSES, 1, 0, 0, (ok, 5), (ok, 5)),
+        (CLASSES, 1, 5, LIST, (ok, 5), (ok, 5)),
+        (
+            CLASSES,
+            1,
+            0x4_0001,
+            LIST,
+            (refused, 0x4_0001),
+            (refused, 0x4_0001),
+        ),
+    ] {
+        for (owner, expected) in [(super::server::KERNEL_MODESET_OWNER, kernel), (1, user)] {
+            let mut node = Box::new(Node::new());
+            let mut gpu = v100(0);
+            gpu.card.pci_info.device_id = 0x1b38;
+            gpu.facts = Some(GpuFacts::new(0x1320_00a1, 0x1b38_10de, 0x10de, 0xa1));
+            node.gpus.add(gpu).unwrap();
+            node.gpu_open(0).unwrap();
+            node.gpu_attach_registers(0, &registers).unwrap();
+            let mut who = caller(0, true, 1);
+            who.owner = owner;
+            let client = root(&mut node, &who);
+            let (rc, device) = alloc(&mut node, &who, client, CLASS_DEVICE, &device_block(client));
+            assert_eq!(rc, 0);
+            let (rc, subdevice) = alloc(&mut node, &who, device, CLASS_SUBDEVICE, &[0; 4]);
+            assert_eq!(rc, 0);
+            let call = Call {
+                caller: who,
+                escape: escape::RM_CONTROL,
+                control_node: true,
+            };
+            let at = if cmd == ENGINES { 0 } else { 4 };
+            let mut run = |object: u32| {
+                let mut params = [0u8; 16];
+                params[..4].copy_from_slice(&u32::to_le_bytes(engine));
+                params[at..at + 4].copy_from_slice(&u32::to_le_bytes(count));
+                params[8..].copy_from_slice(&u64::to_le_bytes(list));
+                let mut top = [0u8; 32];
+                top[8..12].copy_from_slice(&cmd.to_le_bytes());
+                let len = Node::nested_plan(&top, &params).map_or(0, |plan| plan.len);
+                let mut nested = std::vec![0xa5u8; len];
+                let status = capability_control(
+                    &mut node,
+                    &mut super::channel::NoEngine,
+                    &call,
+                    [client, object],
+                    cmd,
+                    &mut params,
+                    &mut nested,
+                );
+                let written = nested.iter().any(|&byte| byte != 0xa5);
+                assert_eq!(written, status == 0 && len != 0);
+                (nv_rs_abi::NvStatus(status), word(&params, at))
+            };
+            let what = std::format!("{owner:#x}: {cmd:#x} type {engine}, {count:#x} at {list:#x}");
+            assert_eq!(run(subdevice), expected, "{what}");
+            // The check comes before the object lookup.
+            let missing = if expected.0 == refused {
+                refused
+            } else {
+                status::OBJECT_NOT_FOUND
+            };
+            assert_eq!(run(0xbad).0, missing, "{what}");
         }
     }
 }
