@@ -5994,6 +5994,9 @@ impl Ga10xGpu {
         if self.teardown_done {
             return Ok(());
         }
+        // no fault service pass from here on (already so for a retirement, which closed it at the ENDING mark): RPCs
+        // follow, the channels fail and the firmware clients go below
+        crate::uvm_r620::close(self.gpu_id);
         // Restore the power baseline before teardown starts closing the GSP transport.
         // Retries must not issue a new power RPC behind a pending shutdown.
         if !self.scrub_teardown_started {
@@ -6101,6 +6104,8 @@ impl Ga10xGpu {
 
     #[inline(never)]
     fn quarantine_skipped_teardown(&mut self) {
+        // as in `teardown`
+        crate::uvm_r620::close(self.gpu_id);
         if !self.scrub_teardown_started {
             self.restore_laptop_tgp_override_locked();
         }
@@ -7125,6 +7130,8 @@ fn end_with_restore(
         }
         if matches!(state, ACTIVE | ENDING) {
             s.state.store(ENDING, Ordering::Release);
+            // no fault service pass from the ENDING mark on, before HMM retires the GPU's pages
+            crate::uvm_r620::close(gpu_id);
             vid_area_ending(gpu_id);
             // an HMM invalidation that got `p` before is done with it before it goes
             unsafe { nv_rs_uvm_gpu_unpublished(gpu_id) };
@@ -7139,7 +7146,6 @@ fn end_with_restore(
                     continue;
                 }
                 let poll_on = crate::uvm_r620::take_fault_poll(g);
-                }
                 // RUSD and other retained node objects may be retired only now.
                 unsafe { crate::rmapi_node::on_ga10x_dma_quiesced(gpu_id) };
                 // the pageable pages its blocks still held may go now (HMM H3); without this confirmation they
@@ -7210,6 +7216,8 @@ pub(crate) fn mark_suspend_teardown_skipped(gpu_id: u32) {
                 .compare_exchange(state, ENDING, Ordering::AcqRel, Ordering::Acquire)
                 .is_ok()
         {
+            // as in `end`
+            crate::uvm_r620::close(gpu_id);
             vid_area_ending(gpu_id);
             let p = s.gpu.swap(ptr::null_mut(), Ordering::AcqRel);
             // an HMM invalidation that got `p` before is done with it before it goes
