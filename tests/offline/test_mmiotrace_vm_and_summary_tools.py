@@ -219,8 +219,9 @@ class TestVmTools(unittest.TestCase):
             kernel = root / "kernel"
             kernel.mkdir()
             config = kernel / ".config"
-            config.write_text("")
+            config.write_text("CONFIG_64BIT=y\n")
             override_flags = "-C opt-level=1"
+            actual = "-C opt-level=2 -Z cf-protection=branch"
             with (
                 patch.object(mod, "R", root),
                 patch.object(mod, "run", return_value="0 T vm_rust_backing"),
@@ -248,6 +249,40 @@ class TestVmTools(unittest.TestCase):
                 self.assertEqual(mod.main([f"--build-flags={override_flags}"]), 1)
                 report = json.loads((root / "reports/vm-rust-object-validation.json").read_text())
                 self.assertFalse(report["checks"]["target_kernel_ibt_flags"])
+                self.assertEqual(mod.main([f"--build-flags={actual}"]), 1)
+                self.assertEqual(mod.main([f"--build-flags={actual} -C jump-tables=no"]), 0)
+                with patch.dict(os.environ, {}, clear=True):
+                    self.assertEqual(mod.main([]), 1)
+                    report = json.loads((root / "reports/vm-rust-object-validation.json").read_text())
+                    self.assertFalse(report["checks"]["target_kernel_config"])
+                    self.assertFalse(report["passed"])
+                with patch.dict(os.environ, {"KERNEL_OUTPUT": ""}):
+                    self.assertEqual(mod.main([]), 1)
+                    report = json.loads((root / "reports/vm-rust-object-validation.json").read_text())
+                    self.assertFalse(report["checks"]["target_kernel_config"])
+                for invalid in (
+                    "", "\n \t\n", "# Linux kernel configuration\n",
+                    "# CONFIG_X86_KERNEL_IBT is not set\n",
+                    "not a kconfig file\n",
+                    "CONFIG_64BIT=y\nCONFIG_X86_KERNEL_IBT=garbage\n",
+                    "CONFIG_64BIT=y\nCONFIG_X86_KERNEL_IBT=y\n# CONFIG_X86_KERNEL_IBT is not set\n",
+                ):
+                    with self.subTest(invalid=invalid):
+                        config.write_text(invalid)
+                        self.assertEqual(mod.main([]), 1)
+                        report = json.loads((root / "reports/vm-rust-object-validation.json").read_text())
+                        self.assertFalse(report["checks"]["target_kernel_config"])
+                        self.assertFalse(report["passed"])
+                config.write_bytes(b"CONFIG_64BIT=y\n\xff")
+                self.assertEqual(mod.main([]), 1)
+                report = json.loads((root / "reports/vm-rust-object-validation.json").read_text())
+                self.assertFalse(report["checks"]["target_kernel_config"])
+                config.write_text(
+                    '# Automatically generated file; DO NOT EDIT.\n'
+                    'CONFIG_64BIT=y\nCONFIG_MODULES=y\nCONFIG_LOCALVERSION=""\n'
+                    'CONFIG_LOG_BUF_SHIFT=15\nCONFIG_PHYSICAL_START=0x1000000\n'
+                    '# CONFIG_X86_KERNEL_IBT is not set\n'
+                )
                 self.assertEqual(mod.main([]), 0)
                 config.unlink()
                 self.assertEqual(mod.main([]), 1)
@@ -264,7 +299,7 @@ class TestVmTools(unittest.TestCase):
                         self.assertEqual(mod.main([]), 1)
                         report = json.loads((root / "reports/vm-rust-object-validation.json").read_text())
                         self.assertFalse(report["checks"][check])
-                        config.write_text(f"# {option}=y\n")
+                        config.write_text(f"CONFIG_64BIT=y\n# {option} is not set\n")
                         self.assertEqual(mod.main([]), 0)
                 config.write_text("CONFIG_RETHUNK=y\nCONFIG_RETPOLINE=y\n")
                 direct = "0 T vm_rust_backing\n\tjmp __x86_return_thunk\n\tcall __x86_indirect_thunk_rax"
