@@ -4016,7 +4016,7 @@ unsafe fn populate_live_inforom(
 }
 
 /// Applies any InfoROM `PBL` retired physical VRAM pages captured by the most recent
-/// `populate_live_inforom` scan (or GP100 block-FS fallback when `rd` is supplied) to
+/// `populate_live_inforom` scan (or, with `try_gp100_block_fs`, by the flash file system read) to
 /// `node.classes.memory` for `gpu_id` (#1683), unless a list with pages is already in force.
 /// Returns `-ENOMEM` (`-12`) if the retired-page ledger cannot be updated so activation fails
 /// closed rather than admitting allocations over known-bad VRAM pages.
@@ -4170,7 +4170,8 @@ fn flash_image_with_pbl(list: &[u8]) -> std::vec::Vec<u8> {
     prom[0x1000..0x100c].copy_from_slice(b"JFFS\x02\0\0\0\0\x08\0\0");
     for (index, chunk) in list.chunks(0x70).enumerate() {
         let block = &mut prom[0x1080 + index * 0x80..][..0x80];
-        block[..8].copy_from_slice(&[6, b'P', b'B', b'L', (index * 0x70) as u8, 0, 0x70, 1]);
+        block[..8].copy_from_slice(&[6, b'P', b'B', b'L', 0, 0, 0x70, 1]);
+        block[4..6].copy_from_slice(&(index as u16 * 0x70).to_le_bytes());
         block[16..].copy_from_slice(chunk);
         block[8] = block.iter().fold(0u8, |sum, &b| sum.wrapping_sub(b));
     }
@@ -4315,6 +4316,88 @@ fn retired_pages_are_read_from_flash_words_that_look_like_register_errors() {
         assert_eq!(empty_then_unread, [(0, None, [false; 2]); 2]);
         assert_eq!((first_of_two, failed_later), ([page; 2], page));
         assert_eq!((failed_first, flat_only), (not_read, 0x56));
+    }
+}
+
+/// Every Pascal board and GV100 keep the pages of their flash list out of use, as stock's reader has
+/// no chip test. The list is that of a Tesla P40 with stock 580.196.11 (spamferkel, #1771 comment
+/// 7834856768), in a file system made here. A list that is missing, damaged or cannot be read gives
+/// no page, and the activation goes on.
+#[cfg(all(test, not(nv_rs_edu_guest), feature = "host"))]
+#[test]
+fn every_pascal_board_keeps_the_pages_of_its_flash_list_out_of_use() {
+    unsafe extern "C" {
+        fn fixture_pci_create() -> *mut core::ffi::c_void;
+        fn fixture_pci_close(pci: *mut core::ffi::c_void) -> i32;
+        fn fixture_mmio_enable();
+        fn fixture_mmio_disable();
+        fn fixture_mmio_fail_read(offset: u64);
+        fn fixture_prom_set(bytes: *const u8, size: usize);
+    }
+    const P40: u32 = 0x132;
+    let _pool = lock_test_engine_pool();
+    let test_node = test_rmapi_node();
+    // PBL v3.00, 1,292 bytes in 12 blocks: one page with its ECC-on and its ECC-off number.
+    let mut list = [0u8; 12 * 0x70];
+    list[..11].copy_from_slice(&[b'P', b'B', b'L', 3, 0, 0x0c, 5, 0, 12, 1, 64]);
+    list[11..15].copy_from_slice(&0x27_a4ddu32.to_le_bytes());
+    list[523..527].copy_from_slice(&(0x2a_4971u32 | 4 << 29).to_le_bytes());
+    let prom = flash_image_with_pbl(&list);
+    let mut wrong_tag = list;
+    wrong_tag[0] = b'X';
+    let mut damaged = prom.clone();
+    damaged[0x1600] ^= 1;
+    // SAFETY: the test owns the node and, with the engine pool lock, the scan scratch; the images
+    // outlive their use by the fixture.
+    unsafe {
+        let pci = fixture_pci_create();
+        fixture_mmio_enable();
+        // On a new GPU: the InfoROM steps of an activation, then the status of the list and whether
+        // the allocator keeps back the ECC-on page, the ECC-off page and the page after the first.
+        let apply = |chip: u32, ecc: bool, image: &[u8]| {
+            fixture_prom_set(image.as_ptr(), image.len());
+            let gpu_id = add_test_gpu(test_node.node, 0x5d, 0x1b38, chip << 20 | 0xa1);
+            let node = &mut *test_node.node;
+            let facts = node.gpus.facts_mut(gpu_id).unwrap();
+            let flash_list = facts.has_flash_page_list();
+            populate_live_inforom(pci, &mut facts.props);
+            let applied = apply_live_inforom_retired_pages(node, gpu_id, ecc, pci, flash_list);
+            assert_eq!(applied, Ok(()));
+            let kept_back = [0x27_a4ddu64, 0x2a_4971, 0x27_a4de].map(|page| {
+                let (base, last) = (page << 12, (page << 12) + 0xfff);
+                let page = nv_rs_core::rmapi::memory::Extent { base, last };
+                node.classes.memory.video_heap_stats(gpu_id, page).unwrap().0 != 0
+            });
+            let status = node.gpus.pbl_status(gpu_id).0;
+            assert_eq!(nv_rs_rmapi_gpu_remove(test_node.node, 0, 0x5d, 0), 0);
+            (status, kept_back)
+        };
+        let chips = [0x130u32, 0x132, 0x134, 0x136, 0x137, 0x138, 0x140, 0x117, 0x120, 0x124, 0x162]
+            .map(|chip| (chip, apply(chip, true, &prom)));
+        let ecc_off = apply(P40, false, &prom);
+        let without_page = [
+            ("no list", apply(P40, true, &flash_image_with_pbl(&[])), 0x56),
+            ("damaged block", apply(P40, true, &damaged), 0x56),
+            ("wrong tag", apply(P40, true, &flash_image_with_pbl(&wrong_tag)), 0x25),
+            ("no file system", apply(P40, true, &[0xff; 0x1800]), 0x56),
+        ];
+        fixture_mmio_fail_read(0x30_1600);
+        let failed_read = apply(P40, true, &prom);
+        fixture_prom_set(ptr::null(), 0);
+        fixture_mmio_disable();
+        fixture_pci_close(pci);
+        for (chip, result) in chips {
+            let expected = match chip {
+                0x130..=0x140 => (0, [true, false, false]),
+                _ => (0x56, [false; 3]),
+            };
+            assert_eq!(result, expected, "{chip:#x}");
+        }
+        assert_eq!(ecc_off, (0, [false, true, false]));
+        for (name, result, status) in without_page {
+            assert_eq!(result, (status, [false; 3]), "{name}");
+        }
+        assert_eq!(failed_read, (0x56, [false; 3]));
     }
 }
 
@@ -5075,7 +5158,7 @@ unsafe fn finish_runtime_activation(
                 nv_rs_core::rmapi::gpu::try_compute_gpu_uuid_from_fuses(try_rd).unwrap_or(f.uuid);
             f.uuid = uuid;
             refresh_live_pdi_from_fuses(f, &try_rd);
-            refresh_live_fb_geometry(f, &rd);
+            refresh_live_fb_geometry(f, &try_rd);
             f.l2_layout = nv_rs_core::rmapi::l2_layout::L2Layout::read(f.arch()[0], try_rd);
             let (vbios, power_limits) = read_vbios_facts(pci, f, rd, try_rd, true, None, None);
             bios = vbios;
@@ -5935,7 +6018,7 @@ pub(crate) unsafe fn activate_legacy_runtime(
                 facts.ecc_enabled = (ecc_ctl & 1) != 0;
             }
             refresh_live_pdi_from_fuses(facts, &try_rd);
-            refresh_live_fb_geometry(facts, &rd);
+            refresh_live_fb_geometry(facts, &try_rd);
             facts.l2_layout = nv_rs_core::rmapi::l2_layout::L2Layout::read(facts.arch()[0], try_rd);
             facts.thermal_event_regs = if profile.id.is_pascal() {
                 nv_rs_core::rmapi::nvml_ctrl::ThermalEventRegs::read_with(try_rd)
@@ -5953,12 +6036,12 @@ pub(crate) unsafe fn activate_legacy_runtime(
             }
             legacy_ecc = facts.ecc_enabled;
         }
-        let (legacy_ecc_enabled, is_gp100) = (&*node)
+        let (legacy_ecc_enabled, flash_list) = (&*node)
             .gpus
             .facts(gpu_id)
-            .map_or((false, false), |f| (f.ecc_enabled, f.is_gp100()));
+            .map_or((false, false), |f| (f.ecc_enabled, f.has_flash_page_list()));
         let retired_pages =
-            apply_live_inforom_retired_pages(&mut *node, gpu_id, legacy_ecc_enabled, pci, is_gp100);
+            apply_live_inforom_retired_pages(&mut *node, gpu_id, legacy_ecc_enabled, pci, flash_list);
         let has_pascal_userd_bar1 = (&*ptr::addr_of!(LIVE_ENGINES))
             .by_gpu(gpu_id)
             .is_some_and(|engine| engine.has_pascal_userd_bar1());
@@ -8905,19 +8988,67 @@ fn refresh_live_pdi_from_fuses(
 }
 
 /// Refreshes pre-GSP framebuffer, L2 cache, and DRAM bus geometry from BAR0 after Devinit/POST.
+/// A failed read keeps the geometry known before, as in the attach: a fuse word of 0 is valid, so a
+/// failed read must not count as one.
 #[cfg(not(nv_rs_edu_guest))]
 #[inline(never)]
-fn refresh_live_fb_geometry(facts: &mut GpuFacts, rd: &impl Fn(u64) -> u32) {
+fn refresh_live_fb_geometry(facts: &mut GpuFacts, try_rd: &impl Fn(u64) -> Option<u32>) {
     let mut words = [0u32; nv_rs_core::rmapi::gpu::FbGeometry::REGISTERS.len()];
     for (dst, &reg) in words
         .iter_mut()
         .zip(nv_rs_core::rmapi::gpu::FbGeometry::REGISTERS.iter())
     {
-        *dst = rd(u64::from(reg));
+        let Some(word) = try_rd(u64::from(reg)) else {
+            return;
+        };
+        *dst = word;
     }
     if let Some(geo) = nv_rs_core::rmapi::gpu::FbGeometry::from_registers(facts.boot0, &words) {
         facts.fb_geo = Some(geo);
         facts.props.l2_cache.total_l2_bytes = geo.l2_cache_bytes;
+    }
+}
+
+/// Boards with parts fused off, with the words of `fb_geometry_decodes_pascal_p40_and_1080ti_half_fbpa`
+/// and `fb_geometry_decodes_gv100_v100_and_cmp100_210`: a failed read of any register leaves the
+/// geometry as it was, and does not give the board the parts that its fuses take away.
+#[cfg(all(test, not(nv_rs_edu_guest), feature = "host"))]
+#[test]
+fn fb_geometry_is_not_taken_from_a_failed_read() {
+    use nv_rs_core::rmapi::gpu::FbGeometry;
+    #[rustfmt::skip]
+    let boards = [
+        // GTX 1080 Ti: one half FBPA, 352 bits.
+        (0x1320_00a1, 0x1b06_10de, 352, 6,
+            [6, 6, 0, 0, 1 << 5, 11, 4 << 28, 4 << 16 | 64, 4 << 16 | 64, 8, 0xbadf_0000]),
+        // CMP 100-210: two FBPs and four FBPAs off, 3072 bits.
+        (0x1400_00a1, 0x1db5_10de, 3072, 6,
+            [8, 16, 3, 0xf, 0, 12, 4 << 28, 0xbadf_3000, 4 << 16 | 96, 7, 0xbadf_0000]),
+    ];
+    for (boot0, pci, bus_width, fbps, words) in boards {
+        let mut facts = GpuFacts::new(boot0, pci, 0, 0xa1);
+        let word = |off: u64| {
+            let at = FbGeometry::REGISTERS.iter().position(|&reg| u64::from(reg) == off);
+            words[at.unwrap()]
+        };
+        let known = |facts: &GpuFacts| (facts.fb_geo, facts.props.l2_cache.total_l2_bytes);
+        let nothing = known(&facts);
+        assert!(nothing.0.is_none());
+        let refresh_without = |facts: &mut GpuFacts, failed: u32| {
+            refresh_live_fb_geometry(facts, &|off| (off != u64::from(failed)).then(|| word(off)));
+        };
+        for failed in FbGeometry::REGISTERS {
+            refresh_without(&mut facts, failed);
+            assert_eq!(known(&facts), nothing, "{failed:#x}");
+        }
+        refresh_without(&mut facts, 0);
+        let all = known(&facts);
+        let geo = all.0.unwrap();
+        assert_eq!((geo.bus_width, geo.fbp_count), (bus_width, fbps));
+        for failed in FbGeometry::REGISTERS {
+            refresh_without(&mut facts, failed);
+            assert_eq!(known(&facts), all, "{failed:#x}");
+        }
     }
 }
 
@@ -11684,10 +11815,11 @@ pub unsafe extern "C" fn nv_rs_rmapi_execute(
             if crate::ga10x::any_active()
                 || crate::gsp_route::host_event_trigger_control(escape, top)
             {
-                if let Some(v) = crate::gsp_route::pre(
+                if let Some(v) = crate::gsp_route::pre_for_file(
                     &mut *node,
                     &mut *ptr::addr_of_mut!(LIVE_ENGINES),
                     owner,
+                    file_owner,
                     control_node,
                     escape,
                     top,
