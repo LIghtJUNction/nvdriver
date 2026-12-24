@@ -141,7 +141,9 @@ struct nv_rs_dmabuf_removal {
 bool nv_rs_dmabuf_pdev_busy(struct pci_dev *pdev);
 void nv_rs_dmabuf_revoke_pdev(struct pci_dev *pdev, struct nv_rs_dmabuf_removal *removal);
 void nv_rs_dmabuf_revoke_dyn_bar1(struct pci_dev *pdev);
-void nv_rs_dmabuf_revoke_raw_bar1_above(struct pci_dev *pdev, u64 static_end);
+/* The static BAR1 window now ends at static_end: revoke the exports with an address above it. As
+ * with a removal, the caller then drops their pins under nv_rs_rmapi_lock. */
+void nv_rs_dmabuf_revoke_bar1_above(struct pci_dev *pdev, u64 static_end);
 void nv_rs_dmabuf_drop_pdev_pins(struct pci_dev *pdev);
 void nv_rs_dmabuf_removal_done(struct nv_rs_dmabuf_removal *removal);
 

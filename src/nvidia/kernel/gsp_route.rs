@@ -4259,6 +4259,7 @@ pub(crate) fn pre(
                 let gfx_res = ((flags & 2) != 0).then_some(ChannelModeWriteResult::Unknown);
                 let compute_res = ((flags & 1) != 0).then_some(ChannelModeWriteResult::Unknown);
                 node.gpu_nice.record_channel_preempt_result(
+                    m.gpu,
                     client,
                     h_channel,
                     gfx_res,
@@ -4272,6 +4273,7 @@ pub(crate) fn pre(
                     flags, gfxp_mode, cilp_mode,
                 );
                 node.gpu_nice.observe_channel_preempt_ioctl(
+                    m.gpu,
                     client,
                     h_channel,
                     obs_gfx,
@@ -25315,7 +25317,7 @@ mod tests {
                         let key = g.rm_ctrl_cache.pre_key(0x2080, 0x2080_a026, &vp);
                         assert!(key.is_some());
                         wr(&mut vp, 8, 2_100_000);
-                        g.rm_ctrl_cache.store(0x2080, 0x2080_a026, key, &vp);
+                        g.rm_ctrl_cache.note_answer(0x2080, 0x2080_a026, key, 0, Some(&mut vp));
                     }
                     let mut params = want_params.clone();
                     let r = pre(
@@ -25419,7 +25421,7 @@ mod tests {
                         let key = g.rm_ctrl_cache.pre_key(0x2080, 0x2080_a026, &vp);
                         assert!(key.is_some());
                         wr(&mut vp, 8, 2_100_000);
-                        g.rm_ctrl_cache.store(0x2080, 0x2080_a026, key, &vp);
+                        g.rm_ctrl_cache.note_answer(0x2080, 0x2080_a026, key, 0, Some(&mut vp));
                     }
                     let mut params = want_params.clone();
                     let r = pre(
@@ -25556,7 +25558,7 @@ mod tests {
                             let key = g.rm_ctrl_cache.pre_key(0x2080, 0x2080_a026, &vp);
                             assert!(key.is_some());
                             wr(&mut vp, 8, 2_100_000);
-                            g.rm_ctrl_cache.store(0x2080, 0x2080_a026, key, &vp);
+                            g.rm_ctrl_cache.note_answer(0x2080, 0x2080_a026, key, 0, Some(&mut vp));
                         }
                         let mut params = req_params;
                         let r = pre(

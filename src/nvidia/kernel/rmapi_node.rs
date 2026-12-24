@@ -1294,19 +1294,19 @@ pub(crate) fn bar1_static_prefix_end(gpu_id: u32) -> u64 {
 #[cfg(not(nv_rs_edu_guest))]
 pub(crate) unsafe fn mark_dyn_bar1_ready(gpu_id: u32, static_end: u64) {
     // SAFETY: Caller does not hold `nv_rs_rmapi_node_lock`; `nv_rs_rmapi_dyn_bar1_ready` opens
-    // dynamic BAR1 admission and revokes any pre-activation raw BAR1 dma-bufs above `static_end`.
+    // dynamic BAR1 admission and revokes any pre-activation dma-bufs above `static_end`.
     unsafe { nv_rs_rmapi_dyn_bar1_ready(gpu_id, static_end) };
 }
 
 #[cfg(not(nv_rs_edu_guest))]
 pub(crate) unsafe fn mark_bar1_static_ready(gpu_id: u32, static_end: u64) {
     // SAFETY: Caller does not hold `nv_rs_rmapi_node_lock`; publishes the verified static BAR1
-    // extent without enabling dynamic BAR1 admission and revokes raw BAR1 dma-bufs above it.
+    // extent without enabling dynamic BAR1 admission and revokes dma-bufs above it.
     unsafe { nv_rs_rmapi_bar1_static_ready(gpu_id, static_end) };
 }
 
 /// Withdraws the static BAR1 ceiling published by [`mark_bar1_static_ready`] after a failed
-/// GPU open has restored the previous BAR1 root. The raw dma-bufs revoked above that ceiling
+/// GPU open has restored the previous BAR1 root. The dma-bufs revoked above that ceiling
 /// stay revoked; only the published limit (and dynamic admission) is cleared.
 #[cfg(not(nv_rs_edu_guest))]
 pub(crate) unsafe fn clear_bar1_static_state(gpu_id: u32) {
@@ -2566,6 +2566,7 @@ pub(crate) unsafe fn on_gsp_channel_preempt_state(
 /// Caller holds `nv_rs_rmapi_lock` and no `&mut Node` borrow is currently active.
 #[cfg(not(nv_rs_edu_guest))]
 pub(crate) unsafe fn on_gsp_channel_preempt_result(
+    gpu: u32,
     client: u32,
     channel_handle: u32,
     gfx_result: Option<
@@ -2579,6 +2580,7 @@ pub(crate) unsafe fn on_gsp_channel_preempt_result(
         let ptr = RMAPI_NODE_PTR;
         if !ptr.is_null() {
             (&mut *ptr).gpu_nice.record_channel_preempt_result(
+                gpu,
                 client,
                 channel_handle,
                 gfx_result,
@@ -2594,6 +2596,7 @@ pub(crate) unsafe fn on_gsp_channel_preempt_result(
 /// Caller holds `nv_rs_rmapi_lock` and no `&mut Node` borrow is currently active.
 #[cfg(not(nv_rs_edu_guest))]
 pub(crate) unsafe fn on_gsp_observe_channel_preempt_ioctl(
+    gpu: u32,
     client: u32,
     channel_handle: u32,
     gfx: Option<nv_rs_core::gpu_nice::GfxPreemptMode>,
@@ -2603,6 +2606,7 @@ pub(crate) unsafe fn on_gsp_observe_channel_preempt_ioctl(
         let ptr = RMAPI_NODE_PTR;
         if !ptr.is_null() {
             (&mut *ptr).gpu_nice.observe_channel_preempt_ioctl(
+                gpu,
                 client,
                 channel_handle,
                 gfx,
