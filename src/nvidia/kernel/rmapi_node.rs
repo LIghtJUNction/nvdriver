@@ -442,6 +442,7 @@ pub(crate) unsafe fn ga10x_facts(
     zero_fb_display: Option<bool>,
     gcx: nv_rs_core::gpu::ga10x_gsp::GcxSupport,
     vbios: &Ga10xVbiosFacts,
+    bar1_mappable_end: u64,
 ) {
     unsafe {
         nv_rs_rmapi_set_gcx_support(gpu_id, gcx.gc6(), gcx.gcoff());
@@ -457,6 +458,10 @@ pub(crate) unsafe fn ga10x_facts(
             }
             apply_ga10x_vbios_facts(facts, gpu_id, vbios);
         }
+        (*node_ptr)
+            .classes
+            .memory
+            .set_bar1_mappable_end(gpu_id, bar1_mappable_end);
         (*node_ptr).gpus.set_mobile(gpu_id, mobile);
         (*node_ptr).gpus.set_zero_fb(gpu_id, zero_fb_display);
     }
@@ -4056,6 +4061,35 @@ unsafe fn apply_live_inforom_retired_pages(
     excluded
 }
 
+/// Gives the retired pages of a GV100 to the client heap, before `LiveEnginePool::activate` takes
+/// them for its own window. Stock reserves them while it builds its heap (`_nv043851rm`, `4d07b8`).
+///
+/// # Safety
+/// The caller holds the RM API lock and the node lock and passes a live PCI handle.
+#[cfg(not(nv_rs_edu_guest))]
+#[inline(never)]
+unsafe fn apply_gv100_retired_pages(
+    node: &mut Node,
+    gpu_id: u32,
+    pci: *mut core::ffi::c_void,
+) -> Result<(), i32> {
+    let Some(f) = node.gpus.facts_mut(gpu_id) else { return Ok(()) };
+    // SAFETY: the caller's locks serialize the scan scratch, and `pci` is live.
+    unsafe {
+        populate_live_inforom(pci, &mut f.props);
+        // Read NV_PFB_FBPA_ECC_CONTROL (0x9a_050c, same register as attach slot 22)
+        // before selecting ECC-on vs ECC-off InfoROM PBL retired PFNs (#1683).
+        if let Ok(ecc_ctl) = crate::rmapi_engine::pci_read32_checked(pci, 0x9a_050c)
+            && (ecc_ctl >> 20) != 0xbad
+            && ecc_ctl != u32::MAX
+        {
+            f.ecc_enabled = (ecc_ctl & 1) != 0;
+        }
+        let ecc_enabled = f.ecc_enabled;
+        apply_live_inforom_retired_pages(node, gpu_id, ecc_enabled, pci, true)
+    }
+}
+
 /// A V100 publishes its InfoROM only while the flash holds the file system and can be read, and holds
 /// a slot only while it is published and the GPU is there. A Pascal board is left alone.
 #[cfg(all(test, not(nv_rs_edu_guest), feature = "host"))]
@@ -4134,6 +4168,7 @@ fn retired_pages_are_read_from_flash_words_that_look_like_register_errors() {
         fn fixture_mmio_enable();
         fn fixture_mmio_disable();
         fn fixture_mmio_fail_read(offset: u64);
+        fn fixture_mmio_set(offset: u64, value: u32);
         fn fixture_prom_set(bytes: *const u8, size: usize);
     }
     const ERROR_WORD: [u8; 4] = 0xbadb_9f99u32.to_le_bytes();
@@ -4195,14 +4230,13 @@ fn retired_pages_are_read_from_flash_words_that_look_like_register_errors() {
     unsafe {
         let pci = fixture_pci_create();
         fixture_mmio_enable();
+        fixture_mmio_set(0x9a_050c, 1);
         fixture_prom_set(prom.as_ptr(), prom.len());
         // The InfoROM steps of an activation with this flash, then the state that it leaves.
         let apply = |image: &[u8]| {
             fixture_prom_set(image.as_ptr(), image.len());
             let node = &mut *test_node.node;
-            populate_live_inforom(pci, &mut node.gpus.facts_mut(gpu_id).unwrap().props);
-            let applied = apply_live_inforom_retired_pages(node, gpu_id, true, pci, true);
-            assert_eq!(applied, Ok(()));
+            assert_eq!(apply_gv100_retired_pages(node, gpu_id, pci), Ok(()));
             let excluded = [0x1_2345u64, 0x1_2346].map(|page| {
                 let (base, last) = (page << 12, (page << 12) + 0xfff);
                 let page = nv_rs_core::rmapi::memory::Extent { base, last };
@@ -4225,9 +4259,17 @@ fn retired_pages_are_read_from_flash_words_that_look_like_register_errors() {
             results.push([apply(image), apply(&prom), apply(image)]);
             replace_gpu();
         }
+        fixture_mmio_set(0x9a_050c, 0);
+        apply(&prom);
+        let ecc_off = (*test_node.node).classes.memory.retired_pages().to_vec();
+        fixture_mmio_set(0x9a_050c, 1);
+        replace_gpu();
         let empty = &images.last().unwrap().1;
         let empty_then_unread = [apply(empty), apply(&images[0].1)];
         let first_of_two = [apply(&prom), apply(&other_page)];
+        fixture_mmio_fail_read(0x9a_050c);
+        apply(&prom);
+        assert!((*test_node.node).gpus.facts_mut(gpu_id).unwrap().ecc_enabled);
         fixture_mmio_fail_read(0x30_0000);
         let failed_later = apply(&prom);
         replace_gpu();
@@ -4243,6 +4285,7 @@ fn retired_pages_are_read_from_flash_words_that_look_like_register_errors() {
         for (result, (name, _, expected)) in results.iter().zip(&images) {
             assert_eq!(result, &[*expected, page, page], "{name}");
         }
+        assert_eq!(ecc_off, [(gpu_id, 0x2345_6000)]);
         assert_eq!(empty_then_unread, [(0, None, [false; 2]); 2]);
         assert_eq!((first_of_two, failed_later), ([page; 2], page));
         assert_eq!((failed_first, flat_only), (not_read, 0x56));
@@ -4863,6 +4906,7 @@ pub(crate) unsafe fn activate_runtime(
             vram_usable,
             crate::adapter_start::effective_vram_limit_mb(pci),
         );
+        apply_gv100_retired_pages(node, gpu_id, pci)?;
         let engines = &mut *ptr::addr_of_mut!(LIVE_ENGINES);
         engines.activate(
             gpu_id,
@@ -4874,6 +4918,7 @@ pub(crate) unsafe fn activate_runtime(
             clamped_vram,
             golden,
             bar2_plan,
+            node.classes.memory.retired_pages(),
             &node.classes.channels,
         )?;
         let (_, vram_floor, video_last) =
@@ -4976,7 +5021,7 @@ unsafe fn finish_runtime_activation(
             refresh_invalidated_ce_states(node);
         }
         let mut bios = None;
-        let mut gv100_reg: Option<([u8; 16], u32, bool)> = None;
+        let mut gv100_reg: Option<([u8; 16], u32)> = None;
         let function = gp100_inforom_pci_function(node, gpu_id);
         if let Some(f) = node.gpus.facts_mut(gpu_id) {
             f.gv100_gr_static_info_loaded =
@@ -4998,6 +5043,7 @@ unsafe fn finish_runtime_activation(
             f.uuid = uuid;
             refresh_live_pdi_from_fuses(f, &try_rd);
             refresh_live_fb_geometry(f, &rd);
+            f.l2_layout = nv_rs_core::rmapi::l2_layout::L2Layout::read(f.arch()[0], try_rd);
             bios = nv_rs_core::rmapi::nvml_ctrl::read_prom_bios_version(&rd);
             f.vbios_clocks = nv_rs_core::rmapi::nvml_ctrl::read_prom_vbios_clocks(&rd);
             f.thermal_event_regs = nv_rs_core::rmapi::nvml_ctrl::ThermalEventRegs::read_with(try_rd);
@@ -5006,7 +5052,6 @@ unsafe fn finish_runtime_activation(
             f.vbios_fan_cooler_built =
                 nv_rs_core::rmapi::nvml_ctrl::try_read_prom_vbios_fan_cooler_built(try_rd);
             refresh_live_pcie_link_caps(f, pci);
-            populate_live_inforom(pci, &mut f.props);
             refresh_flash_inforom(f, gpu_id, function, try_rd);
             // GR is loaded by now, so its FECS register can be read (plain read, no retry).
             // `disable_ecc=1` leaves the units unknown: stored bit 0 of `0x9a050c` decides (stock divergence SD-113).
@@ -5016,38 +5061,21 @@ unsafe fn finish_runtime_activation(
                     try_rd,
                 );
             }
-            // Read NV_PFB_FBPA_ECC_CONTROL (0x9a_050c, same register as attach slot 22)
-            // before selecting ECC-on vs ECC-off InfoROM PBL retired PFNs (#1683).
-            let ecc_ctl = rd(0x9a_050c);
-            if (ecc_ctl >> 20) != 0xbad && ecc_ctl != u32::MAX {
-                f.ecc_enabled = (ecc_ctl & 1) != 0;
-            }
-            gv100_reg = Some((uuid, f.pci_device_id, f.ecc_enabled));
+            gv100_reg = Some((uuid, f.pci_device_id));
         }
         let registration = gv100_reg
-            .map(|(uuid, pci_device_id, gv100_ecc_enabled)| {
-                apply_live_inforom_retired_pages(node, gpu_id, gv100_ecc_enabled, pci, true)?;
+            .map(|(uuid, pci_device_id)| {
                 let (fault_ring_cpu, fault_ring_size) = (*ptr::addr_of!(LIVE_ENGINES))
                     .by_gpu(gpu_id)
                     .map_or((0usize, 0u32), |e| {
                         (e.fault_ring_cpu as usize, e.fault_ring_entries * 32)
                     });
-                Ok((uuid, pci_device_id, fault_ring_cpu, fault_ring_size))
-            })
-            .transpose();
-        if registration.is_ok()
-            && let Some(facts) = node.gpus.facts_mut(gpu_id)
-        {
+                (uuid, pci_device_id, fault_ring_cpu, fault_ring_size)
+            });
+        if let Some(facts) = node.gpus.facts_mut(gpu_id) {
             activate_live_fan_slot_locked(facts, gpu_id);
         }
         drop(node_guard);
-        let registration = match registration {
-            Ok(registration) => registration,
-            Err(err) => {
-                let _ = deactivate_runtime(pci);
-                return Err(err);
-            }
-        };
         if let Some((uuid, pci_device_id, fault_ring_cpu, fault_ring_size)) = registration {
             let (pdev_cookie, bar0_vaddr) = pci_dev_and_bar0_vaddr(pci);
             crate::uvm_interface_ffi::register_live_gv100(
@@ -5752,6 +5780,7 @@ pub(crate) unsafe fn activate_legacy_runtime(
             }
             refresh_live_pdi_from_fuses(facts, &try_rd);
             refresh_live_fb_geometry(facts, &rd);
+            facts.l2_layout = nv_rs_core::rmapi::l2_layout::L2Layout::read(facts.arch()[0], try_rd);
             facts.thermal_event_regs = if profile.id.is_pascal() {
                 nv_rs_core::rmapi::nvml_ctrl::ThermalEventRegs::read_with(try_rd)
             } else {
@@ -8751,6 +8780,7 @@ pub unsafe extern "C" fn nv_rs_rmapi_gpu_remove(
         // and the control files' attachments of it, which a GPU added later at this address would inherit
         (&mut *node).forget_attachments(gpu_id);
         reset_gpu_power_limit_slot(gpu_id);
+        (&mut *node).classes.memory.set_bar1_mappable_end(gpu_id, 0);
         match (&mut *node).gpus.remove(gpu_id) {
             Ok(()) => {
                 #[cfg(not(nv_rs_edu_guest))]
@@ -9489,6 +9519,7 @@ fn ga10x_facts_publishes_vbios_facts_from_prom() {
             None,
             GcxSupport::default(),
             &vbios,
+            0,
         );
     }
     let facts = unsafe { (*raw).gpus.facts(gpu_id) }.expect("facts");
