@@ -4441,6 +4441,13 @@ impl<const R: usize, const C: usize> KernelFile<R, C> {
         self.va_space.init_flags_mask = ioctl::init_flags_mask_for_rm_major(negotiated_major);
     }
 
+    /// nvidia_rs: whether this file's process expects the open module's behaviour. A process
+    /// that negotiated RM major >= 610 carries [`ioctl::INIT_FLAGS_MASK_R610`] (stock 610+
+    /// ships the open nvidia-uvm with HMM); older userspace uses the proprietary module.
+    pub fn open_module(&self) -> bool {
+        self.init_flags_mask() == ioctl::INIT_FLAGS_MASK_R610
+    }
+
     /// nvidia_rs: the RM memory object behind `[va, va + len)`, which must lie inside one external mapping:
     /// `(hClient, hMemory, offset of va in it)`. None when this file is not a VA space or nothing covers it.
     pub fn external_object(&self, va: u64, len: u64) -> Option<(u32, u32, u64)> {
@@ -4502,6 +4509,7 @@ impl<const R: usize, const C: usize> KernelFile<R, C> {
         block: &mut [u8],
         mm_target_same: bool,
         mm_target_other: Option<&mut Self>,
+        mm_target_environment: Option<&Environment>,
         mm_live: bool,
     ) -> Result<i32, Unavailable> {
         if command == ioctl::UVM_DEINITIALIZE {
@@ -4549,7 +4557,13 @@ impl<const R: usize, const C: usize> KernelFile<R, C> {
                             status::WARN_NOTHING_TO_DO
                         }
                     } else if let Some(other) = mm_target_other.filter(|other| other.kind == 1) {
-                        let result = other.va_space.bind_mm(environment, self.kind == 0, mm_live);
+                        // The target file's process may have negotiated a different RM major
+                        // than the caller's (open-module environment); bind it under its own.
+                        let target_environment = mm_target_environment.unwrap_or(environment);
+                        let result =
+                            other
+                                .va_space
+                                .bind_mm(target_environment, self.kind == 0, mm_live);
                         if result == status::OK {
                             self.kind = 2;
                         }
