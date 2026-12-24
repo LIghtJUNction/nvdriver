@@ -982,18 +982,23 @@ mod tests {
         // The fork retains the slot pointer if teardown fails, so the
         // successful path clears it only after teardown has completed.
         let end = body(ga10x, "fn end_with_restore(");
-        let lost = end.find("nv_rs_uvm_vid_area_ending(gpu_id)").unwrap();
+        let lost = end.find("    vid_area_ending(gpu_id)").unwrap();
         let teardown = end.find("g.teardown()").unwrap();
         let clear = end.find("s.gpu.store(ptr::null_mut()").unwrap();
         assert!(lost < teardown && teardown < clear);
         assert!(end[teardown..clear].contains("continue;"));
 
         let skipped = body(ga10x, "pub(crate) fn mark_suspend_teardown_skipped(");
-        let lost = skipped.find("nv_rs_uvm_vid_area_ending(gpu_id)").unwrap();
+        let lost = skipped.find("    vid_area_ending(gpu_id)").unwrap();
         assert!(
             lost < skipped.find("s.gpu.swap(").unwrap()
                 && lost < skipped.find(".quarantine_skipped_teardown()").unwrap()
         );
+        // the wrapper both teardowns call: HMM keeps the ending GPU only for its duration (ga10x::get_hmm)
+        let ending = body(ga10x, "fn vid_area_ending(");
+        let hook = ending.find("nv_rs_uvm_vid_area_ending(gpu_id)").unwrap();
+        assert!(ending.find("HMM_AREA_ENDING.store((1 << 32)").unwrap() < hook);
+        assert!(hook < ending.find("HMM_AREA_ENDING.store(0,").unwrap());
 
         let route = include_str!("../../kernel/gsp_route.rs");
         for f in [
