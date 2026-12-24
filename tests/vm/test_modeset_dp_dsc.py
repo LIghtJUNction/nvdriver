@@ -3652,10 +3652,22 @@ static u64 atomic64_inc_return(atomic_uint_fast64_t *v) {{ return (u64)atomic_fe
 #define kms_vblank_work_fn NULL
 #define kms_hotplug_irq_trampoline NULL
 #define kms_vblank_irq_trampoline NULL
-static void *ioremap(u64 a, unsigned long s) {{ (void)a; (void)s; return NULL; }}
-static void iounmap(void *p) {{ (void)p; }}
-static int nv_rs_modeset_query_gpu_caps(u32 g, struct nv_rs_kms_gpu_caps *c) {{ (void)g; memset(c, 0, sizeof(*c)); c->max_heads = 2; return 0; }}
-static int nv_rs_modeset_open_gpu(u32 g, void *p) {{ (void)g; (void)p; return 0; }}
+static bool rm_open_fails;
+static u32 maps, unmaps;
+static char bar0_window;
+static void *ioremap(u64 a, unsigned long s) {{ (void)a; (void)s; ++maps; return &bar0_window; }}
+static void iounmap(void *p) {{ assert(p == &bar0_window); ++unmaps; }}
+static int nv_rs_modeset_query_gpu_caps(u32 g, struct nv_rs_kms_gpu_caps *c) {{
+    (void)g;
+    memset(c, 0, sizeof(*c));
+    c->max_heads = 2;
+    if (rm_open_fails) {{
+        c->display_present = 1;
+        c->bar0_phys = c->bar0_size = 0x1000000U;
+    }}
+    return 0;
+}}
+static int nv_rs_modeset_open_gpu(u32 g, void *p) {{ (void)g; (void)p; return rm_open_fails ? -EAGAIN : 0; }}
 static bool probe_channels;
 static u32 fail_head, irq_calls, gpu_closes, client_frees, dma_frees;
 static u32 detached_windows, freed_windows, core_frees;
@@ -3804,6 +3816,7 @@ static bool kms_dp_teardown_dsc_gsp(struct nv_rs_kms_device *dev, u32 dpy_id) {{
 #define nv_rs_modeset_dma_reclaim(gpu) ((void)(gpu))
 {extract_function(source, "static bool kms_release_stopped_retained_sessions(")}
 {extract_function(source, "static void kms_map_disp_bar0(")}
+{extract_function(source, "static void kms_unmap_disp_bar0(")}
 #undef nv_rs_modeset_gsp_detach_pushbuf
 static u32 nv_rs_modeset_gsp_detach_pushbuf(u32 gpu, u32 client, u32 cls, u32 head) {{
     assert(probe_channels && gpu == 0x10U && client == 0xc1d00001U);
@@ -3881,8 +3894,23 @@ static void test_partial_window_open(void) {{
     probe_channels = false;
 }}
 
+/* nvidia_rs_drm publishes its node whether or not the RM open works. Without it the device holds no power reference,
+ * so no register may stay mapped: the close would read a GPU that can be powered down. */
+static void test_failed_rm_open(void) {{
+    struct nv_rs_kms_device *dev = NULL;
+
+    rm_open_fails = true;
+    assert(kms_open_device(0x10U, &dev) == 0 && dev);
+    assert(!dev->rm_open && dev->h_client == 0U && !dev->disp_bar0 && !dev->disp_fe);
+    assert(maps == 2 && unmaps == 2);
+    kms_close_device(dev);
+    assert(maps == 2 && unmaps == 2);
+    rm_open_fails = false;
+}}
+
 int main(void) {{
     test_partial_window_open();
+    test_failed_rm_open();
     struct nv_rs_kms_device *old_dev = NULL, *new_dev = NULL;
     pthread_t th;
 

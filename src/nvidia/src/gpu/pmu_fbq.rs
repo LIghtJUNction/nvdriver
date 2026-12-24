@@ -228,6 +228,13 @@ pub struct ExecuteOutcome {
     pub irregular: bool,
 }
 
+impl ExecuteOutcome {
+    /// Whether the call received a full caller-buffer reply with clean MSGQ framing.
+    pub const fn has_clean_caller_reply(self) -> bool {
+        self.reply_copy.is_caller_full() && !self.irregular
+    }
+}
+
 /// Fail-closed replacement classification of a `RM_PMU_RPC_ID_FAN_LOAD` result
 /// (stock divergence SD-28: stricter than stock `_nv052461rm`, which maps
 /// untouched caller `+5` without requiring full copy or clean MSGQ framing).
@@ -260,7 +267,7 @@ pub const fn classify_pmu_fan_load_reply(
     // stock divergence SD-28: require full caller copy, healthy transport, and
     // zero newly irregular or queue-rejected MSGQ frames during the call before
     // trusting an ACK or explicit firmware rejection.
-    let trusted = !transport_failed && outcome.reply_copy.is_caller_full() && !outcome.irregular;
+    let trusted = !transport_failed && outcome.has_clean_caller_reply();
     match outcome.status {
         Ok(st) if trusted && st.0 == NvStatus::OK.0 => PmuFanLoadReply::AckOk,
         Ok(st) if trusted && st.0 != TIMEOUT.0 => PmuFanLoadReply::Rejected(st.0),
@@ -614,6 +621,10 @@ pub struct Transport {
     memory: Option<CommandMemory>,
     ready: bool,
     failed: bool,
+    /// True only when a caller explicitly recorded a validated PMU Falcon halt
+    /// via `mark_falcon_halted` (stock divergence SD-36); never set by non-halt
+    /// transport failures such as failed `receive_init` or plain `mark_failed`.
+    falcon_halted: bool,
     falcon_value: u16,
     last_sequence: u8,
     next_number: u16,
@@ -691,6 +702,7 @@ impl Default for Transport {
             memory: None,
             ready: false,
             failed: false,
+            falcon_halted: false,
             falcon_value: 0,
             last_sequence: 0,
             next_number: 1,
@@ -738,11 +750,28 @@ impl Transport {
         self.failed
     }
 
-    /// Marks the transport failed (e.g. after observing a halted PMU Falcon) so subsequent
-    /// `execute*` calls immediately return `Err(INVALID_STATE)` without allocating or publishing
-    /// commands to a dead PMU.
+    /// Returns whether this transport has explicitly recorded a validated PMU
+    /// Falcon halt via [`Self::mark_falcon_halted`]. Distinct from
+    /// [`Self::has_failed`], which also latches on non-halt failures (such as
+    /// failed `receive_init` or plain `mark_failed`).
+    pub fn is_falcon_halted(&self) -> bool {
+        self.falcon_halted
+    }
+
+    /// Marks the transport failed so subsequent `execute*` and acquire calls
+    /// immediately return `Err(INVALID_STATE)` without allocating or publishing
+    /// commands. Does not record a validated PMU Falcon halt; use
+    /// [`Self::mark_falcon_halted`] when hardware confirms a halt.
     pub fn mark_failed(&mut self) {
         self.failed = true;
+    }
+
+    /// Records a validated PMU Falcon halt and marks the transport failed
+    /// (stock divergence SD-36). Sticky across `shut_down` and `receive_init`;
+    /// never clears unretired voltage debt or `has_lost_voltage_authority`.
+    pub fn mark_falcon_halted(&mut self) {
+        self.falcon_halted = true;
+        self.mark_failed();
     }
 
     /// Returns whether the most recent `execute*` call completed its queue-head

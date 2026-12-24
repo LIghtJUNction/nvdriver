@@ -2300,6 +2300,19 @@ static void kms_map_disp_bar0(struct nv_rs_kms_device *dev)
 		dev->disp_fe = ioremap(dev->caps.bar0_phys + 0x600000ULL, 0x40000UL);
 }
 
+/* Drops both mappings of kms_map_disp_bar0(). */
+static void kms_unmap_disp_bar0(struct nv_rs_kms_device *dev)
+{
+	if (dev->disp_bar0) {
+		iounmap(dev->disp_bar0);
+		dev->disp_bar0 = NULL;
+	}
+	if (dev->disp_fe) {
+		iounmap(dev->disp_fe);
+		dev->disp_fe = NULL;
+	}
+}
+
 static void kms_dp_retain_masks_locked(u32 gpu_id, u32 sink, u32 fec,
 				       u32 fec_ready, u32 power_off)
 {
@@ -2779,10 +2792,7 @@ static int kms_open_device(u32 gpu_id, struct nv_rs_kms_device **out_dev)
 				/* The front-end mapping is separate and may have come
 				 * up while the user area did not; nothing else owns it
 				 * once the device is dropped here. */
-				if (dev->disp_fe) {
-					iounmap(dev->disp_fe);
-					dev->disp_fe = NULL;
-				}
+				kms_unmap_disp_bar0(dev);
 				ida_destroy(&dev->fb_slot_ida);
 				mutex_destroy(&dev->scanout_bind_lock);
 	mutex_destroy(&dev->commit_lock);
@@ -2801,6 +2811,12 @@ static int kms_open_device(u32 gpu_id, struct nv_rs_kms_device **out_dev)
 				 * to a live client of ours. */
 				nv_rs_modeset_dma_reclaim(gpu_id);
 				kms_init_rm_display_session(dev);
+			} else {
+				/* The device is published without a display session, so a
+				 * failed RM open costs no DRM node. It holds no power
+				 * reference: the GPU may sleep (rtd3_enable), and the
+				 * teardown reads whatever is still mapped. */
+				kms_unmap_disp_bar0(dev);
 			}
 		} else {
 			/* Fallback defaults for non-registered / synthetic PCI device. */
