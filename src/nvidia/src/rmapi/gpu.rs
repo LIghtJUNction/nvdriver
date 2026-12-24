@@ -6761,7 +6761,7 @@ impl<const N: usize, A: RmAlloc> GpuClasses<N, A> {
             device_read_only: false,
             duped: false,
         };
-        memory::release(&tmp, os);
+        memory::release(&tmp, os, engine);
     }
 
     /// Drops one export pin for `(gpu, backing)` and releases the backing if no live memory
@@ -11034,7 +11034,7 @@ impl<const N: usize, A: RmAlloc> Bound<'_, N, A> {
         );
         classes
             .channels
-            .drain_retired_userds(&mut classes.memory, self.os);
+            .drain_retired_userds(&mut classes.memory, self.os, self.engine);
         if result != status::OK {
             return result;
         }
@@ -11301,7 +11301,7 @@ impl<const N: usize, A: RmAlloc> Bound<'_, N, A> {
             };
         classes
             .channels
-            .drain_retired_userds(&mut classes.memory, self.os);
+            .drain_retired_userds(&mut classes.memory, self.os, self.engine);
         st
     }
 
@@ -12328,7 +12328,7 @@ impl<const N: usize, A: RmAlloc> Objects for Bound<'_, N, A> {
                 {
                     if let Some(mem) = self.classes.memory.remove(object.client, object.handle) {
                         if !self.classes.memory.has_backing_ref(mem.gpu, mem.backing) {
-                            memory::release(&mem, self.os);
+                            memory::release(&mem, self.os, self.engine);
                         }
                     }
                     let _ = self.classes.remove(object.client, object.handle);
@@ -12354,7 +12354,7 @@ impl<const N: usize, A: RmAlloc> Objects for Bound<'_, N, A> {
                         if let Some(mem) = self.classes.memory.remove(object.client, object.handle)
                         {
                             if !self.classes.memory.has_backing_ref(mem.gpu, mem.backing) {
-                                memory::release(&mem, self.os);
+                                memory::release(&mem, self.os, self.engine);
                             }
                         }
                         let _ = self.classes.remove(object.client, object.handle);
@@ -12467,10 +12467,8 @@ impl<const N: usize, A: RmAlloc> Objects for Bound<'_, N, A> {
                             &self.classes.channels,
                             &mut self.classes.memory,
                             self.os,
-                            channel.gpu,
-                            channel.userd_aperture,
-                            channel.userd_base,
-                            channel.userd_pages,
+                            self.engine,
+                            &channel::RetiredUserd::of(&channel),
                         );
                     }
                 }
