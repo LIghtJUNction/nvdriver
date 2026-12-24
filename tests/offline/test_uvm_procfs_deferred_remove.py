@@ -680,6 +680,7 @@ class DeferredRemoveTest(unittest.TestCase):
                 define(source, "NV_RS_UVM_REGISTER_GPU"),
                 define(source, "NV_RS_UVM_INITIALIZE"),
                 define(source, "NV_RS_UVM_MM_INITIALIZE"),
+                define(source, "NV_RS_WARN_NOTHING_TO_DO"),
                 define(source, "NV_RS_UVM_EXPORT_DMABUF"),
                 "struct rw_semaphore { int unused; };",
                 "struct list_head { struct list_head *next, *prev; };",
