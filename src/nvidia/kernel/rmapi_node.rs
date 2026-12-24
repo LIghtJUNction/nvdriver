@@ -3536,7 +3536,7 @@ pub(crate) fn pci_dma_retained_on_exit(gpu_id: u32) -> bool {
 static mut INFOROM_SCAN_SCRATCH: nv_rs_core::gpu::inforom_spi::InfoRomScanScratch =
     nv_rs_core::gpu::inforom_spi::InfoRomScanScratch::new();
 
-/// GP100 InfoROM per GPU (`gp100_inforom`), referenced from `GpuFacts`. A slot belongs to
+/// GP100 or GV100 InfoROM per GPU (`gp100_inforom`), referenced from `GpuFacts`. A slot belongs to
 /// the GPU id in `GP100_INFOROM_OWNER` (0 = free). Keyed by GPU id because the GPU instance
 /// is not assigned yet when the runtime is activated. Kept out of `GpuFacts` itself, which
 /// only holds a reference, so the 300-byte object is not copied with the facts.
@@ -3667,6 +3667,34 @@ unsafe fn gp100_inforom_slot(gpu_id: u32) -> Option<usize> {
     Some(slot)
 }
 
+/// Reads the InfoROM flash file system of a board that answers from it into the GPU's slot and
+/// publishes it in `facts`; without a file system `facts` holds none and the older answers stay.
+///
+/// # Safety
+/// The caller holds the RM API lock and the node lock, as every reader of the slot does.
+#[cfg(not(nv_rs_edu_guest))]
+#[inline(never)]
+unsafe fn refresh_flash_inforom(
+    facts: &mut nv_rs_core::rmapi::gpu::GpuFacts,
+    gpu_id: u32,
+    try_rd: impl Fn(u64) -> Option<u32>,
+) {
+    if !facts.has_flash_inforom() {
+        return;
+    }
+    facts.gp100_inforom = None;
+    // SAFETY: the locks of the caller serialize the owner table.
+    let Some(slot) = (unsafe { gp100_inforom_slot(gpu_id) }) else {
+        return;
+    };
+    // SAFETY: a slot belongs to one GPU id and is written only here; the one reference to it, in
+    // that GPU's facts, was dropped above under the caller's locks.
+    let ir = unsafe { &mut (*ptr::addr_of_mut!(GP100_INFOROM))[slot] };
+    if nv_rs_core::gpu::gp100_inforom::read_into(try_rd, ir) {
+        facts.gp100_inforom = Some(&*ir);
+    }
+}
+
 #[cfg(not(nv_rs_edu_guest))]
 struct PciPromRegs {
     pci: *mut core::ffi::c_void,
@@ -3735,7 +3763,7 @@ unsafe fn apply_live_inforom_retired_pages(
         let mut regs = PciPromRegs { pci };
         let rd32 = |addr: u64| {
             use nv_rs_core::gpu::registers::RegisterIo;
-            regs.read32(addr as u32).unwrap_or(u32::MAX)
+            regs.read32(addr as u32).ok()
         };
         if let Some(len) =
             nv_rs_core::gpu::gp100_inforom::read_pbl_into(rd32, &mut scratch.obj_buf)
@@ -3771,6 +3799,111 @@ unsafe fn apply_live_inforom_retired_pages(
     }
     node.gpus.set_pbl_entries(gpu_id, &scratch.pbl);
     excluded
+}
+
+/// A V100 publishes its InfoROM only while the flash holds the file system and can be read; a board
+/// that does not answer from it is left alone.
+#[cfg(all(test, not(nv_rs_edu_guest), feature = "host"))]
+#[test]
+fn flash_inforom_is_published_only_for_a_file_system_that_was_read() {
+    let _pool = lock_test_engine_pool();
+    let test_node = test_rmapi_node();
+    let v100 = add_test_gpu(test_node.node, 0x5e, 0x1db5, 0x1400_00a1);
+    let p100_sxm2 = add_test_gpu(test_node.node, 0x5f, 0x15f9, 0x1300_00a1);
+    // An area without objects at a window offset seen on GV100; the rest of the flash is erased.
+    let area = |off: u64| match off {
+        0x34_0600 => Some(u32::from_le_bytes(*b"JFFS")),
+        0x34_0604 => Some(2),
+        0x34_0608 => Some(0xb000),
+        _ => Some(u32::MAX),
+    };
+    let failing = |off: u64| area(off).filter(|_| off < 0x34_1000);
+    let refresh = |gpu_id: u32, rd: &dyn Fn(u64) -> Option<u32>| {
+        // SAFETY: the test owns the node and, with the engine pool lock, the InfoROM slots.
+        unsafe {
+            let facts = (*test_node.node).gpus.facts_mut(gpu_id).unwrap();
+            refresh_flash_inforom(facts, gpu_id, rd);
+            facts.gp100_inforom.map(|ir| (ir.area, ir.area_size))
+        }
+    };
+    assert_eq!(refresh(v100, &area), Some((0x4_0600, 0xb000)));
+    // A later activation that finds no file system, or fails to read it, withdraws the first one.
+    assert_eq!(refresh(v100, &|_| Some(u32::MAX)), None);
+    assert_eq!(refresh(v100, &area), Some((0x4_0600, 0xb000)));
+    assert_eq!(refresh(v100, &failing), None);
+    assert_eq!(refresh(p100_sxm2, &area), None);
+}
+
+/// The retired-page list of the flash file system reaches the GPU also when flash words look like
+/// register errors. A failed PCI read gives no list, and neither does a size word that is not the
+/// size of the list's version, whether the block checksum covers it or state bit 3 waives the check.
+#[cfg(all(test, not(nv_rs_edu_guest), feature = "host"))]
+#[test]
+fn retired_pages_are_read_from_flash_words_that_look_like_register_errors() {
+    unsafe extern "C" {
+        fn fixture_pci_create() -> *mut core::ffi::c_void;
+        fn fixture_pci_close(pci: *mut core::ffi::c_void) -> i32;
+        fn fixture_mmio_enable();
+        fn fixture_mmio_disable();
+        fn fixture_mmio_fail_read(offset: u64);
+        fn fixture_prom_set(bytes: *const u8, size: usize);
+    }
+    const ERROR_WORD: [u8; 4] = 0xbadb_9f99u32.to_le_bytes();
+    let _pool = lock_test_engine_pool();
+    let test_node = test_rmapi_node();
+    let gpu_id = add_test_gpu(test_node.node, 0x5d, 0x1db5, 0x1400_00a1);
+    // PBL v2.01 with one page (ECC-on 0x12345, ECC-off 0x23456).
+    let mut list = [0u8; 336];
+    list[..11].copy_from_slice(&[b'P', b'B', b'L', 2, 1, 0x50, 1, 0, 12, 1, 0]);
+    list[11..15].copy_from_slice(&0x1_2345u32.to_le_bytes());
+    list[171..175].copy_from_slice(&0x2_3456u32.to_le_bytes());
+    list[176..180].copy_from_slice(&ERROR_WORD);
+    // One such word is in the list, one where the search looks for the area at 0x1000.
+    let mut prom = std::vec![0u8; 0x1800];
+    prom[0x80..0x84].copy_from_slice(&ERROR_WORD);
+    prom[0x1000..0x100c].copy_from_slice(b"JFFS\x02\0\0\0\0\x08\0\0");
+    for (index, chunk) in list.chunks(0x70).enumerate() {
+        let block = &mut prom[0x1080 + index * 0x80..][..0x80];
+        block[..8].copy_from_slice(&[6, b'P', b'B', b'L', (index * 0x70) as u8, 0, 0x70, 1]);
+        block[16..].copy_from_slice(chunk);
+        block[8] = block.iter().fold(0u8, |sum, &b| sum.wrapping_sub(b));
+    }
+    // The size word of the list says 335 bytes instead of 336.
+    let mut short = prom.clone();
+    short[0x1095] -= 1;
+    let mut unchecked = short.clone();
+    short[0x1088] += 1;
+    unchecked[0x1080] |= 8;
+    // SAFETY: the test owns the node and, with the engine pool lock, the scan scratch; the images
+    // outlive their use by the fixture.
+    unsafe {
+        let pci = fixture_pci_create();
+        fixture_mmio_enable();
+        fixture_prom_set(prom.as_ptr(), prom.len());
+        let apply = || {
+            (*ptr::addr_of_mut!(INFOROM_SCAN_SCRATCH)).pbl.count = 0;
+            let node = &mut *test_node.node;
+            let applied = apply_live_inforom_retired_pages(node, gpu_id, true, pci, true);
+            assert_eq!(applied, Ok(()));
+            node.gpus
+                .pbl_entries(gpu_id)
+                .map(|list| (list.count, list.ecc_on[0], list.ecc_off[0]))
+        };
+        let read = apply();
+        let wrong_size = [&short, &unchecked].map(|image| {
+            fixture_prom_set(image.as_ptr(), image.len());
+            apply()
+        });
+        fixture_prom_set(prom.as_ptr(), prom.len());
+        fixture_mmio_fail_read(0x30_0000);
+        let failed = apply();
+        fixture_prom_set(ptr::null(), 0);
+        fixture_mmio_disable();
+        fixture_pci_close(pci);
+        assert_eq!(read, Some((1, 0x1_2345, 0x2_3456)));
+        assert_eq!(wrong_size, [None, None]);
+        assert_eq!(failed, None);
+    }
 }
 
 /// The pages that `FB_GET_OFFLINED_PAGES` lists are the pages that the allocator excludes: a list
@@ -4208,6 +4341,7 @@ unsafe fn finish_runtime_activation(
                 nv_rs_core::rmapi::nvml_ctrl::try_read_prom_vbios_fan_cooler_built(try_rd);
             refresh_live_pcie_link_caps(f, pci);
             populate_live_inforom(pci, &mut f.props);
+            refresh_flash_inforom(f, gpu_id, try_rd);
             // Read NV_PFB_FBPA_ECC_CONTROL (0x9a_050c, same register as attach slot 22)
             // before selecting ECC-on vs ECC-off InfoROM PBL retired PFNs (#1683).
             let ecc_ctl = rd(0x9a_050c);
@@ -4906,27 +5040,14 @@ pub(crate) unsafe fn activate_legacy_runtime(
                 nv_rs_core::rmapi::nvml_ctrl::read_prom_chip_sku(&rd).unwrap_or([0; 4]);
             facts.vbios_tesla_clocks = None;
             if facts.is_tesla_p40() {
-                // SAFETY: as for `GP100_INFOROM` below; the slot owner table is shared, one
+                // SAFETY: as in `refresh_flash_inforom`; the slot owner table is shared, one
                 // GPU id per index.
                 if let Some(slot) = gp100_inforom_slot(gpu_id) {
                     let tables = &mut (*ptr::addr_of_mut!(TESLA_CLOCKS))[slot];
                     facts.refresh_tesla_clocks(try_rd, tables);
                 }
             }
-            if facts.is_gp100() && facts.pci_device_id >> 16 == 0x15f8 {
-                facts.gp100_inforom = None;
-                // SAFETY: activation runs under the RM API lock; a slot belongs to one GPU id
-                // and is only written here.
-                if let Some(slot) = gp100_inforom_slot(gpu_id) {
-                    let ir = &mut (*ptr::addr_of_mut!(GP100_INFOROM))[slot];
-                    // A failed PCI read gives a priv error word, which stops the reader,
-                    // instead of the zero `rd` would give.
-                    let inforom_rd = |off: u64| try_rd(off).unwrap_or(0xbad0_0000);
-                    if nv_rs_core::gpu::gp100_inforom::read_into(inforom_rd, ir) {
-                        facts.gp100_inforom = Some(&*ir);
-                    }
-                }
-            }
+            refresh_flash_inforom(facts, gpu_id, try_rd);
             // Read NV_PFB_FBPA_ECC_CONTROL (0x9a_050c, same register as attach slot 22)
             // for both Maxwell and Pascal so UVM receives the live ECC state at registration.
             let ecc_ctl = rd(0x9a_050c);
