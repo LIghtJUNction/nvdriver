@@ -4091,6 +4091,47 @@ fn ecc_status_keeps_prior_reply_without_a_clear_vbios_ecc_gate() {
     }
 }
 
+/// `0x20800133` from the state of a card to the reply: bit 0 of `0x9a050c` (`ecc_enabled`), which is set on three GV100
+/// with ECC off [O], and in flash word 0 of `EEN` with the default and gate bytes of the BIT `'i'` token. The first row
+/// is ECC off. Stock's `nvidia-smi -e 1` clears one bit of that word and leaves the block checksum stale [O].
+#[test]
+fn ecc_configuration_follows_the_flash_and_not_the_stored_bit() {
+    use crate::{gpu::gp100_inforom, rmapi::nvml_ctrl::read_ecc_modes};
+    let mut prom = std::vec![0u8; 0x1800];
+    prom[0x1b0..0x1c2].copy_from_slice(b"\xff\xb8BIT\0\0\0\x0c\x06\x01\0i\x02\x60\0\0\x04");
+    prom[0x1000..0x100c].copy_from_slice(b"JFFS\x02\0\0\0\0\x08\0\0");
+    prom[0x1080..0x1089].copy_from_slice(b"\x0eEEN\0\0\x70\x01\x64");
+    prom[0x1090..0x109c].copy_from_slice(b"EEN\x01\0\x70\0\0\xff\xff\xff\xff");
+    // Byte 0x25 as on two GV100 boards (0x10 and 0x1a), then bit 3 alone and all the others.
+    for (word0, default, gate, want) in [
+        (0xff, 0x10, 1, (0, [0, 0])),
+        (0xff, 0x1a, 1, (0, [0, 1])),
+        (0xff, 0x08, 1, (0, [0, 1])),
+        (0xff, 0xf7, 1, (0, [0, 0])),
+        (0xfe, 0x10, 1, (0, [1, 0])),
+        (0xfe, 0x1a, 1, (0, [1, 1])),
+        (0xfe, 0x08, 1, (0, [1, 1])),
+        (0xfe, 0xf7, 1, (0, [1, 0])),
+        (0xfe, 0x08, 0, (0x56, [0, 0])),
+    ] {
+        (prom[0x1098], prom[0x425], prom[0x443]) = (word0, default, gate);
+        let sum: u32 = prom[0x1080..0x1100].iter().map(|&b| u32::from(b)).sum();
+        assert_eq!(sum.is_multiple_of(256), word0 == 0xff, "checksum");
+        let rd = |at: u64| Some(crate::le::u32(&prom, (at - 0x30_0000) as usize));
+        let mut inforom = gp100_inforom::Gp100InfoRom::EMPTY;
+        assert!(gp100_inforom::read_into(rd, &mut inforom));
+        let read = Some(read_ecc_modes(Some(&inforom), rd));
+        for bit0 in [true, false] {
+            for (modes, want) in [(read, want), (None, (0, [u32::from(bit0); 2]))] {
+                let set = |f: &mut GpuFacts| (f.ecc_enabled, f.ecc_modes) = (bit0, modes);
+                let (cmd, params) = (CMD_GPU_QUERY_ECC_CONFIGURATION, std::vec![0; 8]);
+                let (st, reply) = subdevice_control_with(0x1400_00a1, 0x1db5, set, cmd, params);
+                assert_eq!((st, [word(&reply, 0), word(&reply, 4)]), want, "{modes:?}");
+            }
+        }
+    }
+}
+
 /// GV100 with ECC off and an intact `EEN` object: stock `_nv031075rm` answers OK, no unit enabled and
 /// units 3 to 6 supported [D]. With ECC on for all units the reply is the recorded one. Bit 0 of
 /// `0x9a050c` (`ecc_enabled`) decides neither, only the rest.
@@ -4322,10 +4363,13 @@ fn nvml_client_escapes_and_rm_controls() {
         0x56
     );
     assert_eq!(perr, [0xa5u8; 76]);
-    // 0x20801819 throughput
+    // 0x20801819 PCIe throughput: the same without an engine
     let mut ptp = [0xa5u8; 32];
-    assert_eq!(ctrl(&mut node, CMD_BUS_GET_PCIE_THROUGHPUT, &mut ptp), 0);
-    assert_eq!(&ptp[4..32], &[0u8; 28]);
+    assert_eq!(
+        ctrl(&mut node, CMD_BUS_GET_PEX_UTIL_COUNTERS, &mut ptp),
+        0x56
+    );
+    assert_eq!(ptp, [0xa5u8; 32]);
 
     // 0x20802087, 0x2080a080, 0x2080a097 utilization & throttle reasons
     let mut eutil = [0xa5u8; 12];
@@ -4406,6 +4450,70 @@ fn nvml_client_escapes_and_rm_controls() {
         ctrl(&mut node, CMD_FB_INFO_V2, &mut fb_swizzle),
         status::NOT_SUPPORTED.0
     );
+}
+
+/// `0x20801819` through the control path. The replies are the ones of stock 580.178.04 run offline with these register
+/// values for GM107, GP102 and GV100.
+#[test]
+fn the_pcie_throughput_control_answers_from_the_counters_before_gsp() {
+    use super::{channel::NoEngine, channel_tests::RecordingEngine};
+    const CMD: u32 = CMD_BUS_GET_PEX_UTIL_COUNTERS;
+    let engine = || {
+        let mut engine = RecordingEngine::default();
+        engine.bar0 = [(0x88a44, 1), (0x88a48, 0x8008_901f), (0x88a4c, 0x0013_2a1e)].into();
+        engine
+    };
+    let block = |mask: u8| {
+        let mut params = [0xa5u8; 32];
+        params[..4].copy_from_slice(&[mask, 0, 0, 0]);
+        params
+    };
+    let words = |params: &[u8]| -> [u32; 8] { core::array::from_fn(|i| word(params, 4 * i)) };
+    for (boot0, pci_id) in [
+        (0x1170_00a2, 0x1391_10de),
+        (0x1320_00a1, 0x1b38_10de),
+        (0x1400_00a1, 0x1db5_10de),
+    ] {
+        let (mut node, call, owner, _, subdevice) = pre_gsp_caps_node(boot0, pci_id);
+        let at = [owner, subdevice];
+        let mut ask = |engine: &mut RecordingEngine, params: &mut [u8]| {
+            capability_control(&mut node, engine, &call, at, CMD, params, &mut [])
+        };
+        for (mask, tx, rx) in [
+            (1, 0x2172_f918, 0),
+            (2, 0, 0x4adc_8530),
+            (3, 0x2172_f918, 0x4adc_8530),
+        ] {
+            let mut params = block(mask);
+            assert_eq!(ask(&mut engine(), &mut params), 0, "{boot0:#x}");
+            assert_eq!(words(&params), [mask.into(), tx, rx, 0, 0, 0, 0, 0]);
+        }
+        // a register that cannot be read, counters that do not run, a short block and no engine: an error, and
+        // nothing is written
+        let mut params = block(7);
+        assert_eq!(ask(&mut engine(), &mut params), 0x56);
+        assert_eq!(params, block(7));
+        let mut stopped = engine();
+        stopped.bar0.insert(0x88a44, 0);
+        let mut params = block(3);
+        assert_eq!(ask(&mut stopped, &mut params), 0x56);
+        assert_eq!(params, block(3));
+        let mut short = [0xa5u8; 28];
+        assert_eq!(ask(&mut engine(), &mut short), 0x1f);
+        assert_eq!(short, [0xa5; 28]);
+        let none = &mut NoEngine;
+        let rc = capability_control(&mut node, none, &call, at, CMD, &mut params, &mut []);
+        assert_eq!((rc, params), (0x56, block(3)));
+    }
+    // Kepler and a GPU with GSP-RM keep the reply they had
+    for (boot0, pci_id) in [(0x0e40_00a2, 0x1180_10de), (0x1720_00a1, 0x2204_10de)] {
+        let (mut node, call, owner, _, subdevice) = pre_gsp_caps_node(boot0, pci_id);
+        let (at, mut params) = ([owner, subdevice], block(3));
+        let mut engine = engine();
+        let rc = capability_control(&mut node, &mut engine, &call, at, CMD, &mut params, &mut []);
+        assert_eq!(rc, 0, "{boot0:#x}");
+        assert_eq!(words(&params), [3, 0, 0, 0, 0, 0, 0, 0]);
+    }
 }
 
 /// Samples, order of the clock reads and statuses of stock 580.178.04 `_nv058659rm`, executed
@@ -17664,6 +17772,30 @@ fn gp104_vbios_thermal_policy_reports_no_max_operating_while_gv100_and_gp100_unc
         });
     assert_eq!(gp104.control(0x2080_852a, &mut info), status::OK.0);
     assert_eq!(word(&info, 0x8c), 1);
+
+    // Limits of another policy than the total GPU power one leave the byte at 0, and policy
+    // index 1 (`nvidia-smi -pl`, also its reset) cannot be set, as `_nv058597rm` answers.
+    gp104
+        .node
+        .gpus
+        .facts_mut(Gp100Subdevice::GPU_ID)
+        .unwrap()
+        .vbios_pwr_limits_not_tgp = true;
+    assert_eq!(gp104.control(0x2080_852a, &mut info), status::OK.0);
+    assert_eq!(word(&info, 0x8c), 0);
+    for mw in [60_000u32, u32::MAX] {
+        let mut set = std::vec![0u8; 12];
+        set[..2].copy_from_slice(&[1, 0xfd]);
+        set[4..8].copy_from_slice(&mw.to_le_bytes());
+        let sent = set.clone();
+        assert_eq!(gp104.control(0x2080_e61e, &mut set), 0x56);
+        assert_eq!(set, sent);
+    }
+    let facts = gp104.node.gpus.facts(Gp100Subdevice::GPU_ID).unwrap();
+    assert_eq!(
+        (facts.power_limit_mw, facts.power_limit_request_mw),
+        (75_000, 0)
+    );
 
     let mut ctrl = std::vec![0u8; 1440];
     assert_eq!(gp104.control(0x2080_852c, &mut ctrl), status::OK.0);
