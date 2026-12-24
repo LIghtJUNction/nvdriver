@@ -1144,6 +1144,30 @@ a new entry starts at SD-26.
   `drain_unretired_gr_backing_for_root`, `Tsg::retain_gr_backing`, comments `stock divergence SD-91`).
 - **Status:** open. Tested on the host only.
 
+### SD-102: GA10x context buffers that do not fit the kernel-side area come from 32 MiB chunks of the client heap
+- **Stock:** each GR context buffer is its own allocation from the whole FB heap. 580.178.04
+  `kgrctxAllocMainCtxBuffer_IMPL` creates it with `ADDR_UNKNOWN` (`kernel_graphics_context.c:1159`) and allocates it
+  through `memdescTagAllocList` (`:1177`); the patch and PM buffers do the same (`:1246`, `:1335`).
+- **nvdriver:** before a GR, 2D, inline-to-memory or media object, `rmapi_node::spill_top_up` lends the fixed
+  kernel-side area 32 MiB, 2 MiB-aligned chunks of the client heap (at most 8, owned by internal client `KERNEL_SPILL`;
+  above the BAR1 window when there is a free chunk there, else anywhere in the heap)
+  until two context sets would be placed. After such an object or a free (`spill_after_free`) it gives an empty chunk back
+  once the area alone would place four; every chunk goes back when the session ends with GSP-RM confirmed stopped
+  (`on_ga10x_dma_quiesced`: suspend, a runtime park) or with the GPU.
+  `Ga10xMem::alloc_ctx` puts GR and falcon context buffers in a lent chunk first, and in the area only while it keeps
+  an eighth free (`ctx_headroom`) for page tables, instance blocks and USERD; with no chunk lent, anywhere in the area.
+- **Why:** the area is sized for a fixed number of contexts (`plan_internal_vram_split`); on a 256 MiB BAR1 it filled and
+  GR objects failed with `NV_ERR_NO_MEMORY` (#2489). Chunks keep the area's own bitmap allocator, and their context buffers are zeroed like the area's (`alloc_ctx_zeroed`).
+- **Stock's likely reason:** stock has one heap (PMA) for RM and clients, so there is no area to outgrow.
+- **Suspect it when:** free video memory reads up to 256 MiB lower than stock while context-heavy workloads run, a client
+  allocation of nearly all free memory fails while context buffers are live, or dmesg shows `could not lend a client-heap
+  chunk` or `kernel-side video memory full (in use, wanted, lent in use, chunks lent)` with 8 chunks lent, or
+  `kernel-side video memory full (in use, wanted)` (a page table, instance block or USERD) while chunks are lent: the
+  headroom was too small.
+- **Code:** `src/nvidia/kernel/ga10x_mem.rs` (`SPILL_CHUNK`, `alloc_ctx`, `ctx_headroom`, `fits`, `spill_wanted`),
+  `src/nvidia/kernel/rmapi_node.rs` (`spill_top_up`, `spill_lend`, `spill_after_free`), comments `stock divergence SD-102`.
+- **Status:** open.
+
 ## VBIOS Fan 2.x admission
 
 ### SD-85 — Fan Cooler Table extent is checked before classification
