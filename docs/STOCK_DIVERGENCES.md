@@ -474,6 +474,26 @@ a new entry starts at SD-26.
 - **Code:** `src/nvidia/src/rmapi/providers/bif.rs` (`pex_counters`).
 - **Status:** open.
 
+## Channel preemption
+
+### SD-96: a GV100 group preempt waits 100 ms by default, not 4 s
+
+- **Stock**: `_nv028339rm` waits for the group to leave its engines for up to 4 s (`OBJGPU+0x1e0c`). In each iteration
+  it services the pending interrupts (`_nv037739rm`).
+- **nvdriver**: waits 100 ms (`PREEMPT_LIMIT_US`) when the client gives no timeout, and only reads status registers.
+- **Why**: the wait holds the RM node lock. That lock also holds off the fault and recovery workers, so a hung group
+  must reach the caller's recovery soon. A teardown waits one or more times for each channel, and the total has to stay
+  under the hardware context-switch timeout (register `0x2a0c`, 4.19 s).
+- **Stock's likely reason**: Guess: 4 s is the general GPU timeout, and stock can wait that long because it services
+  interrupts in the wait.
+- **Suspect it when**: a shader or compute kernel that runs longer than 100 ms is on the GPU, and `0xa06c0105`
+  (`NVA06C_CTRL_CMD_PREEMPT`) or the destroy of a UVM copy-engine channel returns `TIMEOUT` (0x65). `EVICT_CTX` returns OK
+  after a timeout and leaves its target channel disabled: the sign is a channel that no longer runs. A channel free
+  returns nothing: the sign is an engine recovery that stops the work of another channel
+  of the group, or GPU memory of the freed channel that stays in use until the next schedule on its runlist.
+- **Code**: `src/nvidia/kernel/rmapi_engine.rs` (`PREEMPT_LIMIT_US`).
+- **Status**: Open.
+
 ## Timer
 
 ### SD-71: a GPU time that cannot be read is an error, not OK

@@ -3425,24 +3425,36 @@ pub(crate) unsafe fn stop_channel_context(
             return Ok(ChannelStop::Stopped);
         }
         let node = &mut *ptr;
-        if let Some(info) = node.classes.channels.channel_info(client, handle) {
-            let _ = node.classes.channels.mark_stopped(client, handle);
-            if let Some(eng) = (&mut *ptr::addr_of_mut!(LIVE_ENGINES)).by_gpu_mut(info.gpu) {
-                // Only a stop that could not be made is unconfirmed; a preempt timeout is a stop.
-                if eng.active
-                    && live_stop_unconfirmed(eng.evict_ctx_checked(
-                        info.gpu,
-                        info.group_id,
-                        info.id,
-                        info.instance,
-                    ))
-                {
-                    return Ok(ChannelStop::Unconfirmed);
-                }
-            }
+        let engines = &mut *ptr::addr_of_mut!(LIVE_ENGINES);
+        let evict = stop_live_channel(&mut node.classes.channels, engines, client, handle);
+        // Only a stop that could not be made is unconfirmed; a preempt timeout is a stop.
+        if evict.is_some_and(live_stop_unconfirmed) {
+            return Ok(ChannelStop::Unconfirmed);
         }
         Ok(ChannelStop::Stopped)
     }
+}
+
+/// Stops channel `(client, handle)` on its live engine and evicts its context: the first failed
+/// disable in its group, else the status of `LiveEngine::evict_ctx_checked`, or `None` when RM
+/// knows no such channel or its GPU has no active engine.
+#[cfg(not(nv_rs_edu_guest))]
+pub(crate) fn stop_live_channel(
+    channels: &mut nv_rs_core::rmapi::channel::Table<kernel_alloc::KernelAlloc>,
+    engines: &mut LiveEnginePool,
+    client: u32,
+    handle: u32,
+) -> Option<NvStatus> {
+    let info = channels.channel_info(client, handle)?;
+    let _ = channels.mark_stopped(client, handle);
+    let group = channels.channel(client, handle)?.group;
+    let eng = engines.by_gpu_mut(info.gpu).filter(|eng| eng.active)?;
+    // `mark_stopped` keeps the channel itself off. A sibling that could not be enabled again does
+    // not change that this channel is stopped: the table owes that enable and tries it again.
+    let (stopped, _) = channels.with_group_disabled(eng, client, group, |eng| {
+        eng.evict_ctx_checked(info.gpu, info.group_id, info.id, info.instance)
+    });
+    Some(stopped)
 }
 
 #[cfg(not(nv_rs_edu_guest))]
@@ -3784,14 +3796,48 @@ fn retired_pages_that_the_allocator_refuses_are_not_published() {
 pub(crate) unsafe fn check_pci_runtime_recovery(pci: *mut core::ffi::c_void) -> Result<(), i32> {
     let gpu_id = unsafe { nv_rs_pci_gpu_id(pci) };
     let generation = crate::gpu_registry::generation_for_pci(pci).unwrap_or(0);
-    let recovered =
-        with_uvm_backing(|engines, _| check_runtime_recovery(engines, gpu_id, pci, generation))?;
+    // SAFETY: the guard's lock serialises every use of the live engines and of the RMAPI node.
+    let recovered = unsafe {
+        let _node_guard = RmapiNodeLockGuard::acquire();
+        prepare_runtime_start(
+            RMAPI_NODE_PTR.as_mut(),
+            &mut KernelOs,
+            &mut *ptr::addr_of_mut!(LIVE_ENGINES),
+            gpu_id,
+            pci,
+            generation,
+        )?
+    };
     if recovered {
         unsafe { crate::uvm_interface_ffi::reclaim_retired_engine_backings() };
         #[cfg(not(feature = "host"))]
         crate::uvm_interface_ffi::notify_backing_retirement();
     }
     Ok(())
+}
+
+/// [`check_runtime_recovery`], then drops the channels an earlier runtime of the GPU left waiting
+/// for their stop. That runtime is retired by now and the next one starts with empty VRAM, so their
+/// blocks must not come back to it as free.
+#[cfg(not(nv_rs_edu_guest))]
+pub(crate) fn prepare_runtime_start(
+    node: Option<&mut Node>,
+    os: &mut dyn nv_rs_core::rmapi::memory::OsMemory,
+    engines: &mut LiveEnginePool,
+    gpu_id: u32,
+    pci: *mut core::ffi::c_void,
+    generation: u64,
+) -> Result<bool, i32> {
+    let recovered = check_runtime_recovery(engines, gpu_id, pci, generation)?;
+    if let Some(node) = node
+        && engines.by_gpu(gpu_id).is_none()
+    {
+        let classes = &mut node.classes;
+        classes
+            .channels
+            .forget_retired(engines, &mut classes.memory, os, gpu_id);
+    }
+    Ok(recovered)
 }
 
 #[cfg(not(nv_rs_edu_guest))]
@@ -5333,11 +5379,13 @@ pub(crate) unsafe fn uvm_hw_disable_preempt_ce_channel(
     lifetime: u64,
     hw_tsg_id: u32,
     hw_chid: u32,
+    live: &[(u16, u16, u64, u64)],
+    staying: usize,
 ) -> nv_rs_abi::NvStatus {
     unsafe {
         let _node_guard = RmapiNodeLockGuard::acquire();
         match (&mut *ptr::addr_of_mut!(LIVE_ENGINES)).uvm_engine_with_lifetime(gpu_id, lifetime) {
-            Some(eng) => eng.uvm_disable_preempt_ce_channel(hw_tsg_id, hw_chid),
+            Some(eng) => eng.uvm_disable_preempt_ce_channel(hw_tsg_id, hw_chid, live, staying),
             None => nv_rs_core::rmapi::status::INVALID_STATE,
         }
     }
@@ -5349,6 +5397,8 @@ pub(crate) unsafe fn uvm_hw_disable_preempt_ce_channel(
     _lifetime: u64,
     _hw_tsg_id: u32,
     _hw_chid: u32,
+    _live: &[(u16, u16, u64, u64)],
+    _staying: usize,
 ) -> nv_rs_abi::NvStatus {
     nv_rs_core::rmapi::status::OK
 }
@@ -6794,15 +6844,20 @@ pub unsafe extern "C" fn nv_rs_rmapi_service_interrupts_for_gpu(gpu_id: u32) {
     }
 }
 
-/// Retries any pending RC `SCHED_DISABLE` restore holds across active engines under the
-/// RMAPI lock (invoked by the UVM deferred reclaim worker so occupied runlists do not wait
-/// for fresh workload submissions).
+/// Retries any pending RC `SCHED_DISABLE` restore holds across active engines, and the channel
+/// enables that a stop of their group left owed, under the RMAPI lock (invoked by the UVM
+/// deferred reclaim worker so occupied runlists do not wait for fresh workload submissions).
 ///
 /// # Safety
 /// Caller holds `nv_rs_rmapi_lock`.
 #[cfg(not(nv_rs_edu_guest))]
-pub(crate) unsafe fn retry_pending_rc_sched_restores() -> bool {
-    unsafe { (&mut *ptr::addr_of_mut!(LIVE_ENGINES)).retry_pending_rc_sched_restores() }
+pub(crate) unsafe fn retry_pending_restores() -> bool {
+    // SAFETY: the caller's lock serialises every use of the live engines and of the RMAPI node.
+    let (engines, node) =
+        unsafe { (&mut *ptr::addr_of_mut!(LIVE_ENGINES), RMAPI_NODE_PTR.as_mut()) };
+    let sched = engines.retry_pending_rc_sched_restores();
+    let enables = node.is_some_and(|node| node.classes.channels.retry_owed_enables(engines));
+    sched || enables
 }
 
 /// PCI facts of a GPU this driver has bound, as the PCI probe saw them.
