@@ -3194,7 +3194,7 @@ int main(void) {
             m.group(0)
             for m in re.finditer(
                 r"^#define\s+NV_RS_UVM_(?:INITIALIZE|MM_INITIALIZE|REGISTER_GPU|MIGRATE|MAP_EXTERNAL_ALLOCATION"
-                r"|EXPORT_DMABUF|PAGEABLE_MIGRATE_(?:CPU|GPU))\b[^\n]*",
+                r"|EXPORT_DMABUF|PAGEABLE_MIGRATE_(?:CPU|GPU))\b[^\n]*|^#define\s+NV_RS_WARN_NOTHING_TO_DO\b[^\n]*",
                 raw_uvm_c,
                 flags=re.M,
             )

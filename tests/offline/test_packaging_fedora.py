@@ -20,6 +20,8 @@ SPEC_PATH = FEDORA_DIR / "nvdriver-dkms.spec"
 def _parse_kv_file(text: str) -> dict[str, str]:
     out: dict[str, str] = {}
     for raw in text.splitlines():
+        if raw[:1].isspace():
+            continue
         line = raw.strip()
         if not line or line.startswith("#") or "=" not in line:
             continue

@@ -64,7 +64,6 @@ use nv_rs_core::{
         registers::RegisterIo,
     },
 };
-use nv_rs_core::le::idx;
 use nv_rs_core::rmapi::node::nvos46;
 
 #[cfg(not(nv_rs_edu_guest))]

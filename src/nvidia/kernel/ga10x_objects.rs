@@ -3696,6 +3696,23 @@ pub(crate) fn set_error_notifier(
     )
 }
 
+fn chan_engine_nv2080(g: &mut Ga10xGpu, c: usize) -> Option<u32> {
+    let ch = g.objs.chan[c];
+    if let Some(t) = g.objs.chan_tsg(c) {
+        Some(if g.objs.tsg[t].engine != 0 {
+            g.objs.tsg[t].engine
+        } else {
+            1
+        })
+    } else if ch.tsg != 0 {
+        None
+    } else if ch.engine != 0 {
+        Some(ch.engine)
+    } else {
+        Some(1)
+    }
+}
+
 /// The channel's work-submit token and runlist, encoded exactly as the
 /// `GET_WORK_SUBMIT_TOKEN` ctrl computes them (engine topology projection
 /// plus `DoorbellPolicy` for this boot).
