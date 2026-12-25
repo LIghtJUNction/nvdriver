@@ -420,8 +420,8 @@ impl AllocLedger {
         self.account_remove(charge, user_pinned);
     }
 
-    /// Pages admitted and reserved whose record does not exist yet; 0 while the driver is idle, which node exit
-    /// reports (`nv_rs_alloc_reg_reserved_pages`).
+    /// Pages admitted and reserved whose record does not exist yet. While the driver is idle only the pages failed
+    /// allocations had to leak are left, normally 0; node exit reports them (`nv_rs_alloc_reg_reserved_pages`).
     pub const fn reserved_pages(&self) -> u64 {
         self.reserved_pages
     }
@@ -1256,6 +1256,41 @@ impl DmaMapLedger {
 mod tests {
     extern crate alloc;
     use super::*;
+
+    /// `dEQP-VK.ssbo.unsized_array_length.float_offset_explicit_size_64b_length64_2` on a 32 GiB host: one 18 GiB
+    /// write-combined system allocation and its DMA map (`nv_rs_rmapi_os_alloc_pages`: `reserve`, then
+    /// `reserve_map`), beside 1 GiB of driver pages already charged and a full 160 MiB PAT pool. The driver ceiling
+    /// rmapi_node.c passes since stock divergence SD-162 (the combined 7/8 of RAM) admits it; the half of RAM it
+    /// passed before refused it with NO_MEMORY, while stock allocates it.
+    #[test]
+    fn a_driver_allocation_of_more_than_half_of_ram_fits_the_combined_ceiling() {
+        const RAM: u64 = 32_082_172 / 4;
+        const TOTAL: u64 = RAM - RAM / 8;
+        const COUNT: u64 = (18 << 30) >> 12;
+        const MAP: u64 = COUNT / 512 + COUNT / 128 + 2;
+        const POOL: u64 = (160 << 20) >> 12;
+        let mut slots = [None; 2];
+        let mut charged = AllocLedger::new();
+        charged
+            .insert(
+                &mut slots,
+                0x1000,
+                (1 << 30) >> 12,
+                (1 << 30) >> 12,
+                0,
+                false,
+            )
+            .unwrap();
+        for (mem_max, admitted) in [(TOTAL, true), (RAM / 2, false)] {
+            let mut ledger = charged;
+            let fits = ledger.reserve(COUNT, false, true, POOL, TOTAL, mem_max)
+                && ledger.reserve_map(MAP, false, POOL, TOTAL, mem_max);
+            assert_eq!(fits, admitted, "driver ceiling {mem_max} pages");
+        }
+        // The combined ceiling still bounds it: 26 GiB more does not fit.
+        let mut ledger = charged;
+        assert!(!ledger.reserve((26 << 30) >> 12, false, true, POOL, TOTAL, TOTAL));
+    }
 
     #[test]
     fn insert_charges_only_what_the_caller_asks_for() {
@@ -2214,6 +2249,230 @@ mod tests {
     }
 
     #[test]
+    fn concurrent_unlocked_release_window_preserves_production_alloc_lifetime() {
+        extern crate std;
+        use std::boxed::Box;
+        use std::cell::Cell;
+        use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
+        use std::sync::{Arc, Barrier, Mutex};
+
+        const LIVE_SENTINEL: u64 = 0xA110_5AFE_1234_5678;
+
+        std::thread_local! {
+            static RM_LOCK_HELD: Cell<bool> = const { Cell::new(false) };
+        }
+
+        struct AllocBacking {
+            sentinel: AtomicU64,
+            drops: Arc<AtomicUsize>,
+            drops_while_rm_held: Arc<AtomicUsize>,
+        }
+
+        impl Drop for AllocBacking {
+            fn drop(&mut self) {
+                assert_eq!(self.sentinel.load(Ordering::Acquire), LIVE_SENTINEL);
+                if RM_LOCK_HELD.with(Cell::get) {
+                    self.drops_while_rm_held.fetch_add(1, Ordering::Relaxed);
+                }
+                self.drops.fetch_add(1, Ordering::AcqRel);
+            }
+        }
+
+        struct SharedState {
+            ledger: AllocLedger,
+            slots: [Option<AllocRecord>; 4],
+            file_maps: [Option<FileMappingRecord>; 4],
+        }
+
+        let put_ptr_and_destroy = |alloc_lock: &Mutex<SharedState>,
+                                   storage: &Mutex<Option<Box<AllocBacking>>>,
+                                   ptr: usize| {
+            let charge = {
+                let mut st = alloc_lock.lock().unwrap();
+                let SharedState { ledger, slots, .. } = &mut *st;
+                ledger.put_ptr(slots, ptr)
+            };
+            if let Some(charge) = charge {
+                // Actually drop the heap-allocated backing outside `alloc_lock` and `rm_lock`.
+                let backing = storage
+                    .lock()
+                    .unwrap()
+                    .take()
+                    .expect("backing must still exist on final put_ptr");
+                drop(backing);
+                let mut st = alloc_lock.lock().unwrap();
+                st.ledger.release_charge(charge, false);
+            }
+        };
+
+        let run_case = |mode: u8| {
+            let drops = Arc::new(AtomicUsize::new(0));
+            let drops_while_rm_held = Arc::new(AtomicUsize::new(0));
+            let storage = Mutex::new(Some(Box::new(AllocBacking {
+                sentinel: AtomicU64::new(LIVE_SENTINEL),
+                drops: Arc::clone(&drops),
+                drops_while_rm_held: Arc::clone(&drops_while_rm_held),
+            })));
+            let ptr = 0x1000_0000usize + (mode as usize) * 0x1000;
+
+            let rm_lock = Mutex::new(());
+            let alloc_lock = Mutex::new(SharedState {
+                ledger: AllocLedger::new(),
+                slots: [None; 4],
+                file_maps: [None; 4],
+            });
+            let owner = 0x55AA_0001u64;
+            let token = {
+                let mut st = alloc_lock.lock().unwrap();
+                let SharedState {
+                    ledger,
+                    slots,
+                    file_maps,
+                } = &mut *st;
+                let tok = ledger.insert(slots, ptr, 16, 16, 0, false).unwrap();
+                // Attach file mapping context (taking a 2nd ref via production `retain_live`).
+                assert_eq!(ledger.retain_live(slots, tok), ptr);
+                FileMappingLedger::insert_alloc(file_maps, owner, ptr, 0, 0, 0, 0x1000).unwrap();
+                if mode == 2 {
+                    // Already freed by RM object before file release: file map holds the last ref.
+                    let rel = ledger.mark_freed_and_put(slots, tok);
+                    assert_eq!(rel.ptr, ptr);
+                    assert!(!rel.destroy);
+                }
+                tok
+            };
+
+            let bar = Barrier::new(2);
+            std::thread::scope(|s| {
+                s.spawn(|| {
+                    bar.wait();
+                    let _rm = rm_lock.lock().unwrap();
+                    RM_LOCK_HELD.with(|c| c.set(true));
+                    let (rm_destroyed_charge, got_by_token, got_any, got_ptr) = {
+                        let mut st = alloc_lock.lock().unwrap();
+                        let SharedState { ledger, slots, .. } = &mut *st;
+                        let mut rm_charge = None;
+                        if mode == 1 {
+                            let rel = ledger.mark_freed_and_put(slots, token);
+                            assert_eq!(rel.ptr, ptr);
+                            if rel.destroy {
+                                rm_charge = Some(rel.charge);
+                            }
+                        }
+                        let by_tok = ledger.retain_live(slots, token);
+                        let by_any = ledger.retain_any(slots, token);
+                        let by_ptr = ledger.retain_ptr(slots, ptr);
+                        (rm_charge, by_tok, by_any, by_ptr)
+                    };
+                    RM_LOCK_HELD.with(|c| c.set(false));
+                    drop(_rm);
+
+                    if let Some(charge) = rm_destroyed_charge {
+                        // Releaser's `put_ptr` beat peer's `mark_freed_and_put`; slot was removed
+                        // under `alloc_lock`, so all three retains must have been refused.
+                        assert_eq!(got_by_token, 0);
+                        assert_eq!(got_any, 0);
+                        assert!(!got_ptr);
+                        let backing = storage
+                            .lock()
+                            .unwrap()
+                            .take()
+                            .expect("backing must still exist on final mark_freed_and_put");
+                        drop(backing);
+                        alloc_lock
+                            .lock()
+                            .unwrap()
+                            .ledger
+                            .release_charge(charge, false);
+                        return;
+                    }
+
+                    if mode == 1 || mode == 2 {
+                        // Production `retain_live` MUST reject a freed record even before last put_ptr.
+                        assert_eq!(got_by_token, 0);
+                    } else {
+                        assert_eq!(got_by_token, ptr);
+                    }
+                    // Every retained handle must observe live heap backing until dropped.
+                    for retained in [got_by_token != 0, got_any != 0, got_ptr] {
+                        if retained {
+                            {
+                                let guard = storage.lock().unwrap();
+                                let backing = guard
+                                    .as_ref()
+                                    .expect("heap backing freed while peer held a reference");
+                                assert_eq!(backing.sentinel.load(Ordering::Acquire), LIVE_SENTINEL);
+                            }
+                            assert_eq!(drops.load(Ordering::Acquire), 0);
+                            put_ptr_and_destroy(&alloc_lock, &storage, ptr);
+                        }
+                    }
+                });
+
+                // Releaser matches `nv_rs_rmapi_release`: detach map under rm_lock -> alloc_lock,
+                // release both locks, then drop reference via `put_ptr` outside `rm_lock`.
+                let removed = {
+                    let _rm = rm_lock.lock().unwrap();
+                    RM_LOCK_HELD.with(|c| c.set(true));
+                    let rec = {
+                        let mut st = alloc_lock.lock().unwrap();
+                        FileMappingLedger::remove(&mut st.file_maps, owner)
+                    };
+                    RM_LOCK_HELD.with(|c| c.set(false));
+                    rec
+                };
+                let removed = removed.expect("file map record present");
+                assert_eq!(removed.alloc_ptr, ptr);
+
+                bar.wait();
+                put_ptr_and_destroy(&alloc_lock, &storage, removed.alloc_ptr);
+            });
+
+            if mode == 0 {
+                // RM-object hold still keeps the allocation live until RM releases its ref.
+                assert_eq!(drops.load(Ordering::Acquire), 0);
+                let rel = {
+                    let mut st = alloc_lock.lock().unwrap();
+                    let SharedState { ledger, slots, .. } = &mut *st;
+                    ledger.mark_freed_and_put(slots, token)
+                };
+                assert!(rel.destroy);
+                drop(
+                    storage
+                        .lock()
+                        .unwrap()
+                        .take()
+                        .expect("backing must still exist on final mark_freed_and_put"),
+                );
+                alloc_lock
+                    .lock()
+                    .unwrap()
+                    .ledger
+                    .release_charge(rel.charge, false);
+            }
+
+            // Once last ref is dropped, every production retain API must refuse the stale token/ptr.
+            {
+                let mut st = alloc_lock.lock().unwrap();
+                let SharedState { ledger, slots, .. } = &mut *st;
+                assert_eq!(ledger.retain_live(slots, token), 0);
+                assert_eq!(ledger.retain_any(slots, token), 0);
+                assert!(!ledger.retain_ptr(slots, ptr));
+                assert_eq!(ledger.total_pages(), 0);
+            }
+            assert!(storage.lock().unwrap().is_none());
+            assert_eq!(drops.load(Ordering::Acquire), 1);
+            assert_eq!(drops_while_rm_held.load(Ordering::Acquire), 0);
+        };
+
+        for _ in 0..100 {
+            run_case(0);
+            run_case(1);
+            run_case(2);
+        }
+    }
+
+    #[test]
     fn budget_and_drain_enforce_limits() {
         let mut ledger = AllocLedger::new();
         let mut slots = [None; 4];
@@ -2274,7 +2533,7 @@ mod tests {
     #[test]
     fn file_mapping_ledger_enforces_one_shot_publish_and_clean_release() {
         let mut slots = [None; 4];
-        assert!(FileMappingLedger::insert_alloc(&mut slots, 0x10, 0xaa00, 3, 1, 0).is_ok());
+        assert!(FileMappingLedger::insert_alloc(&mut slots, 0x10, 0xaa00, 3, 1, 0, 0x1000).is_ok());
         // Second publish on same file owner is rejected as already-in-use (Err(true)).
         assert_eq!(
             FileMappingLedger::insert_io(&mut slots, 0x10, 0xf000, 0x1000, 3, 2),
@@ -2284,6 +2543,7 @@ mod tests {
         assert!(!rec.is_io);
         assert_eq!(rec.alloc_ptr, 0xaa00);
         assert_eq!(rec.page_index, 3);
+        assert_eq!(rec.io_bytes, 0x1000);
 
         // IO mapping on a different file owner succeeds.
         assert!(FileMappingLedger::insert_io(&mut slots, 0x20, 0xe000_0000, 0x2000, 2, 6).is_ok());
@@ -2904,20 +3164,20 @@ mod tests {
         // multi-GPU and distinct-address hash-bucket collisions.
         ledger.reset();
         slots.clear();
-        let target_bkt = UvmCpuDmaLedger::bucket_index(0x1000, 1024);
+        let target_bkt = UvmCpuDmaLedger::bucket_index(0x1000, 4);
         let colliding_ptr = (2usize..100_000)
             .map(|i| i * 0x1000)
-            .find(|&p| UvmCpuDmaLedger::bucket_index(p, 1024) == target_bkt)
-            .expect("must find hash collision in 1024-bucket table");
+            .find(|&p| UvmCpuDmaLedger::bucket_index(p, 4) == target_bkt)
+            .expect("must find hash collision in 4-bucket table");
         let other_ptr_a = (2usize..100_000)
             .map(|i| i * 0x1000)
-            .find(|&p| UvmCpuDmaLedger::bucket_index(p, 1024) != target_bkt)
+            .find(|&p| UvmCpuDmaLedger::bucket_index(p, 4) != target_bkt)
             .unwrap();
-        let other_bkt_a = UvmCpuDmaLedger::bucket_index(other_ptr_a, 1024);
+        let other_bkt_a = UvmCpuDmaLedger::bucket_index(other_ptr_a, 4);
         let other_ptr_b = (2usize..100_000)
             .map(|i| i * 0x1000)
             .find(|&p| {
-                let b = UvmCpuDmaLedger::bucket_index(p, 1024);
+                let b = UvmCpuDmaLedger::bucket_index(p, 4);
                 b != target_bkt && b != other_bkt_a
             })
             .unwrap();
@@ -2962,6 +3222,7 @@ mod tests {
             assert_eq!(insert_rec(&mut ledger, &mut slots, rec), Ok(()));
         }
         assert_eq!(ledger.live_count(), exit_recs.len());
+        assert_eq!(ledger.bucket_count, 4);
         let mut exit_drained = Vec::new();
         while let Some(rec) = ledger.pop_any(&mut slots) {
             exit_drained.push(rec);
@@ -3094,6 +3355,36 @@ mod tests {
     }
 
     #[test]
+    fn uvm_cpu_dma_ledger_spreads_sparse_pages_and_keeps_neighbours_together() {
+        extern crate alloc;
+        const BASE: usize = 0xffff_8880_0000_0000;
+        for buckets in [64usize, 4096, 65_536] {
+            for stride in [1usize, 2, 16, 64, 512, 4096] {
+                let mut counts = alloc::vec![0u32; buckets];
+                for i in 0..buckets {
+                    counts[UvmCpuDmaLedger::bucket_index(BASE + i * stride * 0x1000, buckets)] += 1;
+                }
+                let longest = counts.iter().max().unwrap();
+                assert!(
+                    *longest <= 12,
+                    "{buckets} buckets, stride {stride}: {longest}"
+                );
+            }
+        }
+        // The 64 pages of a block fill one run of buckets, each once.
+        for block in 0..1000usize {
+            let at =
+                |i: usize| UvmCpuDmaLedger::bucket_index(BASE + (block * 64 + i) * 0x1000, 65_536);
+            let mut seen = 0u64;
+            for i in 0..64 {
+                assert_eq!(at(i) / 64, at(0) / 64);
+                seen |= 1 << (at(i) % 64);
+            }
+            assert_eq!(seen, u64::MAX);
+        }
+    }
+
+    #[test]
     fn uvm_cpu_dma_ledger_shrink_target_and_compact_into() {
         extern crate alloc;
         use alloc::vec;
@@ -3192,7 +3483,10 @@ mod tests {
         }
         assert_eq!(popped, 4);
         assert_eq!(ledger.detached_count(), 0);
-        assert_eq!(ledger.shrink_target(UVM_DMA_SHRINK_FLOOR_CAP), Some(0));
+        // An empty slab at the floor stays warm now that the keep cap is 1,024;
+        // one record above it still releases to 0.
+        assert_eq!(ledger.shrink_target(UVM_DMA_SHRINK_FLOOR_CAP), None);
+        assert_eq!(ledger.shrink_target(UVM_DMA_EMPTY_KEEP_CAP + 1), Some(0));
     }
 
     #[test]
@@ -3207,11 +3501,11 @@ mod tests {
         // Pick a target bucket and find distinct cpu_ptrs that collide into the same bucket,
         // plus three multi-GPU entries sharing the exact same cpu_ptr.
         let shared_cpu = 0x10_0000usize;
-        let target_bucket = UvmCpuDmaLedger::bucket_index(shared_cpu, 1024);
+        let target_bucket = UvmCpuDmaLedger::bucket_index(shared_cpu, 4);
         let mut colliding_cpus = Vec::new();
         let mut cand = shared_cpu + 0x1000;
         while colliding_cpus.len() < 2 {
-            if UvmCpuDmaLedger::bucket_index(cand, 1024) == target_bucket {
+            if UvmCpuDmaLedger::bucket_index(cand, 4) == target_bucket {
                 colliding_cpus.push(cand);
             }
             cand += 0x1000;
@@ -3266,6 +3560,7 @@ mod tests {
             test_push_uvm_dma_rec(&mut ledger, &mut slots, r);
         }
         assert_eq!(ledger.live_count(), 6);
+        assert_eq!(ledger.bucket_count, 4);
 
         // 1. Transactional rejection: passing a truncated `old_slots` slice (omitting later
         //    live slot indices) must return None and leave `ledger` completely untouched.
@@ -3974,6 +4269,7 @@ impl FileMappingLedger {
         page_index: u64,
         protection: u32,
         caching: u32,
+        area_size: u64,
     ) -> Result<(), bool> {
         if owner == 0 || alloc_ptr == 0 {
             return Err(false);
@@ -3987,7 +4283,7 @@ impl FileMappingLedger {
             alloc_ptr,
             page_index,
             io_phys: 0,
-            io_bytes: 0,
+            io_bytes: area_size,
             protection,
             caching,
             is_io: false,
@@ -4937,12 +5233,16 @@ mod sysmem_memtype_tests {
 }
 
 /// Maximum slab capacity kept without freeing when completely idle
-/// (`64 * 56 B = 3,584 B`, fits in `kmalloc-4k` with zero `vmalloc` pages).
-pub const UVM_DMA_EMPTY_KEEP_CAP: usize = 64;
+/// (`1,024 * 56 B = 56 KiB`). A 2 MiB mapping is 512 records, so a repeated
+/// allocate/free cycle refills the kept slab instead of re-growing from zero
+/// and rehashing at every doubling step; idle cost rises to 56 KiB.
+pub const UVM_DMA_EMPTY_KEEP_CAP: usize = 1024;
 
 /// Minimum slab capacity before low-occupancy compaction triggers
-/// (`1,024 * 56 B = 56 KiB`, the `vmalloc` threshold).
-pub const UVM_DMA_SHRINK_MIN_CAP: usize = 1024;
+/// (`2,048 * 56 B = 112 KiB`). Leaves a slab sized by a recent 512-record
+/// burst (1,024 slots) untouched when a few records stay behind, so the next
+/// burst inserts without growing and rehashing again.
+pub const UVM_DMA_SHRINK_MIN_CAP: usize = 2048;
 
 /// Floor capacity retained after low-occupancy compaction while live entries exist
 /// (`256 * 56 B = 14 KiB`, `kmalloc-16k`, zero `vmalloc` pages).
@@ -5198,13 +5498,21 @@ impl UvmCpuDmaLedger {
         }
     }
 
-    /// Bucket of `cpu_ptr` among `buckets` (a power of two up to `2^32`): the top bits of its hash.
+    /// Bucket of `cpu_ptr` among `buckets` (a power of two up to `2^32`). The hash picks a run of
+    /// 64 buckets for each 64 pages, and the page's place in them picks the bucket in the run:
+    /// managed pages come in such blocks, and a table of millions of slots is far larger than the
+    /// CPU caches, so scattering the neighbours would cost a cache miss for every page. The hash
+    /// also rotates the run, so pages 64 apart (a sparse mapping) do not all share one place in it.
     #[inline]
     fn bucket_index(cpu_ptr: usize, buckets: usize) -> usize {
-        let raw = cpu_ptr as u64;
-        let mixed = (raw >> 12) ^ raw;
-        let hash = mixed.wrapping_mul(0x9E37_79B9_7F4A_7C15) >> 32;
-        (hash.wrapping_mul(buckets as u64) >> 32) as usize
+        const RUN: u64 = 64;
+        let page = (cpu_ptr >> 12) as u64;
+        let hash = (page / RUN).wrapping_mul(0x9E37_79B9_7F4A_7C15) >> 32;
+        let buckets = buckets as u64;
+        if buckets <= RUN {
+            return (page.wrapping_add(hash) & buckets.saturating_sub(1)) as usize;
+        }
+        ((hash.wrapping_mul(buckets / RUN) >> 32) * RUN + page.wrapping_add(hash) % RUN) as usize
     }
 
     /// 1-based index of the first slot in `bucket`'s chain, 0 when it is empty.

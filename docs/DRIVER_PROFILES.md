@@ -30,6 +30,9 @@ that procedure stays the same is a **driver profile** (`src/nvidia/src/profile.r
 Profiles live side by side: `src/nvidia/src/profile/v<release>.rs` with `v<release>/{tables,class_db,keys}.rs` and
 `v<release>/vectors/*.rs`, all generated; `profile/gmc_keys.rs` (the key struct, the union of every profile's keys;
 a key a release lacks is a never-matching sentinel) and the `PROFILES` registry in `profile.rs` are generated too.
+A `tables.rs`, `class_db.rs` or `keys.rs` whose generated code is identical to an older profile's (the header and the
+RM object's digest aside) is a `pub use` of that profile's statics, so the module keeps one copy of the data;
+`generate` lists each such alias.
 The extracted facts are kept in `analysis/driver-profiles/<release>/` (JSON), so `generate` needs no source tree.
 Where the checkout has no `src/nvidia/src/profile.rs` yet, `add` publishes the extracted facts and leaves the
 Rust step out (it says so); `generate` refuses to run there.
@@ -137,12 +140,22 @@ The report lists, per section, what changed:
    The 580.178.04 interface built into nvdriver is `analysis/gsp-rpc/580.178.04.json`
    (`src/nvidia/src/gpu/gsp_event_base.rs`, `python3 tools/gsp_rpc_profile.py --base [--check]`).
 
+The first profile (615.71.09) has no earlier profile, so it has no report: its open items are the invariants and
+section 8 against the 580.178.04 RPC interface built into nvdriver (`analysis/gsp-rpc/580.178.04.json`), closed in
+its own `reviewed.json`. Every later profile inherits them through `open_items`. No report file is written for it:
+`python3 tools/driver_profile.py report 615.71.09` prints each of these items with its id, its evidence digest and
+whether a review closes it.
+
 Every item of sections 2 to 8 is ported REA-first (AGENTS.md section 1) or found not to matter, then closed by
 adding its id to `analysis/driver-profiles/<release>/reviewed.json`
 (`{"<id>": {"evidence": "<digest from the report>", "note": "what was done, commit"}}`) and running
 `python3 tools/driver_profile.py generate`. The digest covers the data the item was raised on: when a re-extraction
 or another base changes that data, the decision no longer closes the item and it is open again. Until then the profile's `open_items` is non-zero and the
-driver warns when it is selected.
+driver warns when it is selected. The warning points at the release's report and its base's (an item a release inherits is
+listed in the report of the release that raised it and closed in that release's `reviewed.json`); for the first
+profile, which has no report, at `python3 tools/driver_profile.py report <release>`, which then only prints its items.
+It does not suggest regenerating a later profile's report: `report` without `--base` compares against the
+predecessor and would replace a report made against another base.
 
 A report compares a release with its base only. What is still open in the base's report (and, in turn, its base's)
 is open in the release as well: `open_items` adds those items, each id once, and they are closed in the
@@ -204,4 +217,8 @@ they change anything. Build the bridge for the release first
 python3 tools/driver_profile.py generate            # re-render every profile from analysis/driver-profiles/*
 python3 tools/driver_profile.py generate --check    # fail when a rendered file is stale (also run by make check)
 python3 tools/driver_profile.py report <release> [--base <release>]
+python3 tools/driver_profile.py r580-heap --ogkm <ogkm-580.178.04> [--check]
 ```
+
+`r580-heap` writes `analysis/r580_fw_heap.json`, the 580.178.04 `gsp_fw_heap.h` inputs of the no-profile heap
+(`R580_FW_HEAP`), compiled from that header alone: 580 has no GMCAPI headers for a full `add`.
