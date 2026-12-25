@@ -1127,6 +1127,14 @@ pub(crate) struct Ga10xGpu {
     /// When each RUSD section the hwmon sample reads last changed (`hwmon_telemetry::RusdFreshness`); reset whenever
     /// the buffer is linked to a GSP-RM.
     pub rusd_fresh: nv_rs_core::gpu::hwmon_telemetry::RusdFreshness,
+    /// The kernel address and length of the RUSD buffer bytes userspace maps (the 620 copy of a shadow buffer),
+    /// set while [`Self::rusd_linked`]: where the kernel side writes the stock CPU-RM's `bar1MemoryInfo` and
+    /// `pmaMemoryInfo` (`gsp_route::rusd_write_bar1`, `gsp_route::rusd_mem_refresh`). The buffer is the RM API
+    /// node's and is released only after the teardown that clears this.
+    pub rusd_kaddr: u64,
+    pub rusd_bytes: u64,
+    /// `MemoryTable::video_epoch` when `pmaMemoryInfo` was last written.
+    pub rusd_heap_epoch: u64,
     /// Cached `NV2080_CTRL_CMD_CE_GET_FAULT_METHOD_BUFFER_SIZE` (`0x2080_2a08`), constant per GPU.
     ce_mthd_buf_size: u32,
     /// Host-tracked compute-mode rules (`0..=3`) and reservation owner client (`subdevice_ctrl_gpu_kernel.c`).
@@ -2421,6 +2429,12 @@ impl Ga10xGpu {
         )
     }
 
+    /// Puts another transport under the GPU and returns the one it had.
+    #[cfg(test)]
+    pub(crate) fn test_swap_gsp(&mut self, gsp: *mut Ga10xGsp) -> *mut Ga10xGsp {
+        core::mem::replace(&mut self.gsp, gsp)
+    }
+
     /// Reports a runlist for `NV2080_ENGINE_TYPE_*` `engine`.
     #[cfg(test)]
     pub(crate) fn test_report_engine(&mut self, engine: usize) {
@@ -2472,6 +2486,11 @@ impl Ga10xGpu {
     /// [`Self::ce_classes`], an unknown copy class is `None`: the scrubber's methods are
     /// known only for these.
     pub fn scrub_ce_classes(&self) -> Option<(u32, u32)> {
+        // The scrubber's channel and pushes address `LOCAL_FB`; without FB the buffers are in system memory. Stock's
+        // CPU-RM creates no `CeUtils` on such a GPU either (`memmgrInitInternalChannels_IMPL`).
+        if self.is_zero_fb() {
+            return None;
+        }
         let profile = self.boot_id().profile()?;
         let copy = u32::from(profile.copy_engine_class);
         if matches!(copy, 0xc5b5 | 0xc6b5 | 0xc7b5 | 0xc8b5 | 0xc9b5 | 0xcab5) {
@@ -2740,6 +2759,16 @@ impl Ga10xGpu {
             };
         }
         self.mem.fb_flush()
+    }
+
+    /// Page-table writes made visible to the GPU before a TLB invalidate ([`Ga10xMem::flush_pt_writes`]) on Turing,
+    /// Ampere and Ada. Other chips keep [`Self::fb_flush`]: `ZERO_FB` ones have their tables in system memory (stock
+    /// `kbusFlush_GB10B`), and the read-only flush stock does on Hopper and Blackwell is not yet tried on them.
+    pub fn flush_pt_writes(&mut self) -> Result<(), i32> {
+        if self.mem.zero_fb || self.mem.flush_mode != fw::SysmembarFlush::LegacyUflush {
+            return self.fb_flush();
+        }
+        self.mem.flush_pt_writes()
     }
 
     /// The cache operations of a GPU-cacheable system-memory free on Turing, Ampere and Ada
@@ -6322,8 +6351,12 @@ pub(crate) fn bar1_map_dynamic(
     let Some(g) = get(gpu_id) else {
         return Err(nv_rs_core::rmapi::status::NOT_SUPPORTED);
     };
-    g.dyn_bar1
-        .map(&mut g.mem, extents, read_only, allow_discontig, out_extents)
+    let r = g
+        .dyn_bar1
+        .map(&mut g.mem, extents, read_only, allow_discontig, out_extents);
+    // `kbusMapFbAperture_GM107` ends with `kbusUpdateRusdStatistics`, failed or not
+    crate::gsp_route::rusd_write_bar1(g);
+    r
 }
 
 #[cfg(not(nv_rs_edu_guest))]
@@ -6331,6 +6364,8 @@ pub(crate) fn bar1_map_dynamic(
 pub(crate) fn bar1_unmap_dynamic(gpu_id: u32, cookie: u64) {
     if let Some(g) = get(gpu_id) {
         g.dyn_bar1.unmap(&g.mem, cookie);
+        // `kbusUnmapFbAperture_GM107` ends with `kbusUpdateRusdStatistics`
+        crate::gsp_route::rusd_write_bar1(g);
     }
 }
 
@@ -6339,6 +6374,8 @@ pub(crate) fn bar1_unmap_dynamic(gpu_id: u32, cookie: u64) {
 pub(crate) fn retry_bar1_pending_unmaps(gpu_id: u32) {
     if let Some(g) = get(gpu_id) {
         g.dyn_bar1.retry_pending_unmaps(&g.mem);
+        // a retried unmap gives its window space back only now
+        crate::gsp_route::rusd_write_bar1(g);
     }
 }
 

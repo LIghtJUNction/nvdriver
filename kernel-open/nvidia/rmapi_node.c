@@ -78,6 +78,7 @@
 #endif
 #include "acpi_power_adapter.h"
 #include "dmabuf_p2p.h"
+#include "entry_gate.h"
 #include "gpu_owner.h"
 #include "ioctl_policy.h"
 #include "nv_rs_vm_flags.h"
@@ -982,6 +983,20 @@ static struct nv_rs_rmapi_file *nv_rs_rmapi_context(struct file *file, int gpu)
  * range was pinned through a user mapping of it (until that record is destroyed). User
  * mappings do not count: the page references vm_insert_page took keep their pages after the
  * record is gone. */
+/* Ceiling for every page this file holds, allocated or pinned user memory together: 7/8 of
+ * RAM. Stock 580.178.04 has none: nv_alloc_pages -> nv_alloc_system_pages (nv-vm.c:482-537)
+ * asks the page allocator page by page with __GFP_RETRY_MAYFAIL (nv_compute_gfp_mask) until it
+ * fails. Stock divergence SD-162. */
+static u64 nv_rs_rmapi_total_max_pages(void)
+{
+    u64 ram = (u64)totalram_pages();
+    return ram - ram / 8;
+}
+/* Ceiling for the driver's own pages (allocations, their page arrays and DMA maps, the pools).
+ * With runtime engines they may take all of the ceiling above, as stock's allocations may take
+ * what the page allocator gives: a host-visible Vulkan buffer of 18 GiB on a 32 GiB host is one
+ * allocation of more than half of RAM (stock divergence SD-162). Without them, 256 MiB per live
+ * GPU. */
 #define NV_RS_RMAPI_MEMORY_MAX_PAGES ((256ull << 20) >> PAGE_SHIFT)
 static u64 nv_rs_rmapi_memory_max_pages(void)
 {
@@ -996,18 +1011,11 @@ static u64 nv_rs_rmapi_memory_max_pages(void)
         live_gpus = 1;
     base_pages = live_gpus * NV_RS_RMAPI_MEMORY_MAX_PAGES;
     if (nv_rs_runtime_engines()) {
-        u64 ram_half = (u64)totalram_pages() / 2;
-        if (ram_half > base_pages)
-            return ram_half;
+        u64 total = nv_rs_rmapi_total_max_pages();
+        if (total > base_pages)
+            return total;
     }
     return base_pages;
-}
-/* Ceiling for every page this file holds, allocated or pinned user memory together: 7/8 of
- * RAM, so the two budgets cannot add up past what the host has. */
-static u64 nv_rs_rmapi_total_max_pages(void)
-{
-    u64 ram = (u64)totalram_pages();
-    return ram - ram / 8;
 }
 #define NV_RS_STATUS_BUSY_RETRY 0x03
 #define NV_RS_STATUS_INSUFFICIENT_RESOURCES 0x1a
@@ -2125,10 +2133,21 @@ static int nv_rs_proc_gpu_prio_show(struct seq_file *m, void *v)
     return 0;
 }
 
+static int nv_rs_proc_gpu_prio_show_entry(struct seq_file *m, void *v)
+{
+    int result = nv_rs_gate_enter();
+
+    if (result)
+        return result;
+    result = nv_rs_proc_gpu_prio_show(m, v);
+    nv_rs_gate_exit();
+    return result;
+}
+
 static int nv_rs_proc_gpu_prio_open(struct inode *inode, struct file *file)
 {
     (void)inode;
-    return single_open(file, nv_rs_proc_gpu_prio_show, NULL);
+    return single_open(file, nv_rs_proc_gpu_prio_show_entry, NULL);
 }
 
 static ssize_t nv_rs_proc_gpu_prio_write(struct file *file, const char __user *ubuf,
@@ -2403,10 +2422,22 @@ static ssize_t nv_rs_proc_gpu_prio_write(struct file *file, const char __user *u
     return -EINVAL;
 }
 
+static ssize_t nv_rs_proc_gpu_prio_write_entry(struct file *file, const char __user *ubuf, size_t count,
+                                               loff_t *ppos)
+{
+    ssize_t result = nv_rs_gate_enter();
+
+    if (result)
+        return result;
+    result = nv_rs_proc_gpu_prio_write(file, ubuf, count, ppos);
+    nv_rs_gate_exit();
+    return result;
+}
+
 static const struct proc_ops nv_rs_proc_gpu_prio_ops = {
     .proc_open    = nv_rs_proc_gpu_prio_open,
     .proc_read    = seq_read,
-    .proc_write   = nv_rs_proc_gpu_prio_write,
+    .proc_write   = nv_rs_proc_gpu_prio_write_entry,
     .proc_lseek   = seq_lseek,
     .proc_release = single_release,
 };
@@ -12240,6 +12271,19 @@ reply:
     return 0;
 }
 
+/* Profiling controls. 0x20803051 is not one: it clears the NVLink error counters and stays
+ * with administrators, as in stock. */
+static bool nv_rs_rmapi_profiling_ctrl(u32 cmd)
+{
+    u32 cls = cmd >> 16;
+    u32 cat = cmd >> 8;
+
+    if (cmd == 0x20803051u)
+        return false;
+    return cat == 0x208020u || cat == 0x208030u ||
+           cls == 0xb0ccu || cls == 0xb1ccu || cls == 0xb2ccu;
+}
+
 /* Locked fallback to nv_rs_rmapi_prepare() when the single-lock 0x2a RM_CONTROL
  * pre-copy hits a kvmalloc() failure or user copy fault, preserving RM status
  * precedence (e.g. INVALID_CLIENT Finish instead of returning -ENOMEM/-EFAULT). */
@@ -12758,11 +12802,7 @@ static long nv_rs_rmapi_ioctl(struct file *file, unsigned int command, unsigned 
     /* The lock was dropped for the user copy: a GPU may have left meanwhile. */
     if (!admin && nv_rs_unpriv_profiling()) {
         if (request.command == 0x2a && request.size >= 12) {
-            u32 ctrl_cmd = *(u32 *)(top + 8);
-            u32 cls = ctrl_cmd >> 16;
-            u32 cat = ctrl_cmd >> 8;
-            if (cat == 0x208020u || cat == 0x208030u ||
-                cls == 0xb0ccu || cls == 0xb1ccu || cls == 0xb2ccu)
+            if (nv_rs_rmapi_profiling_ctrl(*(u32 *)(top + 8)))
                 admin = true;
         } else if (request.command == 0x2b && request.size >= 16) {
             u32 hclass = *(u32 *)(top + 12);
@@ -12909,10 +12949,21 @@ out:
     return result;
 }
 
+static long nv_rs_rmapi_ioctl_entry(struct file *file, unsigned int command, unsigned long argument)
+{
+    long result = nv_rs_gate_enter();
+
+    if (result)
+        return result;
+    result = nv_rs_rmapi_ioctl(file, command, argument);
+    nv_rs_gate_exit();
+    return result;
+}
+
 #ifdef CONFIG_COMPAT
 static long nv_rs_rmapi_compat_ioctl(struct file *file, unsigned int command, unsigned long arg)
 {
-    return nv_rs_rmapi_ioctl(file, command, (unsigned long)compat_ptr(arg));
+    return nv_rs_rmapi_ioctl_entry(file, command, (unsigned long)compat_ptr(arg));
 }
 #endif
 
@@ -14195,9 +14246,44 @@ static __poll_t nv_rs_rmapi_poll(struct file *file, poll_table *wait)
     return 0;
 }
 
+/* The file operations enter the gate (entry_gate.h) around the functions above. .poll reads host state only and stays
+ * outside: events remain readable while it is closed. .mmap runs under mmap_lock, where nobody may sleep here. The
+ * control node's .open sets up host memory only and stays outside too: misc_open() calls it with misc_mtx held, and a
+ * sleeper there would block every open, registration and removal of a misc device. The per-GPU node's .open starts the
+ * GPU and must enter; it has that problem as long as the node is a misc device. Sleep closes the gate with user tasks
+ * frozen, so nobody waits there then; whoever closes it while tasks run must give the node its own major first. */
+static int nv_rs_rmapi_open_gated(int (*open)(struct inode *, struct file *), struct inode *inode,
+                                  struct file *file)
+{
+    int result = nv_rs_gate_enter();
+
+    if (result)
+        return result;
+    result = open(inode, file);
+    nv_rs_gate_exit();
+    return result;
+}
+static int nv_rs_rmapi_gpu_open_file_entry(struct inode *inode, struct file *file)
+{
+    return nv_rs_rmapi_open_gated(nv_rs_rmapi_gpu_open_file, inode, file);
+}
+static int nv_rs_rmapi_gpu_cdev_open_entry(struct inode *inode, struct file *file)
+{
+    return nv_rs_rmapi_open_gated(nv_rs_rmapi_gpu_cdev_open, inode, file);
+}
+static int nv_rs_rmapi_release_entry(struct inode *inode, struct file *file)
+{
+    int result;
+
+    nv_rs_gate_enter_release();
+    result = nv_rs_rmapi_release(inode, file);
+    nv_rs_gate_exit();
+    return result;
+}
+
 static const struct file_operations nv_rs_rmapi_operations = {
-    .owner = THIS_MODULE, .open = nv_rs_rmapi_open, .release = nv_rs_rmapi_release,
-    .unlocked_ioctl = nv_rs_rmapi_ioctl,
+    .owner = THIS_MODULE, .open = nv_rs_rmapi_open, .release = nv_rs_rmapi_release_entry,
+    .unlocked_ioctl = nv_rs_rmapi_ioctl_entry,
 #ifdef CONFIG_COMPAT
     .compat_ioctl = nv_rs_rmapi_compat_ioctl,
 #endif
@@ -14205,8 +14291,8 @@ static const struct file_operations nv_rs_rmapi_operations = {
     /* Match stock 580.178.04 nvidia_fops: omit .llseek (NULL -> -ESPIPE on all kernels). */
 };
 static const struct file_operations nv_rs_rmapi_gpu_operations = {
-    .owner = THIS_MODULE, .open = nv_rs_rmapi_gpu_open_file, .release = nv_rs_rmapi_release,
-    .unlocked_ioctl = nv_rs_rmapi_ioctl,
+    .owner = THIS_MODULE, .open = nv_rs_rmapi_gpu_open_file_entry, .release = nv_rs_rmapi_release_entry,
+    .unlocked_ioctl = nv_rs_rmapi_ioctl_entry,
 #ifdef CONFIG_COMPAT
     .compat_ioctl = nv_rs_rmapi_compat_ioctl,
 #endif
@@ -14214,8 +14300,8 @@ static const struct file_operations nv_rs_rmapi_gpu_operations = {
     /* Match stock 580.178.04 nvidia_fops: omit .llseek (NULL -> -ESPIPE on all kernels). */
 };
 static const struct file_operations nv_rs_rmapi_gpu_cdev_operations = {
-    .owner = THIS_MODULE, .open = nv_rs_rmapi_gpu_cdev_open, .release = nv_rs_rmapi_release,
-    .unlocked_ioctl = nv_rs_rmapi_ioctl,
+    .owner = THIS_MODULE, .open = nv_rs_rmapi_gpu_cdev_open_entry, .release = nv_rs_rmapi_release_entry,
+    .unlocked_ioctl = nv_rs_rmapi_ioctl_entry,
 #ifdef CONFIG_COMPAT
     .compat_ioctl = nv_rs_rmapi_compat_ioctl,
 #endif
@@ -16195,7 +16281,13 @@ int nv_rs_rmapi_node_init(void)
     nv_rs_ho_pool_init(&nv_rs_pat_pool);
     nv_rs_ho_pool_init(&nv_rs_wb_ho_pool);
     nv_rs_rmapi_device.mode = nv_rs_device_file_initial_mode();
-    result = misc_register(&nv_rs_rmapi_device);
+    /* before the first node or procfs file that enters it exists; the UVM node registers later */
+    result = nv_rs_gate_init();
+    if (!result) {
+        result = misc_register(&nv_rs_rmapi_device);
+        if (result)
+            nv_rs_gate_destroy();
+    }
     if (result) {
         nv_rs_ho_pool_exit(&nv_rs_wb_ho_pool);
         nv_rs_ho_pool_exit(&nv_rs_pat_pool);
@@ -16416,6 +16508,7 @@ void nv_rs_rmapi_node_exit(void)
         nv_rs_compat_class = NULL;
     }
     misc_deregister(&nv_rs_rmapi_device);
+    nv_rs_gate_destroy(); /* no file, procfs entry or PCI device that uses it is left */
     cancel_delayed_work_sync(&nv_rs_gpu_nice_work);
     /* UVM pins that waited for the node mutex still hold memory: release them first. */
     {
