@@ -5618,7 +5618,6 @@ mod tests {
         // SAFETY: as above.
         unsafe { fixture_bar1_read_fails(0) };
         mem.flush_pt_writes().unwrap();
-        mem.pt_wc = false;
         // SAFETY: a fixture switch without arguments.
         unsafe { fixture_gsp_regs(false) };
     }
