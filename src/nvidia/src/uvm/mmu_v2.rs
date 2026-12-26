@@ -987,6 +987,10 @@ mod tests {
         let clear = end.find("s.gpu.store(ptr::null_mut()").unwrap();
         assert!(lost < teardown && teardown < clear);
         assert!(end[teardown..clear].contains("continue;"));
+        let begins = end.find("hmm_end_begins(gpu_id);").unwrap();
+        let enter_end = end.find("if matches!(state, ACTIVE | ENDING)").unwrap();
+        let abandoned = end.find("hmm_end_abandoned();").unwrap();
+        assert!(begins < enter_end && enter_end < lost && lost < abandoned);
 
         let skipped = body(ga10x, "pub(crate) fn mark_suspend_teardown_skipped(");
         let lost = skipped.find("    vid_area_ending(gpu_id)").unwrap();
@@ -994,10 +998,13 @@ mod tests {
             lost < skipped.find("s.gpu.swap(").unwrap()
                 && lost < skipped.find(".quarantine_skipped_teardown()").unwrap()
         );
+        let begins = skipped.find("hmm_end_begins(gpu_id);").unwrap();
+        let enter_end = skipped.find("if matches!(state, ACTIVE | ENDING)").unwrap();
+        let abandoned = skipped.find("hmm_end_abandoned();").unwrap();
+        assert!(begins < enter_end && enter_end < lost && lost < abandoned);
         // the wrapper both teardowns call: HMM keeps the ending GPU only for its duration (ga10x::get_hmm)
         let ending = body(ga10x, "fn vid_area_ending(");
         let hook = ending.find("nv_rs_uvm_vid_area_ending(gpu_id)").unwrap();
-        assert!(ending.find("HMM_AREA_ENDING.store((1 << 32)").unwrap() < hook);
         assert!(hook < ending.find("HMM_AREA_ENDING.store(0,").unwrap());
 
         let route = include_str!("../../kernel/gsp_route.rs");
