@@ -243,6 +243,31 @@ a new entry starts at SD-26.
 - **Code.** `src/nvidia/src/gpu/pmu_fbq.rs` (`Transport::receive`, comment
   `Stock divergences SD-36 and SD-107`).
 
+### SD-262: on a GP100 the PMU firmware loads FECS and GPCCS and is asked for nothing else
+
+- **Stock:** 580.178.04 has a PMU firmware for GP100 that loads FECS and GPCCS out of the protected region on request
+  (seen on Tesla P100: the three requests below are enough). What else stock asks of it was not examined; that clocks,
+  voltage, power and temperature are among it is an assumption. How stock releases the region is not known.
+- **nvdriver:** `gp100_secure_boot` sends the same firmware three requests: the region, FECS, GPCCS. Then the firmware
+  runs on without another one until `stop` resets the PMU. No register of the board's two voltage regulators is written.
+  Both are read before the ACR runs and compared after every step and during every wait for the firmware or FECS; the
+  caller does it with `check_in_use` while the card is in use. On a change the PMU is reset, the voltage is left as it
+  is, and the session is marked `distrusted`, as after any other failure once the firmware ran. A register that does
+  not read twice in a row stops the PMU too, but marks only `unreadable`, for this card alone; when the PMU cannot be
+  reset then and the card still answers, `distrusted`. The region is released with `acr/ucode_unload.bin` and
+  `acr/bl.bin` of linux-firmware's `nvidia/gp100`.
+- **Why:** nothing here can check yet what this firmware does with a clock or voltage request, and a wrong voltage can
+  damage the card. No unload image for GP100 is known in 580.178.04.
+- **Stock's likely reason:** Guess: the firmware is there for power management, and loading the falcons is one more task.
+- **Suspect it when:** a P100 is slower than with the stock driver or stays at one clock; `NV_PMC_ENABLE` bit 13 is off
+  while graphics still runs; the bring-up notes have `4c47037c` (a voltage word changed), `4c47037d` (one did not
+  read) or a nonzero `4c470360` (a step of the teardown failed; bit 3 means that the region is still protected and the
+  stock driver cannot start the card).
+- **Code:** `src/nvidia/src/gpu/gp100_secure_boot/firmware.rs` (`REQUESTS`), `src/nvidia/src/gpu/gp100_secure_boot/voltage.rs`
+  (`check`), `src/nvidia/src/gpu/gp100_secure_boot.rs` (`stop`, `Session::distrusted`, `Session::voltage_changed`,
+  `Session::unreadable`).
+- **Status:** open. Nothing calls `gp100_secure_boot` yet.
+
 ### SD-193: how a script of the PMU's sequencer is sent, and when the memory's precharge time is set
 
 - **Stock:** sets the precharge time of the three 16 GB Tesla V100 boards (`_nv045929rm`) with a script for the PMU's
@@ -293,6 +318,28 @@ a new entry starts at SD-26.
   PMU stops after stage 4 with number 0x19.
 - **Code:** `src/nvidia/kernel/pmu_bringup.rs` (`pmu_ask_vfe_vars`, `log_card_rail`), comment `stock divergence
   SD-211`. **Status:** open.
+
+### SD-213: the PMU gets its sample rings on GV100, but nothing fills or reads them
+
+- **Stock:** RM tells the PMU once per start where its two sample rings are (unit 0x04, function 0, `_nv052316rm`).
+  The power policies write to ring 0 after PMGR LOAD. The performance monitor writes to ring 1. RM sets it up with
+  unit 0x11, function 0 (`_nv052381rm`), right after that command, and sends function 2 (`_nv052383rm`) later from
+  another place: in recorded starts it was the next command on two Quadro GV100 and came much later on a Tesla V100.
+  RM reads the rings only when a client asks for samples (`_nv052317rm`, `_nv052318rm`).
+- **nvdriver:** sends the same command, but only after the PMU has accepted all board-object groups for its power
+  readings. Without those groups, after a refused one, or when the PMU refuses the command, the rings stay closed.
+  When the answer does not come in time, their state is unknown: the PMU may still open them. Until it answers there
+  are no power readings either, as after any other request without an answer (SD-211). The driver sends neither PMGR
+  LOAD nor the commands of unit 0x11, so both rings stay empty, and no control reads them.
+- **Why:** without the groups the PMU has no power policy that could write. No control of this driver
+  takes a value from the rings.
+- **Stock's likely reason:** guess: the rings give clients a history of samples without a request to the PMU for each.
+- **Suspect it when:** a client gets no history of GPU load or power samples. Or the PMU halts at `0x2a03c` of its
+  code after PMGR LOAD: then the rings were not open. Stage 26 of the power log has the status and the answer. A start
+  without a stage 26 did not send the command.
+- **Code:** `src/nvidia/src/gpu/pmu_sample_rings.rs`, `src/nvidia/kernel/pmu_bringup.rs` (`pmu_open_sample_rings`),
+  comment `stock divergence SD-213`.
+- **Status:** open.
 
 ## GSP-RM events and RC
 
