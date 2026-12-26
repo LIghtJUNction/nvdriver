@@ -353,6 +353,16 @@ impl PageDirectoryBacking {
     }
 }
 
+/// Caller holds the node mutex protecting the root and engine snapshots.
+#[cfg(not(nv_rs_edu_guest))]
+pub(crate) fn fb_pinned(
+    engines: &crate::rmapi_engine::LiveEnginePool,
+    gpu: u32,
+    range: core::ops::Range<u64>,
+) -> bool {
+    PageDirectoryBacking::fb_in_use(gpu, &range) || engines.uvm_fb_backing_in_use(gpu, range)
+}
+
 #[cfg(all(not(nv_rs_edu_guest), feature = "host"))]
 pub(crate) fn test_system_root_dma(phys: u64) -> u64 {
     phys + 0x1_0000
@@ -790,9 +800,8 @@ fn reclaim_page_directory_backings(iface: &mut UvmInterfaceRegistry, worker: boo
             if !roots_pending {
                 backings.clear_and_free();
             }
-            let pending = iface.reclaim_pending_fb_frees(|gpu, range| {
-                PageDirectoryBacking::fb_in_use(gpu, &range) || engines.uvm_fb_backing_in_use(gpu, range)
-            });
+            let pending =
+                iface.reclaim_pending_fb_frees(|gpu, range| fb_pinned(engines, gpu, range));
             HAS_PENDING_BACKINGS.store(pending || roots_pending, Ordering::Relaxed);
         });
     }
@@ -1478,7 +1487,7 @@ pub unsafe extern "C" fn nv_rs_uvm_iface_memory_free(va_space: u64, gpu_va: u64)
                     return false;
                 }
                 crate::rmapi_node::with_uvm_backing(|engines, _| {
-                    let pinned = PageDirectoryBacking::fb_in_use(gpu, &range) || engines.uvm_fb_backing_in_use(gpu, range);
+                    let pinned = fb_pinned(engines, gpu, range);
                     if pinned {
                         HAS_PENDING_BACKINGS.store(true, Ordering::Relaxed);
                     }
@@ -1503,14 +1512,33 @@ pub unsafe extern "C" fn nv_rs_uvm_iface_service_device_interrupts_rm(device: u6
 #[unsafe(no_mangle)]
 #[inline(never)]
 pub unsafe extern "C" fn nv_rs_uvm_iface_own_page_fault_intr(device: u64, own: bool) -> u32 {
-    unsafe {
-        if own {
-            // Yield hardware replayable fault buffer polling to stock nvidia-uvm.ko.
-            nv_rs_uvm_fault_poll_stop();
+    let gpu_id = {
+        // SAFETY: the bridge lock serializes the iface registry.
+        let _guard = unsafe { LockGuard::acquire() };
+        match unsafe { iface_mut() }.own_page_fault_intr(device) {
+            Ok(gpu_id) => gpu_id,
+            Err(st) => return st.0,
         }
-        let _guard = LockGuard::acquire();
-        iface_mut().own_page_fault_intr(device, own).0
+    };
+    // `kgmmuChangeReplayableFaultOwnership_GV100`: per GPU, both ways. Stock nvidia-uvm.ko taking the interrupt gets
+    // this GPU's ring with no pass of ours on it (the worker holds the node lock across a pass), with the GET and a
+    // replay nvidia_rs owed written and an owed cancel left for the give-back (`ReplayableFaultRing::hand_over`);
+    // giving it back has nvidia_rs service the ring again from the hardware GET. The node lock is taken after the
+    // bridge lock is released, as the teardown entry points do, so stopping the worker never waits under `rm_api`.
+    #[cfg(not(nv_rs_edu_guest))]
+    if let Err(st) = crate::rmapi_node::with_uvm_backing(|engines, _| engines.set_fault_intr_owner(gpu_id, own)) {
+        // no slot for the take: refused, and nvidia_rs keeps servicing the ring
+        return st.0;
     }
+    #[cfg(nv_rs_edu_guest)]
+    {
+        let _ = gpu_id;
+        if own {
+            // SAFETY: only stops the fault worker.
+            unsafe { nv_rs_uvm_fault_poll_stop() };
+        }
+    }
+    NvStatus::OK.0
 }
 
 #[unsafe(no_mangle)]

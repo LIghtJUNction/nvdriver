@@ -115,6 +115,14 @@ mod firmware_pack {
 }
 
 mod nv_rs_core {
+    pub mod profile {
+        pub struct DriverProfile;
+        pub fn current() -> DriverProfile { DriverProfile }
+        impl DriverProfile {
+            // every `BootId` here is a GA100, which no GMCAPI profile boots
+            pub fn boots(&self, _: &super::gpu::chip_arch::BootId) -> bool { false }
+        }
+    }
     pub mod rmapi {
         pub mod client {
             pub fn is_auto_driver_version() -> bool {
@@ -840,6 +848,7 @@ fn failed_map_preserves_backing_when_release_also_fails() {
 }
 
 mod attach {
+    use super::nv_rs_core::gpu::chip_arch::BootId;
     use core::cell::Cell;
     use super::{c_void, fw, nv_rs_core, DmaError, Family as GspFirmwareChipFamily, Heap,
                 EINVAL, EIO, EOPNOTSUPP, GSP_PAGE};
@@ -953,15 +962,6 @@ mod attach {
         assert!(dev.bus_master.is_empty());
         assert!(dev.flush_writes.is_empty());
         assert!(!failure.dma_leaked && !failure.launch_reached && failure.retained.is_none());
-        assert_eq!(
-            gmc_family_check(
-                core::ptr::null_mut(),
-                true,
-                GspFirmwareChipFamily::Gb20x,
-                0x1b50_00a1,
-            ),
-            Ok(())
-        );
     }
 
     #[test]
