@@ -27,7 +27,7 @@ a new entry starts at SD-26.
 ### SD-28 — Stricter `FAN_LOAD` reply validation (full caller copy and clean MSGQ framing)
 
 - **Stock**: 580.178.04 `nv-kernel.o_binary` (`_nv013403rm` `0x5736fc`–`0x573708`, `_nv028644rm` `0x574006`/`0x574015`, `_nv052433rm` `0xa07828`/`0xa07b60`, `_nv052461rm` `0xa06515`/`0xa065ab`, `_nv013281rm` `0x45d7e9`). After a synchronous post, `_nv052461rm` maps caller byte `+5` (`0` -> `OK`, `0x04`/`0x13` -> `0x65`, `0x15` -> `0x2a` -> `0x56`) without requiring a full caller copy (`flags & 2 != 0` copies `0x10` bytes into private scratch and leaves outbound `0` at `+5`) or clean MSGQ framing: `_nv013403rm` logs number/checksum mismatches (rejoining copy and retirement) and checks `length + 4` against element capacity (`0x5736fc`–`0x573708`), while `_nv028644rm` checks `unit >= 0x22` (`0x574006`) and `unit != 0 && bytes > 0x30` (`0x574015`), stopping queue drain without failing an earlier matched reply in the same pass.
-- **nvdriver**: Generic `Transport::execute*` preserves stock return statuses (with `Transport::receive` leaving `MSGQ_TAIL` unchanged and returning `Ok(())` on those queue-rejected frames), keeps raw `ReplyCopy` separate, and tracks `irregular_messages` and `rejected_messages` separately (both saturating at `u32::MAX`). `classify_pmu_fan_load_reply` requires a published command on a healthy transport with `ReplyCopy::CallerFull` (`flags & 2 == 0` and full `surface_read` into the caller buffer) and zero newly irregular or queue-rejected MSGQ frames (`ExecuteOutcome::irregular == false`) during the execution call (including pre-publication waits) before returning `PmuFanLoadReply::AckOk` or trusting an explicit firmware rejection (`Rejected`); published short/uncopied replies, newly irregular or queue-rejected frames, timeouts (`0x65`), failed transports, or post-publication errors return `PmuFanLoadReply::Uncertain(0x8000_0000 | status)`. A GV100 power copy-out with status OK counts only by the same rule; else its record is not read (`pmu_send_built`, SD-186). Stock reads the record after status OK of any matched reply (`_nv012207rm` `0x941d5d`..`0x941db5`).
+- **nvdriver**: Generic `Transport::execute*` preserves stock return statuses (with `Transport::receive` leaving `MSGQ_TAIL` unchanged and returning `Ok(())` on those queue-rejected frames), keeps raw `ReplyCopy` separate, and tracks `irregular_messages` and `rejected_messages` separately (both saturating at `u32::MAX`). `classify_pmu_fan_load_reply` requires a published command on a healthy transport with `ReplyCopy::CallerFull` (`flags & 2 == 0` and full `surface_read` into the caller buffer) and zero newly irregular or queue-rejected MSGQ frames (`ExecuteOutcome::irregular == false`) during the execution call (including pre-publication waits) before returning `PmuFanLoadReply::AckOk` or trusting an explicit firmware rejection (`Rejected`); published short/uncopied replies, newly irregular or queue-rejected frames, timeouts (`0x65`), failed transports, or post-publication errors return `PmuFanLoadReply::Uncertain(0x8000_0000 | status)`. A GV100 power copy-out and the status request for the VFE variables (SD-211) with status OK count only by the same rule; else their record is not read (`pmu_send_built`, SD-186). Stock reads the record after status OK of any matched reply (`_nv012207rm` `0x941d5d`..`0x941db5`).
 - **Why**: Fail closed for autonomous PMU fan ownership so an uncopied short reply (leaving outbound zero at `+5`), an irregular MSGQ frame, or a stuck queue-rejected MSGQ frame during a published `FAN_LOAD` cannot falsely confirm active cooling or release PMU fan ownership.
 - **Stock's likely reason**: Guess: stock treats `_nv052433rm`'s short-copy flag and `_nv013403rm`/`_nv028644rm`'s framing and rejection diagnostics as non-fatal across all synchronous PMU RPCs and relies on higher-level RM dependency state rather than per-RPC copy/framing gates.
 - **Suspect it when**: A `FAN_LOAD` load or unload classifies as `PmuFanLoadReply::Uncertain` even though `Transport::execute*` returned `Ok(NvStatus::OK)` (for example, firmware set `flags & 2`, or an irregular or queue-rejected MSGQ frame occurred during the same execution call).
@@ -93,6 +93,16 @@ a new entry starts at SD-26.
 - **Suspect it when**: A startup or unloaded restore retry returns `(0x63, 0x6300)` while a live SET is outstanding, or returns `(0x80, 0x80)` when a late reply retires the mutation but the fresh pair is invalid.
 - **Code**: `src/nvidia/kernel/pmu_bringup.rs` (`pmu_acquire_voltage_authority`, `read_vid0_pwm_pair`, `pmu_read_vid_pwm`, `runtime_pmu_volt_load`, comment `stock divergence SD-47`).
 - **Status**: Open. The guard covers the same transport session and the load path. A replacement transport cannot know about an unretired SET of the one before it; that remains open.
+
+### SD-214 — GV100 voltage rail equations come only from a version 1 VBIOS table
+
+- **Stock**: 580.178.04 `_nv000277rm` (0x2a91d7..0x2a91e8) chooses the parser of the `VOLT_RAIL` table by the high half of its version byte: 1 `_nv000915rm`, 2 `_nv000916rm`, 3 the function at 0x2a5db0; any other version is an error. The rail's equations come from that parser.
+- **nvdriver**: Reads the equations from version 1 only. For versions 2 and 3, and when the table cannot be read, the row it sends to the PMU names none for the five limits (0xffff) and the dynamic power (0xff), and equation 0 for the leakage. The group itself is still sent, because its other values do not come from this table.
+- **Why**: Versions 2 and 3 have other fields. The three boards at hand (two Quadro GV100, one Tesla V100 PCIe) have version 1, so a second parser could not be checked against what stock sends.
+- **Stock's likely reason**: Guess: one driver serves boards with each table version.
+- **Suspect it when**: On a GV100 whose rail table has version 2 or 3, the PMU halts at 0x257ae of its code after PMGR LOAD: it stops at a rail without a minimum voltage equation. This driver does not send that LOAD today, so nothing is seen yet.
+- **Code**: `src/nvidia/src/gpu/gv100_pmu_tables.rs` (`volt_rail_equations`, comment `stock divergence SD-214`), `src/nvidia/src/gpu/pmu_volt.rs` (`VoltRailEquations::NONE`).
+- **Status**: Open.
 
 ### SD-54 — GV100 PMGR encoder admission and host routing state
 
@@ -205,12 +215,12 @@ a new entry starts at SD-26.
 
 ### SD-210: a GV100's P-state and VPSTATE groups use what three boards showed for two header bytes and an unusable row
 
-- **Stock**: 580.178.04 `nv-kernel.o_binary`. `_nv050917rm` fills header `+0xd` of the P-state group (PERF class 0x1c) with the row of the level kept at `group+0x1a4` (0x87f589, 0x87f5d8), or `0xff`, and `+0xe` with a size read from the voltage object (0x87f55b..0x87f579). `_nv013055rm` goes to the next row, without an object, for a VPSTATE row whose P-state byte is 0 (P15) or above `0x0f` (0x27ed11, 0x27ed1d).
-- **nvdriver**: Sends the row of the lowest valid P-state in `+0xd` and 1 in `+0xe`. Such a VPSTATE row stays in the group's mask, with level 0.
-- **Why**: The level at `group+0x1a4` and the voltage object are live RM state that the encoder does not have. The values are those of stock's own SETs on two Quadro GV100 and one Tesla V100 PCIe. No GV100 ROM with such a row is known.
+- **Stock**: 580.178.04 `nv-kernel.o_binary`. `_nv050917rm` fills header `+0xd` of the P-state group (PERF class 0x1c) with the row of the level kept at `group+0x1a4` (0x87f589, 0x87f5d8), or `0xff`, and `+0xe` with a size read from the voltage object (0x87f55b..0x87f579). `_nv013055rm` goes to the next row, without an object, for a VPSTATE row whose P-state byte is 0 (P15) or above `0x0f` (0x27ed11, 0x27ed1d). For the board match of VFE equation 4, `_nv037435rm` applies every BIT `i` token of version 0 to 2 from first to last: each replaces the build (0x262d29), and one of version 0 or 1 (0x262e1c) or of `0x40` bytes or less (0x263489, 0x2631c0) clears the names. One of version 2 with more than `0x8a` bytes brings its chip name from `+0x7f` (0x263318), not from `+0x30`.
+- **nvdriver**: Sends the row of the lowest valid P-state in `+0xd` and 1 in `+0xe`. Such a VPSTATE row stays in the group's mask, with level 0. The board match takes the last such `i` token, as stock does, but always reads the chip name at `+0x30`.
+- **Why**: The level at `group+0x1a4` and the voltage object are live RM state that the encoder does not have. The values are those of stock's own SETs on two Quadro GV100 and one Tesla V100 PCIe. No GV100 ROM with such a row is known, and the `i` token of all three boards has `0x60` bytes.
 - **Stock's likely reason**: Guess: the PMU is told the level the board is at when the group is sent.
-- **Suspect it when**: The PMU answers the SET of class 0x1c or 0x1b with an error, or picks a wrong P-state, on a board whose ROM has other P-states than those three, or that is not in its lowest one when stock loads.
-- **Code**: `src/nvidia/src/gpu/gv100_pmu_tables.rs` (`pstate`, `vpstate`).
+- **Suspect it when**: The PMU answers the SET of class 0x1c or 0x1b with an error, or picks a wrong P-state, on a board whose ROM has other P-states than those three, or that is not in its lowest one when stock loads. VFE equation 4 differs from stock's on a board with a longer `i` token.
+- **Code**: `src/nvidia/src/gpu/gv100_pmu_tables.rs` (`pstate`, `vpstate`, `drops_vfe_equation_4_offsets`).
 - **Status**: Open. Both groups are byte-identical to stock's on the three boards.
 
 ### SD-107 — GV100 VF status copy requires clean command retirement
@@ -255,6 +265,34 @@ a new entry starts at SD-26.
   time", or a picture on a `0x1db2` board flickers once at the start. No `0x1db2` was tested.
 - **Code:** `src/nvidia/kernel/pmu_bringup.rs` (`run_pmu_sequence`, `runtime_hbm_precharge`),
   `src/nvidia/src/gpu/hbm_precharge.rs`. **Status:** open.
+
+### SD-211: the PMU of a GV100 is asked for the speed fuse without a VFE load
+
+- **Stock:** 580.178.04 sends the voltage/frequency equations (VFE) to the PMU, then a VFE load (unit 0x13,
+  `_nv016464rm` `0x8b5580`), and then a status request for all variables (`_nv051041rm` `0x8b4710`). It keeps the
+  answers. The PMU evaluates the equations.
+- **nvdriver:** sends the variables and the same status request, once, but no VFE load. It keeps only the speed fuse
+  of the die and evaluates the VBIOS curve on the CPU. Without an answer the VBIOS default stands for the fuse, which
+  is the slowest die. Boards that don't get the groups (those with an INA3221, unless `v100_pmu_power=1`) are not
+  asked. The curve is only logged: no clock and no voltage depends on it. The PMU is asked only if it accepted every
+  group with a complete and regular reply, and its answer counts by the same rule (SD-28).
+- **If the PMU halted at this request,** it would be gone for everything until the next start, not only for the
+  curve. The driver treats that like any other halt of the PMU: it sends nothing more, so there are no voltage steps and
+  no power readings, and a board with input limits gets the lowest cap (SD-186). The PMU's own fan loop would end too;
+  what the fan does then was not tried. The PMU halts on this request if the group is missing or has a wrong type
+  (`0x178c7`, `0x178ff`), so it goes out only after accepted groups. Two Quadro GV100 and a Tesla V100 PCIe answered it.
+- **If the PMU ran on but never answered it,** the power readings would end as after any other request without an
+  answer, such as one for a group or the voltage (SD-186). Reading on past it would not help: the low queue has 16
+  elements, its tail stops at the unanswered one, and after 14 more requests it is full for the voltage too.
+- **Why:** the CPU can't read the fuse (`0x214a8` answers with a bus error). The PMU reads it when it gets the
+  variables (`0x1b7e1`), not at the load. The load starts a timer that evaluates the variables, which nothing here
+  needs.
+- **Stock's likely reason:** guess: its PMU uses the variables all the time, and some of them change with the
+  temperature.
+- **Suspect it when:** stage 24 of the PMU power log has the VBIOS default as the fuse and stage 25 is missing; or the
+  PMU stops after stage 4 with number 0x19.
+- **Code:** `src/nvidia/kernel/pmu_bringup.rs` (`pmu_ask_vfe_vars`, `log_card_rail`), comment `stock divergence
+  SD-211`. **Status:** open.
 
 ## GSP-RM events and RC
 
@@ -312,7 +350,7 @@ a new entry starts at SD-26.
 - **Code**: `src/nvidia/src/gpu/gv100_p0_boost.rs` (`restore_gv100_p0`, comment `stock divergence SD-43`).
 - **Status**: Open.
 
-### SD-200: the clocks of a GV100 run open loop, and XBAR, SYS and NVD do not follow the GPC clock
+### SD-200: the clocks of a GV100 run open loop
 
 - **Stock:** 580.178.04 sends the PMU requests about these clocks. By the direct calls in the PMU image, two requests
   of unit 0x0d reach the code that reads and writes the four `SW_FREQ_REQ` registers: function 0x0b, which
@@ -323,23 +361,26 @@ a new entry starts at SD-26.
   device was open, XBAR, SYS and NVD ran at about 95, 93 and 90 % of the GPC clock (121 of 124 readings within one
   point), the figures of the VBIOS clock program (`_nv012735rm`). The rail moved with the clock: on the Quadros 787.5
   and 812.5 mV at 1447.5 MHz, and 687.5 to 756.25 mV at 1177 to 1342 MHz while the card drew more than 200 W.
-- **nvdriver:** sets the fixed override (3) in all four domains. In active P0 with a confirmed rail of at least
-  718.75 mV, XBAR, SYS and NVD target 1380, 1410 and 1350 MHz independently of the GPC clock. If the PMU has
-  not confirmed the voltage on wake, a 25 mV margin can cap the GPC at 555 MHz even at 718.75 mV. A wake at
-  that cap also targets 555 MHz for XBAR, SYS and NVD. The voltage for a GPC clock comes from constants
-  made for V100-SXM2 boards, not from the curve of the card, and does not look at the other three clocks. With the
-  defaults the rail is 750 mV on a Quadro and stays at the boot voltage on the Tesla.
+- **nvdriver:** sets the fixed override (3) in all four domains. XBAR, SYS and NVD follow the GPC target at 95, 93 and
+  90 %, rounded down in whole MHz as in stock (`docs/gv100-fabric-clocks.md`), but not below 555 MHz and not above 1380,
+  1410 and 1350 MHz. The percentages are constants, not read from the VBIOS. The voltage for a GPC clock comes from
+  constants made for V100-SXM2 boards, not from the curve of the card. While the PMU has not confirmed the voltage, the
+  driver counts the rail 25 mV below its PWM reading, and if that is less than 718.75 mV, all four run at 555 MHz until
+  the PMU confirms the voltage. With a halted PMU the reading counts as it is. The default rail is 750 mV on a Quadro
+  once confirmed, and the boot voltage on the Tesla. A step down for heat that cannot read or move one of the three
+  lowers the GPC and the rail without it, and the later ticks try the three again.
 - **Why:** the driver does not upload the clock groups of `pmu_clk_groups.rs`.
 - **Stock's likely reason:** a closed loop can lower a clock when the rail droops, so the rail needs less margin. This
   is read from the design, not measured.
 - **Suspect it when:** results are wrong or an SM reports ECC or exception errors on a GV100 under a heavy load with
   steep changes, above all with a raised `v100_p0_gpc_ndiv`, and `v100_p0_gpc_ndiv=0` or a higher `v100_p0_volt_uv`
-  makes it go away. By the curve of the card 1410 MHz SYS belongs to a GPC clock of 1516 MHz, which needs 812.5 to
-  843.75 mV on these three cards.
-- **Code:** `src/nvidia/src/gpu/gv100_p0_boost.rs` (`P0_XBAR_NDIV`, comment `stock divergence SD-200`; `BoardClockCal`
-  models stock's ratios and is used by tests only), `src/nvidia/src/gpu/pmu_volt.rs` (`target_volt_uv_for_ndiv`).
+  makes it go away. Until this change XBAR, SYS and NVD ran at 1380, 1410 and 1350 MHz at every GPC clock. By their
+  curves 1410 MHz SYS needs 812.5 to 843.75 mV on these three cards, and owners of other V100 PCIe cards reported wrong
+  data with those clocks (#689, #1838, #2124).
+- **Code:** `src/nvidia/src/gpu/gv100_p0_boost.rs` (`fabric_ndiv_for_gpc`; comment `stock divergence SD-200` at
+  `P0_XBAR_NDIV`), `src/nvidia/src/gpu/pmu_volt.rs` (`target_volt_uv_for_ndiv`).
 - **Status:** open. Measured on the three cards (2026-12-25, one known-answer load after another, compared bit for
-  bit): no wrong result at the defaults. Then the two Quadros with the rail fixed at 800 mV and a 220 W limit. With
+  bit): no wrong result at the defaults of then (fixed fabric clocks) or now. Then both Quadros at 800 mV, 220 W. With
   the GPC set to 1440 MHz the results were correct; the power limit held the first card at 1380 MHz or less in every
   sample under load, the second had samples at 1440 MHz. Set to 1485 MHz, both ended in an SM exception within 0.3 s,
   with the clock still at 1485 MHz. Stock's PMU had computed 800 mV for that clock on the first card and 818.75 mV on
@@ -3437,22 +3478,37 @@ a new entry starts at SD-26.
   `rmapi/system.rs` (`GpuTable::attached`).
 - **Status:** open.
 
-### SD-136: the clock event reasons come from nvdriver's own clock governor, without times
+### SD-136: the clock event reasons and the power capping time come from nvdriver's own clock governor
 - **Stock:** `0x2080a081` (`_nv058499rm`) asks a policy object of `Perf` (`+0x881b0`). The reply has the active reasons
-  at `+0x4c`, and times from `+0x1c` on. Which limit sets a reason, and when, was not established. A recording of a
-  Tesla P100 with no compute job has bit 0 (SW Power Cap) set; one of a Tesla V100 up to 206 W has no reason.
+  at `+0x4c` and times in ns. Which limit sets a reason, and when, was not established. A recording of a Tesla P100
+  with no compute job has bit 0 (SW Power Cap) set; one of a Tesla V100 up to 206 W has no reason. On a GV100 the CPU
+  driver makes the times, not the PMU (`_nv015023rm`: the stored sum, plus now while it runs). `_nv015037rm` starts
+  the time of a policy for reference point k when the limit of the policy is below that point, and stops it when it
+  is not. The reference time at `+0x10` is PTIMER (`_nv059579rm`), and the sums are 0 after GPU init. Policy 0
+  (power) follows the perf limits `0xb3`/`0xb4` (`_nv015035rm`); its time for point 2, the VBIOS rated TDP clock
+  (vpstate `0x11`, `VPSTATE` header byte `+6`), is at `+0x68`. The times from `+0x1c + 8 * k` are the total time below
+  reference point k from any cause (`_nv050860rm`), not a time for each reason.
 - **nvdriver:** on GV100 bit 0 is set while `PowerCapGovernor` holds the GPC clock below its target, from the first
   power reading above the limit until the cap is at the target again. After a thermal step it is also set while the
   power is at most 10 W below the limit, because the cap does not rise then. Without a power sensor it is set while
   the limit is low enough to lower the clock, and without a reading for the input limits (SD-186). Bit 1 (SW Thermal
-  Slowdown) is set while the thermal tier (75 C, 81 C) is the lower cap. An idle GPU has no reason. The times stay 0.
+  Slowdown) is set while the thermal tier (75 C, 81 C) is the lower cap. An idle GPU has no reason. Of the times, only
+  `+0x68` counts, from 0 at the start of the runtime worker. It counts the time between two ticks of the worker (5 Hz)
+  if at the first only the power held the clock, from a power reading, with a cap below the rated clock, and at the
+  second the clock was still not above that cap. So the reason can be active while the time does not move. The number
+  misses some of the time for which the power holds the clock below the rated clock: a thermal step, a missing reading
+  and an idle GPU add nothing (stock's time is inferred to run on at idle while the limit stays set), one interval adds
+  at most 1 s, and the interval that is open when the worker stops is lost. With no rated clock in the VBIOS nothing
+  counts. The sum moves in steps and `+0x10` does not, so a rate over a short window can pass 100 %. `+0x10` is PTIMER,
+  or 0 if it cannot be read. The times from `+0x1c` stay 0.
   Other chips without GSP-RM have no governor here, and always show no reason.
 - **Why:** the reasons must name what lowers the clock, and in nvdriver that is this governor, not a PMU policy.
 - **Stock's likely reason:** not applicable.
 - **Suspect it when:** `nvidia-smi -q -d PERFORMANCE` shows other clock event reasons than stock under the same load, or
-  `nvidia-smi dmon -s v` shows 0 for power and thermal violations while a reason is active.
-- **Code:** `src/nvidia/src/gpu/thermal_power.rs` (`PowerCapGovernor::clock_reasons`), `src/nvidia/kernel/pmu_bringup.rs`
-  (runtime tick), `src/nvidia/src/rmapi/nvml_ctrl.rs` (`perf_clocks_throttle_reasons_counters`).
+  `nvidia-smi dmon -s v` shows 0 for thermal violations while that reason is active, or the SW Power Capping time
+  differs from stock's under the same load.
+- **Code:** `src/nvidia/src/gpu/thermal_power.rs` (`PowerCapGovernor::clock_reasons`, `count_capped_ns`),
+  `src/nvidia/kernel/pmu_bringup.rs` (runtime tick), `src/nvidia/src/rmapi/nvml_ctrl.rs` (`perf_clocks_throttle_reasons_counters`).
 - **Status:** open.
 
 ### SD-179: a GPC or TPC fuse word that cannot be read gives no answer
@@ -3964,4 +4020,20 @@ a new entry starts at SD-26.
 - **Stock's likely reason:** Guess: the value separates product classes of one chip.
 - **Suspect it when:** a program on a Pascal GPU gets another clip rectangle limit than with stock.
 - **Code:** `src/nvidia/src/rmapi/gpu.rs` (`pascal_gr_info`, comment `stock divergence SD-209`).
+- **Status:** open.
+
+### SD-207: the InfoROM checksum validation is decided when the InfoROM is read, and some layouts stay unknown
+
+- **Stock:** `0x208f1105` (`_nv022589rm`, `_nv037399rm`, `_nv013769rm`) reads the flash at each call. It answers 2 when
+  every file that the `ROM` object lists exists and every file has good block checksums and the size in its header, 3
+  when not, and 1 when the flash cannot be read. Without a mounted file system the control is refused (0x56).
+- **nvdriver:** on Pascal and GV100 it walks the files once, when an activation reads the InfoROM. Later damage is not
+  seen until the InfoROM is read again (on Pascal, after the GPU is removed). It answers 3 only when a second walk
+  agrees. It answers 0x56 for a failed read (stock: 1), for two current blocks that hold the same part, and for other
+  layouts that the walk does not decide (`checksums` names them). Other chips keep 0x56.
+- **Why:** the read takes many PROM accesses, and an unsure answer must not say that a card is sound or broken.
+- **Stock's likely reason:** Guess: the control is a diagnostic, so it reads the flash as it is at that time.
+- **Suspect it when:** `nvidia-smi --query-gpu=inforom.checksum_validation` shows `N/A` where stock shows a value.
+- **Code:** `src/nvidia/src/gpu/gp100_inforom.rs` (`checksums`), `src/nvidia/src/rmapi/gpu.rs`
+  (`subdevice_control_tail`, comment `stock divergence SD-207`).
 - **Status:** open.
