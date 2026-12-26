@@ -206,6 +206,98 @@ INSTALL_DIRS = [d for d in ('/usr/lib/modules', '/usr/local/sbin', '/usr/local/b
                           '/usr/local/lib/udev/rules.d')
                 if os.path.isdir(d)]
 
+# An installed nvdriver lives under these paths; empty them so the script finds nothing to remove.
+_DEFAULT_INSTALL_DIRS = ('/usr/lib/modules', '/usr/local/sbin', '/usr/lib/firmware')
+_PROTECTED_USR_DIRS = frozenset({'/usr', '/usr/bin', '/usr/sbin', '/usr/lib', '/usr/lib64'})
+
+
+def _host_path(root, abs_path):
+    rel = abs_path.lstrip('/')
+    return os.path.join(os.fspath(root), rel) if rel else os.fspath(root)
+
+
+# Confine symlink resolution to root so absolute targets stay inside test fixtures.
+def _resolve_in_root(abs_path, root='/', _limit=40):
+    resolved = []
+    traversed_symlink = False
+    remaining = [p for p in abs_path.split('/') if p and p != '.']
+    symlinks_followed = 0
+
+    while remaining:
+        part = remaining.pop(0)
+        if part == '..':
+            if resolved:
+                resolved.pop()
+            continue
+        resolved.append(part)
+        cur = '/' + '/'.join(resolved)
+        host_cur = _host_path(root, cur)
+        if not os.path.islink(host_cur):
+            continue
+        traversed_symlink = True
+        symlinks_followed += 1
+        if symlinks_followed > _limit:
+            return None, True
+        target = os.readlink(host_cur)
+        if target.startswith('/'):
+            resolved = []
+        else:
+            resolved.pop()
+        remaining = [p for p in target.split('/') if p and p != '.'] + remaining
+
+    return '/' + '/'.join(resolved), traversed_symlink
+
+
+def sandbox_empty_dir_args(paths=_DEFAULT_INSTALL_DIRS, root='/'):
+    targets = []
+    seen = set()
+
+    def add_target(path):
+        if path not in seen:
+            seen.add(path)
+            targets.append(path)
+
+    for path in paths:
+        resolved, traversed = _resolve_in_root(path, root)
+        if not traversed:
+            if (resolved is not None and resolved not in _PROTECTED_USR_DIRS
+                    and os.path.isdir(_host_path(root, resolved))):
+                add_target(resolved)
+            continue
+        # Merged-sbin (/usr/local/sbin -> bin): mask /usr/local instead of the symlink.
+        if path == '/usr/local' or path.startswith('/usr/local/'):
+            _, local_traversed = _resolve_in_root('/usr/local', root)
+            if not local_traversed and os.path.isdir(_host_path(root, '/usr/local')):
+                add_target('/usr/local')
+                continue
+        if (resolved is not None and resolved.startswith('/usr/')
+                and resolved not in _PROTECTED_USR_DIRS
+                and os.path.isdir(_host_path(root, resolved))):
+            add_target(resolved)
+
+    return [arg for d in targets for arg in ('--tmpfs', d)]
+
+
+def sandbox_bind_usr_local_sbin_args(host_dir, root='/'):
+    sbin_resolved, sbin_traversed = _resolve_in_root('/usr/local/sbin', root)
+    if not sbin_traversed and os.path.isdir(_host_path(root, '/usr/local/sbin')):
+        return ['--bind', str(host_dir), '/usr/local/sbin']
+
+    local_resolved, local_traversed = _resolve_in_root('/usr/local', root)
+    if not local_traversed and os.path.isdir(_host_path(root, '/usr/local')):
+        return ['--tmpfs', '/usr/local', '--bind', str(host_dir), '/usr/local/sbin']
+
+    # Ostree (/usr/local -> ../var/usrlocal): /var is not bound in bwrap, so target <local>/sbin.
+    if local_resolved is not None and not local_resolved.startswith('/usr/') and local_resolved != '/':
+        return ['--bind', str(host_dir), local_resolved.rstrip('/') + '/sbin']
+
+    if (sbin_resolved is not None and sbin_resolved not in _PROTECTED_USR_DIRS
+            and os.path.isdir(_host_path(root, sbin_resolved))):
+        return ['--bind', str(host_dir), sbin_resolved]
+
+    return ['--bind', str(host_dir), '/usr/local/sbin']
+
+
 @unittest.skipUnless(sandbox_works(), 'requires bubblewrap and unprivileged user namespaces')
 class UninstallUnbindOrder(unittest.TestCase):
     def exercise(self, modules=MODULES, devices=('0000:01:00.0', '0000:02:00.0'),

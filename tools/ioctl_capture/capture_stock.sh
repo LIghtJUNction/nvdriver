@@ -4,6 +4,8 @@
 #   sh tools/ioctl_capture/capture_stock.sh swap      # unload nvidia_rs, load stock nvidia + nvidia-uvm
 #   sh tools/ioctl_capture/capture_stock.sh run NAME -- CMD...   # record CMD into <artifact-root>/NAME.jsonl (+ .stdout/.stderr/.verdict)
 #   sh tools/ioctl_capture/capture_stock.sh restore   # unload stock, reload nvidia_rs via dev_reload.sh
+#
+# NV_CAPTURE_UVM_ABI=580 or 620 opts into ABI-sized UVM records with rm_status.
 # NV_CAPTURE_LIBRARY_PATH overrides the workload library path after CAPTURE_SUDO.
 # Use only trusted library directories, especially for privileged captures.
 # NV_CAPTURE_ROOT selects the artifact root for this invocation; it defaults to
@@ -12,9 +14,6 @@
 # operator-selected artifact root.
 # Needs the stock modules built for the running kernel (STOCK_SRC, default
 # ../nvidia-open-620.73.04/kernel-open) and the user's explicit approval for the swap.
-# Swap and restore use NV_RS_DEV_RELOAD_BDF to select the laptop's only NVIDIA GPU.
-# The automated restore is the legacy R620 path. Both swap and restore reject a
-# candidate without its explicit R620 experiment parameter before changing drivers.
 # Never reset the GPU or reboot from here. A command that times out is a stop signal.
 set -u
 # Raw captures contain unmasked RM payloads and machine identifiers.  Keep all
@@ -34,6 +33,7 @@ case "$configured_root" in
 esac
 BUILD_ROOT=$repo_root/captures/.build
 SHIM_DIR=
+fresh=
 
 secure_capture_file() { # restrict an existing capture artifact without changing its contents
     if [ -L "$1" ]; then
@@ -41,13 +41,18 @@ secure_capture_file() { # restrict an existing capture artifact without changing
         exit 2
     fi
     [ -e "$1" ] || return 0
+    [ -f "$1" ] || { echo "not a regular capture file '$1'" >&2; exit 2; }
     chmod 600 "$1" || { echo "cannot secure capture file '$1'" >&2; exit 2; }
 }
 
-private_capture_file() { # create/truncate one capture artifact and restrict its mode
-    secure_capture_file "$1"
-    : > "$1" || { echo "cannot create capture file '$1'" >&2; exit 2; }
-    secure_capture_file "$1"
+private_capture_file() {
+    # A previous writer may still truncate its open file to roll back a partial record.
+    fresh=$(mktemp "${1%/*}/.capture.XXXXXX") || exit 2
+    if ! mv -fT -- "$fresh" "$1"; then
+        rm -f -- "$fresh"
+        exit 2
+    fi
+    fresh=
 }
 
 bounded() { # bounded SECONDS CMD...: run, report and fail if it does not return in time
@@ -107,7 +112,7 @@ case "${1:-}" in
 swap)
     [ "$#" -eq 1 ] || { echo "usage: $0 swap"; exit 2; }
     capture_target || exit "$?"
-    sh tools/dev_health.sh pre || exit 1
+    [ ! -f tools/dev_health.sh ] || sh tools/dev_health.sh pre || exit 1
     for m in nvidia.ko nvidia-uvm.ko; do
         [ -f "$STOCK_SRC/$m" ] || { echo "missing $STOCK_SRC/$m"; exit 2; }
     done
@@ -131,13 +136,13 @@ run)
         echo "invalid capture name: $name"; exit 2 ;;
     esac
     [ "$#" -gt 0 ] || { echo "missing command for capture '$name'"; exit 2; }
-    capture_abi=${NV_CAPTURE_UVM_ABI:-}
-    if [ -z "$capture_abi" ] && [ -r /sys/module/nvidia_rs/parameters/rm_api ]; then
-        capture_abi=$(cat /sys/module/nvidia_rs/parameters/rm_api) || exit 2
-    fi
-    case "$capture_abi" in
+    case "${NV_CAPTURE_UVM_ABI:-}" in
         ""|580|620) ;;
         *) echo "NV_CAPTURE_UVM_ABI must be 580 or 620 when supplied" >&2; exit 2 ;;
+    esac
+    case "$CAPTURE_ROOT" in
+    *%*) # the shim expands %p/%c in NV_CAPTURE_OUT; this script counts the literal file
+        echo "NV_CAPTURE_ROOT must not contain '%': $CAPTURE_ROOT"; exit 2 ;;
     esac
     mkdir -p "$CAPTURE_ROOT" "$BUILD_ROOT"
     SHIM_DIR=$(mktemp -d "$BUILD_ROOT/run.XXXXXX") || {
@@ -147,6 +152,10 @@ run)
     cleanup_build() {
         if [ -n "$SHIM_DIR" ]; then
             rm -rf "$SHIM_DIR"
+        fi
+        # private_capture_file() was interrupted before its rename
+        if [ -n "$fresh" ]; then
+            rm -f -- "$fresh"
         fi
     }
     trap cleanup_build 0
@@ -179,8 +188,7 @@ run)
             exit 1
         fi
     fi
-    timeout_s=${CAPTURE_TIMEOUT:-30}
-    # GNU timeout disables its limit for any all-zero duration.
+    timeout_s=${CAPTURE_TIMEOUT:-120}
     case "$timeout_s" in
     ""|*[!0-9]*)
         echo "invalid CAPTURE_TIMEOUT=$timeout_s (expected positive integer seconds)" >&2
@@ -201,7 +209,7 @@ run)
         # workload executable containing "=" as another assignment.
         set -- bash -p -c 'export LD_LIBRARY_PATH="$1"; shift; exec -- "$@"' _ "$NV_CAPTURE_LIBRARY_PATH" "$@"
     fi
-    ${CAPTURE_SUDO:-} env NV_CAPTURE_OUT="$out" NV_CAPTURE_UVM_ABI="$capture_abi" NV_CAPTURE_PCI_BUS_ID="${NV_CAPTURE_PCI_BUS_ID:-}" LD_PRELOAD="$SHIM_DIR/nv_ioctl_capture.so" timeout -k 5 -- "$timeout_s" "$@" \
+    ${CAPTURE_SUDO:-} env NV_CAPTURE_OUT="$out" NV_CAPTURE_UVM_ABI="${NV_CAPTURE_UVM_ABI:-}" NV_CAPTURE_PCI_BUS_ID="${NV_CAPTURE_PCI_BUS_ID:-}" LD_PRELOAD="$SHIM_DIR/nv_ioctl_capture.so" timeout -k 5 -- "$timeout_s" "$@" \
         > "$stdout" 2> "$stderr"
     rc=$?
     records=$(wc -l < "$out" | tr -d '[:space:]')
@@ -233,16 +241,13 @@ run)
     exit "$rc"
     ;;
 restore)
-    capture_target || exit "$?"
-    shift
-    if [ -e /sys/module/nvidia_rs/initstate ]; then
-        state=$(cat /sys/module/nvidia_rs/initstate) || exit 1
-        if [ "$state" != live ]; then
-            echo "refusing restore while nvidia_rs is $state" >&2
-            exit 1
-        fi
+    [ "$#" -eq 1 ] || { echo "usage: $0 restore"; exit 2; }
+    if [ -n "${NV_RS_CAPTURE_BDF:-}" ]; then
+        case "$NV_RS_CAPTURE_BDF" in
+        [0-9a-f][0-9a-f][0-9a-f][0-9a-f]:[0-9a-f][0-9a-f]:[0-9a-f][0-9a-f].[0-7]) ;;
+        *) echo "refusing: invalid NV_RS_CAPTURE_BDF=$NV_RS_CAPTURE_BDF"; exit 2 ;;
+        esac
     fi
-    restore_preflight || exit "$?"
     # Prepare memory on every restore, including retries with a loaded core.
     sync; sudo sh -c 'echo 3 > /proc/sys/vm/drop_caches; echo 1 > /proc/sys/vm/compact_memory'
     # On a restore retry the replacement may already own the device aliases
@@ -252,23 +257,34 @@ restore)
             [ -e "/sys/module/$m" ] || continue
             bounded 120 sudo rmmod "$m" || exit 1
         done
-        # nvidia-modprobe made real nodes (major != nvidia_rs's misc 10) that would shadow our symlinks.
-        sudo rm -f /dev/nvidia-uvm /dev/nvidia-uvm-tools /dev/nvidia0 /dev/nvidiactl
+        # nvidia-modprobe made real nodes (other device numbers than nvidia_rs's) that would shadow our symlinks.
+        sudo rm -f /dev/nvidia-uvm /dev/nvidia-uvm-tools /dev/nvidiactl
+        for n in /dev/nvidia[0-9]*; do
+            [ -e "$n" ] || [ -L "$n" ] || continue
+            sudo rm -f "$n"
+        done
     fi
     reload_rc=0
-    sh tools/dev_reload.sh rm_api=620 gsp_abi=620 "$@" || reload_rc=$?
-    if [ "$reload_rc" -ne 0 ] &&
-       { [ "$reload_rc" -ne 3 ] ||
-         [ "$(cat /sys/module/nvidia_rs/initstate 2>/dev/null)" != live ]; }; then
-        exit "$reload_rc"
+    # Reloading nvidia_rs needs tools/dev_reload.sh (development-mode tooling, separate PR).
+    if [ -f tools/dev_reload.sh ]; then
+        NV_RS_DEV_RELOAD_BDF=${NV_RS_CAPTURE_BDF:-} sh tools/dev_reload.sh || reload_rc=$?
+        # Only exit 3 confirms that this invocation reached replacement.
+        if [ "$reload_rc" -ne 0 ] &&
+           { [ "$reload_rc" -ne 3 ] ||
+             [ "$(cat /sys/module/nvidia_rs/initstate 2>/dev/null)" != live ]; }; then
+            exit "$reload_rc"
+        fi
+    else
+        echo "stock modules unloaded; load nvidia_rs yourself (tools/dev_reload.sh is not in this tree)"
     fi
-    # Only the dedicated settle status authorizes passive safety checking
-    # and replay of device events after this replacement.
+    # The failed-settle path skipped the post probe. Recheck passive safety
+    # before replaying events, without opening a GPU node before device readiness.
     if [ "$reload_rc" -eq 3 ]; then
         sh tools/dev_health.sh pre || exit "$reload_rc"
     fi
+    # A live replacement may still need these events after a failed settle.
     trigger_rc=0
-    sudo udevadm trigger --action=add --subsystem-match=misc || trigger_rc=$?
+    sudo udevadm trigger --action=add --subsystem-match=misc --subsystem-match=nvidia-rs-compat || trigger_rc=$?
     [ "$reload_rc" -eq 0 ] || exit "$reload_rc"
     exit "$trigger_rc"
     ;;

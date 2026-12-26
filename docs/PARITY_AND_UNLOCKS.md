@@ -73,6 +73,7 @@ All live hardware workloads below were verified side-by-side against stock NVIDI
 
 ## Head-to-Head Performance Benchmark (GV100 Tesla V100-SXM2-32GB)
 
+Both `nvdriver` columns had XBAR, SYS and NVD fixed at 1380, 1410 and 1350 MHz. Since then they follow the GPC clock.
 Measured on the exact same physical Tesla V100-SXM2-32GB (`0000:b3:00.0`) inside identical disposable VFIO VMs using [tools/perf_bench.py](../tools/perf_bench.py):
 
 | Benchmark | Proprietary `580.178.04` (`877.5 MHz` HBM2) | `nvdriver` P0 (`877.5 MHz` HBM2, stock default) | **`nvdriver` Opt-in Tuned** (`1425 MHz` GPC + `1380 MHz` XBAR + `1410 MHz` SYS + **`1107 MHz` HBM2**, `v100_hbm_ndiv=82`) | `nvdriver` Tuned vs. Proprietary |
@@ -172,8 +173,45 @@ The host regression `gtt_spills_only_relocatable_local_memory_after_exhaustion`
 exercises RM allocation, CPU and GPU mapping dispatch and release with mock backends.
 The QEMU EDU guest uses a synthetic 64 KiB heap on the INTx pass. It checks
 `0x0040` spill, GPU-file `mmap`, and release of the 1 MiB charge after `munmap`.
-Neither test verifies NVIDIA hardware or GSP behavior. Existing VRAM allocations stay
-resident; this path does not implement eviction or promotion.
+Neither test verifies NVIDIA hardware or GSP behavior. With `gtt=1` alone,
+existing VRAM allocations stay resident.
+
+`gtt=1 gtt_evict=1` additionally enables experimental eviction on a single
+active GV100 with only the scrub copy channel tracked, and on GPUs with GSP
+firmware (Turing and later) while other channels run, through the driver's own
+copy channel (offline tests only). On VRAM exhaustion,
+RM tries one unmapped, unaliased victim across clients and retries the grant
+once after a completed copy to coherent host memory. Before the first RM map
+(`NVOS46`), each tracked displaced grant can return to its original extent if still
+free. While CUDA maps a grant, which goes through UVM, it returns only with
+`gtt_evict_mapped=1`, and not on GV100 or on Ampere and later. Once CUDA has
+unmapped it, the next RM map can return it again, with `gtt_evict=1` alone too.
+CPU mappings, exports and aliases cancel only that grant's opportunity. Active mappings
+are not migrated. A grant that is in system memory, spilled or displaced, cannot become the USERD of a new channel: the
+channel allocation fails. On a Tesla V100 SXM2 16 GB a 32 MiB allocation moved to system memory and back before its first map
+with identical bytes ([#618](https://github.com/nvdriver/nvdriver/issues/618), branch `issue-618-tier2-ce` at `b0b500497`).
+
+`gtt_evict_mapped=1` on top of both (GPUs with GSP firmware) also moves CUDA
+memory that programs other than the requesting one have mapped: their channels
+are stopped, the memory is copied, the page table entries are written again and
+the channels continue. On Ampere and later nothing moves yet: whether a program is
+idle cannot be read there. Moved memory, also what `gtt_evict=1` moved before it was
+mapped, returns once its program works again and its old place in video memory is
+free; after a failed try it stays in system
+memory. Both ran on one RTX 2080 with 580.178.04
+firmware, and with 620.73.04 firmware in a build with #1818, there also for memory
+that moved before it was mapped (`docs/STOCK_DIVERGENCES.md` SD-243).
+
+`eviction_holds_both_endpoints_across_handle_close_until_retired` checks that
+closing a handle cannot recycle either endpoint of an outstanding transfer.
+`eviction_publishes_only_completed_copies` checks subsequent CPU and GPU map
+dispatch with simulated completion. `eviction_pending_promotion_reserves_vram_until_retirement`
+checks that a timed-out return copy keeps its destination reserved.
+
+On an RTX 2080 (TU104, `gtt=1 NVreg_GTTsize=8192`, 620.73.04 libraries, strict IOMMU) CUDA alone got
+11,672 MiB (7,606 without `gtt`), and CUDA + CUDA, CUDA + Vulkan and Vulkan + CUDA got 4,914 MiB each. All bytes
+were right. The GPU copies spilled blocks at 13 GB/s instead of 170. Programs that size themselves from the reported
+free memory still see none.
 
 On GB203 at `e451436f`, 64 × 32 MiB filled a 2048 MiB client heap. A further
 32 MiB passed CPU page probes and retained its charge until `munmap`.
