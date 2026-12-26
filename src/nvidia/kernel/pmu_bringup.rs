@@ -4587,6 +4587,7 @@ fn run_runtime_engines(
                                     let mut tick_limit_mw = effective_pl_mw;
                                     let mut inputs_unwatched = false;
                                     let mut power_not_asked = false;
+                                    let mut read_failed = false;
                                     let hw_power_mw = ina3221_loc
                                         .and_then(|(port, addr)| {
                                             runtime_ina3221_poll(regs, port, addr)
@@ -4621,6 +4622,8 @@ fn run_runtime_engines(
                                                     // Nor is a read that the deadline of the tick cut short, until
                                                     // the next one (SD-47).
                                                     power_not_asked |= field!(pio, power_pacing).is_cut();
+                                                    read_failed = field!(pio, power_pacing).has_failed()
+                                                        && !field!(pio, power_pacing).is_cut();
                                                     return None;
                                                 };
                                                 tick_limit_mw =
@@ -4657,8 +4660,8 @@ fn run_runtime_engines(
                                     } else if let Some(cap) = unwatched_cap {
                                         cap
                                     } else if power_not_asked {
-                                        // The cap stays until the next tick reads the power.
-                                        tick_aux.power_cap_gov.ceiling(effective_pl_mw).min(new_gpc)
+                                        // Not read: the cap stays, unless the last read failed.
+                                        tick_aux.power_cap_gov.skip_read(effective_pl_mw, new_gpc, read_failed)
                                     } else {
                                         tick_aux.power_cap_gov.tick(tick_limit_mw, new_gpc, hw_power_mw)
                                     };
