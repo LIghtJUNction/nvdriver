@@ -8699,9 +8699,10 @@ fn post_alloc(
             }
             let len = params.len().min(0x400);
             let p = scratch(len);
-            // An R620+ userspace sends a 376-byte `NV_CHANNEL_ALLOC_PARAMS` (`hHandleVASpace` at +0x20);
-            // toward 580 GSP-RM the kernel-side channel path reads the R580 layout, so translate it first.
-            // 615's struct has the same size and is GSP-RM's own (`objs::channel_layout`).
+            // An R610+ userspace (610.43.02/610.43.03, 615, 620) sends a 376-byte
+            // `NV_CHANNEL_ALLOC_PARAMS` (`hHandleVASpace` at +0x20); toward 580 GSP-RM the kernel-side
+            // channel path reads the R580 layout, so translate it first. 615's struct has the same
+            // size and is GSP-RM's own (`objs::channel_layout`).
             let r620_alloc = !g.gmc()
                 && is_gsp_channel_class(class)
                 && params.len() == nv_rs_core::rmapi::r620_translate::SIZE_620_CHANNEL_ALLOC;
@@ -25701,10 +25702,16 @@ mod tests {
         use nv_rs_core::gpu_nice::{
             InterleaveLevel, CMD_TSG_SET_INTERLEAVE_LEVEL, CMD_TSG_SET_TIMESLICE,
         };
+        // These independent fixtures are large. Keep each temporary out of the test frame.
+        #[inline(never)]
+        fn boxed_node() -> std::boxed::Box<Node> {
+            std::boxed::Box::new(Node::new())
+        }
+
         let gpu = 0x0007_0099u32;
 
         // 1. Default policy (Medium, 1024 us) sends ZERO scheduling RPCs and confirms cleanly.
-        let mut node = Node::new();
+        let mut node = boxed_node();
         let def_client = 0xc1d0_9001u32;
         let def_tsg = 0x10u32;
         let def_pol = node
@@ -25746,7 +25753,7 @@ mod tests {
         assert_eq!(demote.policy.interleave, InterleaveLevel::Low);
 
         // 2. Non-default policy sends BOTH SET_INTERLEAVE_LEVEL and SET_TIMESLICE and confirms.
-        let mut node_nondef = Node::new();
+        let mut node_nondef = boxed_node();
         let hi_client = 0xc1d0_9002u32;
         let hi_tsg = 0x11u32;
         let hi_pol = node_nondef
@@ -25809,7 +25816,7 @@ mod tests {
         // 3. Non-default policy with rejected SET_INTERLEAVE_LEVEL preserves UnchangedFailed
         //    (pending sync stays set, conservative baseline stays at Medium/1024 us so returning
         //    to nice 0 does NOT require preemption).
-        let mut node_fail = Node::new();
+        let mut node_fail = boxed_node();
         let fail_client = 0xc1d0_9003u32;
         let fail_tsg = 0x12u32;
         let fail_pol = node_fail
@@ -25891,7 +25898,7 @@ mod tests {
         //    preserves PartialUnknown: pending sync remains set AND conservative baseline_policy
         //    is raised to High/4000 us (`prev_policy == part_pol`) so renicing back to nice 0
         //    emits `preempt_now == true` (distinguishing PartialUnknown from UnchangedFailed).
-        let mut node_part = Node::new();
+        let mut node_part = boxed_node();
         let part_client = 0xc1d0_9004u32;
         let part_tsg = 0x13u32;
         let part_pol = node_part
