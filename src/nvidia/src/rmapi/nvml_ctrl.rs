@@ -4770,6 +4770,27 @@ pub fn thermal_channel_status_gp100(temp_celsius: i32, params: &mut [u8]) -> NvS
     )
 }
 
+/// 0x2080853b on a GV100: the memory channel (28 of [`thermal_channel_info`]) reports
+/// `memory_celsius`. Without that reading it is not in the mask of the reply. NVML looks only there,
+/// and would show 0 C otherwise.
+#[inline(never)]
+pub fn thermal_channel_status_gv100(
+    temp_celsius: i32,
+    memory_celsius: Option<u8>,
+    params: &mut [u8],
+) -> NvStatus {
+    const MEMORY: usize = 28;
+    let absent = u32::from(memory_celsius.is_none()) << MEMORY;
+    let above_gpu = memory_celsius.map_or(0, |memory| i32::from(memory) - temp_celsius);
+    thermal_channel_status_inner(
+        temp_celsius,
+        false,
+        |mask| mask & !absent,
+        |channel| if channel == MEMORY { above_gpu << 8 } else { 0 },
+        params,
+    )
+}
+
 /// 0x2080853b for an attached GPU, supplying decoded VBIOS channel/device tables and live
 /// BAR0 `0x204a0`/`0x206f8` `offsetSw` when captured.
 #[inline(never)]
@@ -5088,8 +5109,9 @@ pub const GP100_PCIE_16GB_PWR_LIMITS: PwrLimits = PwrLimits {
     max_mw: 250_000,
 };
 
-/// Tesla V100 PCIe 16 GB (`10de:1db4`) and 32 GB (`10de:1db6`) fallback board envelope:
-/// min 100 W, default and max 250 W, matching stock 580.178.04 VBIOS `PWR_POLICY` [O].
+/// Tesla V100 PCIe 16 GB (`10de:1db4`), 32 GB (`10de:1db6`), and Quadro GV100 32 GB
+/// (`10de:1dba`) fallback board envelope: min 100 W, default and max 250 W, matching
+/// stock 580.178.04 VBIOS `PWR_POLICY` v3.0 `tgpPolicyIdx = 2` [O].
 /// Used when VBIOS `PWR_POLICY` has not been captured (offline tests or without PROM read).
 pub const GV100_PCIE_PWR_LIMITS: PwrLimits = PwrLimits {
     min_mw: 100_000,
@@ -5127,7 +5149,7 @@ pub const fn pwr_limits_for_board(arch: [u32; 3], pci_device_id: u32) -> PwrLimi
         GP100_PCIE_16GB_PWR_LIMITS
     } else if arch[0] == 0x130 && arch[1] == 2 && dev == 0x1b06 {
         GP102_GTX_1080_TI_PWR_LIMITS
-    } else if arch[0] == 0x140 && arch[1] == 0 && matches!(dev, 0x1db4 | 0x1db6) {
+    } else if arch[0] == 0x140 && arch[1] == 0 && matches!(dev, 0x1db4 | 0x1db6 | 0x1dba) {
         GV100_PCIE_PWR_LIMITS
     } else if arch[0] == 0x160 && dev == 0x1e30 {
         TU102_QUADRO_RTX_6000_PWR_LIMITS
@@ -14741,5 +14763,17 @@ mod tests {
             status::OK
         );
         assert!(buf.iter().all(|&b| b == 0));
+    }
+
+    #[test]
+    fn pwr_limits_for_board_maps_quadro_gv100_to_250w_pcie_envelope() {
+        assert_eq!(
+            pwr_limits_for_board([0x140, 0, 0xa1], (0x1dba << 16) | 0x10de),
+            GV100_PCIE_PWR_LIMITS
+        );
+        assert_eq!(
+            pwr_limits_for_board([0x140, 0, 0xa1], (0x1db5 << 16) | 0x10de),
+            GV100_PWR_LIMITS
+        );
     }
 }
