@@ -28,8 +28,8 @@ class ArchArchiveTests(unittest.TestCase):
         self.modules = re.findall(
             r'^BUILT_MODULE_NAME\[\d+\]="([^"]+)"$', (self.root / "dkms.conf").read_text(), re.M
         )
-        (self.root / "licenses").mkdir()
-        for name in ("LICENSE", "NOTICE.txt", "licenses/supported-gpus.txt"):
+        shutil.copytree(ROOT / "licenses", self.root / "licenses")
+        for name in ("LICENSE", "NOTICE.txt"):
             (self.root / name).write_text(name)
         self.bin = self.root / "bin"
         self.bin.mkdir()
@@ -105,6 +105,9 @@ class ArchArchiveTests(unittest.TestCase):
         )
         self.assertEqual(metadata, f"linux_package_version=7.3.6.arch1-2\nkernel_release={ABI}\n")
         self.assertIn("LICENSE", listing)
+        self.assertIn("NOTICE.txt", listing)
+        for license_file in sorted((ROOT / "licenses").glob("*.txt")):
+            self.assertIn(f"licenses/{license_file.name}", listing)
         self.assertEqual(sorted(p.name for p in self.output.iterdir()), [ASSET, ASSET + ".sha256"])
 
     def test_mismatched_packages_fail_before_build(self):
@@ -125,6 +128,24 @@ class ArchArchiveTests(unittest.TestCase):
         self.assertNotEqual(result.returncode, 0)
         self.assertIn("Unexpected native-module inventory", result.stderr)
         self.assertFalse(self.log.exists())
+
+    def test_relative_output_directory_uses_caller_cwd(self):
+        caller_dir = self.root / "caller"
+        caller_dir.mkdir()
+        result = subprocess.run(
+            ["bash", str(self.script), TAG, "artifacts"],
+            cwd=caller_dir,
+            env=self.env,
+            text=True,
+            capture_output=True,
+            check=False,
+        )
+        self.assertEqual(result.returncode, 0, result.stderr)
+        self.assertEqual(
+            sorted(p.name for p in (caller_dir / "artifacts").iterdir()),
+            [ASSET, ASSET + ".sha256"],
+        )
+        self.assertFalse((self.root / "artifacts").exists())
 
     def test_existing_archive_is_preserved(self):
         self.output.mkdir()

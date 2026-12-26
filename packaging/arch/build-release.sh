@@ -3,13 +3,16 @@
 # Build the native Arch linux modules in a checkout; write an archive only.
 set -euo pipefail
 
-cd "$(dirname "$0")/../.."
 tag=${1:?usage: build-release.sh vVERSION OUTPUT_DIRECTORY}
 output=${2:?missing output directory}
 if [[ $# != 2 || ! $tag =~ ^v[0-9]+\.[0-9]+\.[0-9]+([.-][a-zA-Z0-9.-]+)?$ ]]; then
     echo "Invalid arguments or release tag" >&2
     exit 1
 fi
+if [[ $output != /* ]]; then
+    output="$PWD/$output"
+fi
+cd "$(dirname "$0")/../.."
 [[ $(uname -m) == x86_64 ]] || { echo "Expected Arch Linux x86_64" >&2; exit 1; }
 
 headers=$(pacman -Q linux-headers)
@@ -67,8 +70,9 @@ for module in "${modules[@]}"; do
 done
 printf 'linux_package_version=%s\nkernel_release=%s\n' "$kernel_version" "$kernel_release" > "$payload/kernel-release.txt"
 install -m644 LICENSE NOTICE.txt "$payload/"
-install -m644 licenses/supported-gpus.txt "$payload/supported-gpus.txt"
-tar --zstd -cf "$stage/$asset" -C "$payload" kernel-release.txt LICENSE NOTICE.txt supported-gpus.txt usr
+install -d "$payload/licenses"
+install -m644 licenses/*.txt "$payload/licenses/"
+tar --zstd -cf "$stage/$asset" -C "$payload" kernel-release.txt LICENSE NOTICE.txt licenses usr
 (cd "$stage" && sha256sum "$asset" > "$asset.sha256")
 # Link the completed files without overwriting any destination created in the
 # meantime. This is an archive builder, not a release/deployment command.
