@@ -68,30 +68,57 @@ bounded() { # bounded SECONDS CMD...: run, report and fail if it does not return
     wait "$pid"
 }
 
+# Keep upstream's capture-only variable as a fallback for existing callers.
+NV_RS_DEV_RELOAD_BDF=${NV_RS_DEV_RELOAD_BDF-${NV_RS_CAPTURE_BDF-}}
+export NV_RS_DEV_RELOAD_BDF
+
+capture_target() {
+    target=${NV_RS_DEV_RELOAD_BDF:-}
+    if ! printf '%s\n' "$target" | grep -qxE '[0-9a-f]{4,8}:[0-9a-f]{2}:[01][0-9a-f]\.[0-7]'; then
+        echo "set NV_RS_DEV_RELOAD_BDF to the GPU selected for capture" >&2
+        return 2
+    fi
+    found=0
+    for pci in /sys/bus/pci/devices/*; do
+        [ -r "$pci/vendor" ] && [ -r "$pci/class" ] || continue
+        vendor=$(cat "$pci/vendor") && class=$(cat "$pci/class") || return 1
+        case "$vendor:$class" in
+            0x10de:0x03*)
+                if [ "${pci##*/}" != "$target" ]; then
+                    echo "refusing stock swap: another NVIDIA GPU is present at ${pci##*/}" >&2
+                    return 2
+                fi
+                found=1
+                ;;
+        esac
+    done
+    [ "$found" -eq 1 ] || { echo "selected NVIDIA GPU $target is unavailable" >&2; return 2; }
+}
+
+restore_preflight() {
+    candidate=kernel-open/nvidia_rs.ko
+    [ -f "$candidate" ] || { echo "build $candidate before switching drivers" >&2; return 2; }
+    if ! parameters=$(modinfo -p "$candidate"); then
+        echo "refusing R620 restore: cannot inspect candidate module parameters" >&2
+        return 2
+    fi
+    if ! printf '%s\n' "$parameters" | grep -q '^experimental_r620_ada:'; then
+        echo "refusing R620 restore: this candidate does not expose experimental_r620_ada. The unified R580 candidate needs matched R580 userspace and a separately validated restore path; no driver change was attempted." >&2
+        return 2
+    fi
+}
+
 case "${1:-}" in
 swap)
     [ "$#" -eq 1 ] || { echo "usage: $0 swap"; exit 2; }
-    # Opt-in: the swap unbinds a GPU from nvidia_rs and loads the stock modules. Name the one device.
-    CAPTURE_BDF=${NV_RS_CAPTURE_BDF:-}
-    case "$CAPTURE_BDF" in
-    [0-9a-f][0-9a-f][0-9a-f][0-9a-f]:[0-9a-f][0-9a-f]:[0-9a-f][0-9a-f].[0-7]) ;;
-    *) echo "refusing: set NV_RS_CAPTURE_BDF=<domain:bus:dev.fn> (lowercase hex, the one GPU the swap may unbind)"; exit 2 ;;
-    esac
-    [ -d "/sys/bus/pci/devices/$CAPTURE_BDF" ] || { echo "refusing: PCI device $CAPTURE_BDF does not exist"; exit 2; }
-    for d in /sys/bus/pci/drivers/nvidia_rs/*:*:*.*; do
-        [ -e "$d" ] || continue
-        [ "${d##*/}" = "$CAPTURE_BDF" ] || { echo "refusing: nvidia_rs is also bound to ${d##*/}"; exit 2; }
-    done
+    capture_target || exit "$?"
     [ ! -f tools/dev_health.sh ] || sh tools/dev_health.sh pre || exit 1
     for m in nvidia.ko nvidia-uvm.ko; do
         [ -f "$STOCK_SRC/$m" ] || { echo "missing $STOCK_SRC/$m"; exit 2; }
     done
-    sudo systemctl stop nvidia-persistenced 2>/dev/null
-    for d in /sys/bus/pci/drivers/nvidia_rs/*:*:*.*; do
-        [ -e "$d" ] || continue
-        bounded 60 sh -c 'printf "%s\n" "$1" | sudo tee /sys/bus/pci/drivers/nvidia_rs/unbind >/dev/null' _ "${d##*/}" || exit 1
-    done
-    for m in nvidia_rs nvidia_uvm nvidia; do
+    restore_preflight || exit "$?"
+    sh tools/dev_reload.sh --unload-only || exit "$?"
+    for m in nvidia_uvm nvidia; do
         [ -e "/sys/module/$m" ] || continue
         bounded 90 sudo rmmod "$m" || exit 1
     done

@@ -15078,7 +15078,7 @@ int nv_rs_rmapi_external_get(struct pci_dev *pdev)
 {
     int i, error = -ENODEV;
 
-    mutex_lock(&nv_rs_rmapi_lock);
+    nv_rs_rmapi_lock_acquire();
     for (i = 0; i < NV_RS_RMAPI_MAX_GPUS; i++) {
         struct nv_rs_rmapi_gpu_node *node = &nv_rs_rmapi_gpu_nodes[i];
         if (node->live && node->pdev == pdev) {
@@ -15099,7 +15099,7 @@ void nv_rs_rmapi_external_put(struct pci_dev *pdev)
 {
     int i;
 
-    mutex_lock(&nv_rs_rmapi_lock);
+    nv_rs_rmapi_lock_acquire();
     for (i = 0; i < NV_RS_RMAPI_MAX_GPUS; i++) {
         struct nv_rs_rmapi_gpu_node *node = &nv_rs_rmapi_gpu_nodes[i];
         if (node->pdev == pdev && node->external_users) {
@@ -15302,7 +15302,7 @@ static int nv_rs_rmapi_node_gpu_remove_dev(u32 domain, u8 bus, u8 slot, struct p
         mutex_unlock(&nv_rs_rmapi_lock);
         wait_event(nv_rs_rmapi_owner_wq, nv_rs_rmapi_node_start_idle(minor));
         error = nv_rs_gpu_owner_runtime_stop(node->owner);
-        mutex_lock(&nv_rs_rmapi_lock);
+        nv_rs_rmapi_lock_acquire();
         if (error) {
             dev_err(&pdev->dev, "runtime stop failed (%d); RM and DMA owners retained\n", error);
             goto retain;
@@ -15460,7 +15460,7 @@ void nv_rs_rmapi_node_retain_removed_gpu(struct pci_dev *pdev)
 {
     int i;
 
-    mutex_lock(&nv_rs_rmapi_lock);
+    nv_rs_rmapi_lock_acquire();
     for (i = 0; i < NV_RS_RMAPI_MAX_GPUS; i++) {
         struct nv_rs_rmapi_gpu_node *node = &nv_rs_rmapi_gpu_nodes[i];
         if (node->live && node->pdev == pdev && node->owner) {
@@ -15484,7 +15484,7 @@ static void nv_rs_rmapi_retry_removed_gpus(struct work_struct *work)
         unsigned int generation = 0;
         bool ready;
 
-        mutex_lock(&nv_rs_rmapi_lock);
+        nv_rs_rmapi_lock_acquire();
         /* Reference holders queue another pass when the last one leaves.
          * Do not poll or repeat firmware shutdown while one is still live. */
         if (node->remove_pending && node->live && !node->external_users &&
@@ -15502,7 +15502,7 @@ static void nv_rs_rmapi_retry_removed_gpus(struct work_struct *work)
          * reference protects pdev while waiting, but does not pin owner:
          * revalidate the snapshot after acquiring the device lock. */
         device_lock(&pdev->dev);
-        mutex_lock(&nv_rs_rmapi_lock);
+        nv_rs_rmapi_lock_acquire();
         ready = node->remove_pending && node->live &&
                 node->pdev == pdev && node->owner == owner &&
                 node->generation == generation && !node->external_users &&
@@ -15539,7 +15539,7 @@ int nv_rs_rmapi_owner_open_begin(struct nv_rs_gpu_owner *owner)
 {
     int i, result = -ENODEV;
 
-    mutex_lock(&nv_rs_rmapi_lock);
+    nv_rs_rmapi_lock_acquire();
     for (i = 0; i < NV_RS_RMAPI_MAX_GPUS; i++) {
         struct nv_rs_rmapi_gpu_node *node = &nv_rs_rmapi_gpu_nodes[i];
         if (node->live && node->owner == owner) {

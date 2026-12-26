@@ -257,32 +257,37 @@ class UvmSysfsCompatDefault(unittest.TestCase):
 
     def test_scripts_know_the_node_in_both_subsystems(self):
         for name in ("tools/install_desktop_boot.sh", "packaging/arch/62-nvdriver-dev.rules"):
-            rules = re.findall(r'(?m)^SUBSYSTEM=="([^"]*)", KERNEL=="([^"]*)"', (ROOT / name).read_text())
+            rules = re.findall(r'(?m)^(?:TEST=="[^"]*",\s*)?SUBSYSTEM=="([^"]*)", KERNEL=="([^"]*)"', (ROOT / name).read_text())
             subsystems = {sub for subs, kernel in rules if "nvidia-rs-uvm" in kernel.split("|") for sub in subs.split("|")}
             self.assertEqual(subsystems, {"misc", "nvidia-rs-compat"}, name)
         for sub in ("misc", "nvidia-rs-compat"):
-            self.assertIn(f"/sys/class/{sub}/nvidia-rs-uvm", (ROOT / "tools/dev_mode.sh").read_text())
             self.assertRegex((ROOT / "tools/ioctl_capture/capture_stock.sh").read_text(),
                              rf"udevadm trigger --action=add .*--subsystem-match={sub}\b")
-            trigger = (ROOT / "tools/install_desktop_boot.sh").read_text().split(f"--subsystem-match={sub} ", 1)[1]
+            trigger = (ROOT / "tools/install_desktop_boot.sh").read_text().split(f"--subsystem-match={sub}", 1)[1]
             self.assertIn("--sysname-match='nvidia-rs-uvm'", trigger.split("|| true", 1)[0])
 
     def test_dev_mode_status_reports_an_older_installed_rule(self):
-        rule = self.dir / "installed.rules"
+        marker = self.dir / "dev-mode"
+        legacy_rule = self.dir / "installed.rules"
         script = self.dir / "tools/dev_mode.sh"
         script.parent.mkdir()
-        script.write_text((ROOT / "tools/dev_mode.sh").read_text().replace(
-            "RULE=/etc/udev/rules.d/62-nvdriver-dev.rules", f"RULE={rule}"))
-        source = "packaging/arch/62-nvdriver-dev.rules"
-        (self.dir / source).parent.mkdir(parents=True)
-        current = (ROOT / source).read_text()
-        (self.dir / source).write_text(current)
-        # tools/dev_health.sh takes ": on" for a rule that covers every node.
-        for installed, on in ((None, False), (current, True), (current.replace("|nvidia-rs-compat", ""), False)):
-            if installed is not None:
-                rule.write_text(installed)
-            out = subprocess.run(["sh", str(script), "status"], check=True, capture_output=True, text=True).stdout
-            self.assertEqual(": on" in out, on, out)
+        script.write_text(
+            (ROOT / "tools/dev_mode.sh").read_text()
+            .replace("MARKER=/etc/nvdriver/dev-mode", f"MARKER={marker}")
+            .replace("LEGACY_RULE=/etc/udev/rules.d/62-nvdriver-dev.rules", f"LEGACY_RULE={legacy_rule}")
+            .replace("DEVICE_DIR=/dev", f"DEVICE_DIR={self.dir / 'empty-dev'}")
+        )
+        # Off when marker is absent, on when marker exists, and legacy udev override is reported.
+        out = subprocess.run(["sh", str(script), "status"], check=True, capture_output=True, text=True).stdout
+        self.assertIn("development mode: off", out)
+        self.assertNotIn("local udev override present:", out)
+        legacy_rule.write_text("# older rule\n")
+        out = subprocess.run(["sh", str(script), "status"], check=True, capture_output=True, text=True).stdout
+        self.assertIn("development mode: off", out)
+        self.assertIn("local udev override present:", out)
+        marker.write_text("")
+        out = subprocess.run(["sh", str(script), "status"], check=True, capture_output=True, text=True).stdout
+        self.assertIn("development mode: on", out)
 
     def test_namespace_launcher_takes_the_node_for_ours(self):
         subprocess.run([sys.executable, str(ROOT / "tools/rmapi_namespace_launcher.py"), "--self-check"],
