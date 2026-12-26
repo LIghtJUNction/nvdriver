@@ -54,6 +54,23 @@ options nvidia_rs rm_api=620 ga10x_gsp_rm=620.85.02 driver_version=620.85.02 pri
             status.show_status(Path(root) / "missing-module", runner, out)
             self.assertEqual(out.getvalue(), "nvidia_rs: not loaded\nVersion options reported by kmod (not resolved): (none reported)\n")
 
+    def test_mid_line_hash_and_empty_driver_version_are_preserved(self):
+        config = (
+            'options nvidia_rs foo=a#b driver_version="" ga10x_gsp_rm=620.85.02\n'
+        )
+        self.assertEqual(
+            list(status.module_options(config)),
+            [("driver_version", ""), ("ga10x_gsp_rm", "620.85.02")],
+        )
+        with tempfile.TemporaryDirectory() as root:
+            out = io.StringIO()
+            with patch.object(status.subprocess, "run", return_value=subprocess.CompletedProcess([], 0, config)) as run:
+                status.show_status(Path(root) / "missing-module", run, out)
+            self.assertIn(
+                "Version options reported by kmod (not resolved): driver_version=, ga10x_gsp_rm=620.85.02",
+                out.getvalue(),
+            )
+
     def test_malformed_nvdriver_lines_fail_without_disclosing_values(self):
         for line in ("options nvidia_rs driver_version", "options nvidia_rs ga10x_gsp_rm='private/path"):
             with self.subTest(line=line):

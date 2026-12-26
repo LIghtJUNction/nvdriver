@@ -23,7 +23,7 @@ def module_options(config):
         if len(fields) == 2:
             continue
         try:
-            options = shlex.split(fields[2], comments=True)
+            options = shlex.split(fields[2], comments=False)
         except ValueError:
             raise ValueError(f"invalid nvidia_rs options in modprobe output at line {n}") from None
         for option in options:
@@ -34,7 +34,12 @@ def module_options(config):
             if not separator and key == "ga10x_gsp":
                 yield key, None  # Kernel boolean options can be given as a bare flag.
                 continue
-            if not separator or not VALUE.fullmatch(value):
+            if not separator:
+                raise ValueError(f"invalid {key} option in modprobe output at line {n}")
+            if value == "" and key == "driver_version":
+                yield key, value
+                continue
+            if not VALUE.fullmatch(value):
                 raise ValueError(f"invalid {key} option in modprobe output at line {n}")
             yield key, value
 
