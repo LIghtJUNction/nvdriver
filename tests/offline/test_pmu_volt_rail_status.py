@@ -27,6 +27,7 @@ FUNCTIONS = [
     "pmu_inputs_unwatched",
     "startup_gpc_within_power_cap",
     "board_inputs_unwatched", "seed_power_cap_gov", "pmu_upload_groups_sequence",
+    "pmu_log_power_floor",
     "pmu_log_halt_icd",
     "pmu_handle_halted_cpuctl",
     "pmu_handle_if_halted",
@@ -49,6 +50,8 @@ FUNCTIONS = [
     "pmu_fan_start_commands",
     "pmu_fan_load_on",
     "teardown_gv100_pmu_fan",
+    "runtime_pmu_fan_status",
+    "pmu_fan_cooler_status",
     "pmu_surface_at",
     "pmu_read_claimed_surface",
     "runtime_pmu_volt_rail_status",
@@ -193,9 +196,10 @@ def extract_production(bringup_path: Path) -> str:
     chunks.append(identity.replace(own, "self.state.transport.as_ptr()"))
     assert "(&raw mut (*place).fan).write(None);" in source
     assert "(&raw mut (*place).therm_loaded).write(false);" in source
+    assert "(&raw mut (*place).transport).write(pmu_fbq::Transport::default());" in source
     # A failed fan start raises no clock and skips the runtime. Its error then takes the way of a failed CE set-up.
     for check in ("if runtime_result.is_err() {\n        return false;\n    }\n    if nvlink_ready {",
-                  "if runtime_result.is_ok() { start_gpc } else { 0 },", "live_volt_uv,\n" + " " * 36 + "runtime_result.is_ok(),",
+                  "let start_gpc = if runtime_result.is_ok() { req_gpc } else { 0 };", "live_volt_uv,\n" + " " * 36 + "runtime_result.is_ok(),",
                   "if goes_on && precharged {\n            init_hbm_snap.ndiv\n        } else {\n            0\n        },"):
         assert source.count(check) == 1, check
     chunks.extend(re.findall(r"^const (?:START_VOLT_TRIES|TICK_PMU_US|POWER_READ_US): \w+ = \w+;$", source, re.M))
@@ -259,14 +263,22 @@ class VoltRailStatusCallerTests(unittest.TestCase):
         self.assertEqual(source.count("volt_raised = true;"), 1)
         # The start-up stores the limits, and the tick gives the governor what they make of the limit.
         self.assertIn("*field!(io, input_limits) = input_limits;", source)
+        # The log says which limited input nobody watches.
+        self.assertIn("22, input.channel.into(), input.limit_mw, (!input.sampled).into()", source)
         check = "tick_limit_mw = pmu_check_input_limits(&mut pio, tick_limit_mw, mw);"
         # Without a reading, a board with input limits gets the floor, at the start and also while it is idle.
-        start = "let start_gpc = startup_gpc_within_power_cap(io, ina3221_loc.is_some(), req_gpc);"
+        start = "let start_gpc = startup_gpc_within_power_cap(io, ina3221_loc.is_some(), start_gpc);"
         self.assertIn(start, source)
         unwatched = (
             "power_not_asked = pmu_power_read_has_no_time(&mut pio); "
             "let reading = if power_not_asked { None } else { pmu_power_read(&mut pio) }; "
-            "inputs_unwatched = board_inputs_unwatched(&mut pio, ina3221_loc.is_some()); let Some(mw) = reading else { "
+            "inputs_unwatched = board_inputs_unwatched(&mut pio, ina3221_loc.is_some()); "
+            "let floor_holds = inputs_unwatched && effective_pl_mw != 0; "
+            "// What is asked for now: while the card is idle, `last_req_gpc` is older. "
+            "let req_gpc = if floor_holds { effective_v100_p0_gpc_ndiv(pio.registers.pci_token(), vbios_vf) } "
+            "else { 0 }; "
+            "pmu_log_power_floor(&mut pio, floor_holds, req_gpc); "
+            "let Some(mw) = reading else { "
             "// Nor is a read that the deadline of the tick cut short, until // the next one (SD-47). "
             "power_not_asked |= field!(pio, power_pacing).is_cut(); return None; }; "
         )
@@ -276,6 +288,7 @@ class VoltRailStatusCallerTests(unittest.TestCase):
             "|| field!(io, transport).has_failed() { log(7, 0, 0, 0); return None; } let sets ="
         )
         self.assertIn(asked, source)
+        self.assertIn("(&raw mut (*place).power_floor_logged).write(false);", source)
         self.assertIn("(&raw mut (*place).power_pacing).write(Default::default());", source)
         self.assertIn(unwatched + check, source)
         init_aux = source.split("fn runtime_init_tick_aux(", 1)[1].split("struct RuntimeP0State", 1)[0]
