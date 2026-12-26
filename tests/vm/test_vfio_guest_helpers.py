@@ -2372,6 +2372,40 @@ class ValidateNvidiaGpuDeviceTests(unittest.TestCase):
                     )
                 mock_sh.assert_not_called()
 
+    def test_separately_grouped_audio_acquired_after_preflight_refuses_without_unbind(self) -> None:
+        with tempfile.TemporaryDirectory() as td:
+            sysfs = Path(td)
+            gpu_dir = self._mkdev(
+                sysfs, "0000:2b:00.0", "0x10de", "0x030000",
+                iommu_members=["0000:2b:00.0"],
+            )
+            aud_dir = self._mkdev(
+                sysfs, "0000:2b:00.1", "0x10de", "0x040300",
+                iommu_members=["0000:2b:00.1"],
+            )
+            vfio_dir = sysfs / "bus/pci/drivers/vfio-pci"
+            vfio_dir.mkdir(parents=True)
+            (vfio_dir / "bind").write_text("")
+            snd_dir = sysfs / "bus/pci/drivers/snd_hda_intel"
+            snd_dir.mkdir(parents=True)
+            calls: list[str] = []
+
+            def fake_sh(cmd: str, *a, **k):
+                calls.append(cmd)
+                if "vfio-pci/bind" in cmd and "0000:2b:00.0" in cmd:
+                    (gpu_dir / "driver").symlink_to(vfio_dir)
+                    # Host driver claims the separately grouped audio function after preflight.
+                    (aud_dir / "driver").symlink_to(snd_dir)
+
+            with mock.patch.object(vfio, "sh", side_effect=fake_sh):
+                with self.assertRaisesRegex(RuntimeError, "acquired after preflight"):
+                    vfio.ensure_all_vfio_bound(
+                        ["0000:2b:00.0"],
+                        sys_root=sysfs,
+                        audio_bdfs={"0000:2b:00.0": "0000:2b:00.1"},
+                    )
+            self.assertFalse(any("0000:2b:00.1" in c for c in calls), calls)
+
     def test_separately_grouped_audio_sharing_group_with_usb_sibling_refuses(self) -> None:
         with tempfile.TemporaryDirectory() as td:
             sysfs = Path(td)
@@ -3961,6 +3995,8 @@ class SignalPolicyTests(unittest.TestCase):
                 self.assertGreaterEqual(len(kids), 2)
                 self.assertTrue(all(k["role"] == "host_step" and k["holds_lock"] for k in kids), kids)
                 self.assertTrue(Path(f"/proc/{made[0].pid}/fd/{lockish}").exists())  # the step holds the lock fd
+                self.assertTrue(made[0].stdout.closed)
+                self.assertTrue(made[0].stderr.closed)
             finally:
                 for pr in made:  # the test owns this process group: kill all of it, then reap
                     try:
