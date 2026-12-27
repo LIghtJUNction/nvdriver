@@ -5041,6 +5041,18 @@ impl Ga10xGsp {
         self.fw_family.boot_mode() == Some(nv_rs_core::gpu::gsp_boot::GspBootMode::Fmc)
     }
 
+    /// `kmemsysProgramSysmemFlushBuffer_HAL`: the registers of [`Self::setup_sysmem_flush`].
+    fn program_sysmem_flush(&mut self, addr: u64) -> Result<(), i32> {
+        if fsp::boots_through_cot(self.fw_family) {
+            return fsp::program_sysmem_flush(&mut PciRegIo(self.pci, None), addr).map_err(|_| EIO);
+        }
+        if !self.turing() {
+            self.wr(0x10_0c40, (addr >> 40) as u32);
+        }
+        self.wr(0x10_0c10, (addr >> 8) as u32);
+        Ok(())
+    }
+
     /// Allocates and programs a persistent 4 KiB coherent DMA page into `NV_PFB_NISO_FLUSH_SYSMEM_ADDR(_HI)`
     /// (`0x100c40`/`0x100c10`, matching `kmemsysProgramSysmemFlushBuffer_GA100`; on Turing
     /// `kmemsysProgramSysmemFlushBuffer_GM107` uses `0x100c10` only and requires a 40-bit DMA
@@ -5067,14 +5079,7 @@ impl Ga10xGsp {
             }
         }
         self.sysmem_flush_programmed = true;
-        if turing {
-            self.wr(0x10_0c10, (addr >> 8) as u32);
-        } else if fsp::boots_through_cot(self.fw_family) {
-            fsp::program_sysmem_flush(&mut PciRegIo(self.pci, None), addr).map_err(|_| EIO)?;
-        } else {
-            self.wr(0x10_0c40, (addr >> 40) as u32);
-            self.wr(0x10_0c10, (addr >> 8) as u32);
-        }
+        self.program_sysmem_flush(addr)?;
         self.note(
             b"sysmem flush buffer programmed (dma, hi, lo)\0",
             addr,
@@ -5304,6 +5309,37 @@ impl Ga10xGsp {
                 0,
             );
         }
+    }
+
+    /// The part of `kgspBootstrap_TU102` that a boot and a resume share: Booter Load with the address of `GspFwWprMeta`
+    /// or `GspFwSRMeta`, then the check that GSP-RM runs.
+    #[inline(never)]
+    fn booter_load(&mut self, meta: u64) -> Result<(), i32> {
+        let (m0, m1) = self.run(0, SEC2, meta as u32, Some((meta >> 32) as u32))?;
+        if m0 != 0 {
+            self.error(
+                b"booter-load: mailbox (mbox0, mbox1)\0",
+                u64::from(m0),
+                u64::from(m1),
+                0,
+                0,
+            );
+            self.dump(b"booter-load failed\0");
+            return Err(EIO);
+        }
+        self.fwr(GSP, 0x080, 0); // the bootloader's appVersion
+        // Running, or already suspended waiting for us (LIBOS_INTERRUPT_PROCESSOR_SUSPENDED; 615 tests the bit of
+        // MAILBOX0, through the checked read so a failed read (all-ones) is none; the 580 path the whole value)
+        let suspended = if self.gmc {
+            self.gsp_suspended()
+        } else {
+            self.frd(GSP, 0x040) == 0x8000_0000
+        };
+        if !self.riscv_active() && !suspended {
+            self.dump(b"RISC-V not active after booter-load\0");
+            return Err(EIO);
+        }
+        Ok(())
     }
 
     #[inline(never)]
@@ -5547,30 +5583,7 @@ impl Ga10xGsp {
             })?;
             self.fwr(GSP, 0x040, self.libos.addr() as u32);
             self.fwr(GSP, 0x044, (self.libos.addr() >> 32) as u32);
-            let (m0, m1) = self.run(0, SEC2, meta_dma as u32, Some((meta_dma >> 32) as u32))?;
-            if m0 != 0 {
-                self.error(
-                    b"booter-load: mailbox (mbox0, mbox1)\0",
-                    u64::from(m0),
-                    u64::from(m1),
-                    0,
-                    0,
-                );
-                self.dump(b"booter-load failed\0");
-                return Err(EIO);
-            }
-            self.fwr(GSP, 0x080, 0); // the bootloader's appVersion
-            // kgspBootstrap_TU102: running, or already suspended waiting for us (LIBOS_INTERRUPT_PROCESSOR_SUSPENDED;
-            // 615 tests the bit of MAILBOX0, through the checked read so a failed read (all-ones) is none; the 580 path the whole value)
-            let suspended = if self.gmc {
-                self.gsp_suspended()
-            } else {
-                self.frd(GSP, 0x040) == 0x8000_0000
-            };
-            if !self.riscv_active() && !suspended {
-                self.dump(b"RISC-V not active after booter-load\0");
-                return Err(EIO);
-            }
+            self.booter_load(meta_dma)?;
         }
         self.running = true;
         if self.gmc {

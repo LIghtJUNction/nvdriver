@@ -4330,6 +4330,45 @@ impl GpuFacts {
         self.fb_geo = Some(geometry);
         self.props.l2_cache.total_l2_bytes = geometry.l2_cache_bytes;
     }
+    /// Publishes GP104 framebuffer geometry decoded from [`crate::gpu::rom_bit::gp104_ram_type`]
+    /// and [`crate::gpu::gp104_framebuffer::Gp104FramebufferGeometry::read`], preserving any
+    /// `partition_mask` and `active_subp_mask` already decoded by [`Self::publish_fb_geo`] or
+    /// verified fuse-only ECC state (`ecc_active_subp_mask`).
+    pub fn publish_gp104_fb_geometry(
+        &mut self,
+        ram_type: u32,
+        geometry: crate::gpu::gp104_framebuffer::Gp104FramebufferGeometry,
+    ) {
+        let active_subp_mask = self
+            .fb_geo
+            .map(|geo| geo.active_subp_mask)
+            .filter(|&m| m != 0)
+            .or_else(|| self.ecc_active_subp_mask.filter(|&m| m != 0))
+            .unwrap_or(0);
+        let partition_mask = self
+            .fb_geo
+            .map(|geo| geo.partition_mask)
+            .filter(|&m| m != 0)
+            .or_else(|| {
+                (active_subp_mask != 0)
+                    .then(|| u32::from(Self::subp_mask_to_fbpa_mask(active_subp_mask)))
+            })
+            .unwrap_or(0);
+        self.publish_fb_geo(
+            FbGeometry {
+                bus_width: geometry.bus_width_bits,
+                ram_type,
+                fbp_count: geometry.fbp_count,
+                fbp_mask: geometry.fbp_mask,
+                partition_mask,
+                l2_cache_bytes: geometry.l2_bytes,
+                ltc_count: geometry.ltc_count,
+                lts_count: geometry.lts_count,
+                active_subp_mask,
+            },
+            self.fb_words,
+        );
+    }
     /// Reads `vbios_nvenc_flags` from the PROM. A failed read keeps what an earlier one gave.
     pub fn read_vbios_nvenc_flags(&mut self, rd32: impl FnMut(u64) -> Option<u32>) {
         match crate::rmapi::nvml_ctrl::read_prom_nvenc_flags(rd32) {
@@ -4655,6 +4694,38 @@ fn quad(params: &[u8], offset: usize) -> u64 {
 fn copy_block(target: &mut [u8], source: &[u8]) {
     for (to, from) in target.iter_mut().zip(source) {
         *to = core::hint::black_box(*from);
+    }
+}
+
+/// 0x2080200a `NV2080_CTRL_CMD_PERF_BOOST` (`_nv058209rm` -> `_nv042113rm` -> `_nv058095rm`, 8 B).
+///
+/// `_nv042113rm` packs `flags & 0xff` and `duration` into `0x20800a9a` (`_nv058095rm`), which
+/// dispatches on `cmd = flags & 3`:
+/// - `0` (`CLEAR`): stock clears any active boost via `_nv000124rm` before checking `duration`.
+/// - `2` (`BOOST_TO_MAX`): rejects `duration > 3600 && duration != u32::MAX` with
+///   `INVALID_ARGUMENT` (`0x1f`).
+/// - `1` (`BOOST_1LEVEL_UP`) or `3`: returns `INVALID_ARGUMENT` (`0x1f`).
+///
+/// This only validates: it neither sets nor clears a boost here (stock divergence SD-3265).
+/// GSP-RM GPUs take the control in `kernel/gsp_route.rs` instead.
+pub(super) fn perf_boost(params: &[u8]) -> NvStatus {
+    if params.len() < 8 {
+        return status::INVALID_PARAM_STRUCT;
+    }
+    let flags = get(params, 0) & 0xff;
+    let duration = get(params, 4);
+    match flags & 0x3 {
+        0 => status::OK,
+        2 => {
+            if duration != crate::gpu::ga10x_gsp::PERF_BOOST_DURATION_INFINITE
+                && duration > crate::gpu::ga10x_gsp::PERF_BOOST_DURATION_MAX
+            {
+                status::INVALID_ARGUMENT
+            } else {
+                status::OK
+            }
+        }
+        _ => status::INVALID_ARGUMENT,
     }
 }
 
@@ -13735,7 +13806,12 @@ impl<const N: usize, A: RmAlloc> Bound<'_, N, A> {
         cmd: u32,
         params: &mut [u8],
     ) -> NvStatus {
-        let device = self.classes.ancestor_device(object.client, object.handle);
+        // A command to a copy of a group works on the group.
+        let (client, mut handle) = (object.client, object.handle);
+        if entry.kind == Kind::ChannelGroup {
+            handle = self.classes.channels.group_key(client, handle);
+        }
+        let device = self.classes.ancestor_device(client, handle);
         let classes = &mut *self.classes;
         let view = View {
             entries: &classes.entries,
@@ -13744,7 +13820,6 @@ impl<const N: usize, A: RmAlloc> Bound<'_, N, A> {
             gpus: &*self.gpus,
             device,
         };
-        let (client, handle) = (object.client, object.handle);
         let st =
             match (entry.kind, cmd) {
                 (Kind::ChannelGroup, channel::CMD_SCHEDULE) => {
@@ -16471,7 +16546,8 @@ impl<const N: usize, A: RmAlloc> Objects for Bound<'_, N, A> {
                 }
                 status::OK
             }
-            CMD_PERF_BOOST => status::OK,
+            // 0x2080200a `_nv058209rm` -> `_nv042113rm` -> `_nv058095rm` (8 B).
+            CMD_PERF_BOOST => perf_boost(params),
             CMD_DEBUG_SET_EXCEPTION_MASK => {
                 gpu.props.hwpm.sm_debugger_attached = true;
                 status::OK
@@ -16715,6 +16791,16 @@ impl<const N: usize, A: RmAlloc> Objects for Bound<'_, N, A> {
             CMD_NVLINK_CAPS if gpu.is_gv100() && gpu.is_physical() => {
                 crate::gpu::nvlink::encode_caps_gv100(gpu.gv100_nvlink_caps, params)
             }
+            CMD_NVLINK_STATUS
+                if gpu.is_gv100()
+                    && gpu.is_physical()
+                    && gpu
+                        .gv100_nvlink_caps
+                        .is_none_or(|caps| caps.discovered == 0)
+                    && params.len() == crate::gpu::nvlink::STATUS_PARAMS_BYTES_580 =>
+            {
+                crate::gpu::nvlink::encode_status_without_kernel_nvlink(params)
+            }
             CMD_NVLINK_CAPS => {
                 use crate::gpu::chip_arch::ArchFamily;
                 let profile = crate::gpu::nvlink::NvlinkProfile::for_family(if is_tu102(gpu) {
@@ -16727,6 +16813,9 @@ impl<const N: usize, A: RmAlloc> Objects for Bound<'_, N, A> {
             }
             CMD_NVLINK_STATUS => {
                 let local_pci = gpu.pci_device_id;
+                let caps = gpu.gv100_nvlink_caps.filter(|_| {
+                    gpu.is_physical() && params.len() == crate::gpu::nvlink::STATUS_PARAMS_BYTES_580
+                });
                 let links = gpu.nvlink_links;
                 let mut remote_pcis = [local_pci; 6];
                 for (i, link) in links.iter().enumerate() {
@@ -16743,6 +16832,7 @@ impl<const N: usize, A: RmAlloc> Objects for Bound<'_, N, A> {
                     local_pci,
                     &links,
                     &remote_pcis,
+                    caps,
                     params,
                 );
                 if st == status::OK
@@ -17155,7 +17245,7 @@ impl<const N: usize, A: RmAlloc> Objects for Bound<'_, N, A> {
             }
             // NV2080_CTRL_CMD_EVENT_SET_NOTIFICATION for NV2080_NOTIFIERS_FIFO_EVENT_MTHD, in the
             // order of stock's `_nv057625rm`: no event on the subdevice, then the action. No state
-            // is kept, and the interrupt that posts this event is not serviced (SD-221).
+            // is kept, and only a GV100 services the interrupt that posts this event (SD-221).
             ctrl_ext7::CMD_SUBDEV_0301
                 if gpu.is_pre_gsp()
                     && !gpu.is_gv11b()
@@ -17355,6 +17445,11 @@ impl<const N: usize, A: RmAlloc> Objects for Bound<'_, N, A> {
                 gpu.live_fan_pwm_fxp16,
                 gpu.live_fan_cooler_identity,
                 gpu.live_fan_pmu_status,
+                params,
+            ),
+            // 0x20808530 `_nv057637rm`: NV2080_CTRL_CMD_FAN_COOLER_GET_CONTROL (912 B).
+            ctrl_ext4::CMD_THERM_8530 => crate::rmapi::nvml_ctrl::fan_cooler_get_control(
+                gpu.live_fan_cooler_identity,
                 params,
             ),
             // The four forms of GR_GET_INFO, of the device and of the subdevice, have one table.

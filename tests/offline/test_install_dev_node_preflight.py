@@ -96,7 +96,7 @@ def run():
             if config.get("remove_built_before_supervisor"):
                 (root / "kernel-open/nvidia_rs.ko").unlink()
             os.execv(sys.executable, [sys.executable, *args])
-        if name not in {"bash", "sh", "systemctl", "umount", "rmmod", "install", "depmod", "tee", "udevadm", "modprobe", "rm"}:
+        if name not in {"bash", "sh", "systemctl", "umount", "rmmod", "install", "depmod", "tee", "udevadm", "modprobe", "rm", "mkdir", "mv", "cp", "chmod"}:
             raise RuntimeError("unexpected privileged command: " + name)
     if name == "bash":
         if len(args) == 2 and inside(args[0]) == root / "install.sh" and args[1] == "--nv-rs-lifecycle-locked":
@@ -162,6 +162,8 @@ def run():
             return 1
         if not privileged:
             raise RuntimeError("unexpected unprivileged systemctl mutation")
+        if args == ["stop", "nvdriver-tune.service"]:
+            return 0
         if args == ["stop", "nvidia-persistenced"]:
             service.unlink(missing_ok=True)
         elif args == ["start", "nvidia-persistenced"]:
@@ -203,11 +205,39 @@ def run():
         data = sys.stdin.read()
         target.write_text(data)
         sys.stdout.write(data)
-    elif name == "rm" and privileged and len(args) == 2 and args[0] == "-f":
-        target = inside(args[1])
-        if target != root / "etc/modules-load.d/nvdriver.conf":
-            raise RuntimeError("unexpected policy removal")
-        target.unlink(missing_ok=True)
+    elif name == "mkdir":
+        parents = False
+        targets = []
+        for a in args:
+            if a == "-p":
+                parents = True
+            elif a == "--" or a.startswith("-"):
+                continue
+            else:
+                targets.append(inside(a))
+        for target in targets:
+            if parents:
+                target.mkdir(parents=True, exist_ok=True)
+            else:
+                try:
+                    target.mkdir()
+                except FileExistsError:
+                    return 1
+    elif name == "mv":
+        targets = [inside(a) for a in args if not a.startswith("-") and a != "--"]
+        shutil.move(str(targets[0]), str(targets[1]))
+    elif name == "cp":
+        targets = [inside(a) for a in args if not a.startswith("-") and a != "--"]
+        shutil.copy2(str(targets[0]), str(targets[1]))
+    elif name == "chmod":
+        pass
+    elif name == "rm" and privileged:
+        targets = [inside(a) for a in args if not a.startswith("-") and a != "--"]
+        for target in targets:
+            if target.is_dir() and not target.is_symlink():
+                shutil.rmtree(target, ignore_errors=True)
+            else:
+                target.unlink(missing_ok=True)
     elif name == "depmod" and privileged and args == ["-a", "fixture-kernel"]:
         pass
     elif name == "udevadm" and privileged and args == ["control", "--reload-rules"]:
@@ -234,7 +264,7 @@ class InstallDeviceNodePreflightTests(unittest.TestCase):
         self.addCleanup(folder.cleanup)
         self.root = Path(folder.name).resolve()
         for name in ("bin", "tools", "kernel-open", "dev", "sys/module/nvidia_rs",
-                     "sys/bus/pci/devices", "proc", "etc", "lib", "usr/local/sbin", "var"):
+                     "sys/bus/pci/devices", "proc", "etc/udev/rules.d", "lib", "usr/local/sbin", "var"):
             (self.root / name).mkdir(parents=True, exist_ok=True)
         (self.root / "sys/module/nvidia_rs/srcversion").write_text("original-source\n")
         (self.root / "persistence-active").touch()
@@ -246,23 +276,29 @@ class InstallDeviceNodePreflightTests(unittest.TestCase):
         # empty PCI tree keeps the real helper on the no-Ada path.
         ada_helper = Path(__file__).resolve().parents[2] / "tools/stage_ad102_firmware.sh"
         shutil.copyfile(ada_helper, self.root / "tools" / ada_helper.name)
+        host_helper = Path(__file__).resolve().parents[2] / "tools/install_host_helpers.sh"
+        helper_src = host_helper.read_text()
+        for prefix in ("dev", "sys", "proc", "etc", "lib", "usr", "var", "run"):
+            helper_src = helper_src.replace("/" + prefix + "/", str(self.root / prefix) + "/")
+        (self.root / "tools" / host_helper.name).write_text(helper_src)
         packaging = self.root / "packaging/arch"
         packaging.mkdir(parents=True)
         (packaging / "62-nvdriver-dev.rules").write_text("# Fixture udev rule.\n")
         source = SOURCE.read_text()
-        for prefix in ("dev", "sys", "proc", "etc", "lib", "usr", "var"):
+        for prefix in ("dev", "sys", "proc", "etc", "lib", "usr", "var", "run"):
             source = source.replace("/" + prefix + "/", str(self.root / prefix) + "/")
+        source = source.replace(" /dev ", f" {self.root / 'dev'} ")
         self.script = self.root / "install.sh"
         self.script.write_text(source)
         stub = self.root / "command_stub.py"
         stub.write_text("#!" + sys.executable + "\n" + COMMAND_STUB)
         stub.chmod(0o700)
         for name in ("sudo", "uname", "make", "mokutil", "lsmod", "modinfo", "mountpoint", "systemctl",
-                     "bash", "sh", "umount", "rmmod", "install", "depmod", "tee", "udevadm", "modprobe", "rm"):
+                     "bash", "sh", "umount", "rmmod", "install", "depmod", "tee", "udevadm", "modprobe", "rm", "mkdir", "mv", "cp", "chmod"):
             (self.root / "bin" / name).symlink_to(stub)
         # These read-only commands inspect only the relocated source/fixture.
         # No host sudo, install, mount, module or service executable is on PATH.
-        for name in ("dirname", "readlink", "basename", "grep", "cat", "sed", "head", "ls"):
+        for name in ("dirname", "readlink", "basename", "grep", "cat", "sed", "head", "ls", "tr", "mktemp", "flock", "test", "sha256sum", "cmp", "cut", "awk", "ln"):
             executable = shutil.which(name)
             if executable is None:
                 self.skipTest("missing read utility: " + name)
@@ -360,6 +396,7 @@ class InstallDeviceNodePreflightTests(unittest.TestCase):
         self.assertLess(verify, restart)
 
     def test_binding_opt_out_skips_layout_and_bind(self):
+        (self.root / "persistence-active").unlink(missing_ok=True)
         marker = self.linked_caps()
         result = self.invoke(BIND_DEV_NODES="0", CONFIGURE_MODPROBE="0")
         self.assertEqual(result.returncode, 0, result)
@@ -426,6 +463,12 @@ class InstallDeviceNodePreflightTests(unittest.TestCase):
                          [["nvidia_rs", "uvm_sysfs_compat=1", "uvm_sysfs_compat=0", "runtime_engines=0"]])
 
     def test_host_phase_preserves_explicit_install_settings(self):
+        (self.root / "persistence-active").unlink(missing_ok=True)
+        drv = self.root / "sys/bus/pci/drivers/nvidia_rs"
+        drv.mkdir(parents=True, exist_ok=True)
+        dev = self.root / "sys/bus/pci/devices/0000:02:00.0"
+        dev.mkdir(parents=True, exist_ok=True)
+        (dev / "driver").symlink_to(drv)
         result = self.invoke(BIND_DEV_NODES="0", CONFIGURE_MODPROBE="0", CONFIGURE_UDEV="0",
                              MODPROBE_ARGS="runtime_engines=0 pci_target=0000:02:00.0")
         self.assertEqual(result.returncode, 0, result)
