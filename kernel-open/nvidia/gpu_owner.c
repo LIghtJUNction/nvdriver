@@ -17,7 +17,6 @@
 #include <linux/preempt.h>
 #include <linux/spinlock.h>
 #include <linux/pci.h>
-#include <linux/delay.h>
 #include <linux/fs.h>
 #include <linux/miscdevice.h>
 #include <linux/version.h>
@@ -652,7 +651,7 @@ void nv_rs_pmu_power_log(u32 gpu_id, u32 stage, u32 a, u32 b, u32 c)
 }
 static unsigned int force_pcie_gen = 0;
 module_param(force_pcie_gen, uint, 0644);
-MODULE_PARM_DESC(force_pcie_gen, "Opt-in PCIe link-speed override (0=untouched default, 2=Gen2 5GT/s, 3=Gen3 8GT/s, 4=Gen4 16GT/s, 5=Gen5 32GT/s, #168)");
+MODULE_PARM_DESC(force_pcie_gen, "Opt-in PCIe link-speed override (0=untouched default, 2=Gen2 5GT/s, 3=Gen3 8GT/s, 4=Gen4 16GT/s for CMP/P10x/legacy hosts, #168)");
 u32 nv_rs_force_pcie_gen(void) { return READ_ONCE(force_pcie_gen); }
 static char force_pcie_gen_map[256] = "";
 module_param_string(force_pcie_gen_map, force_pcie_gen_map, sizeof(force_pcie_gen_map), 0644);
@@ -671,177 +670,6 @@ size_t nv_rs_force_pcie_gen_map_copy(u8 *out, size_t cap)
     kernel_param_unlock(THIS_MODULE);
     return n;
 }
-/* Serialize link changes requested by this driver, including rollback. */
-static DEFINE_MUTEX(nv_rs_pcie_speed_lock);
-
-static u32 nv_rs_pcie_supported_speeds(struct pci_dev *pdev)
-{
-    u32 caps;
-    u32 max_gen;
-
-    if (pcie_capability_read_dword(pdev, PCI_EXP_LNKCAP2, &caps) || caps == U32_MAX)
-        return 0;
-    if (caps & PCI_EXP_LNKCAP2_SLS)
-        return caps & PCI_EXP_LNKCAP2_SLS;
-
-    /* Older PCIe capabilities only advertise the highest supported speed. */
-    if (pcie_capability_read_dword(pdev, PCI_EXP_LNKCAP, &caps) || caps == U32_MAX)
-        return 0;
-    max_gen = caps & PCI_EXP_LNKCAP_SLS;
-    return max_gen >= 1 && max_gen <= 2 ? GENMASK(max_gen, 1) : 0;
-}
-
-static int nv_rs_pcie_wait_link(struct pci_dev *port, u16 min_gen,
-                               u16 min_width, u16 *status)
-{
-    unsigned long deadline = jiffies + msecs_to_jiffies(1000);
-
-    do {
-        if (pcie_capability_read_word(port, PCI_EXP_LNKSTA, status) ||
-            *status == U16_MAX)
-            return -EIO;
-        if (!(*status & PCI_EXP_LNKSTA_LT) &&
-            (*status & PCI_EXP_LNKSTA_CLS) >= min_gen &&
-            (*status & PCI_EXP_LNKSTA_NLW) >= min_width)
-            return 0;
-        usleep_range(1000, 2000);
-    } while (time_before(jiffies, deadline));
-
-    return -ETIMEDOUT;
-}
-
-static int nv_rs_pcie_retrain(struct pci_dev *port)
-{
-    int ret = pcie_capability_set_word(port, PCI_EXP_LNKCTL, PCI_EXP_LNKCTL_RL);
-
-    if (!ret && port->clear_retrain_link)
-        ret = pcie_capability_clear_word(port, PCI_EXP_LNKCTL, PCI_EXP_LNKCTL_RL);
-    return ret ? pcibios_err_to_errno(ret) : 0;
-}
-
-static int nv_rs_pcie_set_target(struct pci_dev *port, u16 target)
-{
-    u16 control;
-    int ret;
-
-    ret = pcie_capability_clear_and_set_word(port, PCI_EXP_LNKCTL2,
-                                             PCI_EXP_LNKCTL2_TLS, target);
-    if (ret)
-        return pcibios_err_to_errno(ret);
-    if (pcie_capability_read_word(port, PCI_EXP_LNKCTL2, &control) ||
-        control == U16_MAX || (control & PCI_EXP_LNKCTL2_TLS) != target)
-        return -EIO;
-    return 0;
-}
-
-int nv_rs_pci_raise_link_speed(struct nv_rs_pci *pci, u32 requested)
-{
-    struct device *device = pci ? nv_rs_pci_device(pci) : NULL;
-    struct pci_dev *pdev, *port;
-    u32 port_speeds, gpu_speeds, speeds;
-    u16 original, before = 0, after = 0, target, width, current_gen, status;
-    int ret, restore = 0;
-
-    if (!device || requested < 2 || requested > 5)
-        return 0;
-    pdev = to_pci_dev(device);
-    port = pci_upstream_bridge(pdev);
-    if (!port || !pci_is_pcie(pdev) || !pci_is_pcie(port) ||
-        pci_physfn(pdev) != pdev || (pcie_caps_reg(port) & PCI_EXP_FLAGS_VERS) < 2) {
-        pci_info(pdev, "PCIe Gen%u request skipped: no usable PCIe upstream port\n", requested);
-        return 0;
-    }
-    if (pci_pcie_type(port) != PCI_EXP_TYPE_ROOT_PORT &&
-        pci_pcie_type(port) != PCI_EXP_TYPE_DOWNSTREAM) {
-        pci_info(pdev, "PCIe Gen%u request skipped: upstream port type %#x\n",
-                 requested, pci_pcie_type(port));
-        return 0;
-    }
-
-    mutex_lock(&nv_rs_pcie_speed_lock);
-    port_speeds = nv_rs_pcie_supported_speeds(port);
-    gpu_speeds = nv_rs_pcie_supported_speeds(pdev);
-    speeds = port_speeds & gpu_speeds & GENMASK(requested, 1);
-    if (!speeds) {
-        pci_warn(pdev, "PCIe Gen%u request skipped: upstream speeds %#x, GPU speeds %#x\n",
-                 requested, port_speeds, gpu_speeds);
-        goto out;
-    }
-    target = fls(speeds) - 1;
-    ret = nv_rs_pcie_wait_link(port, 1, 1 << PCI_EXP_LNKSTA_NLW_SHIFT, &before);
-    if (ret) {
-        pci_warn(pdev, "PCIe Gen%u request skipped: initial link not ready (%d, status %#06x)\n",
-                 target, ret, before);
-        goto out;
-    }
-    if (pcie_capability_read_word(port, PCI_EXP_LNKCTL2, &original) ||
-        original == U16_MAX) {
-        pci_warn(pdev, "PCIe Gen%u request skipped: upstream target is unreadable\n", target);
-        goto out;
-    }
-
-    width = before & PCI_EXP_LNKSTA_NLW;
-    current_gen = before & PCI_EXP_LNKSTA_CLS;
-    original &= PCI_EXP_LNKCTL2_TLS;
-    pci_info(pdev, "PCIe Gen%u request: upstream %s negotiated Gen%u x%u, target Gen%u, selected Gen%u\n",
-             requested, pci_name(port), current_gen, width >> PCI_EXP_LNKSTA_NLW_SHIFT,
-             original, target);
-    if (target < 2 || current_gen > target ||
-        (current_gen == target && original >= target))
-        goto out;
-
-    if (original != target) {
-        ret = nv_rs_pcie_set_target(port, target);
-        if (ret) {
-            restore = nv_rs_pcie_set_target(port, original);
-            pci_warn(pdev, "PCIe Gen%u upstream target update not confirmed (%d), restore status %d\n",
-                     target, ret, restore);
-            goto out;
-        }
-    }
-    if (current_gen == target) {
-        /* Firmware can train fast before leaving a lower target in LNKCTL2. */
-        ret = nv_rs_pcie_wait_link(port, target, width, &after);
-        if (!ret) {
-            pci_info(pdev, "PCIe upstream target raised to Gen%u on the existing x%u link\n",
-                     target, width >> PCI_EXP_LNKSTA_NLW_SHIFT);
-            goto out;
-        }
-        goto restore_target;
-    }
-
-    /* Training may have started while the target was being changed. */
-    ret = nv_rs_pcie_wait_link(port, 1, width, &status);
-    if (!ret)
-        ret = nv_rs_pcie_retrain(port);
-    if (!ret)
-        ret = nv_rs_pcie_wait_link(port, target, width, &after);
-    if (!ret) {
-        pci_info(pdev, "PCIe link raised from Gen%u x%u to Gen%u x%u\n",
-                 before & PCI_EXP_LNKSTA_CLS,
-                 width >> PCI_EXP_LNKSTA_NLW_SHIFT,
-                 after & PCI_EXP_LNKSTA_CLS,
-                 (after & PCI_EXP_LNKSTA_NLW) >> PCI_EXP_LNKSTA_NLW_SHIFT);
-        goto out;
-    }
-
-restore_target:
-    restore = nv_rs_pcie_set_target(port, original);
-    if (!restore) {
-        restore = nv_rs_pcie_wait_link(port, 0, 0, &status);
-        if (!restore)
-            restore = nv_rs_pcie_retrain(port);
-        if (!restore)
-            restore = nv_rs_pcie_wait_link(port, before & PCI_EXP_LNKSTA_CLS,
-                                          width, &status);
-    }
-    pci_warn(pdev, "PCIe Gen%u training failed (%d, link status %#06x), restore status %d\n",
-             target, ret, after, restore);
-out:
-    mutex_unlock(&nv_rs_pcie_speed_lock);
-    return restore;
-}
-
 u32 nv_rs_pci_upstream_max_gen(struct nv_rs_pci *pci)
 {
     struct device *device = pci ? nv_rs_pci_device(pci) : NULL;
