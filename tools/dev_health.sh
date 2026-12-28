@@ -10,7 +10,11 @@
 # Exit 0 = healthy, 1 = stop all GPU work and report to the user, 2 = usage.
 # Exit 4 = post probe failed with missing device nodes (not a timeout).
 set -u
-ROOT=$(CDPATH= cd -- "$(dirname -- "$0")/.." && pwd)
+if [ "$#" -gt 1 ]; then
+    echo "usage: $0 [pre|post]" >&2
+    exit 2
+fi
+ROOT=$(CDPATH='' cd -- "$(dirname -- "$0")/.." && pwd)
 MODE=${1:-pre}
 case "$MODE:$#" in
     pre:0|pre:1|post:1) ;;
