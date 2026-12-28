@@ -20,6 +20,7 @@ typedef struct { bool held; } spinlock_t; typedef struct { int d; } wait_queue_h
 struct mutex { bool held; int w; }; struct completion { unsigned done; int w; };
 struct delayed_work { int d; }; struct miscdevice { int d; }; struct nv_rs_gpu_key { int d; };
 struct nv_rs_pci { int id; }; struct task_struct { int id; };
+enum nv_rs_gpu_open_mode { NV_RS_GPU_OPEN_RMAPI, NV_RS_GPU_OPEN_INVENTORY, NV_RS_GPU_OPEN_STANDALONE };
 /*STRUCT*/
 #define READ_ONCE(x) __atomic_load_n(&(x), __ATOMIC_RELAXED)
 #define WRITE_ONCE(x, v) __atomic_store_n(&(x), (v), __ATOMIC_RELAXED)

@@ -691,6 +691,10 @@ void nv_rs_rmapi_node_unlock(void)
     mock_rmapi_lock_depth = 0;
 }
 
+int nv_rs_rmapi_dmabuf_admit(struct pci_dev *pdev) { (void)pdev; return 0; }
+int nv_rs_rmapi_external_get(struct pci_dev *pdev) { (void)pdev; return 0; }
+void nv_rs_rmapi_external_put(struct pci_dev *pdev) { (void)pdev; }
+
 /* ---------------- PCI & PM mocks ---------------- */
 
 static int mock_pm_get_rc = 1;

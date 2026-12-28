@@ -197,6 +197,8 @@ MOCK_SCHED_H = r"""
 #include <linux/fs.h>
 struct task_struct {
     struct fs_struct *fs;
+    struct task_struct *group_leader;
+    u64 start_boottime;
     u32 tgid;
 };
 extern struct task_struct init_task;
@@ -1300,6 +1302,28 @@ def _write_mock_headers(inc_dir: Path) -> None:
         "linux/ktime.h": MOCK_EMPTY_H,
         "linux/mm.h": MOCK_EMPTY_H,
         "linux/sched.h": MOCK_SCHED_H,
+            "linux/pid_namespace.h": (
+                "#ifndef _MOCK_LINUX_PID_NAMESPACE_H\n"
+                "#define _MOCK_LINUX_PID_NAMESPACE_H\n"
+                "#include <linux/types.h>\n"
+                "#include <linux/sched.h>\n"
+                "struct pid_namespace { int dummy; };\n"
+                "struct pid { u32 nr; };\n"
+                "enum pid_type { PIDTYPE_PID, PIDTYPE_TGID };\n"
+                "static struct pid_namespace init_pid_ns;\n"
+                "static inline struct pid *find_pid_ns(int nr, struct pid_namespace *ns) { (void)nr; (void)ns; return NULL; }\n"
+                "static inline struct task_struct *pid_task(struct pid *pid, enum pid_type type) { (void)pid; (void)type; return NULL; }\n"
+                "static inline struct pid_namespace *task_active_pid_ns(struct task_struct *t) { (void)t; return &init_pid_ns; }\n"
+                "static inline u32 pid_nr_ns(struct pid *pid, struct pid_namespace *ns) { (void)ns; return pid ? pid->nr : 0; }\n"
+                "#endif\n"
+            ),
+            "linux/rcupdate.h": (
+                "#ifndef _MOCK_LINUX_RCUPDATE_H\n"
+                "#define _MOCK_LINUX_RCUPDATE_H\n"
+                "static inline void rcu_read_lock(void) {}\n"
+                "static inline void rcu_read_unlock(void) {}\n"
+                "#endif\n"
+            ),
         "linux/sched/task.h": MOCK_EMPTY_H,
         "linux/utsname.h": MOCK_UTSNAME_H,
         "linux/delay.h": MOCK_DELAY_H,

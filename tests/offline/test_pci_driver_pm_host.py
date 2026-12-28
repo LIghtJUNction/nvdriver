@@ -36,7 +36,9 @@ PCI_DRIVER_C = ROOT / "kernel-open" / "nvidia" / "pci_driver.c"
 NVIDIA_INC = ROOT / "kernel-open" / "nvidia"
 
 sys.path.insert(0, str(ROOT / "tests" / "vm"))
+sys.path.insert(0, str(ROOT / "tests" / "offline"))
 from cc_helper import cc_cmd, run_probe  # noqa: E402
+from pci_driver_param_mocks import MOCK_CTYPE_H, MOCK_KERNEL_H, MOCK_PARAM_CB  # noqa: E402
 
 MOCK_TYPES_H = """\
 #ifndef _MOCK_LINUX_TYPES_H
@@ -191,6 +193,7 @@ MOCK_MODULE_H = """\
     void *mock_param_##name(void) { return &(name); }
 #define MODULE_PARM_DESC(name, desc) \
     static const char __mock_desc_##name[] __attribute__((unused)) = (desc)
+""" + MOCK_PARAM_CB + """\
 #endif
 """
 
@@ -336,9 +339,11 @@ struct pci_error_handlers {
     pci_ers_result_t (*slot_reset)(struct pci_dev *dev);
     void (*resume)(struct pci_dev *dev);
 };
+struct attribute_group;
 struct pci_driver {
     const char *name;
     const struct pci_device_id *id_table;
+    const struct attribute_group **dev_groups;
     int (*probe)(struct pci_dev *dev, const struct pci_device_id *id);
     void (*remove)(struct pci_dev *dev);
     int (*sriov_configure)(struct pci_dev *dev, int num_vfs);
@@ -441,6 +446,7 @@ HARNESS_C = r"""
 #include <string.h>
 
 #include <linux/list.h>
+#include <linux/module.h>
 #include <linux/pci.h>
 #include <linux/pm.h>
 #include <linux/pm_runtime.h>
@@ -466,6 +472,7 @@ extern void *mock_param_rtd3_enable(void);
 extern void *mock_param_rtd3_delay_ms(void);
 extern void *mock_param_s2idle_keep_gpu(void);
 extern void *mock_param_sleep_save_vram(void);
+extern int mock_param_set_sleep_save_vram(const char *val);
 extern void *mock_param_pci_target(void);
 
 struct nv_rs_pci {
@@ -599,6 +606,7 @@ struct mock_state {
     bool sleep_end_ok;
     int sleep_reserve_calls;
     bool sleep_reserve_last;
+    bool sleep_outgrown;
     int sleep_save_calls;
     int sleep_save_ret;
     bool sleep_save_last_hibernate;
@@ -654,7 +662,7 @@ static void reset_mock(void)
     *(bool *)mock_param_rtd3_enable() = false;
     *(unsigned int *)mock_param_rtd3_delay_ms() = 500;
     *(int *)mock_param_s2idle_keep_gpu() = 0;
-    *(bool *)mock_param_sleep_save_vram() = false;
+    *(int *)mock_param_sleep_save_vram() = 0;
     pm_suspend_target_state = PM_SUSPEND_ON;
 }
 
@@ -867,7 +875,7 @@ int nv_rs_gpu_owner_create(struct nv_rs_pci *pci, const struct nv_rs_probe_info 
     return 0;
 }
 void nv_rs_gpu_owner_remove(struct nv_rs_gpu_owner *owner) { (void)owner; }
-int nv_rs_gpu_owner_register_open(struct nv_rs_gpu_owner *owner) { (void)owner; return 0; }
+int nv_rs_gpu_owner_register_open(struct nv_rs_gpu_owner *owner, enum nv_rs_gpu_open_mode mode) { (void)owner; (void)mode; return 0; }
 void nv_rs_gpu_owner_unregister_open(struct nv_rs_gpu_owner *owner) { (void)owner; }
 void *nv_rs_gpu_owner_state(struct nv_rs_gpu_owner *owner) { return &owner->gpu_state_token; }
 struct nv_rs_pci *nv_rs_gpu_owner_pci_get(struct nv_rs_gpu_owner *owner) {
@@ -942,7 +950,12 @@ int nv_rs_rmapi_node_gpu_runtime(struct pci_dev *pdev, struct nv_rs_gpu_owner *o
     (void)pdev; (void)owner;
     return 0;
 }
-void nv_rs_rmapi_node_gpu_remove(struct pci_dev *pdev) { (void)pdev; }
+const struct attribute_group *nv_rs_rmapi_device_groups[] = { NULL };
+void nv_rs_gpu_owner_runtime_cleanup_complete(struct nv_rs_gpu_owner *owner) { (void)owner; }
+int nv_rs_rmapi_owner_open_begin(struct nv_rs_gpu_owner *owner) { (void)owner; return 0; }
+void nv_rs_rmapi_owner_open_end(int minor) { (void)minor; }
+void nv_rs_rmapi_node_retain_removed_gpu(struct pci_dev *pdev) { (void)pdev; }
+int nv_rs_rmapi_node_gpu_remove(struct pci_dev *pdev) { (void)pdev; return 0; }
 void nv_rs_rmapi_node_release_power_slot(u32 gpu_id) { (void)gpu_id; }
 void nv_rs_rmapi_set_rtd3_enabled(u32 gpu_id, bool enabled) {
     (void)gpu_id;
@@ -1056,6 +1069,8 @@ void nv_rs_ga10x_sleep_perf_boosts(u32 gpu_id, bool asleep) {
 }
 bool nv_rs_ga10x_sleep_quiesce(u32 gpu_id) { (void)gpu_id; return M.sleep_quiesce_ok; }
 bool nv_rs_ga10x_sleep_supported(u32 gpu_id) { (void)gpu_id; return M.sleep_supported; }
+bool nv_rs_ga10x_sleep_outgrown(u32 gpu_id) { (void)gpu_id; return M.sleep_outgrown; }
+int param_get_int(char *buffer, const struct kernel_param *kp) { (void)buffer; (void)kp; return 0; }
 bool nv_rs_ga10x_sleep_end(u32 gpu_id) { (void)gpu_id; return M.sleep_end_ok; }
 void nv_rs_ga10x_sleep_reserve(u32 gpu_id, bool reserve) {
     (void)gpu_id;
@@ -1334,6 +1349,57 @@ static void test_s2idle_keep_gpu(void)
     assert(M.gate_open_calls == 1);
 }
 
+/* 0, 1 and 2, the letters of a bool and the bare name; any other number is refused and changes nothing. */
+static void test_sleep_save_vram_param(void)
+{
+    static const struct { const char *val; int mode; } taken[] = {
+        { "0", 0 }, { "1", 1 }, { "2", 2 }, { "2\n", 2 }, { "N", 0 }, { "Y", 1 }, { "off", 0 }, { NULL, 1 },
+    };
+    static const char *const refused[] = { "3", "02", "10", "x", "" };
+    int *mode = mock_param_sleep_save_vram();
+
+    reset_mock();
+    for (size_t i = 0; i < ARRAY_SIZE(taken); i++) {
+        *mode = -1;
+        assert(mock_param_set_sleep_save_vram(taken[i].val) == 0);
+        assert(*mode == taken[i].mode);
+    }
+    *mode = 1;
+    for (size_t i = 0; i < ARRAY_SIZE(refused); i++) {
+        assert(mock_param_set_sleep_save_vram(refused[i]) == -EINVAL);
+        assert(*mode == 1);
+    }
+}
+
+/* Before a sleep: 1 saves a GPU only for a CUDA program, 2 any GPU, each once in the two passes; and a GPU whose
+ * programs outgrew the reserved memory refuses the sleep. */
+static void test_sleep_save_vram_modes(void)
+{
+    struct pci_dev pdev;
+    struct pci_bus bus;
+    const struct dev_pm_ops *pm = M.registered_drv->driver.pm;
+
+    for (int mode = 1; mode <= 2; mode++) {
+        for (int in_use = 0; in_use <= 1; in_use++) {
+            reset_mock();
+            init_test_pdev(&pdev, &bus);
+            pci_set_drvdata(&pdev, &M.owner_obj);
+            M.iter_dev = &pdev;
+            *(int *)mock_param_sleep_save_vram() = mode;
+            M.uvm_in_use = in_use;
+            assert(M.registered_pm_nb->notifier_call(M.registered_pm_nb, PM_SUSPEND_PREPARE, NULL) == NOTIFY_OK);
+            assert(M.sleep_reserve_calls == (mode == 2 || in_use));
+        }
+    }
+
+    reset_mock();
+    init_test_pdev(&pdev, &bus);
+    pci_set_drvdata(&pdev, &M.owner_obj);
+    *(int *)mock_param_sleep_save_vram() = 2;
+    M.sleep_outgrown = true;
+    assert(pm->prepare(&pdev.dev) == -EBUSY);
+}
+
 static void test_sleep_save_vram_and_hibernate(void)
 {
     struct pci_dev pdev;
@@ -1345,7 +1411,7 @@ static void test_sleep_save_vram_and_hibernate(void)
     init_test_pdev(&pdev, &bus);
     pci_set_drvdata(&pdev, &M.owner_obj);
     M.iter_dev = &pdev;
-    *(bool *)mock_param_sleep_save_vram() = true;
+    *(int *)mock_param_sleep_save_vram() = 1;
     M.uvm_in_use = true;
     M.sleep_quiesce_ok = false;
 
@@ -1357,7 +1423,7 @@ static void test_sleep_save_vram_and_hibernate(void)
     reset_mock();
     init_test_pdev(&pdev, &bus);
     pci_set_drvdata(&pdev, &M.owner_obj);
-    *(bool *)mock_param_sleep_save_vram() = true;
+    *(int *)mock_param_sleep_save_vram() = 1;
     M.uvm_in_use = true;
     M.dmabuf_live = true;
     assert(pm->prepare(&pdev.dev) == 1);
@@ -1370,7 +1436,7 @@ static void test_sleep_save_vram_and_hibernate(void)
     init_test_pdev(&pdev, &bus);
     pci_set_drvdata(&pdev, &M.owner_obj);
     M.iter_dev = &pdev;
-    *(bool *)mock_param_sleep_save_vram() = true;
+    *(int *)mock_param_sleep_save_vram() = 1;
     M.uvm_in_use = true;
 
     assert(M.registered_pm_nb->notifier_call(M.registered_pm_nb, PM_HIBERNATION_PREPARE, NULL) == NOTIFY_OK);
@@ -1403,7 +1469,7 @@ static void test_sleep_save_vram_and_hibernate(void)
     init_test_pdev(&pdev, &bus);
     pci_set_drvdata(&pdev, &M.owner_obj);
     M.iter_dev = &pdev;
-    *(bool *)mock_param_sleep_save_vram() = true;
+    *(int *)mock_param_sleep_save_vram() = 1;
     M.uvm_in_use = true;
     assert(pm->prepare(&pdev.dev) == 1);
     assert(pm->suspend(&pdev.dev) == 0);
@@ -1436,7 +1502,7 @@ static void test_sleep_save_vram_and_hibernate(void)
     reset_mock();
     init_test_pdev(&pdev, &bus);
     pci_set_drvdata(&pdev, &M.owner_obj);
-    *(bool *)mock_param_sleep_save_vram() = true;
+    *(int *)mock_param_sleep_save_vram() = 1;
     M.uvm_in_use = true;
     assert(pm->prepare(&pdev.dev) == 1);
     assert(pm->suspend(&pdev.dev) == 0);
@@ -1532,6 +1598,8 @@ int main(void)
     test_pmops_prepare();
     test_system_suspend_resume_and_errors();
     test_s2idle_keep_gpu();
+    test_sleep_save_vram_param();
+    test_sleep_save_vram_modes();
     test_sleep_save_vram_and_hibernate();
     test_runtime_pm_suspend_resume();
 
@@ -1562,6 +1630,8 @@ class PciDriverPmHostTests(unittest.TestCase):
                 "slab.h": MOCK_SLAB_H,
                 "string.h": MOCK_STRING_H,
                 "module.h": MOCK_MODULE_H,
+                "ctype.h": MOCK_CTYPE_H,
+                "kernel.h": MOCK_KERNEL_H,
                 "pm.h": MOCK_PM_H,
                 "pm_runtime.h": MOCK_PM_RUNTIME_H,
                 "power_supply.h": MOCK_POWER_SUPPLY_H,

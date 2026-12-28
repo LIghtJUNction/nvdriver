@@ -94,6 +94,9 @@ static inline bool is_power_of_2(unsigned long long n) { return n != 0 && (n & (
 #define PAGE_SHIFT 12
 #define PAGE_SIZE (1UL << PAGE_SHIFT)
 #define GFP_KERNEL 0u
+#define __GFP_NORETRY 0u
+#define __GFP_NOWARN 0u
+#define min_t(type, x, y) ({ type __x = (x); type __y = (y); __x < __y ? __x : __y; })
 #endif
 """,
     "linux/slab.h": r"""
@@ -103,6 +106,8 @@ static inline bool is_power_of_2(unsigned long long n) { return n != 0 && (n & (
 #include <linux/types.h>
 void *kzalloc(size_t size, gfp_t flags);
 void kfree(const void *ptr);
+static inline void *kvzalloc(size_t size, gfp_t flags) { return kzalloc(size, flags); }
+static inline void kvfree(const void *ptr) { kfree(ptr); }
 #endif
 """,
     "linux/device.h": r"""

@@ -716,7 +716,6 @@ class DeferredRemoveTest(unittest.TestCase):
                 define(source, "NV_RS_UVM_REGISTER_GPU"),
                 define(source, "NV_RS_UVM_INITIALIZE"),
                 define(source, "NV_RS_UVM_MM_INITIALIZE"),
-                define(source, "NV_RS_WARN_NOTHING_TO_DO"),
                 define(source, "NV_RS_UVM_EXPORT_DMABUF"),
                 define(source, "NV_RS_UVM_MIGRATE"),
                 define(source, "NV_RS_UVM_PAGEABLE_MIGRATE_CPU"),

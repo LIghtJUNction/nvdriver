@@ -89,8 +89,9 @@ pub const VALID_PIN_TELEMETRY: u32 = 1 << 13;
 /// Not a channel: the provider measures the limits (`TEMP_MAX`, `TEMP_CRIT`, `POWER_CAP`) at every poll, so a limit
 /// bit it leaves out means there is no current value (the adapter then stops serving it) rather than "unchanged".
 pub const VALID_LIMITS_LIVE: u32 = 1 << 14;
-/// Not a channel: the oldest of the sample's values was measured at [`HwmonSample::source_time_ms`] and the source
-/// serves none of them after [`HwmonSample::source_deadline_ms`], both on `CLOCK_MONOTONIC` (`ktime_get_ns`, the clock
+/// Not a channel: live values were measured no earlier than [`HwmonSample::source_time_ms`] and expire at
+/// [`HwmonSample::source_deadline_ms`]. Static limits and pins keep their own lifetimes.
+/// Both timestamps use `CLOCK_MONOTONIC` (`ktime_get_ns`, the clock
 /// of `nv_rs_clock_monotonic_ns`) in milliseconds, truncated to 32 bits; the adapter dates them from their measurement,
 /// not from its copy, and stops serving them at the earlier of its own age bound and the source's deadline. Absolute
 /// times, so a delay between the poll and the adapter's copy does not extend their life.
@@ -125,10 +126,10 @@ pub struct HwmonSample {
     /// Elapsed milliseconds between pin/rail acquisition and sample publication (`0` = now).
     /// Allows `hwmon_adapter.c` to enforce the 2-second TTL from acquisition rather than publication.
     pub pin_acq_age_ms: u32,
-    /// With [`VALID_SOURCE_AGE`]: when the oldest of the sample's values was measured (`CLOCK_MONOTONIC`, ms, the low
+    /// With [`VALID_SOURCE_AGE`]: earliest possible live measurement (`CLOCK_MONOTONIC`, ms, the low
     /// 32 bits: [`monotonic_ms`]).
     pub source_time_ms: u32,
-    /// With [`VALID_SOURCE_AGE`]: the time after which the source serves none of the sample's values
+    /// With [`VALID_SOURCE_AGE`]: the expiry time of the dated fields
     /// (`CLOCK_MONOTONIC`, ms, the low 32 bits). The adapter compares both with its clock modulo 2^32.
     pub source_deadline_ms: u32,
 }
@@ -140,6 +141,14 @@ pub const fn monotonic_ms(ns: u64) -> u32 {
 }
 
 impl HwmonSample {
+    /// Date live fields from the oldest measurement, including time spent
+    /// waiting for later fields and handing the sample to the adapter.
+    pub fn set_source_age(&mut self, measured_ns: u64, max_age_ns: u64) {
+        self.valid_mask |= VALID_SOURCE_AGE;
+        self.source_time_ms = monotonic_ms(measured_ns);
+        self.source_deadline_ms = monotonic_ms(measured_ns.saturating_add(max_age_ns));
+    }
+
     /// Builds a field-masked snapshot containing ONLY measurements that actually
     /// arrived from a live poll. Unavailable (`None`) fields keep their `valid_mask`
     /// bit cleared so `/sys/class/hwmon` returns `-ENODATA` instead of publishing
@@ -389,24 +398,20 @@ pub fn encode_thermal_channel_status_req(buf: &mut [u8], ch: u8) -> bool {
     encode_thermal_channel_status_mask_req(buf, 1u32 << ch)
 }
 
+// Discovery identifies the sensor, but only slots selected by this status
+// reply can refresh a reading. Without a preferred slot use the first set bit.
+fn selected_status_slot(buf: &[u8], preferred: Option<u8>) -> Option<usize> {
+    let mask = rd32(buf, 0x04)?;
+    let idx = preferred.unwrap_or_else(|| mask.trailing_zeros() as u8);
+    super::gv100_pmu_tables::e32_contains(mask, idx).then_some(usize::from(idx))
+}
+
 /// Decodes GPU temperature in millidegrees Celsius from a `0x2080_853b` reply.
 pub fn decode_thermal_channel_status(buf: &[u8], ch: Option<u8>) -> Option<i32> {
     if buf.len() < 0x28 + 0x38 {
         return None;
     }
-    let mask = rd32(buf, 0x04)?;
-    let idx = match ch {
-        Some(c) => {
-            if c < 32 && (mask == 0 || (mask & (1u32 << c)) != 0) {
-                c as usize
-            } else {
-                return None;
-            }
-        }
-        None if mask != 0 => mask.trailing_zeros() as usize,
-        None => return None,
-    };
-    let base = 0x28 + idx * 0x38;
+    let base = 0x28 + selected_status_slot(buf, ch)? * 0x38;
     temp_millic(rd32(buf, base + 4)? as i32)
 }
 
@@ -906,9 +911,7 @@ pub fn sample_from_rusd(
         clock.served(at);
     }
     if let Some(measured) = clock.earliest_ns {
-        s.valid_mask |= VALID_SOURCE_AGE;
-        s.source_time_ms = monotonic_ms(measured);
-        s.source_deadline_ms = monotonic_ms(measured.saturating_add(max_age_ns));
+        s.set_source_age(measured, max_age_ns);
     }
     s
 }
@@ -948,18 +951,7 @@ pub fn decode_volt_rails_status_mv(buf: &[u8], rail_idx: Option<u8>) -> Option<u
     if buf.len() < LEN_VOLT_RAILS_GET_STATUS {
         return None;
     }
-    let mask = rd32(buf, 0x04).unwrap_or(0);
-    let idx = match rail_idx {
-        Some(c) => {
-            if c < 32 && (mask == 0 || (mask & (1u32 << c)) != 0) {
-                c as usize
-            } else {
-                return None;
-            }
-        }
-        None if mask != 0 => mask.trailing_zeros() as usize,
-        None => return None,
-    };
+    let idx = selected_status_slot(buf, rail_idx)?;
     let uv = rd32(buf, 0x24 + idx * 0x64)?;
     if (100_000..=2_500_000).contains(&uv) {
         Some(uv / 1000)
@@ -1096,7 +1088,9 @@ pub fn mirror_control_reply_with_rails(
                 return true;
             }
         }
-        CMD_VOLT_RAILS_GET_STATUS => {
+        // GET_STATUS can select any subset of rails. Only GET_INFO identifies
+        // which rail supplies in0_input, just as in the polling path.
+        CMD_VOLT_RAILS_GET_STATUS if primary_volt_rail.is_some() => {
             if let Some(mv) = decode_volt_rails_status_mv(params, primary_volt_rail) {
                 out.volt_mv = mv;
                 out.valid_mask |= VALID_VOLT;
@@ -1228,6 +1222,44 @@ mod tests {
         assert_eq!(ev[0], 0x0d);
         wr32(&mut ev, 0x04, 87 << 8);
         assert_eq!(decode_thermal_event_temp(&ev), Some(87_000));
+    }
+
+    #[test]
+    fn thermal_status_only_reports_selected_channels() {
+        // Seed every slot used by the TU102 and AD102 layouts, then vary only
+        // the reply mask so unselected slots still contain plausible readings.
+        let mut status = [0u8; LEN_THERMAL_CHANNEL_GET_STATUS];
+        assert!(encode_thermal_channel_status_mask_req(&mut status, 0x83));
+        assert_eq!(
+            crate::rmapi::nvml_ctrl::thermal_channel_status(42, &mut status),
+            nv_rs_abi::NvStatus::OK
+        );
+        for (vram_junc, memory_bit) in [(None, 0), (Some(7), VALID_TEMP_MEM)] {
+            let map = ThermalChannelMap {
+                gpu_edge: Some(0),
+                gpu_hotspot: Some(1),
+                vram_junc,
+            };
+            for (mask, expected) in [
+                (0, 0),
+                (1, VALID_TEMP),
+                (2, VALID_TEMP_HOTSPOT),
+                (0x80, memory_bit),
+                (0x83, VALID_TEMP | VALID_TEMP_HOTSPOT | memory_bit),
+            ] {
+                wr32(&mut status, 4, mask);
+                let mut sample = HwmonSample::default().with_pstate(8);
+                let hit = mirror_control_reply_with_channels(
+                    CMD_THERMAL_CHANNEL_GET_STATUS,
+                    &status,
+                    map,
+                    None,
+                    &mut sample,
+                );
+                assert_eq!(sample.valid_mask, VALID_PSTATE | expected, "mask {mask:#x}");
+                assert_eq!(hit, expected != 0);
+            }
+        }
     }
 
     #[test]
@@ -1771,30 +1803,72 @@ mod tests {
         let mut info = vec![0u8; LEN_VOLT_RAILS_GET_INFO];
         wr32(&mut info, 0x00, 0xff);
         wr32(&mut info, 0x04, 0b11);
-        info[0x3f + 0x44] = VOLT_RAIL_DOMAIN_LOGIC;
-        assert_eq!(parse_volt_rails_info(&info), Some((0b11, 1)));
-
         let mut st = vec![0u8; LEN_VOLT_RAILS_GET_STATUS];
         assert!(encode_volt_rails_status_req(&mut st, 0b11));
+        wr32(&mut st, 0x24, 700_000);
         wr32(&mut st, 0x24 + 0x64, 670_000);
-        assert_eq!(decode_volt_rails_status_mv(&st, Some(1)), Some(670));
 
-        let mut sample = HwmonSample::default();
-        assert!(mirror_control_reply_with_volt(
+        // Before GET_INFO, the first selected rail is readable but its domain is unknown.
+        assert_eq!(decode_volt_rails_status_mv(&st, None), Some(700));
+        let before = HwmonSample::default().with_pstate(8);
+        let mut sample = before;
+        assert!(!mirror_control_reply_with_volt(
             CMD_VOLT_RAILS_GET_STATUS,
             &st,
             Some(0),
-            Some(1),
+            None,
             &mut sample,
         ));
-        assert_eq!(sample.volt_mv, 670);
-        assert_ne!(sample.valid_mask & VALID_VOLT, 0);
+        assert_eq!(sample, before);
+
+        // GET_INFO prefers the logic rail, falling back to its lowest rail if unlabelled.
+        for (domain, expected_idx, mv) in [(VOLT_RAIL_DOMAIN_LOGIC, 1, 670), (0, 0, 700)] {
+            info[0x3f + 0x44] = domain;
+            let (mask, primary) = parse_volt_rails_info(&info).unwrap();
+            assert_eq!((mask, primary), (0b11, expected_idx));
+            assert_eq!(decode_volt_rails_status_mv(&st, Some(primary)), Some(mv));
+            assert!(mirror_control_reply_with_volt(
+                CMD_VOLT_RAILS_GET_STATUS,
+                &st,
+                Some(0),
+                Some(primary),
+                &mut sample,
+            ));
+            assert_eq!(sample, before.with_volt_uv(mv * 1000));
+        }
 
         // Out-of-range / zero voltage is rejected safely.
         wr32(&mut st, 0x24 + 0x64, 0);
         assert_eq!(decode_volt_rails_status_mv(&st, Some(1)), None);
         wr32(&mut st, 0x24 + 0x64, 5_000_000);
         assert_eq!(decode_volt_rails_status_mv(&st, Some(1)), None);
+    }
+
+    #[test]
+    fn volt_status_requires_selected_rail() {
+        // A plausible value can remain in a slot omitted from this reply.
+        let mut status = [0u8; LEN_VOLT_RAILS_GET_STATUS];
+        assert!(encode_volt_rails_status_req(&mut status, 1 << 31));
+        wr32(&mut status, 0x24, 700_000);
+        wr32(&mut status, 0x24 + 31 * 0x64, 825_000);
+        assert_eq!(decode_volt_rails_status_mv(&status, Some(31)), Some(825));
+        assert_eq!(decode_volt_rails_status_mv(&status, None), Some(825));
+        assert_eq!(decode_volt_rails_status_mv(&status, Some(32)), None);
+
+        let before = HwmonSample::default().with_pstate(8);
+        for (mask, fallback) in [(1, Some(700)), (0, None)] {
+            wr32(&mut status, 4, mask);
+            assert_eq!(decode_volt_rails_status_mv(&status, None), fallback);
+            let mut sample = before;
+            assert!(!mirror_control_reply_with_volt(
+                CMD_VOLT_RAILS_GET_STATUS,
+                &status,
+                None,
+                Some(31),
+                &mut sample,
+            ));
+            assert_eq!(sample, before);
+        }
     }
 
     #[test]

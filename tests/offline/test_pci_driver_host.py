@@ -33,7 +33,9 @@ import unittest
 
 ROOT = Path(__file__).resolve().parents[2]
 sys.path.insert(0, str(ROOT / "tests/vm"))
+sys.path.insert(0, str(ROOT / "tests/offline"))
 from cc_helper import cc_cmd, run_probe  # noqa: E402
+from pci_driver_param_mocks import MOCK_CTYPE_H, MOCK_KERNEL_H, MOCK_PARAM_CB  # noqa: E402
 
 NVIDIA_DIR = ROOT / "kernel-open/nvidia"
 PCI_DRIVER_C = NVIDIA_DIR / "pci_driver.c"
@@ -127,6 +129,7 @@ MOCK_MODULE_H = r"""
 #define module_param(name, type, perm) \
     static const void *const __mock_param_##name __attribute__((unused)) = &(name)
 #define MODULE_PARM_DESC(name, desc)
+""" + MOCK_PARAM_CB + r"""
 #endif
 """
 
@@ -238,9 +241,11 @@ struct pci_error_handlers {
     void (*resume)(struct pci_dev *dev);
 };
 
+struct attribute_group;
 struct pci_driver {
     const char *name;
     const struct pci_device_id *id_table;
+    const struct attribute_group **dev_groups;
     int (*probe)(struct pci_dev *dev, const struct pci_device_id *id);
     void (*remove)(struct pci_dev *dev);
     int (*sriov_configure)(struct pci_dev *dev, int num_vfs);
@@ -478,6 +483,7 @@ int pci_read_config_word(const struct pci_dev *dev, int where, u16 *val)
 }
 int pm_runtime_resume_and_get(struct device *dev) { (void)dev; return 0; }
 int pm_runtime_put_noidle(struct device *dev) { (void)dev; return 0; }
+int param_get_int(char *buffer, const struct kernel_param *kp) { (void)buffer; (void)kp; return 0; }
 void dev_info(const struct device *dev, const char *fmt, ...) { assert(dev); (void)fmt; }
 void dev_warn(const struct device *dev, const char *fmt, ...) { assert(dev); (void)fmt; }
 void dev_err(const struct device *dev, const char *fmt, ...) { assert(dev); (void)fmt; }
@@ -589,7 +595,7 @@ int nv_rs_gpu_owner_create(struct nv_rs_pci *pci, const struct nv_rs_probe_info 
     *out = &mock_owner;
     return 0;
 }
-int nv_rs_gpu_owner_register_open(struct nv_rs_gpu_owner *o) { (void)o; return mock_owner_reg_open_ret; }
+int nv_rs_gpu_owner_register_open(struct nv_rs_gpu_owner *o, enum nv_rs_gpu_open_mode m) { (void)o; (void)m; return mock_owner_reg_open_ret; }
 void nv_rs_gpu_owner_unregister_open(struct nv_rs_gpu_owner *o) { (void)o; mock_owner_unreg_open_calls++; }
 void nv_rs_gpu_owner_remove(struct nv_rs_gpu_owner *o)
 {
@@ -687,7 +693,9 @@ int nv_rs_rmapi_node_gpu_add_owned(struct pci_dev *p, u32 boot0, struct nv_rs_gp
 int nv_rs_rmapi_node_gpu_reader(struct pci_dev *p, int (*r)(void *, u64, u32 *), void (*rel)(void *), void *c)
 { (void)p; (void)r; mock_reader_release = rel; mock_reader_cookie = c; return 0; }
 int nv_rs_rmapi_node_gpu_runtime(struct pci_dev *p, struct nv_rs_gpu_owner *o) { (void)p; (void)o; return 0; }
-void nv_rs_rmapi_node_gpu_remove(struct pci_dev *p)
+const struct attribute_group *nv_rs_rmapi_device_groups[] = { NULL };
+void nv_rs_rmapi_node_retain_removed_gpu(struct pci_dev *pdev) { (void)pdev; }
+int nv_rs_rmapi_node_gpu_remove(struct pci_dev *p)
 {
     (void)p;
     mock_rmapi_gpu_remove_calls++;
@@ -696,6 +704,7 @@ void nv_rs_rmapi_node_gpu_remove(struct pci_dev *p)
         mock_reader_release = NULL;
         mock_reader_cookie = NULL;
     }
+    return 0;
 }
 void nv_rs_rmapi_node_release_power_slot(u32 gpu_id) { (void)gpu_id; }
 void nv_rs_rmapi_stop_backing_reclaim(void) { mock_rmapi_stop_reclaim_calls++; }
@@ -794,11 +803,12 @@ static void test_probe_sriov_remove_and_shutdown(void)
     assert(mock_lease.removed && mock_lease.refcount == 0);
     mock_boot0 = 0x172000a1u;
 
-    /* register_open failure unregisters ACPI and removes owner */
+    /* register_open failure is non-fatal (diagnostic node only); remove cleans up */
     mock_owner_reg_open_ret = -EIO;
     mock_acpi_unreg_calls = 0;
     mock_owner_remove_calls = 0;
-    assert(mock_registered_driver->probe(&pdev, NULL) == -EIO);
+    assert(mock_registered_driver->probe(&pdev, NULL) == 0);
+    mock_registered_driver->remove(&pdev);
     assert(mock_acpi_unreg_calls == 1 && mock_owner_remove_calls == 1 && mock_lease.refcount == 0);
     mock_owner_reg_open_ret = 0;
 
@@ -1006,6 +1016,8 @@ def _write_mock_headers(inc_dir: Path) -> None:
         "linux/mutex.h": MOCK_MUTEX_H,
         "linux/slab.h": MOCK_SLAB_H,
         "linux/module.h": MOCK_MODULE_H,
+        "linux/ctype.h": MOCK_CTYPE_H,
+        "linux/kernel.h": MOCK_KERNEL_H,
         "linux/wait.h": MOCK_WAIT_H,
         "linux/workqueue.h": MOCK_WORKQUEUE_H,
         "linux/pci.h": MOCK_PCI_H,
