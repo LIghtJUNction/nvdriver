@@ -1087,7 +1087,6 @@ mod tests {
             (CMD_DISP73_138D, status::INVALID_PARAM_STRUCT),
             (CMD_DISP73_012B, status::INVALID_STATE),
             (CMD_DISP73_0106, status::NOT_SUPPORTED),
-            (CMD_DISP73_0102, status::OK),
         ] {
             assert_eq!(dispatch(cmd, &mut 0u32.to_le_bytes()), Some(want));
             assert_eq!(
@@ -1095,6 +1094,16 @@ mod tests {
                 Some(status::INVALID_ARGUMENT)
             );
         }
+        assert_eq!(
+            dispatch(CMD_DISP73_0102, &mut [0u8; 12]),
+            Some(status::OK)
+        );
+        let mut bad_0102 = [0u8; 12];
+        bad_0102[..4].copy_from_slice(&1u32.to_le_bytes());
+        assert_eq!(
+            dispatch(CMD_DISP73_0102, &mut bad_0102),
+            Some(status::INVALID_ARGUMENT)
+        );
 
         // Static status groups and unknown command
         assert_eq!(
