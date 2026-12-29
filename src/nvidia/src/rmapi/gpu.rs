@@ -3190,6 +3190,10 @@ pub struct GpuFacts {
     /// VBIOS Voltage Device Table 1.0 (`BIT 'P'` slot `0x6c`) for `0x2080b205`.
     pub vbios_volt_devices:
         Option<crate::rmapi::nvml_ctrl::VbiosTableRef<crate::rmapi::nvml_ctrl::VbiosVoltDevices>>,
+    /// Decoded VBIOS Power Topology Table 2.0 (`BIT 'P'` v2 slot `0x3c`), `None` when not read or
+    /// unsupported so GV100 keeps its prior reply.
+    pub vbios_pwr_topology:
+        Option<crate::rmapi::nvml_ctrl::VbiosTableRef<crate::rmapi::nvml_ctrl::VbiosPowerTopology>>,
     /// Decoded VBIOS Voltage Policy Table 1.0 (`BIT 'P'` v2 slot `0x70`) for `0x2080b209`;
     /// `None` keeps `NOT_SUPPORTED`.
     pub vbios_volt_policies:
@@ -3630,6 +3634,7 @@ impl GpuFacts {
             vbios_thermal_policy: None,
             vbios_thermal_channel: None,
             vbios_volt_devices: None,
+            vbios_pwr_topology: None,
             vbios_volt_policies: None,
             gp100_pdi: None,
             vbios_chip_sku: [0; 4],
@@ -8441,6 +8446,18 @@ pub enum ScrubWait {
     Owed { gpu: u32, seq: u32 },
 }
 
+/// How a control sent to GSP-RM waits for its reply.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub enum ControlWait {
+    /// Before it returns.
+    #[default]
+    Inside,
+    /// It may leave `Owed` instead. The caller waits, then runs the request again to take the reply.
+    Outside,
+    /// The parked request whose reply such a control needs.
+    Owed { gpu: u32, ticket: u32 },
+}
+
 /// Memory between [`GpuClasses::move_mapped`] or [`GpuClasses::return_mapped`] and [`GpuClasses::finish_mapped`].
 #[derive(Clone, Copy, Debug)]
 pub struct MappedMove {
@@ -8493,6 +8510,7 @@ pub struct GpuClasses<const N: usize, A: RmAlloc = DefaultAlloc> {
     pub shortfall: Option<Shortfall>,
     /// For class 0x40. The driver's own grants always wait inside.
     pub scrub_wait: ScrubWait,
+    pub control_wait: ControlWait,
     entries: Slab<Entry, N, A>,
     /// O(1) chained hash index over `entries` keyed by `(client, handle)`.
     entry_index: HandleIndex<A>,
@@ -8664,6 +8682,7 @@ impl<const N: usize, A: RmAlloc> GpuClasses<N, A> {
             move_pages: None,
             shortfall: None,
             scrub_wait: ScrubWait::Inside,
+            control_wait: ControlWait::Inside,
             entries: Slab::new(),
             entry_index: HandleIndex::new(),
             device_by_client_index: HandleIndex::new(),
@@ -17485,7 +17504,9 @@ impl<const N: usize, A: RmAlloc> Objects for Bound<'_, N, A> {
                 });
                 st
             }
-            CMD_PMGR_PWR_MONITOR_GET_INFO => crate::rmapi::nvml_ctrl::pmgr_pwr_monitor_info(params),
+            CMD_PMGR_PWR_MONITOR_GET_INFO => {
+                crate::rmapi::nvml_ctrl::pmgr_pwr_monitor_info_for_gpu(gpu, params)
+            }
             // Integrated energy from runtime worker power readings (stock divergence SD-3278).
             CMD_PMGR_PWR_MONITOR_GET_STATUS
                 if gpu.is_gv100() || (gpu.is_physical() && gpu.maxwell_pascal_chip().is_some()) =>
