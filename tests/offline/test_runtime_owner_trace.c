@@ -84,7 +84,8 @@ void record(struct nv_rs_pci *pci, unsigned char tag)
 #define smp_load_acquire(p) (*(p))
 #define atomic_read(p) (*(p))
 #define dev_err(...) ((void)0)
-#define dev_warn(...) ((void)0)
+static inline void _ignore_warn(const char *fmt, ...) { (void)fmt; }
+#define dev_warn(dev, ...) (false ? _ignore_warn(__VA_ARGS__) : (void)0)
 #define jiffies 1UL
 #define time_before(a, b) ((a) < (b))
 #define time_after_eq(a, b) ((a) >= (b))
@@ -298,7 +299,9 @@ static void check_reuse(struct nv_rs_gpu_owner *owner)
 
 static void stop_worker(struct nv_rs_gpu_owner *owner)
 {
-    assert(nv_rs_gpu_owner_runtime_stop_impl(owner, 1, false) == -ETIMEDOUT);
+    int err = 0;
+    assert(!nv_rs_gpu_owner_runtime_stop_impl(owner, 1, false, &err));
+    assert(err == -ETIMEDOUT);
     check_stop_counts(1);
     assert(owner->runtime_stopping && owner->runtime_task == current);
     assert(open_gpu_locked(owner) == -EBUSY);
@@ -414,7 +417,9 @@ static void join_worker(struct nv_rs_gpu_owner *owner, bool removal)
     assert(nv_rs_runtime_stop_pending(owner) == retained);
     assert(open_gpu_locked(owner) == (retained ? -EBUSY : -ECANCELED));
     if (removal) {
-        assert(nv_rs_gpu_owner_runtime_stop_impl(owner, 0, true) == test->expected_error);
+        int err = 0;
+        assert(nv_rs_gpu_owner_runtime_stop_impl(owner, 0, true, &err));
+        assert(err == test->expected_error);
         check_stop_counts(2);
     } else {
         mutex_lock(&owner->runtime_lock);
@@ -431,7 +436,9 @@ static void join_worker(struct nv_rs_gpu_owner *owner, bool removal)
         /* Worker joined, firmware retirement still unconfirmed. No new open
          * may reenter until the separate retry confirms retirement. */
         assert(open_gpu_locked(owner) == -EBUSY);
-        assert(nv_rs_gpu_owner_runtime_stop_impl(owner, 0, true) == 0);
+        int err = 0;
+        assert(nv_rs_gpu_owner_runtime_stop_impl(owner, 0, true, &err));
+        assert(err == 0);
         assert(retry_calls == 1 && !nv_rs_runtime_stop_pending(owner));
         assert(open_gpu_locked(owner) == -ECANCELED);
     } else {
