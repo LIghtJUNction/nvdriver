@@ -306,6 +306,8 @@ pub const CMD_PMGR_PWR_POLICY_GET_CONTROL: u32 = 0x2080_a61a;
 pub const CMD_PMGR_PWR_POLICY_IDX_INFO_GET: u32 = ctrl_ext4::CMD_PMGR_A61C;
 pub const CMD_PMGR_PWR_POLICY_IDX_LIMIT_ARB_INPUT_GET_CLIENT: u32 = 0x2080_a61d;
 pub const CMD_PMGR_PWR_POLICY_IDX_LIMIT_ARB_INPUT_GET: u32 = 0x2080_a61f;
+pub const CMD_PMGR_PWR_POLICY_IDX_TGP_LIMIT_ARB_INPUT_GET: u32 = ctrl_ext4::CMD_PMGR_A629;
+pub const CMD_PMGR_PWR_POLICY_IDX_TGP_LIMIT_ARB_OUTPUT_GET: u32 = ctrl_ext4::CMD_PMGR_A62B;
 pub const CMD_PMGR_PWR_POLICY_IDX_LIMIT_ARB_INPUT_SET: u32 = 0x2080_e61e;
 pub const CMD_PERF_LIMITS_SET_STATUS_V2: u32 = ctrl_ext4::CMD_PERF_E0_E0AF;
 pub const CMD_ECC_GET_AGGREGATE_ERROR_COUNTS: u32 = 0x2080_b400;
@@ -4156,7 +4158,7 @@ impl GpuFacts {
     }
 
     /// Whether this board answers `0x20809001`, `0x20809004`, `0x20809019`, `0x20809064`,
-    /// `0x2080a026`, `0x2080a060` and `0x2080a0a4`/`a6`/`a7`/`a8` in stock's 2x domains. NVML
+    /// `0x2080a026`, `0x2080a060` and `0x2080a0a4`/`a6`/`a7`/`a8`/`a9` in stock's 2x domains. NVML
     /// joins these by domain and row position, so all of them ask this one question. `0x2080a026`
     /// answers from `vbios_clocks`, so that record must agree with the virtual P-states of the
     /// others. `0x20809019` holds the GPC mask, so that must have been read. `0x2080a097` follows
@@ -5071,6 +5073,7 @@ fn tesla_clock_table(gpu: &GpuFacts, cmd: u32, params: &mut [u8]) -> Option<NvSt
         CMD_PERF_VPSTATES_GET_CONTROL => nvml::perf_vpstates_control_tesla(clocks, params),
         CMD_PERF_PSTATES_GET_INFO => nvml::perf_pstates_info_tesla(clocks, params),
         CMD_PERF_PSTATES_GET_STATUS => nvml::perf_pstates_status_tesla(clocks, params),
+        ctrl_ext4::CMD_PERF_A0A9 => nvml::perf_pstates_control_tesla(clocks, params),
         CMD_PERF_GET_PSTATES20_BOOST => nvml::perf_pstates20_boost_tesla(params),
         _ => return None,
     })
@@ -5364,6 +5367,9 @@ pub fn gpu_short_name_string_for_gpu(
 }
 
 /// 0x20803801 `NV2080_CTRL_CMD_GRMGR_GET_GR_FS_INFO` (`_nv057954rm` [D], 1928 bytes).
+///
+/// Answers `GPC_COUNT` (1), `CHIPLET_GPC_MAP` (2, logical to physical GPC), `TPC_MASK` (3, of a
+/// logical GPC) and `CHIPLET_SYSPIPE_MASK` (6, one GR engine without MIG). Other types are refused.
 pub fn grmgr_fs_info(fs: &GrFloorsweeping, params: &mut [u8]) -> NvStatus {
     let num_queries = u16::from_le_bytes([params[0], params[1]]) as usize;
     if num_queries > 0x60 {
@@ -5377,18 +5383,30 @@ pub fn grmgr_fs_info(fs: &GrFloorsweeping, params: &mut [u8]) -> NvStatus {
         let query_type = u16::from_le_bytes([params[base], params[base + 1]]);
         let query_status = match query_type {
             1 => {
-                put(params, base + 8, fs.gpc_mask);
+                put(params, base + 8, fs.gpc_mask.count_ones());
                 status::OK.0
             }
-            2 => {
-                let phys_id = get(params, base + 8);
-                if phys_id < 32 && fs.gpc_mask & (1u32 << phys_id) != 0 {
-                    let logical = (fs.gpc_mask & ((1u32 << phys_id) - 1)).count_ones();
-                    put(params, base + 12, logical);
-                    status::OK.0
+            2 | 3 => {
+                let logical = get(params, base + 8) as usize;
+                let physical = (0..32u32)
+                    .filter(|&gpc| fs.gpc_mask & (1 << gpc) != 0)
+                    .nth(logical);
+                let answer = if query_type == 2 {
+                    physical
                 } else {
-                    status::INVALID_ARGUMENT.0
+                    physical.and(fs.tpc_masks.get(logical).copied())
+                };
+                match answer {
+                    Some(value) => {
+                        put(params, base + 12, value);
+                        status::OK.0
+                    }
+                    None => status::INVALID_ARGUMENT.0,
                 }
+            }
+            6 => {
+                put(params, base + 8, 1);
+                status::OK.0
             }
             _ => status::INVALID_ARGUMENT.0,
         };
@@ -17464,6 +17482,7 @@ impl<const N: usize, A: RmAlloc> Objects for Bound<'_, N, A> {
             | CMD_PERF_VPSTATES_GET_CONTROL
             | CMD_PERF_PSTATES_GET_INFO
             | CMD_PERF_PSTATES_GET_STATUS
+            | ctrl_ext4::CMD_PERF_A0A9
             | CMD_PERF_GET_PSTATES20_BOOST
                 if gpu.tesla_clocks().is_some() =>
             {
@@ -17484,6 +17503,14 @@ impl<const N: usize, A: RmAlloc> Objects for Bound<'_, N, A> {
             CMD_CLK_DOMAINS_GET_INFO => crate::rmapi::nvml_ctrl::clk_domains_info(params),
             CMD_PERF_GET_PERF_DECREASE_INFO_A014 => {
                 crate::rmapi::nvml_ctrl::perf_get_perf_decrease_info_a014(params)
+            }
+            // GM107: without these two NVML prints no "Clocks Event Reasons" (`maxwell_limits`).
+            ctrl_ext4::CMD_CLK_9014 if matches!(gpu.arch(), [0x110, 7, _]) => {
+                crate::rmapi::maxwell_limits::clock_of_domain(params)
+            }
+            ctrl_ext4::CMD_PERF_A079 if crate::rmapi::maxwell_limits::rated_khz(gpu).is_some() => {
+                let rated = crate::rmapi::maxwell_limits::rated_khz(gpu).unwrap_or_default();
+                crate::rmapi::maxwell_limits::limits_status(rated, params)
             }
             // GP100 (recorded board): NVIDIA's answer (`gp100_clock_domains::PSTATES_A060_WORDS`).
             CMD_PERF_GET_PSTATES20_BOOST if is_gp100_recorded_board(gpu) => {
@@ -17509,6 +17536,12 @@ impl<const N: usize, A: RmAlloc> Objects for Bound<'_, N, A> {
                 } else {
                     status::INVALID_PARAM_STRUCT
                 }
+            }
+            ctrl_ext4::CMD_CLK_901F
+                if gpu.is_physical()
+                    && let Some(clocks) = gpu.tesla_clocks().filter(|c| c.clk_progs_read) =>
+            {
+                crate::rmapi::nvml_ctrl::clk_progs_control_tesla(clocks, params)
             }
             ctrl_ext4::CMD_CLK_90A0
                 if gpu.is_physical()
@@ -17617,6 +17650,8 @@ impl<const N: usize, A: RmAlloc> Objects for Bound<'_, N, A> {
             | CMD_PMGR_PWR_POLICY_IDX_INFO_GET
             | CMD_PMGR_PWR_POLICY_IDX_LIMIT_ARB_INPUT_GET_CLIENT
             | CMD_PMGR_PWR_POLICY_IDX_LIMIT_ARB_INPUT_GET
+            | CMD_PMGR_PWR_POLICY_IDX_TGP_LIMIT_ARB_INPUT_GET
+            | CMD_PMGR_PWR_POLICY_IDX_TGP_LIMIT_ARB_OUTPUT_GET
             | CMD_PMGR_PWR_POLICY_IDX_LIMIT_ARB_INPUT_SET
                 if gpu.vbios_no_pwr_limit =>
             {
@@ -17666,6 +17701,18 @@ impl<const N: usize, A: RmAlloc> Objects for Bound<'_, N, A> {
                 crate::rmapi::nvml_ctrl::pmgr_pwr_policy_limit_get_for_limits(
                     limits,
                     gpu.power_limit_mw,
+                    params,
+                )
+            }
+            CMD_PMGR_PWR_POLICY_IDX_TGP_LIMIT_ARB_INPUT_GET => {
+                crate::rmapi::nvml_ctrl::pmgr_pwr_policy_idx_tgp_limit_arb_input_get(
+                    is_gp100_recorded_board(gpu),
+                    params,
+                )
+            }
+            CMD_PMGR_PWR_POLICY_IDX_TGP_LIMIT_ARB_OUTPUT_GET => {
+                crate::rmapi::nvml_ctrl::pmgr_pwr_policy_idx_tgp_limit_arb_output_get(
+                    is_gp100_recorded_board(gpu),
                     params,
                 )
             }
