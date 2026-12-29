@@ -285,6 +285,7 @@ pub const CMD_GPU_GET_PART_NUMBER: u32 = 0x2080_01a4;
 pub const CMD_FB_GET_OFFLINED_PAGES: u32 = 0x2080_1322;
 pub const CMD_NVLINK_GET_PLATFORM_INFO: u32 = 0x2080_3083;
 pub const CMD_THERMAL_POLICY_GET_INFO: u32 = 0x2080_852a;
+pub const CMD_THERMAL_POLICY_GET_STATUS: u32 = 0x2080_852b;
 pub const CMD_THERMAL_POLICY_GET_CONTROL: u32 = 0x2080_852c;
 pub const CMD_THERMAL_DEVICE_GET_INFO: u32 = 0x2080_8536;
 pub const CMD_THERMAL_CHANNEL_GET_INFO: u32 = 0x2080_853a;
@@ -486,6 +487,7 @@ pub const IMPLEMENTED: [u32; 2075] = [
     CMD_FB_GET_OFFLINED_PAGES,
     CMD_NVLINK_GET_PLATFORM_INFO,
     CMD_THERMAL_POLICY_GET_INFO,
+    CMD_THERMAL_POLICY_GET_STATUS,
     CMD_THERMAL_POLICY_GET_CONTROL,
     CMD_THERMAL_DEVICE_GET_INFO,
     CMD_THERMAL_CHANNEL_GET_INFO,
@@ -955,7 +957,6 @@ pub const IMPLEMENTED: [u32; 2075] = [
     ctrl_ext4::CMD_SMC_4201,
     ctrl_ext4::CMD_THERM_8501,
     ctrl_ext4::CMD_THERM_8513,
-    ctrl_ext4::CMD_THERM_852B,
     ctrl_ext4::CMD_THERM_852E,
     ctrl_ext4::CMD_THERM_8530,
     ctrl_ext4::CMD_THERM_8532,
@@ -8265,14 +8266,149 @@ pub struct UserSharedDataPoll {
     pub polled_data_mask: u64,
 }
 
-/// Shared backing state of an `NV_SEMAPHORE_SURFACE` (`0x00da`) across `DUP_OBJ` aliases.
-/// Backing `memory::Object` descriptors live in `GpuClasses::memory` under `(0, sem_pin)`
-/// and `(0, max_pin)` so `has_backing_ref()` keeps them alive without copying large structs.
-/// Layout matches `subdeviceCtrlCmdGbGetSemaphoreSurfaceLayout_IMPL` (`0x2080_1352`):
+/// Per-client, total, and kernel-reserved waiter capacity limits for `NV_SEMAPHORE_SURFACE`.
+pub const SEMSURF_WAITERS_PER_CLIENT: usize = 128;
+pub const MAX_SEMSURF_WAITERS: usize = 512;
+pub const SEMSURF_KERNEL_WAITER_RESERVE: usize = 128;
+
+/// `NV_SEMAPHORE_SURFACE` (`0x00da`) slot layout matching
+/// `subdeviceCtrlCmdGbGetSemaphoreSurfaceLayout_IMPL` (`0x2080_1352`):
 /// stride `0x20`, monitored fence threshold at `+0x10`, maxSubmitted at `+0x18`.
 pub const SEMSURF_STRIDE: u64 = 0x20;
 pub const SEMSURF_MONITORED_FENCE_OFF: u64 = 0x10;
 pub const SEMSURF_MAX_SUBMITTED_OFF: u64 = 0x18;
+
+/// Maximum monitored-fence slots processed per poll pass by the allocation-free unbuffered
+/// threshold rescan fallback so large surfaces make bounded progress without holding RM locks.
+pub const MAX_BUFFERED_RESCAN_SLOTS: usize = 128;
+const UNBUFFERED_THRESHOLD_COST: usize = 2;
+pub const MAX_UNBUFFERED_RESCAN_SLOTS: usize =
+    MAX_BUFFERED_RESCAN_SLOTS / UNBUFFERED_THRESHOLD_COST;
+pub const MAX_UNBUFFERED_RESCAN_SLOTS_ON_FAILURE: u64 = 8;
+pub const MAX_SPLIT_ROLLBACK_SCAN_SLOTS: usize = 16;
+
+/// Returns `true` when a semaphore surface stores a single 64-bit counter at slot `+0x00`
+/// rather than a split 32-bit counter at `+0x00` + 64-bit `maxSubmitted` at `+0x18`,
+/// matching 580.178.04 `_semsurfGetValue` (`0x269700`) / `_semsurfSetValue` (`0x2697e0`).
+#[inline]
+pub const fn semsurf_uses_64bit_slot(
+    is_64bit: bool,
+    same_as_sem: bool,
+    has_separate_max: bool,
+) -> bool {
+    is_64bit || (!same_as_sem && !has_separate_max)
+}
+
+/// Reconstructs the 64-bit counter value from split 32-bit `lo` and 64-bit `max_val`
+/// (stock divergence SD-4961: uses `saturating_sub` instead of stock `_semsurfGetValue` wrapping).
+#[inline]
+pub fn reconstruct_split_64(max_val: u64, lo: u32) -> u64 {
+    let mut adj = max_val;
+    if (adj & 0xffff_ffff) < u64::from(lo) {
+        adj = adj.saturating_sub(0x1_0000_0000);
+    }
+    (adj & 0xffff_ffff_0000_0000) | u64::from(lo)
+}
+
+/// Transient statuses (`BUSY_RETRY`, `NO_MEMORY`) that may succeed on retry.
+#[inline]
+pub fn is_transient_semsurf_status(st: NvStatus) -> bool {
+    st == status::BUSY_RETRY || st == status::NO_MEMORY
+}
+
+/// Returns `true` when a monitored-fence threshold write must remain queued for retry.
+#[inline]
+pub fn semsurf_threshold_needs_retry(st: NvStatus, min_wait: u64) -> bool {
+    is_transient_semsurf_status(st) || (st != status::OK && min_wait != u64::MAX)
+}
+
+/// Writes a 64-bit monitored-fence threshold to `pages + offset`, retrying transient
+/// `BUSY_RETRY` up to 4 times when the OS backing does not perform its own busy retry.
+pub fn write_semsurf_threshold(
+    os: &mut dyn OsMemory,
+    gpu: u32,
+    pages: memory::OsToken,
+    offset: u64,
+    value: u64,
+) -> NvStatus {
+    let mut bytes = [0u8; 8];
+    crate::le::idx::put_u64(&mut bytes, 0, value);
+    let attempts = if os.kernel_write_retries_busy() { 1 } else { 4 };
+    let mut st = status::BUSY_RETRY;
+    for _ in 0..attempts {
+        st = os.kernel_write(gpu, pages, offset, &bytes);
+        if st != status::BUSY_RETRY {
+            break;
+        }
+    }
+    st
+}
+
+pub type SemSurfWaiterMask = [u64; MAX_SEMSURF_WAITERS.div_ceil(64)];
+
+#[inline]
+pub fn waiter_mask_contains(mask: &SemSurfWaiterMask, slot: usize) -> bool {
+    mask.get(slot / 64)
+        .is_some_and(|&word| word & (1u64 << (slot % 64)) != 0)
+}
+
+#[inline]
+pub fn waiter_mask_insert(mask: &mut SemSurfWaiterMask, slot: usize) {
+    if let Some(word) = mask.get_mut(slot / 64) {
+        *word |= 1u64 << (slot % 64);
+    }
+}
+
+#[inline]
+pub fn waiter_mask_remove(mask: &mut SemSurfWaiterMask, slot: usize) {
+    if let Some(word) = mask.get_mut(slot / 64) {
+        *word &= !(1u64 << (slot % 64));
+    }
+}
+
+/// Pops the next ready waiter slot from `ready_mask` ordered by `(wait_val, order, slot_idx)`.
+#[inline(never)]
+pub fn pop_next_ready_semsurf_waiter(
+    waiters: &[Option<SemSurfWaiter>],
+    ready_mask: &mut SemSurfWaiterMask,
+) -> Option<usize> {
+    let mut best: Option<(u64, u64, usize)> = None;
+    for (word_idx, word) in ready_mask.iter_mut().enumerate() {
+        let mut bits = *word;
+        while bits != 0 {
+            let bit = bits.trailing_zeros() as usize;
+            bits &= bits - 1;
+            let slot_idx = word_idx * 64 + bit;
+            if let Some(w) = waiters.get(slot_idx).and_then(|s| *s) {
+                let key = (w.wait_val, w.order, slot_idx);
+                if best.is_none_or(|cur| key < cur) {
+                    best = Some(key);
+                }
+            } else {
+                *word &= !(1u64 << bit);
+            }
+        }
+    }
+    let (_, _, slot_idx) = best?;
+    waiter_mask_remove(ready_mask, slot_idx);
+    Some(slot_idx)
+}
+
+/// Confirmed permanent semaphore-surface errors that retire a waiter; transient errors return `false`.
+#[inline]
+pub fn is_permanent_semsurf_waiter_error(st: NvStatus) -> bool {
+    matches!(
+        st,
+        status::INVALID_STATE
+            | status::NOT_SUPPORTED
+            | status::INSUFFICIENT_RESOURCES
+            | status::OBJECT_NOT_FOUND
+            | status::INVALID_OBJECT_HANDLE
+            | status::INVALID_ARGUMENT
+            | status::OUT_OF_RANGE
+            | status::INVALID_INDEX
+    )
+}
 
 #[derive(Clone, Copy, Debug)]
 pub struct SemSurfEntry {
@@ -8332,6 +8468,109 @@ pub struct FiredSemWaiter {
     pub callback_fn: u64,
     pub callback_arg: u64,
     pub os_file: u64,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct PendingSemSurfThreshold {
+    pub pages: memory::OsToken,
+    pub slot_index: u64,
+}
+
+struct QueuedSemSurfThreshold {
+    threshold: PendingSemSurfThreshold,
+    next: usize,
+}
+
+/// Intrusive circular FIFO queue of monitored-fence threshold slots awaiting retry.
+pub struct PendingSemSurfThresholds<A: RmAlloc = DefaultAlloc> {
+    slots: Slab<QueuedSemSurfThreshold, 0, A>,
+    tail: Option<usize>,
+    len: usize,
+}
+
+impl<A: RmAlloc> Default for PendingSemSurfThresholds<A> {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
+impl<A: RmAlloc> PendingSemSurfThresholds<A> {
+    pub const fn new() -> Self {
+        Self {
+            slots: Slab::new(),
+            tail: None,
+            len: 0,
+        }
+    }
+    pub const fn len(&self) -> usize {
+        self.len
+    }
+    pub const fn is_empty(&self) -> bool {
+        self.len == 0
+    }
+    pub fn reserve_extra(&mut self, extra: usize) -> bool {
+        self.slots.reserve_extra(extra)
+    }
+    fn front_index(&self) -> Option<usize> {
+        self.tail
+            .map(|tail| self.slots[tail].as_ref().unwrap().next)
+    }
+    pub fn front(&self) -> Option<PendingSemSurfThreshold> {
+        self.front_index()
+            .map(|idx| self.slots[idx].as_ref().unwrap().threshold)
+    }
+    pub fn contains(&self, threshold: PendingSemSurfThreshold) -> bool {
+        core::iter::successors(self.front_index(), |&idx| {
+            Some(self.slots[idx].as_ref().unwrap().next)
+        })
+        .take(self.len)
+        .any(|idx| self.slots[idx].as_ref().unwrap().threshold == threshold)
+    }
+    pub fn push(&mut self, threshold: PendingSemSurfThreshold) -> bool {
+        let Some(idx) = self.slots.alloc_slot() else {
+            return false;
+        };
+        let next = self.front_index().unwrap_or(idx);
+        self.slots[idx] = Some(QueuedSemSurfThreshold { threshold, next });
+        if let Some(tail) = self.tail {
+            self.slots[tail].as_mut().unwrap().next = idx;
+        }
+        self.tail = Some(idx);
+        self.len += 1;
+        true
+    }
+
+    pub fn finish_front(&mut self, retry: bool) {
+        let Some(idx) = self.front_index() else {
+            return;
+        };
+        if retry {
+            self.tail = Some(idx);
+            return;
+        }
+        let next = self.slots.clear_slot(idx).unwrap().next;
+        if let Some(tail) = self.tail.filter(|&tail| tail != idx) {
+            self.slots[tail].as_mut().unwrap().next = next;
+        } else {
+            self.tail = None;
+        }
+        self.len -= 1;
+    }
+
+    pub fn remove_backing(&mut self, pages: memory::OsToken) {
+        for _ in 0..self.len {
+            let Some(front) = self.front() else {
+                break;
+            };
+            self.finish_front(front.pages != pages);
+        }
+    }
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum ThresholdRescanResult {
+    Complete,
+    Paused(u64),
 }
 
 /// Hash buckets tracking active (`!pending_cleanup`) `dma_maps` references per `(client, handle)`
@@ -10618,15 +10857,14 @@ impl<const N: usize, A: RmAlloc> GpuClasses<N, A> {
         {
             return Err(status::INVALID_STATE);
         }
-        if rec.is_64bit || (!rec.same_as_sem && rec.max_pin == 0) {
+        if semsurf_uses_64bit_slot(rec.is_64bit, rec.same_as_sem, rec.max_pin != 0) {
             return os
                 .kernel_read_u64_status(sem_mem.gpu, sem_pages, off)
                 .map_err(map_read_err);
         }
-        let sem32 = u64::from(
-            os.kernel_read_u32_status(sem_mem.gpu, sem_pages, off)
-                .map_err(map_read_err)?,
-        );
+        let sem32 = os
+            .kernel_read_u32_status(sem_mem.gpu, sem_pages, off)
+            .map_err(map_read_err)?;
         let (max_gpu, max_pages) = if rec.same_as_sem {
             (sem_mem.gpu, sem_pages)
         } else {
@@ -10642,13 +10880,10 @@ impl<const N: usize, A: RmAlloc> GpuClasses<N, A> {
             }
             (max_mem.gpu, pages)
         };
-        let mut max_sub = os
+        let max_sub = os
             .kernel_read_u64_status(max_gpu, max_pages, off + SEMSURF_MAX_SUBMITTED_OFF)
             .map_err(map_read_err)?;
-        if (max_sub & 0xffff_ffff) < sem32 {
-            max_sub = max_sub.wrapping_sub(0x1_0000_0000);
-        }
-        Ok((max_sub & 0xffff_ffff_0000_0000) | sem32)
+        Ok(reconstruct_split_64(max_sub, sem32))
     }
 
     /// Writes `val` to slot `index` of `rec` using the exact 580.178.04 `_semsurfSetValue`
@@ -10698,7 +10933,7 @@ impl<const N: usize, A: RmAlloc> GpuClasses<N, A> {
         {
             return Err(status::INVALID_STATE);
         }
-        if rec.is_64bit || (!rec.same_as_sem && rec.max_pin == 0) {
+        if semsurf_uses_64bit_slot(rec.is_64bit, rec.same_as_sem, rec.max_pin != 0) {
             let st = os.kernel_write(sem_mem.gpu, sem_pages, off, &val.to_le_bytes());
             return if st == status::OK {
                 Ok(())
@@ -17419,6 +17654,9 @@ impl<const N: usize, A: RmAlloc> Objects for Bound<'_, N, A> {
             CMD_THERMAL_POLICY_GET_INFO => {
                 crate::rmapi::nvml_ctrl::thermal_policy_info_for_gpu(gpu, params)
             }
+            CMD_THERMAL_POLICY_GET_STATUS => {
+                crate::rmapi::nvml_ctrl::thermal_policy_status_for_gpu(gpu, params)
+            }
             CMD_THERMAL_POLICY_GET_CONTROL => {
                 crate::rmapi::nvml_ctrl::thermal_policy_control_for_gpu(gpu, params)
             }
@@ -17564,6 +17802,11 @@ impl<const N: usize, A: RmAlloc> Objects for Bound<'_, N, A> {
                     gpu.tesla_gpc_mask(),
                     params,
                 )
+            }
+            ctrl_ext4::CMD_THERM_8543
+                if let Some(clocks) = gpu.tesla_clocks().filter(|c| c.therm_monitors_read) =>
+            {
+                crate::rmapi::nvml_ctrl::therm_monitors_info_tesla(clocks, params)
             }
             CMD_PERF_GET_CLOCKS_THROTTLE_REASONS_COUNTERS => {
                 crate::rmapi::nvml_ctrl::perf_clocks_throttle_reasons_counters(
@@ -18412,13 +18655,15 @@ impl<const N: usize, A: RmAlloc> Objects for Bound<'_, N, A> {
                 status::OK
             }
             // 0x20801315 `_nv057665rm` [A]: NV2080_CTRL_CMD_FB_GET_GPU_CACHE_INFO (16 bytes).
+            // powerState ENABLED, writeMode, bypassMode DISABLED, rcmState FULL. The write mode is WRITETHROUGH (0)
+            // on each GPU that is not a Tegra one; NVIDIA's public source has WRITEBACK (1) for Tegra (GV11B).
             CMD_FB_GET_GPU_CACHE_INFO => {
                 if params.len() < 16 {
                     return NvStatus(0x3a);
                 }
                 put(params, 0, 0);
-                put(params, 4, 1); // L2 cache enabled
-                put(params, 8, 0); // L2 bypass disabled
+                put(params, 4, u32::from(gpu.is_gv11b()));
+                put(params, 8, 0);
                 put(params, 12, 0);
                 status::OK
             }
