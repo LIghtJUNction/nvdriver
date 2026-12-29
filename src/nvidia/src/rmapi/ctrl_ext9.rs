@@ -1094,10 +1094,7 @@ mod tests {
                 Some(status::INVALID_ARGUMENT)
             );
         }
-        assert_eq!(
-            dispatch(CMD_DISP73_0102, &mut [0u8; 12]),
-            Some(status::OK)
-        );
+        assert_eq!(dispatch(CMD_DISP73_0102, &mut [0u8; 12]), Some(status::OK));
         let mut bad_0102 = [0u8; 12];
         bad_0102[..4].copy_from_slice(&1u32.to_le_bytes());
         assert_eq!(
