@@ -26,6 +26,9 @@ if ! command -v sudo >/dev/null 2>&1; then
   exit 2
 fi
 
+# shellcheck source=tools/install_host_helpers.sh
+source tools/install_host_helpers.sh
+
 RUNNING_KREL=$(uname -r)
 KREL=${KREL:-$RUNNING_KREL}
 if [[ "$KREL" != "$RUNNING_KREL" ]]; then
@@ -66,6 +69,70 @@ BUILD_BRIDGES=${BUILD_BRIDGES:-1}
 BIND_DEV_NODES=${BIND_DEV_NODES:-1}
 CONFIGURE_MODPROBE=${CONFIGURE_MODPROBE:-1}
 CONFIGURE_UDEV=${CONFIGURE_UDEV:-1}
+# Reads `/etc/default/nvdriver-tune` using the same grammar as `nvdriver-tune` CLI and systemd
+# `EnvironmentFile`: whole-line `#`/`;` comments only, optional matching quotes, last assignment wins.
+# Returns 0 if the saved policy explicitly disables auto-tuning, 1 otherwise.
+saved_auto_tune_disabled() {
+  local file=/etc/default/nvdriver-tune
+  [ -f "$file" ] || return 1
+  local line key val disabled=1
+  while IFS= read -r line || [ -n "$line" ]; do
+    line=${line#"${line%%[![:space:]]*}"}
+    line=${line%"${line##*[![:space:]]}"}
+    case "$line" in
+      ''|'#'*|';'*) continue ;;
+    esac
+    case "$line" in
+      *=*)
+        key=${line%%=*}
+        val=${line#*=}
+        key=${key%"${key##*[![:space:]]}"}
+        val=${val#"${val%%[![:space:]]*}"}
+        if [ "$key" = "NVDRIVER_AUTO_TUNE" ]; then
+          case "$val" in
+            \"*\") val=${val#\"}; val=${val%\"} ;;
+            \'*\') val=${val#\'}; val=${val%\'} ;;
+          esac
+          case "$val" in
+            0|false|FALSE|no|NO) disabled=0 ;;
+            *) disabled=1 ;;
+          esac
+        fi
+        ;;
+    esac
+  done < "$file"
+  return "$disabled"
+}
+
+_trim_ws() {
+  local s=$1
+  s=${s#"${s%%[![:space:]]*}"}
+  s=${s%"${s##*[![:space:]]}"}
+  printf '%s' "$s"
+}
+PUBLISH_CHAR_ALIASES=${PUBLISH_CHAR_ALIASES:-$(nvdriver_default_char_aliases "$BIND_DEV_NODES" "$CONFIGURE_MODPROBE")}
+AUTO_TUNE_EXPLICIT=0
+_auto_tune_env=$(_trim_ws "${AUTO_TUNE:-}")
+_nvdriver_auto_tune_env=$(_trim_ws "${NVDRIVER_AUTO_TUNE:-}")
+if [ -n "$_auto_tune_env" ]; then
+  AUTO_TUNE_EXPLICIT=1
+  AUTO_TUNE=$_auto_tune_env
+elif [ -n "$_nvdriver_auto_tune_env" ]; then
+  AUTO_TUNE_EXPLICIT=1
+  case "$_nvdriver_auto_tune_env" in
+    \"*\") _nvdriver_auto_tune_env=${_nvdriver_auto_tune_env#\"}; _nvdriver_auto_tune_env=${_nvdriver_auto_tune_env%\"} ;;
+    \'*\') _nvdriver_auto_tune_env=${_nvdriver_auto_tune_env#\'}; _nvdriver_auto_tune_env=${_nvdriver_auto_tune_env%\'} ;;
+  esac
+  case "$_nvdriver_auto_tune_env" in
+    0|false|FALSE|no|NO) AUTO_TUNE=0 ;;
+    *) AUTO_TUNE=1 ;;
+  esac
+elif saved_auto_tune_disabled; then
+  # Preserve an existing operator opt-out across plain reinstalls unless overridden explicitly.
+  AUTO_TUNE=0
+else
+  AUTO_TUNE=1
+fi
 # Autoloading at boot and the stock blacklist come as one package, and it is opt-in.
 # AUTOLOAD=0 (default) writes module options only: the stock driver keeps loading at
 # boot, so a reboot after a failed bring-up comes back with a working desktop instead
@@ -90,6 +157,7 @@ MODPROBE_ARGS=${MODPROBE_ARGS:-"runtime_engines=1 pci_target=*"}
 if [ "$INSTALL_LOCKED" = "0" ] && [ "$CONFIGURE_MODPROBE" = "1" ] && [ "$BIND_DEV_NODES" = "1" ] && [ "$UNLOAD_STOCK" = "1" ]; then
   MODPROBE_ARGS="uvm_sysfs_compat=1 $MODPROBE_ARGS"
 fi
+nvdriver_parse_modprobe_args "$MODPROBE_ARGS"
 INSTALL_VOLTA_FOREVER=${INSTALL_VOLTA_FOREVER:-auto}
 SKIP_VOLTA_FOREVER=${SKIP_VOLTA_FOREVER:-0}
 VOLTA_FOREVER_VERSION=${VOLTA_FOREVER_VERSION:-0.1.6}
@@ -319,15 +387,70 @@ if [ "$CONFIGURE_UDEV" = "1" ]; then
     /usr/local/lib/udev/rules.d/62-nvdriver-dev.rules
   sudo sh tools/dev_mode.sh migrate || echo "WARNING: review the local development-mode override before switching modes." >&2
 fi
-echo "== unload =="
-PERSISTENCED_WAS_ACTIVE=0
-if systemctl is-active --quiet nvidia-persistenced 2>/dev/null; then
-  PERSISTENCED_WAS_ACTIVE=1
+# Two installs that select opposite AUTOLOAD modes must not interleave their
+# policy writes: trial mode removes /etc/modules-load.d/nvdriver.conf, so a
+# concurrent opt-in install could leave the stock blacklist in place with
+# nothing to autoload at boot. The lock is taken before the unload phase, not
+# around the configuration writes: refusing a stale lock after the display
+# driver was already stopped and the module files replaced would leave the
+# machine without the driver it booted with. It is released before the reload,
+# so the wait never covers the current-boot driver state.
+POLICY_LOCK=${NVDRIVER_POLICY_LOCK:-/run/lock/nvdriver-policy.lock}
+POLICY_LOCK_HELD=0
+release_policy_lock() {
+  if [ "$POLICY_LOCK_HELD" = "1" ]; then
+    POLICY_LOCK_HELD=0
+    sudo rm -rf -- "$POLICY_LOCK" 2>/dev/null || true
+  fi
+}
+acquire_policy_lock() {
+  local tries=${NVDRIVER_POLICY_LOCK_TRIES:-60}
+  # /run/lock is not guaranteed to exist (minimal images, hosts without systemd), and a
+  # missing parent would turn every acquire into a full wait that ends in the ERROR path.
+  # Use mkdir -p so existing parent directory permissions (e.g. /run/lock) are preserved.
+  sudo mkdir -p -- "$(dirname -- "$POLICY_LOCK")" 2>/dev/null || true
+  while ! sudo mkdir -- "$POLICY_LOCK" 2>/dev/null; do
+    tries=$((tries - 1))
+    if [ "$tries" -le 0 ]; then
+      echo "ERROR: cannot create $POLICY_LOCK; another install may hold it - remove the directory once no install is running." >&2
+      exit 3
+    fi
+    sleep 1
+  done
+  POLICY_LOCK_HELD=1
+  trap release_policy_lock EXIT
+  trap 'exit 130' INT
+  trap 'exit 143' TERM
+}
+if [ "$CONFIGURE_MODPROBE" = "1" ] || [ "$CONFIGURE_UDEV" = "1" ] || [ "$BIND_DEV_NODES" = "1" ] ||
+   [ "$AUTO_TUNE" = "1" ] || [ "$AUTO_TUNE_EXPLICIT" = "1" ] || [ -e /etc/systemd/system/nvdriver-devnodes.service ] ||
+   [ -e /etc/systemd/system/nvdriver-tune.service ] || [ -e /etc/default/nvdriver-tune ]; then
+  # The binder reconcile below writes systemd state even when every configuration
+  # switch is off, so an existing unit puts that run in the same lock domain as an
+  # install that enables it: without the lock an all-off rerun could disable the
+  # unit right after a concurrent opt-in install enabled it.
+  acquire_policy_lock
 fi
-sudo systemctl stop nvidia-persistenced 2>/dev/null || true
-for f in /dev/nvidia[0-9]* /dev/nvidiactl /dev/nvidia-uvm /dev/nvidia-modeset; do
-  if mountpoint -q "$f" 2>/dev/null; then sudo umount "$f" 2>/dev/null || true; fi
-done
+
+# Serialize cooperating installers through all policy and teardown steps.
+if [ "$CONFIGURE_UDEV" = "1" ]; then
+  nvdriver_lock_udev /etc/udev/rules.d
+fi
+nvdriver_guard_live_persistence "$UNLOAD_STOCK" /sys/module
+
+# In coexistence mode, require permission-only rules before teardown. The
+# later legacy configuration block must not repeat this adoption step.
+if [ "$CONFIGURE_UDEV" = "1" ] && [ "$PUBLISH_CHAR_ALIASES" = "0" ]; then
+  trap 'rc=$?; if [ -n "${NVDRIVER_UDEV_BACKUP:-}" ]; then nvdriver_finish_udev rollback || echo "WARN: policy rollback incomplete" >&2; fi; release_policy_lock; exit "$rc"' EXIT
+  trap 'exit 130' INT
+  trap 'exit 143' TERM
+  nvdriver_configure_udev 0 /etc/udev/rules.d/70-nvdriver.rules retain
+fi
+
+echo "== unload =="
+sudo systemctl stop nvdriver-tune.service 2>/dev/null || true
+nvdriver_stop_persistenced "$UNLOAD_STOCK"
+nvdriver_detach_install_nodes /dev "$BIND_DEV_NODES" "$UNLOAD_STOCK"
 if [ -d /sys/bus/pci/drivers/nvidia_rs ]; then
   for dev in /sys/bus/pci/drivers/nvidia_rs/[0-9a-f][0-9a-f][0-9a-f][0-9a-f]:*; do
     [ -e "$dev" ] || continue
@@ -362,6 +485,13 @@ if grep -q '^nvidia_rs ' <<<"$module_list"; then
   echo "ABORT: nvidia_rs is still loaded (something holds /dev/nvidia*). Stop GPU users and rerun." >&2
   echo "       sudo fuser -v /dev/nvidia*" >&2
   exit 1
+fi
+
+# Old nvdriver module is now absent: do not restore obsolete aliases after
+# a later installation/activation error. Retain the adopted new policy.
+trap release_policy_lock EXIT
+if [ -n "${NVDRIVER_UDEV_BACKUP:-}" ]; then
+  nvdriver_finish_udev commit
 fi
 
 echo "== install =="
@@ -534,6 +664,7 @@ EOF
       fi
     } | sudo tee /etc/modules-load.d/nvdriver.conf >/dev/null
     echo "note: stock nvidia is blacklisted and nvidia_rs loads at boot via /etc/modules-load.d/nvdriver.conf"
+    echo "      if the initramfs contains nvidia or nouveau, rebuild it before rebooting so the blacklist applies early (Step 5 in docs/INSTALL.md)"
   else
     # Options only: no blacklist, no install override, no char-major-195 alias, so the
     # stock driver still loads at boot and takes the card back on a reboot. The autoload
@@ -569,23 +700,16 @@ if [ "$CONFIGURE_MODPROBE" != "1" ]; then
   echo "note: CONFIGURE_MODPROBE=0 leaves boot-time policy alone: nothing was written to or removed from /etc/modprobe.d or /etc/modules-load.d, so what loads or blacklists NVIDIA modules at boot is still yours to change"
 fi
 
-if [ "$CONFIGURE_UDEV" = "1" ]; then
+if [ "$CONFIGURE_UDEV" = "1" ] && [ "$PUBLISH_CHAR_ALIASES" != "0" ]; then
   echo "== configure udev permissions (real bind-mounted /dev/nvidia* nodes via systemd) =="
-  sudo tee /etc/udev/rules.d/70-nvdriver.rules >/dev/null <<'EOF'
-# Managed by nvdriver ./install.sh (set CONFIGURE_UDEV=0 to opt out)
-# Note: /dev/nvidia* symlinks are intentionally omitted because nvidia-ctk cdi generate skips
-# symlinks (#158); nvdriver-devnodes.service creates real bind mounts at boot.
-# /dev/char/195:* symlinks are published so NVML char-major-195 lookups succeed (#178).
-KERNEL=="nvidia-rs-rmapi-ctl", MODE="0666", SYMLINK+="char/195:255"
-KERNEL=="nvidia-rs-uvm", MODE="0666", SYMLINK+="char/504:0"
-KERNEL=="nvidia-rs-modeset", MODE="0666", SYMLINK+="char/195:254"
-KERNEL=="nvidia-rs-rmapi-gpu[0-9]*", MODE="0666", SYMLINK+="char/195:%n"
-# Standalone DRM KMS/render nodes exposed by nvidia_rs_drm
-SUBSYSTEM=="drm", KERNEL=="card[0-9]*", DRIVERS=="nvidia_rs", MODE="0660"
-SUBSYSTEM=="drm", KERNEL=="renderD[0-9]*", DRIVERS=="nvidia_rs", MODE="0666"
-SUBSYSTEM=="drm", KERNEL=="card[0-9]*|renderD[0-9]*", DRIVERS=="nvidia_rs", TEST!="/etc/nvdriver/dev-mode", TEST!="/etc/udev/rules.d/62-nvdriver-dev.rules", TEST!="/run/udev/rules.d/62-nvdriver-dev.rules", TAG+="uaccess"
-EOF
-  sudo udevadm control --reload-rules 2>/dev/null || true
+  # The later alias publication needs the same interrupt protection as
+  # the early permission-only policy, even after the unload transaction.
+  trap 'rc=$?; if [ -n "${NVDRIVER_UDEV_BACKUP:-}" ]; then nvdriver_finish_udev rollback || echo "WARN: policy rollback incomplete" >&2; fi; release_policy_lock; exit "$rc"' EXIT
+  trap 'exit 130' INT
+  trap 'exit 143' TERM
+  nvdriver_configure_udev "$PUBLISH_CHAR_ALIASES" /etc/udev/rules.d/70-nvdriver.rules retain
+  trap release_policy_lock EXIT
+  nvdriver_finish_udev commit
 fi
 
 if [ "$BIND_DEV_NODES" = "1" ] && command -v systemctl >/dev/null 2>&1; then
@@ -654,7 +778,7 @@ fi
 
 echo "== reload =="
 # shellcheck disable=SC2086
-sudo modprobe nvidia_rs $MODPROBE_ARGS
+sudo modprobe nvidia_rs "${nvdriver_modprobe_args[@]}"
 if [ "$LOAD_DESKTOP_KMS" = "1" ]; then
   if [ "$HAS_MODESET_KO" = "1" ]; then
     sudo modprobe nvidia_rs_modeset
@@ -699,7 +823,18 @@ if [ "$VERIFY_STATUS" -ne 0 ] || [ -z "$loaded_src" ] || [ "$built_src" != "$loa
   echo "ABORT: loaded nvidia_rs srcversion differs from freshly built module" >&2
   VERIFY_STATUS=1
 fi
-if [ "$PERSISTENCED_WAS_ACTIVE" = "1" ]; then
+# Only report successful binding when the explicit single-device target
+# really belongs to nvdriver. Existing wildcard/legacy modes are unchanged.
+if [ "$UNLOAD_STOCK" = "0" ]; then
+  target=$(nvdriver_effective_pci_target "${nvdriver_modprobe_args[@]}")
+  if [[ "$target" =~ ^[0-9a-fA-F]{4}:[0-9a-fA-F]{2}:[0-1][0-9a-fA-F]\.[0-7]$ ]]; then
+    nvdriver_verify_target /sys/bus/pci "$target" || {
+      echo "ABORT: selected PCI device $target is not bound to nvidia_rs; module identity alone is not GPU verification." >&2
+      VERIFY_STATUS=1
+    }
+  fi
+fi
+if [ "${PERSISTENCED_WAS_ACTIVE:-0}" = "1" ]; then
   sudo systemctl start nvidia-persistenced 2>/dev/null || echo "WARN: nvidia-persistenced did not restart; check 'systemctl status nvidia-persistenced'." >&2
 fi
 if [ "$DEVICE_BIND_STATUS" -ne 0 ]; then

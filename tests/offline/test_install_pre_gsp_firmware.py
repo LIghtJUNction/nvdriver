@@ -1,6 +1,7 @@
 """Exercise firmware staging through the isolated installer command fixture."""
 import importlib.util
 from pathlib import Path
+import shutil
 import unittest
 
 ROOT = Path(__file__).resolve().parents[2]
@@ -28,6 +29,7 @@ class InstallPreGspFirmware(unittest.TestCase):
         try:
             case.setUp()
             work = case.root
+            (work / "persistence-active").unlink(missing_ok=True)
             if unit_present:
                 unit = work / "etc/systemd/system/nvdriver-devnodes.service"
                 unit.parent.mkdir(parents=True)
@@ -43,6 +45,10 @@ class InstallPreGspFirmware(unittest.TestCase):
                 (work / STAGED).mkdir(parents=True, exist_ok=True)
             for name in staged:
                 (work / STAGED / name).write_bytes(b"staged")
+            (work / "tools").mkdir(exist_ok=True)
+            # install.sh sources the AD102 boot-firmware stager (#502); it has its own test (test_stage_ad102.py) and
+            # stages nothing for the pre-GSP packs checked here
+            (work / "tools/stage_ad102_firmware.sh").write_text("stage_ad102_firmware() { :; }\n")
             (work / "tools/extract_gv100_firmware.py").write_text(f"""
 from pathlib import Path
 import os
