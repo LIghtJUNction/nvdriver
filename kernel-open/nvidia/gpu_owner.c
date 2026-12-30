@@ -56,6 +56,14 @@ extern void nv_rs_rmapi_runtime_userd_ready(u32 gpu_id, bool verified_pm_resume)
 extern u64 nv_rs_rmapi_pm_bar1_gen(u32 gpu_id);
 extern bool nv_rs_rmapi_runtime_userd_ready_pm_gen(u32 gpu_id, u64 expected_pm_gen);
 extern bool nv_rs_rmapi_pm_lost_latched(u32 gpu_id);
+
+enum nv_rs_worker_state {
+    NV_RS_WORKER_STOPPED = 0,
+    NV_RS_WORKER_STARTING,
+    NV_RS_WORKER_STARTED,
+    NV_RS_WORKER_STOPPING,
+};
+
 struct nv_rs_gpu_owner {
     struct nv_rs_pci *pci;
     void *gpu;
@@ -82,6 +90,8 @@ struct nv_rs_gpu_owner {
     atomic_t runtime_bar1_restoring;
     atomic_t pm_modeset_resume_pending;
     atomic_t runtime_starting;
+    /* Saved for sysfs under runtime_lock. Admission uses the existing guards. */
+    enum nv_rs_worker_state worker_state;
     struct task_struct *runtime_task;
     bool runtime_started;
     bool runtime_parked;
@@ -778,7 +788,7 @@ MODULE_PARM_DESC(pascal_tlb_ack, "Pascal only, the GPU TLB invalidate of client 
 u32 nv_rs_pascal_tlb_ack(void) { return READ_ONCE(pascal_tlb_ack); }
 static bool ri_inforom = true;
 module_param(ri_inforom, bool, 0444);
-MODULE_PARM_DESC(ri_inforom, "GM107 and Pascal other than the P100 PCIe 16 GB (10de:15f8): mount the VBIOS RI-located InfoROM (default 1; 0 disables it; read-only 0444). The mount is refused when NV_PMC_BOOT_0 differs from the value read at PCI probe (stock's lost-GPU signal) or NV_PMC_BOOT_1 reads a PRI fault (stricter than stock). SPI initialization is modelled only for normal first open.");
+MODULE_PARM_DESC(ri_inforom, "Maxwell and Pascal other than the P100 PCIe 16 GB (10de:15f8): mount the VBIOS RI-located InfoROM (default 1; 0 disables it; read-only 0444). The mount is refused when NV_PMC_BOOT_0 differs from the value read at PCI probe (stock's lost-GPU signal) or NV_PMC_BOOT_1 reads a PRI fault (stricter than stock). SPI initialization is modelled only for normal first open.");
 bool nv_rs_ri_inforom(void) { return ri_inforom; }
 static unsigned int vram_limit_mb = 0;
 module_param(vram_limit_mb, uint, 0444);
@@ -2007,6 +2017,14 @@ int nv_rs_runtime_request_gr_reset(struct nv_rs_pci *pci)
     return rc;
 }
 
+static void nv_rs_gpu_owner_runtime_retired_locked(struct nv_rs_gpu_owner *owner)
+{
+    owner->runtime_parked = false;
+    if (!owner->runtime_stop_error)
+        smp_store_release(&owner->runtime_stopping, false);
+    smp_store_release(&owner->worker_state, NV_RS_WORKER_STOPPED);
+}
+
 /* Must be called with owner->runtime_lock held. If a previously timed-out
  * bounded stop left a retired worker pending join, finish kthread_stop()
  * and clear runtime_task / runtime_stopping so startup can proceed. */
@@ -2025,9 +2043,7 @@ static bool nv_rs_gpu_owner_runtime_reclaim_locked(struct nv_rs_gpu_owner *owner
         if (krc < 0 && !READ_ONCE(owner->runtime_error))
             WRITE_ONCE(owner->runtime_error, krc);
     }
-    owner->runtime_parked = false;
-    if (!owner->runtime_stop_error)
-        smp_store_release(&owner->runtime_stopping, false);
+    nv_rs_gpu_owner_runtime_retired_locked(owner);
     return !owner->runtime_stop_error;
 }
 
@@ -2046,7 +2062,7 @@ int nv_rs_gpu_owner_runtime_start(struct nv_rs_gpu_owner *owner)
 
     if (!owner || !runtime_engines)
         return 0;
-    if (smp_load_acquire(&owner->aer_recovering))
+    if (nv_rs_gpu_owner_aer_recovering(owner))
         return -EAGAIN;
     /* Acquire a runtime-PM power reference BEFORE taking runtime_lock so any
      * concurrent runtime suspend finishes first and no new runtime suspend can
@@ -2064,7 +2080,7 @@ int nv_rs_gpu_owner_runtime_start(struct nv_rs_gpu_owner *owner)
     }
     mutex_lock(&owner->runtime_lock);
 retry_runtime_start:
-    if (smp_load_acquire(&owner->aer_recovering)) {
+    if (nv_rs_gpu_owner_aer_recovering(owner)) {
         mutex_unlock(&owner->runtime_lock);
         nv_rs_pci_power_put(pci);
         nv_rs_pci_put(pci);
@@ -2088,7 +2104,7 @@ retry_runtime_start:
                 return -EIO;
             }
             mutex_lock(&owner->runtime_lock);
-            if (smp_load_acquire(&owner->aer_recovering)) {
+            if (nv_rs_gpu_owner_aer_recovering(owner)) {
                 mutex_unlock(&owner->runtime_lock);
                 nv_rs_pci_power_put(pci);
                 nv_rs_pci_put(pci);
@@ -2164,7 +2180,7 @@ retry_runtime_start:
                 nv_rs_pci_put(pci);
                 return -EIO;
             }
-            if (smp_load_acquire(&owner->aer_recovering) ||
+            if (nv_rs_gpu_owner_aer_recovering(owner) ||
                 !nv_rs_rmapi_runtime_userd_ready_pm_gen(gpu_id, pm_gen)) {
                 mutex_unlock(&owner->runtime_lock);
                 nv_rs_pci_power_put(pci);
@@ -2175,6 +2191,7 @@ retry_runtime_start:
     }
     atomic_inc(&owner->runtime_starting);
     smp_mb__after_atomic();
+    smp_store_release(&owner->worker_state, NV_RS_WORKER_STARTING);
     init_completion(&owner->runtime_ready);
     init_completion(&owner->runtime_stop);
     reinit_completion(&owner->runtime_stopped);
@@ -2198,11 +2215,8 @@ retry_runtime_start:
     }
     if (slot < 0) {
         mutex_unlock(&runtime_owner_lock);
-        atomic_dec(&owner->runtime_starting);
-        mutex_unlock(&owner->runtime_lock);
-        nv_rs_pci_power_put(pci);
-        nv_rs_pci_put(pci);
-        return -ENOSPC;
+        err = -ENOSPC;
+        goto out_starting;
     }
     nv_rs_runtime_owners[slot] = owner;
     mutex_unlock(&runtime_owner_lock);
@@ -2213,11 +2227,7 @@ retry_runtime_start:
             nv_rs_runtime_owners[slot] = NULL;
         mutex_unlock(&runtime_owner_lock);
         err = PTR_ERR(task);
-        atomic_dec(&owner->runtime_starting);
-        mutex_unlock(&owner->runtime_lock);
-        nv_rs_pci_power_put(pci);
-        nv_rs_pci_put(pci);
-        return err;
+        goto out_starting;
     }
     get_task_struct(task);
     mutex_lock(&runtime_owner_lock);
@@ -2247,14 +2257,16 @@ retry_runtime_start:
     } else {
         restore_gpu_id = nv_rs_pci_gpu_id(pci);
         restore_seq = nv_rs_rmapi_runtime_bar1_seq(restore_gpu_id);
-        do_bar1_restore = !smp_load_acquire(&owner->aer_recovering);
+        do_bar1_restore = !nv_rs_gpu_owner_aer_recovering(owner);
         if (do_bar1_restore)
             atomic_inc(&owner->runtime_bar1_restoring);
         smp_store_release(&owner->runtime_started, true);
     }
     if (nv_rs_pci_is_pm_resuming_current(pci))
         nv_rs_pci_pm_resume_set_rt_task(pci, NULL);
+out_starting:
     atomic_dec(&owner->runtime_starting);
+    smp_store_release(&owner->worker_state, err ? NV_RS_WORKER_STOPPED : NV_RS_WORKER_STARTED);
     mutex_unlock(&owner->runtime_lock);
     if (do_bar1_restore) {
         nv_rs_rmapi_restore_runtime_bar1_seq(restore_gpu_id, restore_seq);
@@ -2275,6 +2287,24 @@ bool nv_rs_gpu_owner_runtime_active(struct nv_rs_gpu_owner *owner)
     return smp_load_acquire(&owner->runtime_started) ||
            atomic_read(&owner->runtime_starting) > 0 ||
            smp_load_acquire(&owner->runtime_stopping);
+}
+
+const char *nv_rs_gpu_owner_worker_state(const struct nv_rs_gpu_owner *owner)
+{
+    if (!owner)
+        return NULL;
+
+    switch (smp_load_acquire(&owner->worker_state)) {
+    case NV_RS_WORKER_STOPPED:
+        return "stopped";
+    case NV_RS_WORKER_STARTING:
+        return "starting";
+    case NV_RS_WORKER_STARTED:
+        return "started";
+    case NV_RS_WORKER_STOPPING:
+        return "stopping";
+    }
+    return NULL;
 }
 
 const bool *nv_rs_gpu_owner_runtime_pm_parked(struct nv_rs_gpu_owner *owner)
@@ -2307,6 +2337,7 @@ static int nv_rs_gpu_owner_runtime_stop_locked(struct nv_rs_gpu_owner *owner,
          * reusing a dying session or racing into first-open before retirement. */
         smp_store_release(&owner->runtime_stopping, true);
         smp_store_release(&owner->runtime_started, false);
+        smp_store_release(&owner->worker_state, NV_RS_WORKER_STOPPING);
         WRITE_ONCE(owner->runtime_stop_req, true);
         wake_up(&owner->runtime_wq);
         complete(&owner->runtime_stop);
@@ -2342,9 +2373,7 @@ static int nv_rs_gpu_owner_runtime_stop_locked(struct nv_rs_gpu_owner *owner,
                 put_task_struct(task);
                 WRITE_ONCE(owner->runtime_task, NULL);
             }
-            owner->runtime_parked = false;
-            if (!owner->runtime_stop_error)
-                smp_store_release(&owner->runtime_stopping, false);
+            nv_rs_gpu_owner_runtime_retired_locked(owner);
         }
     }
     stop_err = retired ? (owner->runtime_stop_error ?: join_error) : -ETIMEDOUT;
@@ -2419,6 +2448,13 @@ void nv_rs_gpu_owner_set_aer_recovering(struct nv_rs_gpu_owner *owner, bool reco
     if (!owner)
         return;
     smp_store_release(&owner->aer_recovering, recovering);
+}
+
+bool nv_rs_gpu_owner_aer_recovering(const struct nv_rs_gpu_owner *owner)
+{
+    if (!owner)
+        return false;
+    return smp_load_acquire(&owner->aer_recovering);
 }
 
 void nv_rs_gpu_owner_set_modeset_resume_pending(struct nv_rs_gpu_owner *owner)
@@ -2729,17 +2765,17 @@ static int open_gpu_locked(struct nv_rs_gpu_owner *owner)
      * instead of reporting false success or racing into first-open. Once a
      * stop and any AER recovery complete cleanly, allow first-open again. */
     if (nv_rs_runtime_stop_pending(owner) ||
-        smp_load_acquire(&owner->aer_recovering) ||
+        nv_rs_gpu_owner_aer_recovering(owner) ||
         (nv_rs_gpu_pm_is_suspended(owner->gpu) &&
          !nv_rs_gpu_pm_has_resume_failed(owner->gpu))) {
         result = -EBUSY;
     } else if (smp_load_acquire(&owner->runtime_started)) {
         result = nv_rs_runtime_stop_pending(owner) ||
-                 smp_load_acquire(&owner->aer_recovering) ? -EBUSY : 0;
+                 nv_rs_gpu_owner_aer_recovering(owner) ? -EBUSY : 0;
     } else if ((READ_ONCE(owner->runtime_task) && !completion_done(&owner->runtime_stopped)) ||
                atomic_read(&owner->runtime_starting) > 0 ||
                nv_rs_runtime_stop_pending(owner) ||
-               smp_load_acquire(&owner->aer_recovering)) {
+               nv_rs_gpu_owner_aer_recovering(owner)) {
         result = -EBUSY;
     } else {
         nv_rs_open_trace("glue-enter");

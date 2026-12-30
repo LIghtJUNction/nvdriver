@@ -20996,8 +20996,8 @@ fn gp100_test_inforom() -> &'static crate::gpu::gp100_inforom::Gp100InfoRom {
 /// prints the board part number, serial number, InfoROM image version and "ECC Object 4.1"
 /// from the InfoROM, which sits in a flash file system on these cards [O]; master printed
 /// N/A, N/A, N/A and 5.0. Answered from `GpuFacts::gp100_inforom` when it was read. GV100 and the
-/// other Pascal boards run the same stock handlers: they answer like the P100 with a file system,
-/// and refuse all three queries without one.
+/// other Maxwell and Pascal boards run the same stock handlers: they answer like the P100 with a
+/// file system, and refuse all three queries without one.
 #[test]
 fn gp100_inforom_controls_come_from_the_flash_file_system_other_chips_unchanged() {
     let answers = |sub: &mut Gp100Subdevice| {
@@ -21089,13 +21089,13 @@ fn gp100_inforom_controls_come_from_the_flash_file_system_other_chips_unchanged(
         .map(|unchanged| (status::NOT_SUPPORTED.0, unchanged.to_vec()));
     assert_eq!(objects, refused);
 
-    // GM107 and every Pascal board answer from a file system that the `RI` record located, and as
-    // before without one. GM204 keeps its answers even with one in its facts.
+    // Every Maxwell and Pascal board answers from a file system that its `RI` record located, and
+    // as before without one.
     for (boot0, pci, answers_from_it) in [
         (0x1300_00a1, 0x15f7_10de, true),
         (0x1320_00a1, 0x1b06_10de, true),
         (0x1170_00a2, 0x13bd_10de, true), // GM107, Tesla M10
-        (0x1240_00a1, 0x13c2_10de, false),
+        (0x1240_00a1, 0x13c2_10de, true),
     ] {
         let before = answers(&mut Gp100Subdevice::with_chip(boot0, pci));
         assert_eq!(before.0, status::NOT_SUPPORTED.0, "{pci:#x}");
@@ -21107,6 +21107,111 @@ fn gp100_inforom_controls_come_from_the_flash_file_system_other_chips_unchanged(
             before
         };
         assert_eq!(answers(&mut other), expected, "{pci:#x}");
+    }
+
+    // Stock 580.178.04, executed offline, reports G001.0000.00.01 for the ASUS GTX 750 Ti.
+    let mut asus_ir = *gp100_test_inforom();
+    asus_ir.img[8..23].copy_from_slice(b"G001.0000.00.01");
+    let asus_ir: &'static _ = Box::leak(Box::new(asus_ir));
+    let mut maxwell = Gp100Subdevice::with_chip(0x1170_00a2, 0x1380_10de);
+    maxwell.facts().gp100_inforom = Some(asus_ir);
+    let mut version = std::vec![0xa5u8; 16];
+    assert_eq!(
+        maxwell.control(CMD_GPU_GET_INFOROM_IMAGE_VERSION, &mut version),
+        status::OK.0
+    );
+    assert_eq!(&version, b"G001.0000.00.01\0");
+}
+
+/// Quadro K2200 replies from stock 580.178.04 executed offline. The OBD payload is assembled from
+/// the words returned by 0x2080013f, independently of the VBIOS/JFFS reader.
+#[test]
+fn k2200_inforom_controls_match_stock_reply_words() {
+    use crate::gpu::gp100_inforom::{Gp100InfoRom, ObjectVersion};
+
+    let mut ir = Gp100InfoRom::EMPTY;
+    ir.found = true;
+    ir.obd[..8].copy_from_slice(b"OBD\x01\x01\x80\0\0");
+    const BOARD_WORDS: [(usize, u32); 14] = [
+        (0x00, 0x2015_0527),
+        (0x04, 0x4441_5551),
+        (0x08, 0x4b20_4f52),
+        (0x0c, 0x3030_3232),
+        (0x1c, 0x3232_3430),
+        (0x20, 0x3035_3132),
+        (0x24, 0x3438_3035),
+        (0x28, 0x0000_0032),
+        (0x2c, 0x3136_3153),
+        (0x30, 0x3331_302d),
+        (0x34, 0x3036_2d33),
+        (0x38, 0x0000_0030),
+        (0x58, 0x4300_0000),
+        (0x5c, 0x0000_5031),
+    ];
+    for (offset, value) in BOARD_WORDS {
+        ir.obd[8 + offset..12 + offset].copy_from_slice(&value.to_le_bytes());
+    }
+    ir.obd_valid = true;
+    ir.img[..8].copy_from_slice(b"IMG\x01\0\x40\0\0");
+    ir.img[8..23].copy_from_slice(b"2010.0500.00.03");
+    ir.img_valid = true;
+    ir.versions[..3].copy_from_slice(&[
+        ObjectVersion {
+            tag: *b"OBD",
+            version: 1,
+            subversion: 1,
+        },
+        ObjectVersion {
+            tag: *b"IMG",
+            version: 1,
+            subversion: 0,
+        },
+        ObjectVersion {
+            tag: *b"OEM",
+            version: 1,
+            subversion: 0,
+        },
+    ]);
+    ir.version_count = 3;
+    let ir: &'static _ = Box::leak(Box::new(ir));
+    let mut sub = Gp100Subdevice::with_chip(0x1170_00a2, 0x13ba_10de);
+    sub.facts().gp100_inforom = Some(ir);
+
+    let mut want_board = [0u8; 136];
+    for (offset, value) in BOARD_WORDS {
+        want_board[offset..offset + 4].copy_from_slice(&value.to_le_bytes());
+    }
+    let mut board = std::vec![0xa5; 136];
+    assert_eq!(
+        sub.control(CMD_GPU_GET_OEM_BOARD_INFO, &mut board),
+        status::OK.0
+    );
+    assert_eq!(board, want_board);
+
+    let mut image = std::vec![0xa5; 16];
+    assert_eq!(
+        sub.control(CMD_GPU_GET_INFOROM_IMAGE_VERSION, &mut image),
+        status::OK.0
+    );
+    assert_eq!(&image, b"2010.0500.00.03\0");
+
+    let mut repair = std::vec![0xa5; 2];
+    assert_eq!(
+        sub.control(CMD_ECC_GET_REPAIR_STATUS, &mut repair),
+        status::OK.0
+    );
+    assert_eq!(repair, [0, 0]);
+
+    for (tag, expected) in [
+        (*b"OBD", (status::OK.0, 1, 1)),
+        (*b"IMG", (status::OK.0, 1, 0)),
+        (*b"OEM", (status::OK.0, 1, 0)),
+        (*b"ECC", (0x57, 0xaa, 0xaa)),
+        (*b"PWR", (0x57, 0xaa, 0xaa)),
+    ] {
+        let mut params = std::vec![tag[0], tag[1], tag[2], 0xaa, 0xaa];
+        let rc = sub.control(CMD_GPU_GET_INFOROM_OBJECT_VERSION, &mut params);
+        assert_eq!((rc, params[3], params[4]), expected, "{tag:?}");
     }
 }
 
@@ -21129,15 +21234,12 @@ fn inforom_object_versions_need_an_inforom_on_maxwell_pascal_and_volta() {
             let mut sub = Gp100Subdevice::with_chip(boot0, pci);
             assert_eq!(ask(&mut sub, tag), (0x56, 0xaa, 0xaa), "{pci:#x} {tag:?}");
         }
-        // nvdriver reads no InfoROM file system on Maxwell (stock divergence SD-104).
-        if boot0 == 0x1170_00a2 {
-            continue;
-        }
         for (tag, reply) in [
             (b"OBD", (0, 1, 1)),
             (b"ECC", (0, 4, 1)),
             (b"EEN", (0, 1, 0)),
             (b"PBL", (0x57, 0xaa, 0xaa)),
+            (b"PWR", (0x57, 0xaa, 0xaa)),
         ] {
             let mut sub = Gp100Subdevice::with_chip(boot0, pci);
             sub.facts().gp100_inforom = Some(gp100_test_inforom());
@@ -45439,7 +45541,7 @@ fn fabric_probe_info_writes_only_the_state() {
 }
 
 /// `0x208f1105` on the diag object: stock's two answers (`_nv022589rm`, run offline: result 2 or 3, second word 0)
-/// where the InfoROM read decided on GM107, Pascal or GV100, and the fixed refusal everywhere else.
+/// where the InfoROM read decided on Maxwell, Pascal or GV100, and the fixed refusal everywhere else.
 #[test]
 fn inforom_checksum_validation_answers_only_what_the_read_decided() {
     let leak = |checksums_ok| {
@@ -45452,7 +45554,7 @@ fn inforom_checksum_validation_answers_only_what_the_read_decided() {
         (0x1340_00a1, 0x1bb3_10de, true),
         (0x1400_00a1, 0x1db5_10de, true),
         (0x1170_00a2, 0x13bd_10de, true),
-        (0x1240_00a1, 0x13c2_10de, false),
+        (0x1240_00a1, 0x13c2_10de, true),
         (0x1720_00a1, 0x2204_10de, false),
     ] {
         let mut sub = Gp100Subdevice::with_chip(boot0, pci);

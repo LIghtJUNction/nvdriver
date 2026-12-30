@@ -7,7 +7,7 @@ from pathlib import Path
 
 ROOT = Path(__file__).resolve().parents[2]
 sys.path.insert(0, str(ROOT / "tests/vm"))
-from cc_helper import cc_cmd, run_probe  # noqa: E402
+from cc_helper import cc_cmd, run_probe
 
 PRELUDE = r"""
 #include <assert.h>
@@ -67,7 +67,8 @@ static void nv_rs_acpi_power_unregister(struct pci_dev *pdev) { (void)pdev; }
 enum nv_rs_gpu_open_mode { NV_RS_GPU_OPEN_RMAPI = 0, NV_RS_GPU_OPEN_INVENTORY = 1 };
 static int nv_rs_gpu_owner_register_open(struct nv_rs_gpu_owner *owner, enum nv_rs_gpu_open_mode mode) { (void)owner; (void)mode; return 0; }
 static void nv_rs_gpu_owner_remove(struct nv_rs_gpu_owner *owner) { (void)owner; }
-static void pci_set_drvdata(struct pci_dev *pdev, void *data) { (void)pdev; (void)data; }
+static struct nv_rs_gpu_owner *bound_owner;
+static void pci_set_drvdata(struct pci_dev *pdev, void *data) { (void)pdev; bound_owner = data; }
 static int nv_rs_rmapi_node_gpu_add_owned(struct pci_dev *pdev, u32 boot0, struct nv_rs_gpu_owner *owner) {
     (void)pdev; (void)boot0; (void)owner; return 0;
 }
@@ -92,10 +93,12 @@ int main(void) {
     logged[0] = 0;
     create_error = -ENOMEM;
     assert(nv_rs_probe(&pdev, NULL) == -ENOMEM && released == 2);
+    assert(!bound_owner);
     assert(strstr(logged, "error -12"));
     logged[0] = 0;
     create_error = 0;
     assert(nv_rs_probe(&pdev, NULL) == 0 && released == 2);
+    assert(bound_owner == &gpu);
     assert(!strstr(logged, "not bound"));
     return 0;
 }

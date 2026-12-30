@@ -4472,7 +4472,7 @@ Existing entries keep their original numbers.
 
 ## InfoROM
 
-### SD-97: the `RI` InfoROM locator and the Pascal mount refuse some states that stock may accept, and the mount has no SPI object
+### SD-97: the `RI` InfoROM locator and mount can refuse some states that stock may accept
 - **Stock:** 580.178.04 `_nv037083rm` finds the InfoROM of GM107 to GV100 through an `RI` record in the VBIOS. A `0xbad`
   read of `NV_PMC_BOOT_1` is only logged. When bits 17:16 of that register are 1, `_nv031028rm` reads a VF register
   (`0x8f020` or `0xf020`) to decide if this path is open. `_nv051772rm` masks the `0xe208` word for the image offset and
@@ -4482,15 +4482,17 @@ Existing entries keep their original numbers.
   object (`+0x200`) gives no device. `_nv037150rm` sets the flag and `_nv051519rm` constructs the device at adapter
   bring-up; an allocation or a construction can fail there. `_nv051772rm` refuses while a reset-in-progress flag is set
   (`gpu+0x917`, `+0x918`, `+0x926`). The PROM reads toggle bit 0 of `0xe208`.
-- **nvdriver:** the locator refuses when `NV_PMC_BOOT_1` is a PRI-fault or all-ones word, and when its bits 17:16 are 1
+- **nvdriver:** on Maxwell the locator reads expansion-image headers without image checksums; on Pascal it retains the
+  checksum and repeated-read validation described below. Both refuse when `NV_PMC_BOOT_1` is a PRI-fault or all-ones
+  word, and when its bits 17:16 are 1
   (the VF register is not read). It refuses a PRI-fault or all-ones `0xe208` word with status 0x40, the status of an
   unaligned offset. The DCB check gives no version when the word with the DCB pointer or the word with the version is a
-  PRI-fault or all-ones word, or when the pointer is below 0x40. The GM107 and Pascal mount applies all these checks. It
-  also refuses a VBIOS image that does not start at PROM offset 0 (an image with an NVGI prefix), before it looks for
-  the `RI` record. On GM108 and GM20x it does not look at all (no run on these chips). It reads the PROM window without
-  an SPI object, so the flag and the device count as present (`Gates { spi_flag: true, spi_device: true }`) and their
-  allocation or construction can't fail. The reset flags have no counterpart, and `0xe208` is only read. After a refusal
-  the three InfoROM controls answer as on a board without an `RI` record.
+  PRI-fault or all-ones word, or when the pointer is below 0x40. The mount applies all these checks. It also refuses a
+  VBIOS image that does not start at PROM offset 0 (an image with an NVGI prefix), before it
+  looks for the `RI` record. It reads the PROM window without an SPI object, so the flag and the device count as present
+  (`Gates { spi_flag: true, spi_device: true }`) and their allocation or construction can't fail. The reset flags have
+  no counterpart, and `0xe208` is only read. After a refusal the three InfoROM controls answer as on a board without an
+  `RI` record.
 - **Why:** these words are the only input for each decision, and the reader takes them from the card and not from a
   checked copy. A fault word can look like an aligned offset or a valid version. Where stock's answer is not known or
   needs a register that is not modelled, "no InfoROM" is the safe answer. Only the zero-based view has evidence (a Tesla
@@ -4500,7 +4502,7 @@ Existing entries keep their original numbers.
 - **Stock's likely reason:** guess: a card that returns fault words this early fails elsewhere in stock's bring-up, so
   this path does not check again. Also a guess: stock shares one SPI device object with the firmware update path, which
   also writes.
-- **Suspect it when:** nvdriver reports no InfoROM on a GM107 or Pascal board where stock reports one, most of all when
+- **Suspect it when:** nvdriver reports no InfoROM on a Maxwell or Pascal board where stock reports one, most of all when
   bits 17:16 of `NV_PMC_BOOT_1` are 1 or the VBIOS image has an NVGI prefix; or stock reports none and nvdriver reports
   one.
 - **Code:** `src/nvidia/src/gpu/inforom_locate.rs` (`boot1_admits_vbios_path`, `admits_mount`, `flash_offset_on_card`),
@@ -4526,14 +4528,17 @@ Existing entries keep their original numbers.
   different offsets, `PBL` takes the good one with the higher sequence byte at each point where the block before it
   ended; `IMG` and `OBD` take the one whose offset had its first good block later in flash. A newer block for the same
   offset replaces that block, but keeps its place in this order.
-  `0x2080014b` answers `NOT_SUPPORTED` until an activation has read this file system. On a Maxwell board none does,
-  so the answer stays `NOT_SUPPORTED`, also where stock finds an InfoROM and gives the version.
+  Maxwell and Pascal locate the area through the VBIOS `RI` ISBN record and mount that exact JFFS area. On Maxwell,
+  an enabled lookup with an `RI` record reads the `ECC` object from that located area. A complete walk with no `RI`
+  skips the old flat PROM and JFFS-window searches. With `ri_inforom=0`, when the walk is refused, or when the
+  located-area mount fails, the old search runs. `0x2080014b` answers `NOT_SUPPORTED` until an activation has read
+  this file system.
   `0x2080014b` takes the version from the object's first block alone: it answers when only a later block is damaged or
   missing, and answers `OBJECT_NOT_FOUND` when the first one is. Of two current blocks for the same part it checks that
   header bytes 9 to 15 are zero and the checksum (waived by state bit 3), but not every header field that stock checks.
   It compares sequence bytes modulo 256, and skips both when neither is good.
-  `0x20803404` (repair status) answers `NOT_SUPPORTED` until nvdriver has read an InfoROM, also on a board whose
-  InfoROM only stock finds; stock answers OK and two zero bytes there.
+  `0x20803404` (repair status) answers `NOT_SUPPORTED` without an InfoROM read; with a mounted Maxwell InfoROM it
+  answers OK and two zero bytes, matching stock 580.178.04 executed offline with the Quadro K2200 VBIOS.
   `0x20801322` on GV100 reports the list in force (SD-111), or why the last activation read none. Stock
   (`_nv037253rm`) also keeps a list that it loaded, but after a failed read every call tries again, unless the object
   was found missing. Without an activation the
@@ -4570,6 +4575,24 @@ Existing entries keep their original numbers.
   `src/nvidia/src/rmapi/gpu.rs` (`CMD_ECC_GET_REPAIR_STATUS`).
 - **Status:** open.
 
+### SD-4959: Maxwell's `RI` locator skips the image checksums that stock reads
+- **Stock:** `_nv060125rm` builds the VBIOS image list and checksums each image except code type 3 and images with
+  NPDE flag bit 2 set. `_nv037083rm` walks that list, skips a `BV` record, and takes the first `RI` record.
+- **nvdriver:** Maxwell walks the image headers and ISBN records without reading image payloads for checksums. It
+  validates the extents of the images and their metadata, and walks the whole chain again before confirming absence.
+  The located JFFS area header and each current 128-byte block are checked instead. Pascal retains its full-image
+  checksum and stability checks. A later image with no `55 AA` prefix is still accepted when its PCIR/NPDS signature
+  is valid; the walk validates that signature rather than requiring the prefix on every image. An image whose checksum
+  stock rejects is still used here.
+- **Why:** Maxwell avoids slow whole-image checksum reads; JFFS validation still checks its area header and blocks.
+- **Stock's likely reason:** guess: one function builds the image list for every reader of the VBIOS, and the checksum
+  protects all of them from a damaged flash.
+- **Suspect it when:** nvdriver mounts a Maxwell VBIOS whose image checksum stock rejects, or a malformed chain is
+  treated as confirmed absence.
+- **Code:** `src/nvidia/src/gpu/rom_prom.rs` (`descriptors_into_headers`),
+  `src/nvidia/kernel/rmapi_inforom.rs` (`locate_ri_inforom`).
+- **Status:** open.
+
 ### SD-111: the first list of retired pages that has any stays in force until the GPU is removed
 - **Stock:** reads the list again at the first open after a last close, when it builds a new heap (`_nv044120rm`,
   `_nv043851rm`). In persistence mode a last close keeps both. A system resume only unloads and loads the GPU
@@ -4602,7 +4625,8 @@ Existing entries keep their original numbers.
   A page that stock itself retires on a board with HBM gets the same address in both places (`_nv045624rm`
   `0x492ac4..0x492b21`, stored by `_nv037297rm` `0x774c32..0x774c54`), so such an entry adds no extra page here.
 - **nvdriver:** on GV100 and Pascal (flat PROM `ROM` directory or `JFFS` flash file system, `has_flash_page_list`,
-  SD-128) and on Maxwell (flat PROM `ROM` directory only, SD-104), `refresh_ecc_enabled` reads `0x9a050c`
+  SD-128) and on Maxwell, where the InfoROM ECC input follows SD-104 (located-area `ECC` object when found, no
+  search after confirmed absence, legacy search when disabled, refused, or mount fails), `refresh_ecc_enabled` reads `0x9a050c`
   (`NV_PFB_FBPA_ECC_CONTROL`), retrying once if the first read fails or returns a PRI-fault word. If no valid
   reading has been seen yet (`GpuFacts::known_ecc_enabled() == None`),
   activation still succeeds and `apply_live_inforom_retired_pages` excludes the deduplicated union of both the ECC-on
@@ -5374,8 +5398,8 @@ Existing entries keep their original numbers.
 - **Stock:** `0x208f1105` (`_nv022589rm`, `_nv037399rm`, `_nv013769rm`) reads the flash at each call. It answers 2 when
   every file that the `ROM` object lists exists and every file has good block checksums and the size in its header, 3
   when not, and 1 when the flash cannot be read. Without a mounted file system the control is refused (0x56).
-- **nvdriver:** on GM107, Pascal and GV100 it walks the files once, when an activation reads the InfoROM. Later damage is not
-  seen until the InfoROM is read again (on GM107 and Pascal, after the GPU is removed). It answers 3 only when a second walk
+- **nvdriver:** on Maxwell, Pascal and GV100 it walks the files once, when an activation reads the InfoROM. Later damage is not
+  seen until the InfoROM is read again (on Maxwell and Pascal, after the GPU is removed). It answers 3 only when a second walk
   agrees. It answers 0x56 for a failed read (stock: 1), for two current blocks that hold the same part, and for other
   layouts that the walk does not decide (`checksums` names them). Other chips keep 0x56.
 - **Why:** the read takes many PROM accesses, and an unsure answer must not say that a card is sound or broken.

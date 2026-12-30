@@ -201,7 +201,6 @@ extern void nv_rs_rmapi_set_driver_version(const char *version, size_t len,
                                          u16 client_abi, bool auto_version);
 extern int nv_rs_rmapi_hint_caller_version(void *node, u64 file_owner, u32 pid,
                                            const char *version, size_t len);
-extern bool nv_rs_rmapi_driver_version_supported(void);
 #ifndef NV_RS_PCI_TEST_EDU
 extern int nv_rs_profile_select(const u8 *value, size_t len, u8 *version, size_t version_len, u32 *open_items);
 extern bool nv_rs_ga10x_gsp_enabled(void);
@@ -18903,6 +18902,20 @@ bool nv_rs_rmapi_owns_standard_nodes(void)
 {
     return (nv_rs_chrdev_ctl_registered && nv_rs_chrdev_gpu_registered) ||
            (nv_rs_compat_ctl_registered && nv_rs_compat_gpu_registered);
+}
+
+const char *nv_rs_rmapi_selected_profile(void)
+{
+    return nv_rs_profile_version[0] ? nv_rs_profile_version : "r580";
+}
+
+bool nv_rs_rmapi_owns_nvidia_procfs(void)
+{
+#ifdef CONFIG_PROC_FS
+    return nv_rs_proc_nvidia != NULL;
+#else
+    return false;
+#endif
 }
 
 void nv_rs_rmapi_stop_backing_reclaim(void)

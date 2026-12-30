@@ -4304,15 +4304,14 @@ impl GpuFacts {
         self.known_live_ecc_subp_mask().unwrap_or(0)
     }
     /// The InfoROM read from the flash file system, which answers the board-info, image and
-    /// object-version queries on GM107, Pascal and GV100; `None` on other chips, or when it was
-    /// not found. Stock 580.178.04 runs the same handlers on GP100 and GV100 (chip HAL 0x1d and
-    /// 0x23: `_nv037280rm`, `_nv037086rm`, `_nv037095rm`).
+    /// object-version queries on Maxwell, Pascal and GV100; `None` on other architectures, or when
+    /// it was not found. Stock 580.178.04 runs these handlers on GM107 through GV100 (chip HAL
+    /// 0x18 through 0x23).
     pub fn flash_inforom(&self) -> Option<&'static crate::gpu::gp100_inforom::Gp100InfoRom> {
-        let [architecture, implementation, _] = self.arch();
+        let architecture = self.arch()[0];
         self.gp100_inforom.filter(|ir| {
             ir.found
-                && (crate::gpu::inforom_locate::mounts_ri_inforom(architecture, implementation)
-                    || self.is_gv100())
+                && (crate::gpu::inforom_locate::mounts_ri_inforom(architecture) || self.is_gv100())
         })
     }
     /// Whether `0x2080012f` shows units 0 (FBPA) and 1 (L2) enabled, for a physical GV100 only.

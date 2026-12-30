@@ -23,9 +23,12 @@ int nv_rs_pci_upstream_set_target_gen(void *pci, u32 gen)
         return -EINVAL;
     return 0;
 }
+static uint8_t fixture_pci_bus, fixture_pci_dev, fixture_pci_func;
+void fixture_pci_bdf_set(uint8_t bus, uint8_t dev, uint8_t func)
+{ fixture_pci_bus = bus; fixture_pci_dev = dev; fixture_pci_func = func; }
 bool nv_rs_pci_bdf(void *pci, uint16_t *domain, uint8_t *bus, uint8_t *dev, uint8_t *func)
 {
-    (void)pci; *domain = 0; *bus = 0; *dev = 0; *func = 0; return true;
+    (void)pci; *domain = 0; *bus = fixture_pci_bus; *dev = fixture_pci_dev; *func = fixture_pci_func; return true;
 }
 u32 nv_rs_force_pcie_gen(void) { return 0; }
 size_t nv_rs_force_pcie_gen_map_copy(uint8_t *out, size_t cap) { (void)out; (void)cap; return 0; }
@@ -2467,8 +2470,10 @@ bool nv_rs_pci_relaxed_ordering_active(void *pci)
 void nv_rs_hmm_lock(void) {}
 void nv_rs_hmm_unlock(void) {}
 
-/* Services of the Maxwell/Pascal start. The fixture has no options set and no firmware file. */
-bool nv_rs_ri_inforom(void) { return false; }
+/* Services of the Maxwell/Pascal start. */
+static bool fixture_ri_inforom;
+void fixture_ri_inforom_set(bool value) { fixture_ri_inforom = value; }
+bool nv_rs_ri_inforom(void) { return fixture_ri_inforom; }
 bool nv_rs_pascal_cold_post_unverified(void) { return false; }
 static bool fixture_gp100_cold_post;
 void fixture_gp100_cold_post_set(bool value) { fixture_gp100_cold_post = value; }
