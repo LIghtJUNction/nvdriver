@@ -89,6 +89,8 @@ const GSP_PAGE: u64 = 0x1000;
 
 mod fw {
     use super::Family as GspFirmwareChipFamily;
+    #[derive(Debug, Default, PartialEq, Eq)]
+    @PARKED@
     @IS_TURING@
     @USES_TU_FALCONS@
     pub type Result<T> = core::result::Result<T, Error>;
@@ -443,7 +445,7 @@ impl LinuxDma {
 }
 struct Heap<T>(Box<T>);
 impl<T> Heap<T> {
-    unsafe fn zeroed() -> Option<Self> {
+    fn allocate() -> *mut T {
         let available = STATE.with(|cell| {
             let mut state = cell.borrow_mut();
             if state.heap_failure { return false; }
@@ -451,16 +453,23 @@ impl<T> Heap<T> {
             state.heap_allocations += 1;
             true
         });
-        if !available { return None; }
-        Some(Self(Box::new(unsafe { core::mem::zeroed() })))
+        if !available { return ptr::null_mut(); }
+        Box::into_raw(Box::<T>::new_zeroed()).cast()
+    }
+    unsafe fn from_raw(p: *mut T) -> Option<Self> {
+        if p.is_null() { return None; }
+        // SAFETY: allocate returned this uniquely owned Box allocation with
+        // T's layout, and the caller has initialized all fields of T.
+        Some(Self(unsafe { Box::from_raw(p) }))
+    }
+    unsafe fn zeroed() -> Option<Self> {
+        // SAFETY: the staging caller guarantees that all-zero is valid for T.
+        unsafe { Self::from_raw(Self::allocate()) }
     }
     fn get(&mut self) -> &mut T { &mut self.0 }
     fn into_raw(self) -> *mut T {
         let heap = core::mem::ManuallyDrop::new(self);
         Box::into_raw(unsafe { ptr::read(&heap.0) })
-    }
-    unsafe fn from_raw(p: *mut T) -> Option<Self> {
-        if p.is_null() { None } else { Some(Self(unsafe { Box::from_raw(p) })) }
     }
 }
 impl<T> Drop for Heap<T> {
@@ -870,7 +879,7 @@ fn failed_map_preserves_backing_when_release_also_fails() {
 
 mod attach {
     use super::nv_rs_core::gpu::chip_arch::BootId;
-    use core::cell::Cell;
+    use core::{cell::Cell, ptr};
     use super::{c_void, fw, nv_rs_core, DmaError, Family as GspFirmwareChipFamily, Heap,
                 EINVAL, EIO, EOPNOTSUPP, GSP_PAGE};
 
@@ -955,6 +964,11 @@ mod attach {
         pci: *mut c_void, regs: Regs, dma: LinuxDma, dma_open: bool, bus_master: BootBusMaster,
         fw_family: GspFirmwareChipFamily, sysmem_flush: FlushPage, sysmem_flush_programmed: bool,
         gmc: bool, launch_reached: bool, suspend_gen: u64, ga100_hbm_baseline: u32,
+        parked: fw::Parked, park_buf: Option<Box<[u8]>>,
+    }
+    fn alloc_zeroed(bytes: usize) -> *mut u8 {
+        assert_eq!(bytes, core::mem::size_of::<Ga10xGsp>());
+        Heap::<Ga10xGsp>::allocate().cast()
     }
     impl Ga10xGsp {
         fn begin_provenance(&mut self) {}
@@ -976,8 +990,23 @@ mod attach {
         fn abandon_dma_pci(&mut self) -> bool { panic!("unexpected DMA quarantine") }
     }
     @ALLOC_STATE@
+    #[test]
+    fn attach_allocates_a_free_transport_and_handles_exhaustion() {
+        super::STATE.with(|cell| cell.borrow_mut().heap_failure = true);
+        assert!(alloc_state().is_none());
+        super::STATE.with(|cell| {
+            assert_eq!(cell.borrow().live_heaps, 0);
+            cell.borrow_mut().heap_failure = false;
+        });
+        let mut allocation = alloc_state().unwrap();
+        assert_eq!(allocation.get().parked, fw::Parked::Free);
+        assert!(allocation.get().park_buf.is_none());
+        drop(allocation);
+        super::STATE.with(|cell| assert_eq!(cell.borrow().live_heaps, 0));
+    }
     @BOOT_FAILURE@
     @GMC_FAMILY_CHECK@
+    @GSP_ABI_OVERRIDE_NOTE@
     @BOOT_ENTRY@
 
     #[test]
@@ -1457,10 +1486,12 @@ def make_harness(source: str, image: str, core: str, pci: str, le: str, firmware
     methods += [name for name in ("booter_build_image", "booter_rebuild_for_release")
                 if re.search(rf"fn {name}\(", source)]
     replacements = {
+        "@PARKED@": extract_item(core, r"^pub enum Parked\b"),
         "@ALLOC_STATE@": extract_item(source, r"^pub\(crate\) fn alloc_state\("),
         "@BOOT_FAILURE@": extract_item(source, r"^pub\(crate\) struct BootFailure\b"),
         "@BOOT_ENTRY@": extract_item(source, r"^pub\(crate\) fn boot\("),
         "@GMC_FAMILY_CHECK@": extract_item(source, r"^fn gmc_family_check\("),
+        "@GSP_ABI_OVERRIDE_NOTE@": extract_item(source, r"^fn gsp_abi_override_note\("),
         "@PCI_STATUS@": extract_item(pci, r"^fn status\("),
         "@BOOT_BUS_MASTER_IMPL@": extract_item(pci, r"^impl BootBusMaster\b"),
         "@NEW_INTO@": extract_item(source, r"^[ \t]*fn new_into\("),
