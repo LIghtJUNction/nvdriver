@@ -558,6 +558,8 @@ bool nv_rs_pci_get(struct nv_rs_pci *pci)
 }
 void nv_rs_pci_put(struct nv_rs_pci *pci) { assert(pci && pci->refcount > 0); pci->refcount--; }
 void nv_rs_pci_mark_removed(struct nv_rs_pci *pci) { pci->removed = true; }
+void nv_rs_pci_close_access(struct nv_rs_pci *pci) { pci->removed = true; }
+bool nv_rs_pci_is_removed(struct nv_rs_pci *pci) { return pci->removed; }
 static u32 mock_boot0 = 0x172000a1u, mock_boot1 = 0u, mock_boot42 = 0x172000a1u;
 int nv_rs_pci_read32(struct nv_rs_pci *pci, u64 offset, u32 *value)
 {
@@ -1080,7 +1082,11 @@ static void test_aer_recovery(void)
     mock_worker_stop_bounded_last_owner = NULL;
     assert(eh->error_detected(&pdev, pci_channel_io_frozen) == PCI_ERS_RESULT_DISCONNECT);
     assert(mock_worker_stop_bounded_last_owner == &mock_owner);
+    /* The access stays closed for this binding: no slot reset. The next cases start with an open one. */
+    assert(mock_lease.removed);
     mock_worker_stop_ok = true;
+    assert(eh->slot_reset(&pdev) == PCI_ERS_RESULT_DISCONNECT);
+    mock_lease.removed = false;
 
     mock_owner.diag_locked = true;
     mock_revoke_bm_calls = 0;

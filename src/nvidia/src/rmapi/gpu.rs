@@ -3119,11 +3119,16 @@ pub struct GpuFacts {
     pub fb_geo: Option<FbGeometry>,
     /// L2 layout of each partition, read at activation (`0x20801328`).
     pub l2_layout: Option<super::l2_layout::L2Layout>,
-    /// Hardware FBPA/L2 ECC enabled state from `0x9a050c` bit 0 (`NV_PFB_FBPA_ECC_CONTROL`).
+    /// Hardware FBPA/L2 ECC enabled state from `0x9a050c` bit 0 (`NV_PFB_FBPA_ECC_CONTROL`),
+    /// as reported to RMAPI/NVML (the `disable_ecc=1` override clears this reported bit).
     pub ecc_enabled: bool,
     /// Whether `ecc_enabled` has received a valid non-PRI reading of `0x9a050c`
     /// (stock divergence SD-237).
     pub ecc_enabled_known: bool,
+    /// Unmodified hardware reading of `0x9a050c` bit 0 before any `disable_ecc=1` reporting
+    /// override; `None` while unknown. Only `Some(false)` lets the `0xc0e1` fault-address
+    /// controls skip live ECC count checks.
+    pub ecc_raw_enabled: Option<bool>,
     /// GV100: ECC on or off for all units, read at activation (`nvml_ctrl::read_gv100_ecc_units`);
     /// `None` when unknown, mixed or with `disable_ecc=1`. Only `ecc_units_enabled` uses it.
     pub gv100_ecc_units: Option<bool>,
@@ -3140,6 +3145,7 @@ pub struct GpuFacts {
     pub temp_celsius: i32,
     /// Temperature of the hottest HBM2 stack of a GV100, `None` when unknown (`hbm_temperature`).
     pub hbm_celsius: Option<u8>,
+    pub gv100_hotspot: Option<crate::gpu::thermal_power::NvTemp>,
     /// `gpu+0x915` (GPU initialized / attached on hardware, used by `0x208001b2` `_nv057839rm`).
     pub gpu_initialized: bool,
     /// Hardware SHA-1 GPU UUID computed from `0x2125c..0x21274` + `0x0` + `0xa00` (`_nv048788rm`)
@@ -3220,6 +3226,11 @@ pub struct GpuFacts {
     /// GM107: the maximum clocks (`nvml_ctrl::read_prom_max_clocks`), for the replies only. `None`
     /// elsewhere or when not read: the replies then keep the boost clock and a constant.
     pub vbios_max_clocks: Option<crate::rmapi::nvml_ctrl::MaxClocks>,
+    /// GM107: the clock tables of the VBIOS (`nvml_ctrl::read_prom_gm107_clocks`). With them all the
+    /// clock table controls answer in stock's form; `None` elsewhere or when a table was not read, and
+    /// all of them then keep the older form (stock divergence SD-157).
+    pub vbios_gm107_clocks:
+        Option<crate::rmapi::nvml_ctrl::VbiosTableRef<crate::rmapi::gm107_clocks::Gm107Clocks>>,
     /// GM107: the VBIOS names no virtual P-state for NVML's "Max Customer Boost"
     /// (`nvml_ctrl::read_prom_no_customer_boost`). `false` elsewhere or when not read.
     pub vbios_no_customer_boost: bool,
@@ -3282,6 +3293,9 @@ pub struct GpuFacts {
     /// VBIOS Power Sensors Table 2.0 (`BIT 'P'` `+0x28`) decoded for `0x2080a610`.
     pub vbios_pwr_devices:
         Option<crate::rmapi::nvml_ctrl::VbiosTableRef<crate::rmapi::nvml_ctrl::VbiosPwrDevices>>,
+    /// VBIOS Power Equation Table 1.0/2.0 (`BIT 'P'` `+0x40`) decoded for `0x2080a616`.
+    pub vbios_pwr_equations:
+        Option<crate::rmapi::nvml_ctrl::VbiosTableRef<crate::rmapi::nvml_ctrl::VbiosPwrEquations>>,
     pub live_gpu_util_pct: u32,
     pub live_mem_util_pct: u32,
     /// Encoder and decoder utilisation of the GV100 idle counters.
@@ -3297,6 +3311,9 @@ pub struct GpuFacts {
     /// VBIOS ([`crate::rmapi::nvml_ctrl::read_prom_vbios_volt3x_built`]); `None` when not
     /// read or not modelled. Decides the `0x20802605` reply.
     pub vbios_volt3x_built: Option<bool>,
+    /// Active VOLT 3.x Voltage Rail Table 1.0 mask (`BIT 'P'` v2 slot `0x68`,
+    /// [`crate::rmapi::nvml_ctrl::try_read_prom_vbios_volt_rail_mask`]) for `0x2080b213`.
+    pub vbios_volt_rail_mask: Option<u32>,
     /// The `0x20802605` reply of the legacy volt load
     /// ([`crate::rmapi::nvml_ctrl::read_prom_volt_legacy_block`]), read only when
     /// `vbios_volt3x_built` is `Some(false)`.
@@ -3487,6 +3504,19 @@ impl GpuProps {
         }
     }
 
+    /// Native `0x0080_1909` (`CMD_PERF_SET_CUDA_LIMIT`) refcount transition (`_nv022243rm`).
+    pub fn apply_cuda_limit(&mut self, enable: u8) -> NvStatus {
+        if enable == 0 {
+            if self.cuda_limit_refs == 0 {
+                return status::INVALID_REQUEST;
+            }
+            self.cuda_limit_refs -= 1;
+        } else {
+            self.cuda_limit_refs = self.cuda_limit_refs.saturating_add(1);
+        }
+        status::OK
+    }
+
     /// Derives GPU+0x4de6 (`passthru`) following `_nv031028rm`:
     /// `true` on physical PCI GPUs (`!is_virtual && !simulation[4]`) when the
     /// host hypervisor exposes `is_hvm && is_passthru_capable`.
@@ -3622,6 +3652,7 @@ impl GpuFacts {
             l2_layout: None,
             ecc_enabled: false,
             ecc_enabled_known: false,
+            ecc_raw_enabled: None,
             gv100_ecc_units: None,
             ecc_modes: None,
             active_nvlink_mask: 0,
@@ -3634,6 +3665,7 @@ impl GpuFacts {
             // never report a synthetic healthy temperature to chassis fan daemons).
             temp_celsius: 0,
             hbm_celsius: None,
+            gv100_hotspot: None,
             gpu_initialized: false,
             uuid: [0; 16],
             gpu_name: [0; 64],
@@ -3659,6 +3691,7 @@ impl GpuFacts {
             vbios_chip_sku: [0; 4],
             vbios_boost_caps: None,
             vbios_max_clocks: None,
+            vbios_gm107_clocks: None,
             vbios_no_customer_boost: false,
             vbios_perf_points: None,
             vbios_has_vpstates: None,
@@ -3688,6 +3721,7 @@ impl GpuFacts {
             vbios_no_pwr_limit: false,
             vbios_ina3221: None,
             vbios_pwr_devices: None,
+            vbios_pwr_equations: None,
             live_gpu_util_pct: 0,
             live_mem_util_pct: 0,
             live_video_util: Default::default(),
@@ -3701,6 +3735,7 @@ impl GpuFacts {
             vbios_volt_pwm: None,
             vbios_gm107_gpc_volt: None,
             vbios_volt3x_built: None,
+            vbios_volt_rail_mask: None,
             volt_legacy_block: None,
             vbios_fan_cooler_built: None,
             vbios_fan_policies: None,
@@ -4067,12 +4102,21 @@ impl GpuFacts {
             _ => None,
         }
     }
-    /// Updates `ecc_enabled` from `NV_PFB_FBPA_ECC_CONTROL` (`0x9a050c`, attach slot 22).
-    /// A PRI-fault word leaves the previously known state unchanged.
+    /// Updates the reported `ecc_enabled` from `NV_PFB_FBPA_ECC_CONTROL` (`0x9a050c`, attach slot
+    /// 22), which may carry the `disable_ecc=1` reporting override. A PRI-fault word leaves the
+    /// previously known state unchanged. The unmodified hardware reading is tracked separately
+    /// by [`Self::update_raw_ecc_enabled`].
     pub fn update_ecc_enabled(&mut self, ecc_ctl: u32) {
         if !crate::gpu::bar0_poll::is_pri_fault_word(ecc_ctl) {
             self.ecc_enabled = (ecc_ctl & 1) != 0;
             self.ecc_enabled_known = true;
+        }
+    }
+    /// Updates [`Self::ecc_raw_enabled`] from the unmodified hardware reading of `0x9a050c`.
+    /// A PRI-fault word leaves the previously known raw state unchanged.
+    pub fn update_raw_ecc_enabled(&mut self, raw_ecc_ctl: u32) {
+        if !crate::gpu::bar0_poll::is_pri_fault_word(raw_ecc_ctl) {
+            self.ecc_raw_enabled = Some((raw_ecc_ctl & 1) != 0);
         }
     }
     /// Returns `Some(ecc_enabled)` once `0x9a050c` has been read validly, or `None` while the
@@ -4141,15 +4185,19 @@ impl GpuFacts {
         }
     }
 
+    /// Tesla P4 (`GP104`, `10de:1bb3`).
+    pub fn is_tesla_p4(&self) -> bool {
+        let [architecture, implementation, _] = self.arch();
+        (architecture, implementation, self.pci_device_id >> 16) == (0x130, 4, 0x1bb3)
+    }
+
     /// The clock-reporting scope beyond GP100: the Tesla P40 (`10de:1b38`) and the Tesla P4
     /// (`10de:1bb3`), whose whole reply set is known (`docs/gp102-p40-clock-controls.md`). A
     /// GTX 1060 capture has an unexplained +152 MHz in `0x2080a0a8`.
     pub fn has_tesla_clocks(&self) -> bool {
         let [architecture, implementation, _] = self.arch();
-        matches!(
-            (architecture, implementation, self.pci_device_id >> 16),
-            (0x130, 2, 0x1b38) | (0x130, 4, 0x1bb3)
-        )
+        (architecture, implementation, self.pci_device_id >> 16) == (0x130, 2, 0x1b38)
+            || self.is_tesla_p4()
     }
 
     /// GP102 to GP108, where `0x20809004` answers the domain of the public video clock (NVDCLK in
@@ -4294,6 +4342,7 @@ impl GpuFacts {
             ltc_ecc_enabled: is_gp100 && self.ecc_enabled,
             is_gp100,
             geometry_valid,
+            ecc_disabled_known: self.ecc_raw_enabled == Some(false),
         }
     }
     /// Active FBPA subpartition mask used to map logical `0xc0e1` partition indices onto
@@ -4659,17 +4708,64 @@ impl GpuFacts {
             || !matches!(self.arch()[0], 0x110 | 0x120 | 0x130 | 0x140)
             || self.has_virtual_heads()
     }
-    /// R580 keeps GR0 unconditionally on AD10x (`gpuCheckEngineWithOrderList_KERNEL`).
-    /// Other engines need the live FIFO or capability masks before filtering the database.
-    fn ada_gr0_db(&self, engine: u32) -> Option<&'static [(u32, crate::gpu::class_list_gmc::Eng)]> {
+    /// R580 keeps GR0 and SW on AD10x. Indexed CE and media rows additionally
+    /// require the live FIFO and capability reports of the target GPU.
+    fn ada_engine_classes(
+        &self,
+        gpu: u32,
+        live: &mut dyn Engine,
+        engine: u32,
+    ) -> Option<impl Iterator<Item = (u32, u32)> + use<>> {
+        use crate::gpu::class_list_gmc::{ad10x_db_580, Eng};
         use crate::rmapi::abi::{self, Abi};
         let [0x190, implementation, _] = self.arch() else {
             return None;
         };
-        if engine != channel::ENGINE_GR0 || self.props.is_virtual || abi::current() != Abi::R580 {
+        if self.props.is_virtual || abi::current() != Abi::R580 {
             return None;
         }
-        crate::gpu::class_list_gmc::ad10x_db_580(implementation)
+        let db = ad10x_db_580(implementation)?;
+        let descriptor = kernel_ce::engine_descriptor(engine)?;
+        let selected = match engine {
+            channel::ENGINE_GR0 => Eng::Gr(channel::ENGINE_GR0),
+            0x22 => Eng::Sw,
+            _ => {
+                let &(_, row) = db
+                    .iter()
+                    .find(|(_, tag)| tag.r580_class_query_instance() == Some(engine))?;
+                live.r580_class_engine_kept(gpu, row).then_some(row)?
+            }
+        };
+        Some(
+            db.iter()
+                .filter_map(move |&(class, tag)| (tag == selected).then_some((class, descriptor))),
+        )
+    }
+
+    /// Limit the observed R580 class order to the captured Quadro RTX 6000 identity.
+    /// The live topology decides which indexed engines survived bring-up.
+    pub(super) fn tu102_class_engine(
+        &self,
+        engine: u32,
+        kept: impl FnOnce(crate::gpu::class_list_gmc::Eng) -> bool,
+    ) -> bool {
+        use crate::gpu::class_list_gmc::Eng;
+        use crate::rmapi::abi::{self, Abi};
+        if self.boot0 != 0x1620_00a1
+            || self.pci_device_id != 0x1e30_10de
+            || self.pci_subsystem_id != 0x12ba_10de
+            || self.props.is_virtual
+            || abi::current() != Abi::R580
+        {
+            return false;
+        }
+        match engine {
+            channel::ENGINE_GR0 | 0x22 => true,
+            channel::ENGINE_COPY0..=0x0d => kept(Eng::Ce(engine)),
+            channel::ENGINE_NVDEC0 => kept(Eng::Nvdec(engine)),
+            channel::ENGINE_NVENC0 => kept(Eng::Nvenc(engine)),
+            _ => false,
+        }
     }
 
     /// `gpuGetClassList` of this board: [`class_db::write_class_list`] without the classes that stock deletes for it.
@@ -4758,9 +4854,14 @@ impl GpuFacts {
     }
     /// Current performance state index (`0` for `P0`, `8` for `P8`) derived from the
     /// idle P-state governor flag and live GPC clock (kHz). `boot0` selects the
-    /// NAFLL step whose NDIV-74 ceiling bounds P8.
+    /// NAFLL step whose NDIV-74 ceiling bounds P8; a chip with a zero ceiling
+    /// (`GP100`, P0-only) is always `P0`, even when the low-power flag is set.
     pub fn pstate_index_for(low_power: bool, live_gpc_khz: u32, boot0: u32) -> u32 {
-        if low_power || (live_gpc_khz > 0 && live_gpc_khz < Self::p8_ceiling_khz(boot0)) {
+        let ceiling_khz = Self::p8_ceiling_khz(boot0);
+        if ceiling_khz == 0 {
+            return 0;
+        }
+        if low_power || (live_gpc_khz > 0 && live_gpc_khz < ceiling_khz) {
             8
         } else {
             0
@@ -5042,7 +5143,7 @@ fn pex_counter_reader_established(kind: Kind, gpu: &GpuFacts) -> bool {
 /// only. Other GP100 boards (the 12 GB PCIe board 10de:15f7, the SXM2 module 10de:15f9) keep
 /// the merge-base doubled-domain answers (`uses_2x_clock_domains`) but none of the recorded
 /// overrides. The same board is the one where stock 580.178.04 enables no NVLink link [O].
-fn is_gp100_recorded_board(gpu: &GpuFacts) -> bool {
+pub(crate) fn is_gp100_recorded_board(gpu: &GpuFacts) -> bool {
     gpu.is_gp100() && gpu.pci_device_id >> 16 == 0x15f8
 }
 
@@ -5071,6 +5172,12 @@ fn uses_2x_clock_domains(gpu: &GpuFacts) -> bool {
     gpu.is_gp100() || gpu.tesla_clocks().is_some()
 }
 
+/// The boards whose public clocks are the doubled domains: those, and a GM107 whose clock tables
+/// were read. GM107 does not have the other words of GP100's replies.
+fn names_2x_clock_domains(gpu: &GpuFacts) -> bool {
+    uses_2x_clock_domains(gpu) || gpu.vbios_gm107_clocks.is_some()
+}
+
 /// `0x20809001` on a Tesla P40 as stock answers [O], and on a Tesla P4 (stock run offline).
 const fn tesla_clock_domains(dom_type: u32) -> u32 {
     match dom_type {
@@ -5097,6 +5204,29 @@ fn tesla_clock_table(gpu: &GpuFacts, cmd: u32, params: &mut [u8]) -> Option<NvSt
         CMD_PERF_GET_PSTATES20_BOOST => nvml::perf_pstates20_boost_tesla(params),
         _ => return None,
     })
+}
+
+/// The clock table controls of a GM107 board whose clock tables were read. `None`: the GPU went away.
+#[inline(never)]
+fn gm107_clock_table(
+    clocks: Option<&crate::rmapi::gm107_clocks::Gm107Clocks>,
+    cmd: u32,
+    params: &mut [u8],
+) -> NvStatus {
+    use crate::rmapi::gm107_clocks as gm107;
+    let Some(clocks) = clocks else {
+        return status::INVALID_STATE;
+    };
+    match cmd {
+        CMD_PERF_PSTATES_GET_INFO => gm107::pstates_info(clocks, params),
+        CMD_PERF_GET_PSTATES20_BOOST => gm107::pstates_summary(clocks, params),
+        CMD_PERF_GET_VIRTUAL_PSTATE_INFO => gm107::virtual_pstate_info(clocks, params),
+        CMD_PERF_GET_WORDS_1B98 => gm107::step_counts(clocks, params),
+        ctrl_ext4::CMD_PERF_A06B => gm107::pstate_clocks(clocks, params),
+        ctrl_ext4::CMD_PERF_A0BE => gm107::clock_steps(clocks, params),
+        ctrl_ext4::CMD_CLK_9029 => gm107::clock_offsets(params),
+        _ => status::NOT_SUPPORTED,
+    }
 }
 
 /// `0x20809064` on the recorded GP100 board: (clock domain, flags, percent) for a public
@@ -8549,6 +8679,12 @@ impl InFlightSplitGuard {
     pub fn seq_load(&self) -> u64 {
         self.words[0].load(core::sync::atomic::Ordering::Acquire)
     }
+    /// Advances the seqlock sequence by 2 (preserving parity) after clearing or poisoning a
+    /// `PendingRollback` entry so concurrent lockless readers re-check failure state.
+    #[inline]
+    pub fn advance_seq(&self) {
+        self.words[0].fetch_add(2, core::sync::atomic::Ordering::SeqCst);
+    }
     pub fn try_lock_writer(&self) -> Option<SplitWriterGuard<'_>> {
         use core::sync::atomic::Ordering::Acquire;
         (!self.writing.swap(true, Acquire)).then(|| SplitWriterGuard(self))
@@ -8825,6 +8961,321 @@ pub fn atomic_set_split_32(
         return Err(fail);
     }
     Err(status::BUSY_RETRY)
+}
+
+pub const MAX_SPLIT_FAILURES_PER_BACKING: usize = 8;
+
+/// Per-slot split-counter recovery/poison record keyed solely to the `maxSubmitted` backing
+/// (`max_pages`) and `slot_off` (`max_off = slot_off + SEMSURF_MAX_SUBMITTED_OFF`), so releasing
+/// only a payload backing cannot clear poison while `maxSubmitted` is retained.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct SplitSlotFailure {
+    pub max_gpu: u32,
+    pub max_pages: memory::OsToken,
+    pub slot_off: u64,
+    pub kind: SplitSlotFailureKind,
+}
+
+/// Per-slot split-counter reservations, deferred `PendingRollback` records, and permanent
+/// `Poisoned` records, paired with the round-robin cursor for bounded rollback draining.
+pub struct SplitSlotFailures<A: RmAlloc = DefaultAlloc> {
+    slots: Slab<SplitSlotFailure, 0, A>,
+    cursor: usize,
+}
+impl<A: RmAlloc> Default for SplitSlotFailures<A> {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+impl<A: RmAlloc> SplitSlotFailures<A> {
+    pub const fn new() -> Self {
+        Self {
+            slots: Slab::new(),
+            cursor: 0,
+        }
+    }
+    #[inline]
+    pub fn as_slice(&self) -> &[Option<SplitSlotFailure>] {
+        self.slots.as_slice()
+    }
+    #[inline]
+    pub fn is_empty(&self) -> bool {
+        self.slots.iter().flatten().next().is_none()
+    }
+    #[inline]
+    pub fn has_pending_rollback(&self) -> bool {
+        self.slots
+            .iter()
+            .flatten()
+            .any(|e| matches!(e.kind, SplitSlotFailureKind::PendingRollback(_)))
+    }
+    pub fn insert(&mut self, entry: SplitSlotFailure) -> Option<usize> {
+        self.slots.insert(entry)
+    }
+}
+
+/// RAII guard for a `Reserved` entry in [`SplitSlotFailures`]; clears the slot on drop unless
+/// committed to `PendingRollback` or `Poisoned`. When paired with [`SplitPublishGuard`], drop
+/// this reservation before dropping the publish guard so failure state is visible before the
+/// seqlock advances odd -> even.
+pub struct SplitFailureReservation<'a, A: RmAlloc = DefaultAlloc> {
+    failures: &'a mut SplitSlotFailures<A>,
+    slot: Option<usize>,
+}
+impl<'a, A: RmAlloc> SplitFailureReservation<'a, A> {
+    pub fn new(failures: &'a mut SplitSlotFailures<A>, slot: usize) -> Option<Self> {
+        let reserved = matches!(
+            failures.slots.get(slot),
+            Some(entry) if entry.kind == SplitSlotFailureKind::Reserved
+        );
+        reserved.then(|| Self {
+            failures,
+            slot: Some(slot),
+        })
+    }
+    fn entry_coords(&self) -> Option<(u32, memory::OsToken, u64)> {
+        let entry = self.failures.slots.get(self.slot?)?;
+        (entry.kind == SplitSlotFailureKind::Reserved).then_some((
+            entry.max_gpu,
+            entry.max_pages,
+            entry.slot_off,
+        ))
+    }
+    pub fn commit_pending_rollback(&mut self, rollback: SplitMaxRollback) {
+        self.commit_kind(SplitSlotFailureKind::PendingRollback(rollback));
+    }
+    pub fn commit_poison(&mut self) {
+        self.commit_kind(SplitSlotFailureKind::Poisoned);
+    }
+    fn commit_kind(&mut self, kind: SplitSlotFailureKind) {
+        debug_assert!(!matches!(kind, SplitSlotFailureKind::Reserved));
+        if let Some(idx) = self.slot.take()
+            && let Some(Some(entry)) = self.failures.slots.get_mut(idx)
+        {
+            entry.kind = kind;
+        }
+    }
+}
+impl<A: RmAlloc> Drop for SplitFailureReservation<'_, A> {
+    fn drop(&mut self) {
+        if let Some(idx) = self.slot.take() {
+            if let Some(slot) = self.failures.slots.get_mut(idx) {
+                *slot = None;
+            }
+        }
+    }
+}
+
+fn find_split_failure_index(
+    failures: &[Option<SplitSlotFailure>],
+    max_pages: memory::OsToken,
+    slot_off: u64,
+) -> Option<(usize, SplitSlotFailureKind)> {
+    failures.iter().enumerate().find_map(|(idx, slot)| {
+        let entry = (*slot)?;
+        (entry.max_pages == max_pages && entry.slot_off == slot_off).then_some((idx, entry.kind))
+    })
+}
+
+/// Looks up the failure state for `(max_pages, slot_off)` in a split-failure slice.
+pub fn find_split_failure(
+    failures: &[Option<SplitSlotFailure>],
+    max_pages: memory::OsToken,
+    slot_off: u64,
+) -> Option<SplitSlotFailureKind> {
+    find_split_failure_index(failures, max_pages, slot_off).map(|(_, kind)| kind)
+}
+
+/// Completes a `PendingRollback` entry at `idx`: clears on success, keeps `PendingRollback` on
+/// transient `BUSY_RETRY`/`NO_MEMORY`, or promotes to permanent `Poisoned` (`INVALID_STATE`).
+/// Advances `in_flight`'s seqlock sequence by 2 on clear or poison.
+#[inline(never)]
+pub fn try_complete_pending_split_rollback<A: RmAlloc>(
+    failures: &mut SplitSlotFailures<A>,
+    idx: usize,
+    in_flight: &InFlightSplitGuard,
+    os: &mut dyn OsMemory,
+) -> Result<(), NvStatus> {
+    let Some(SplitSlotFailure {
+        max_gpu,
+        max_pages,
+        slot_off,
+        kind: SplitSlotFailureKind::PendingRollback(rollback),
+    }) = failures.slots.get(idx)
+    else {
+        return Ok(());
+    };
+    let _writer = in_flight.lock_writer();
+    let max_off = slot_off + SEMSURF_MAX_SUBMITTED_OFF;
+    match rollback.restore(os, max_gpu, max_pages, max_off) {
+        Ok(()) => {
+            failures.slots[idx] = None;
+            in_flight.advance_seq();
+            Ok(())
+        }
+        Err(st) if is_transient_semsurf_status(st) => Err(st),
+        Err(_) => {
+            failures.slots[idx] = Some(SplitSlotFailure {
+                max_gpu,
+                max_pages,
+                slot_off,
+                kind: SplitSlotFailureKind::Poisoned,
+            });
+            in_flight.advance_seq();
+            Err(status::INVALID_STATE)
+        }
+    }
+}
+
+/// Reserves a `Reserved` tracking slot for `(max_pages, slot_off)` before a provisional
+/// `maxSubmitted` raise, actively reclaiming `PendingRollback` entries on the same backing if
+/// `MAX_SPLIT_FAILURES_PER_BACKING` is reached.
+#[inline(never)]
+pub fn try_reserve_split_failure<A: RmAlloc>(
+    failures: &mut SplitSlotFailures<A>,
+    in_flight: &InFlightSplitGuard,
+    os: &mut dyn OsMemory,
+    max_gpu: u32,
+    max_pages: memory::OsToken,
+    slot_off: u64,
+) -> Result<usize, NvStatus> {
+    let (mut backing_count, mut has_pending) = (0usize, false);
+    for entry in failures.slots.iter().flatten() {
+        if entry.max_pages != max_pages {
+            continue;
+        }
+        if entry.slot_off == slot_off {
+            return match entry.kind {
+                SplitSlotFailureKind::PendingRollback(_) => Err(status::BUSY_RETRY),
+                SplitSlotFailureKind::Poisoned | SplitSlotFailureKind::Reserved => {
+                    Err(status::INVALID_STATE)
+                }
+            };
+        }
+        backing_count += 1;
+        has_pending |= matches!(entry.kind, SplitSlotFailureKind::PendingRollback(_));
+    }
+    if backing_count >= MAX_SPLIT_FAILURES_PER_BACKING {
+        if !has_pending {
+            return Err(status::INSUFFICIENT_RESOURCES);
+        }
+        let (mut reclaimed, mut still_pending, mut transient) = (0usize, false, status::BUSY_RETRY);
+        for idx in 0..failures.slots.len() {
+            let Some(e) = failures.slots[idx] else {
+                continue;
+            };
+            if e.max_pages != max_pages
+                || !matches!(e.kind, SplitSlotFailureKind::PendingRollback(_))
+            {
+                continue;
+            }
+            match try_complete_pending_split_rollback(failures, idx, in_flight, os) {
+                Ok(()) => reclaimed += 1,
+                Err(st) if is_transient_semsurf_status(st) => {
+                    still_pending = true;
+                    transient = st;
+                }
+                Err(_) => {}
+            }
+        }
+        if backing_count - reclaimed >= MAX_SPLIT_FAILURES_PER_BACKING {
+            return Err(if still_pending {
+                transient
+            } else {
+                status::INSUFFICIENT_RESOURCES
+            });
+        }
+    }
+    failures
+        .slots
+        .insert(SplitSlotFailure {
+            max_gpu,
+            max_pages,
+            slot_off,
+            kind: SplitSlotFailureKind::Reserved,
+        })
+        .ok_or(status::NO_MEMORY)
+}
+
+/// Checks `(max_pages, slot_off)` for `Poisoned` or `PendingRollback`, retrying restoration via
+/// [`try_complete_pending_split_rollback`].
+#[inline(never)]
+pub fn recover_pending_split_rollback<A: RmAlloc>(
+    failures: &mut SplitSlotFailures<A>,
+    in_flight: &InFlightSplitGuard,
+    os: &mut dyn OsMemory,
+    max_pages: memory::OsToken,
+    slot_off: u64,
+) -> Result<(), NvStatus> {
+    match find_split_failure_index(failures.as_slice(), max_pages, slot_off) {
+        None | Some((_, SplitSlotFailureKind::Reserved)) => Ok(()),
+        Some((_, SplitSlotFailureKind::Poisoned)) => Err(status::INVALID_STATE),
+        Some((idx, SplitSlotFailureKind::PendingRollback(_))) => {
+            try_complete_pending_split_rollback(failures, idx, in_flight, os)
+        }
+    }
+}
+
+/// Rolls back a provisional `maxSubmitted` raise for `reservation`'s reserved slot after a failed
+/// split payload write. Transient failures commit `PendingRollback` and schedule deferred work;
+/// permanent failures commit `Poisoned` and return `INVALID_STATE`. Callers must hold
+/// `InFlightSplitGuard::lock_writer()`.
+#[inline(never)]
+pub fn rollback_split_max<A: RmAlloc>(
+    os: &mut dyn OsMemory,
+    reservation: &mut SplitFailureReservation<'_, A>,
+    rollback: SplitMaxRollback,
+) -> Result<(), NvStatus> {
+    let Some((max_gpu, max_pages, slot_off)) = reservation.entry_coords() else {
+        return Err(status::INVALID_STATE);
+    };
+    let max_off = slot_off + SEMSURF_MAX_SUBMITTED_OFF;
+    match rollback.restore(os, max_gpu, max_pages, max_off) {
+        Ok(()) => Ok(()),
+        Err(st) if is_transient_semsurf_status(st) => {
+            reservation.commit_pending_rollback(rollback);
+            os.schedule_semsurf_work();
+            Err(st)
+        }
+        Err(_) => {
+            reservation.commit_poison();
+            Err(status::INVALID_STATE)
+        }
+    }
+}
+
+/// Drains up to [`MAX_SPLIT_ROLLBACK_SCAN_SLOTS`] entries per pass using a round-robin resume
+/// cursor so a transiently blocked batch does not starve later slots.
+#[inline(never)]
+pub fn drain_pending_split_rollbacks<A: RmAlloc>(
+    failures: &mut SplitSlotFailures<A>,
+    in_flight: &InFlightSplitGuard,
+    os: &mut dyn OsMemory,
+) {
+    let slots = failures.slots.len();
+    if slots == 0 {
+        return;
+    }
+    for _ in 0..slots.min(MAX_SPLIT_ROLLBACK_SCAN_SLOTS) {
+        let idx = failures.cursor % slots;
+        failures.cursor = (idx + 1) % slots;
+        let _ = try_complete_pending_split_rollback(failures, idx, in_flight, os);
+    }
+}
+
+/// Clears non-`Reserved` split-failure entries keyed to `max_pages` on backing release.
+pub fn remove_split_failures_for_backing<A: RmAlloc>(
+    failures: &mut SplitSlotFailures<A>,
+    max_pages: memory::OsToken,
+) {
+    for slot in failures.slots.iter_mut() {
+        if let Some(entry) = *slot {
+            if entry.max_pages == max_pages && !matches!(entry.kind, SplitSlotFailureKind::Reserved)
+            {
+                *slot = None;
+            }
+        }
+    }
 }
 
 #[derive(Clone, Copy, Debug)]
@@ -9313,7 +9764,14 @@ pub struct GpuClasses<const N: usize, A: RmAlloc = DefaultAlloc> {
     user_shared_data_polls_live: usize,
     cap_sessions: Slab<CapSession, 0, A>,
     semsurfs: Slab<SemSurfEntry, 0, A>,
+    /// A GPU teardown dropped entries of surfaces: [`Self::reap_semsurfs`] has to look for those nothing names any more.
+    pub(super) semsurfs_orphaned: bool,
     semsurf_waiters: Slab<SemSurfWaiter, 0, A>,
+    pending_semsurf_thresholds: PendingSemSurfThresholds<A>,
+    semsurf_rescan: Option<PendingSemSurfThreshold>,
+    semsurf_rescan_revisit: Option<PendingSemSurfThreshold>,
+    semsurf_rescan_revisit_next: Option<PendingSemSurfThreshold>,
+    semsurf_rescan_retrying_backing: Option<memory::OsToken>,
     next_semsurf_id: u32,
     /// Memory objects and their CPU mappings (`rmapi::memory`).
     pub memory: memory::Table<A>,
@@ -9475,7 +9933,13 @@ impl<const N: usize, A: RmAlloc> GpuClasses<N, A> {
             user_shared_data_polls_live: 0,
             cap_sessions: Slab::new(),
             semsurfs: Slab::new(),
+            semsurfs_orphaned: false,
             semsurf_waiters: Slab::new(),
+            pending_semsurf_thresholds: PendingSemSurfThresholds::new(),
+            semsurf_rescan: None,
+            semsurf_rescan_revisit: None,
+            semsurf_rescan_revisit_next: None,
+            semsurf_rescan_retrying_backing: None,
             next_semsurf_id: 1,
             memory: memory::Table::new(),
             channels: channel::Table::new_in(),
@@ -10257,40 +10721,392 @@ impl<const N: usize, A: RmAlloc> GpuClasses<N, A> {
     }
 
     pub fn release_semsurf_ref(&mut self, id: u32, os: &mut dyn OsMemory, engine: &mut dyn Engine) {
-        if id == 0 {
+        let Some(s) = self.semsurfs.iter_mut().flatten().find(|s| s.id == id) else {
+            return;
+        };
+        s.refcount = s.refcount.saturating_sub(1);
+        if s.refcount == 0 {
+            self.drop_semsurf(id, os, engine);
+        }
+    }
+
+    /// Frees the surfaces that [`Self::remove_gpu_except`] left without an entry.
+    pub fn reap_semsurfs(&mut self, os: &mut dyn OsMemory, engine: &mut dyn Engine) {
+        if !self.semsurfs_orphaned {
             return;
         }
-        let mut drop_id = None;
+        self.semsurfs_orphaned = false;
+        for idx in 0..self.semsurfs.len() {
+            let Some(surface) = &mut self.semsurfs[idx] else {
+                continue;
+            };
+            let id = surface.id;
+            let names = |e: &Entry| e.kind == Kind::SemaphoreSurface && e.instance == id;
+            // only entries hold references, and the teardown did not give back those of the ones it dropped
+            let left = self.entries.iter().flatten().filter(|e| names(e)).count();
+            if left > 0 {
+                surface.refcount = left as u32;
+            } else {
+                self.drop_semsurf(id, os, engine);
+            }
+        }
+    }
+
+    /// Frees a surface without references. One that a kernel callback still waits on, of a client whose entry a GPU
+    /// teardown dropped, stays for the poll and for the next [`Self::reap_semsurfs`].
+    fn drop_semsurf(&mut self, id: u32, os: &mut dyn OsMemory, engine: &mut dyn Engine) {
+        let calls = |w: &SemSurfWaiter| w.callback_fn != 0 && w.semsurf_id == id;
+        if self.semsurf_waiters.iter().flatten().any(calls) {
+            self.semsurfs_orphaned = true;
+            return;
+        }
         for slot in self.semsurfs.iter_mut() {
-            if let Some(s) = slot {
-                if s.id == id {
-                    s.refcount = s.refcount.saturating_sub(1);
-                    if s.refcount == 0 {
-                        drop_id = Some(id);
-                        *slot = None;
-                    }
-                    break;
+            if slot.is_some_and(|s| s.id == id) {
+                *slot = None;
+            }
+        }
+        for wslot in self.semsurf_waiters.iter_mut() {
+            if wslot.is_some_and(|w| w.semsurf_id == id) {
+                *wslot = None;
+            }
+        }
+        for pin_handle in [0x8000_0000 | id, 0x9000_0000 | id] {
+            if let Some(mem) = self.memory.remove(0, pin_handle) {
+                self.release_backing_if_unreferenced(os, engine, mem.gpu, mem.size, mem.backing);
+            }
+        }
+    }
+
+    fn monitored_semsurf_backing(&self, rec: &SemSurfEntry) -> Option<(u64, memory::Object)> {
+        let mem = rec
+            .monitored_fence
+            .then(|| self.memory.find(0, rec.sem_pin))??;
+        match mem.backing {
+            Backing::System { pages, .. } if pages != 0 => Some((pages, mem)),
+            _ => None,
+        }
+    }
+    fn find_monitored_semsurf_for_pages(&self, pages: u64) -> Option<SemSurfEntry> {
+        self.semsurfs
+            .iter()
+            .flatten()
+            .filter_map(|s| {
+                self.monitored_semsurf_backing(s)
+                    .filter(|&(p, _)| p == pages)
+                    .map(|(_, mem)| (*s, mem.size))
+            })
+            .max_by_key(|&(_, size)| size)
+            .map(|(s, _)| s)
+    }
+    fn monitored_threshold_surface(&self, surface: &SemSurfEntry) -> Option<SemSurfEntry> {
+        match self.memory.find(0, surface.sem_pin)?.backing {
+            Backing::System { pages, .. } => self.find_monitored_semsurf_for_pages(pages),
+            _ => None,
+        }
+    }
+    pub fn has_pending_semsurf_thresholds(&self) -> bool {
+        self.semsurf_rescan.is_some() || !self.pending_semsurf_thresholds.is_empty()
+    }
+    #[cfg(test)]
+    pub fn pending_semsurf_threshold_rescan_armed(&self) -> bool {
+        self.semsurf_rescan.is_some()
+    }
+    #[cfg(test)]
+    pub fn has_pending_semsurf_threshold_entry(&self, pages: u64, slot_index: u64) -> bool {
+        self.pending_semsurf_thresholds
+            .contains(PendingSemSurfThreshold { pages, slot_index })
+    }
+    #[cfg(test)]
+    pub fn pending_semsurf_threshold_count(&self) -> usize {
+        self.pending_semsurf_thresholds.len()
+    }
+    #[cfg(test)]
+    pub(super) fn insert_test_monitored_semsurf(
+        &mut self,
+        id: u32,
+        pages: u64,
+        slots: u64,
+    ) -> SemSurfEntry {
+        let sem_pin = 0x8000_0000 | id;
+        let backing = Backing::System {
+            pages,
+            contiguous: true,
+            cache: 0,
+            gpu_cacheable: true,
+            kernel_mapped: true,
+            shared: false,
+            pte_kind: 0,
+            spilled: false,
+        };
+        let _ = self.memory.insert(memory::Object {
+            client: 0,
+            handle: sem_pin,
+            gpu: 1,
+            size: slots * SEMSURF_STRIDE,
+            backing,
+            p2p: 0,
+            device_read_only: false,
+            duped: false,
+        });
+        let rec = SemSurfEntry {
+            id,
+            memory_id: id,
+            refcount: 1,
+            gpu: 1,
+            sem_pin,
+            max_pin: 0,
+            same_as_sem: true,
+            is_64bit: true,
+            monitored_fence: true,
+        };
+        self.semsurfs.insert(rec).unwrap();
+        rec
+    }
+    pub fn arm_semsurf_threshold_rescan_from(&mut self, pages: u64, slot_index: u64) {
+        let start = PendingSemSurfThreshold { pages, slot_index };
+        if self.semsurf_rescan.is_some_and(|c| c != start) {
+            self.defer_semsurf_rescan(start);
+        } else {
+            self.semsurf_rescan = Some(start);
+        }
+    }
+    fn defer_semsurf_rescan(&mut self, start: PendingSemSurfThreshold) {
+        let earlier =
+            |o: PendingSemSurfThreshold| (start.pages, start.slot_index) < (o.pages, o.slot_index);
+        if self.semsurf_rescan_revisit.is_none_or(earlier) {
+            self.semsurf_rescan_revisit = Some(start);
+        }
+        if self
+            .semsurf_rescan_retrying_backing
+            .is_some_and(|a| start.pages > a)
+            && self.semsurf_rescan_revisit_next.is_none_or(earlier)
+        {
+            self.semsurf_rescan_revisit_next = Some(start);
+        }
+    }
+    pub fn clear_semsurf_threshold_rescan(&mut self) {
+        self.semsurf_rescan = None;
+        self.semsurf_rescan_revisit = None;
+        self.semsurf_rescan_revisit_next = None;
+        self.semsurf_rescan_retrying_backing = None;
+    }
+    pub fn record_pending_semsurf_threshold(&mut self, semsurf_id: u32, slot_index: u64) {
+        let Some((pages, _)) = self
+            .find_semsurf(semsurf_id)
+            .and_then(|rec| self.monitored_semsurf_backing(&rec))
+        else {
+            return;
+        };
+        let key = PendingSemSurfThreshold { pages, slot_index };
+        if !self.pending_semsurf_thresholds.contains(key)
+            && !self.pending_semsurf_thresholds.push(key)
+        {
+            self.arm_semsurf_threshold_rescan_from(pages, slot_index);
+        }
+    }
+    fn monitored_semsurf_backings(&self) -> impl Iterator<Item = (u64, memory::Object)> {
+        self.semsurfs
+            .iter()
+            .flatten()
+            .filter_map(|r| self.monitored_semsurf_backing(r))
+    }
+
+    #[inline(never)]
+    fn collect_monitored_semsurf_backings(&self) -> Option<DynVec<(u64, u64), A>> {
+        let mut backings = DynVec::new();
+        for (pages, mem) in self.monitored_semsurf_backings() {
+            if !backings.try_push((pages, u64::from(mem.handle))) {
+                return None;
+            }
+        }
+        memory::heapsort_by_key(backings.as_mut_slice(), |&pair| pair);
+        Some(backings)
+    }
+    fn next_monitored_semsurf_backing(
+        &self,
+        from: u64,
+        ordered: Option<&[(u64, u64)]>,
+    ) -> Option<(u64, memory::Object)> {
+        if let Some(backings) = ordered {
+            let start = backings.partition_point(|&(p, _)| p < from);
+            let pages = backings.get(start)?.0;
+            let best = backings[start..]
+                .iter()
+                .take_while(|&&(key, _)| key == pages)
+                .filter_map(|&(_, h)| self.memory.find(0, h as u32))
+                .max_by_key(|m| m.size)?;
+            return Some((pages, best));
+        }
+        self.monitored_semsurf_backings()
+            .filter(|&(p, _)| p >= from)
+            .min_by(|a, b| a.0.cmp(&b.0).then_with(|| b.1.size.cmp(&a.1.size)))
+    }
+    #[inline(never)]
+    fn rescan_semsurf_backing_thresholds(
+        &mut self,
+        mem: memory::Object,
+        pages: u64,
+        start_slot: u64,
+        os: &mut dyn OsMemory,
+        budget: &mut usize,
+        ordered: bool,
+    ) -> ThresholdRescanResult {
+        let slots = mem.size / SEMSURF_STRIDE;
+        let min_waits = ordered
+            .then(|| self.collect_backing_min_waits(mem.gpu, mem.backing, slots))
+            .flatten();
+        let cost = if min_waits.is_some() {
+            1
+        } else {
+            UNBUFFERED_THRESHOLD_COST
+        };
+        let mut mins = min_waits
+            .as_ref()
+            .map(|p| p.as_slice().iter().copied().peekable());
+        let (mut needs_revisit, mut backing_end) = (false, slots);
+        for slot_index in start_slot..slots {
+            if slot_index == backing_end {
+                return ThresholdRescanResult::Complete;
+            }
+            if *budget < cost {
+                return ThresholdRescanResult::Paused(slot_index);
+            }
+            *budget -= cost;
+            let min_wait = if let Some(pairs) = mins.as_mut() {
+                while pairs.next_if(|&(idx, _)| idx < slot_index).is_some() {}
+                pairs
+                    .next_if(|&(idx, _)| idx == slot_index)
+                    .map_or(u64::MAX, |(_, w)| w)
+            } else {
+                self.min_wait_val_for_backing(mem.gpu, mem.backing, slot_index)
+            };
+            let off = slot_index * SEMSURF_STRIDE + SEMSURF_MONITORED_FENCE_OFF;
+            let st = write_semsurf_threshold(os, mem.gpu, pages, off, min_wait);
+            if !needs_revisit && semsurf_threshold_needs_retry(st, min_wait) {
+                needs_revisit = true;
+                self.defer_semsurf_rescan(PendingSemSurfThreshold { pages, slot_index });
+                if min_waits.is_none() && self.semsurf_rescan_retrying_backing != Some(pages) {
+                    backing_end = slots.min(slot_index + MAX_UNBUFFERED_RESCAN_SLOTS_ON_FAILURE);
                 }
             }
         }
-        if let Some(id) = drop_id {
-            for wslot in self.semsurf_waiters.iter_mut() {
-                if wslot.is_some_and(|w| w.semsurf_id == id) {
-                    *wslot = None;
+        ThresholdRescanResult::Complete
+    }
+    #[inline(never)]
+    fn flush_semsurf_threshold_rescan(&mut self, os: &mut dyn OsMemory, budget: &mut usize) {
+        let Some(mut cursor) = self.semsurf_rescan else {
+            return;
+        };
+        let ord = self.collect_monitored_semsurf_backings();
+        while let Some((pages, mem)) =
+            self.next_monitored_semsurf_backing(cursor.pages, ord.as_ref().map(|v| v.as_slice()))
+        {
+            let start = if pages == cursor.pages {
+                cursor.slot_index
+            } else {
+                0
+            };
+            let r = self.rescan_semsurf_backing_thresholds(
+                mem,
+                pages,
+                start,
+                os,
+                budget,
+                ord.is_some(),
+            );
+            if let ThresholdRescanResult::Paused(slot_index) = r {
+                self.semsurf_rescan = Some(PendingSemSurfThreshold { pages, slot_index });
+                if slot_index == 0 && self.semsurf_rescan_retrying_backing.is_some() {
+                    self.semsurf_rescan_retrying_backing = Some(pages);
                 }
+                return;
             }
-            for pin_handle in [0x8000_0000 | id, 0x9000_0000 | id] {
-                if let Some(mem) = self.memory.remove(0, pin_handle) {
-                    self.release_backing_if_unreferenced(
-                        os,
-                        engine,
-                        mem.gpu,
-                        mem.size,
-                        mem.backing,
-                    );
-                }
-            }
+            let Some(next) = pages.checked_add(1) else {
+                break;
+            };
+            cursor = PendingSemSurfThreshold {
+                pages: next,
+                slot_index: 0,
+            };
         }
+        let next_rev = self.semsurf_rescan_revisit_next.take();
+        let low_rev = self.semsurf_rescan_revisit.take();
+        self.semsurf_rescan = next_rev.or(low_rev);
+        self.semsurf_rescan_retrying_backing = self
+            .semsurf_rescan
+            .filter(|c| c.pages != 0)
+            .map(|c| c.pages);
+        if self.semsurf_rescan.is_some() && low_rev.is_some() && self.semsurf_rescan != low_rev {
+            self.semsurf_rescan_revisit = low_rev;
+        }
+    }
+    #[inline(never)]
+    pub fn flush_pending_semsurf_thresholds(&mut self, os: &mut dyn OsMemory) {
+        let mut budget = MAX_BUFFERED_RESCAN_SLOTS;
+        let limit = if self.semsurf_rescan.is_some() {
+            MAX_UNBUFFERED_RESCAN_SLOTS / 2
+        } else {
+            MAX_UNBUFFERED_RESCAN_SLOTS
+        };
+        self.flush_recorded_semsurf_thresholds(os, limit, &mut budget);
+        self.flush_semsurf_threshold_rescan(os, &mut budget);
+    }
+    #[inline(never)]
+    fn flush_recorded_semsurf_thresholds(
+        &mut self,
+        os: &mut dyn OsMemory,
+        lim: usize,
+        b: &mut usize,
+    ) {
+        for _ in 0..self.pending_semsurf_thresholds.len().min(lim) {
+            let e = self.pending_semsurf_thresholds.front().unwrap();
+            *b -= UNBUFFERED_THRESHOLD_COST;
+            let r = self
+                .find_monitored_semsurf_for_pages(e.pages)
+                .map_or(Ok(()), |rec| {
+                    self.update_semsurf_threshold_status(&rec, e.slot_index, os)
+                });
+            let retry = matches!(r, Err((st, min)) if semsurf_threshold_needs_retry(st, min));
+            self.pending_semsurf_thresholds.finish_front(retry);
+        }
+    }
+    /// Updates the threshold, scheduling transient failures and returning permanent failures.
+    #[inline(never)]
+    pub fn update_semsurf_threshold_or_defer(
+        &mut self,
+        rec: &SemSurfEntry,
+        index: u64,
+        os: &mut dyn OsMemory,
+    ) -> Result<(), NvStatus> {
+        let Some(target) = self.monitored_threshold_surface(rec) else {
+            return Ok(());
+        };
+        match self.update_semsurf_threshold_status(&target, index, os) {
+            Err((st, _)) if is_transient_semsurf_status(st) => {
+                self.defer_semsurf_threshold(target.id, index, os);
+                Ok(())
+            }
+            Err((st, _)) => Err(st),
+            Ok(()) => Ok(()),
+        }
+    }
+    #[inline(never)]
+    pub fn refresh_semsurf_threshold_after_removal(
+        &mut self,
+        rec: &SemSurfEntry,
+        index: u64,
+        os: &mut dyn OsMemory,
+    ) {
+        if let Some(target) = self.monitored_threshold_surface(rec)
+            && let Err((st, min_wait)) = self.update_semsurf_threshold_status(&target, index, os)
+            && semsurf_threshold_needs_retry(st, min_wait)
+        {
+            self.defer_semsurf_threshold(target.id, index, os);
+        }
+    }
+    fn defer_semsurf_threshold(&mut self, semsurf_id: u32, index: u64, os: &mut dyn OsMemory) {
+        self.record_pending_semsurf_threshold(semsurf_id, index);
+        os.schedule_semsurf_work();
     }
 
     fn add_semsurf_waiter(&mut self, mut waiter: SemSurfWaiter) -> Option<usize> {
@@ -11440,6 +12256,65 @@ impl<const N: usize, A: RmAlloc> GpuClasses<N, A> {
         Some((sem_mem.gpu, pages, off))
     }
 
+    fn waiter_shares_backing(&self, w: &SemSurfWaiter, gpu: u32, backing: Backing) -> bool {
+        self.find_semsurf(w.semsurf_id)
+            .and_then(|rec| self.memory.find(0, rec.sem_pin))
+            .is_some_and(|mem| memory::backing_shares_resource(mem.gpu, mem.backing, gpu, backing))
+    }
+    /// Collects `(slot_index, wait_val)` pairs for live waiters sharing `(gpu, backing)`, sorted ascending.
+    #[inline(never)]
+    pub fn collect_backing_min_waits(
+        &self,
+        gpu: u32,
+        backing: Backing,
+        slots: u64,
+    ) -> Option<DynVec<(u64, u64), A>> {
+        let mut pairs: DynVec<(u64, u64), A> = DynVec::new();
+        for w in self.semsurf_waiters.iter().flatten() {
+            if w.index < slots
+                && self.waiter_shares_backing(w, gpu, backing)
+                && !pairs.try_push((w.index, w.wait_val))
+            {
+                return None;
+            }
+        }
+        memory::heapsort_by_key(pairs.as_mut_slice(), |&pair| pair);
+        Some(pairs)
+    }
+    /// Minimum pending `wait_val` across live waiters at `index` sharing `(gpu, backing)`, or `u64::MAX`.
+    #[inline(never)]
+    pub fn min_wait_val_for_backing(&self, gpu: u32, backing: Backing, index: u64) -> u64 {
+        self.semsurf_waiters
+            .iter()
+            .flatten()
+            .filter(|w| w.index == index && self.waiter_shares_backing(w, gpu, backing))
+            .map(|w| w.wait_val)
+            .min()
+            .unwrap_or(u64::MAX)
+    }
+    #[inline(never)]
+    fn update_semsurf_threshold_status(
+        &self,
+        rec: &SemSurfEntry,
+        index: u64,
+        os: &mut dyn OsMemory,
+    ) -> Result<(), (NvStatus, u64)> {
+        let Some((gpu, pages, off)) = Self::semsurf_threshold_backing(&self.memory, rec, index)
+        else {
+            return Ok(());
+        };
+        let Some(sem_mem) = self.memory.find(0, rec.sem_pin) else {
+            return Ok(());
+        };
+        let min_wait = self.min_wait_val_for_backing(gpu, sem_mem.backing, index);
+        let st = write_semsurf_threshold(os, gpu, pages, off, min_wait);
+        if st == status::OK {
+            Ok(())
+        } else {
+            Err((st, min_wait))
+        }
+    }
+
     /// Updates `monitoredFenceThreshold` to the minimum pending wait for the slot.
     #[inline(never)]
     pub fn update_semsurf_threshold(
@@ -12112,6 +12987,79 @@ impl<const N: usize, A: RmAlloc> GpuClasses<N, A> {
         self.find_space_entry(client, handle)
             .and_then(|entry| entry.directory)
     }
+
+    /// True when `(client, handle)` selects the device-default VA space (`handle == 0`
+    /// or an index-3 `Constructed::DeviceDefault` alias).
+    pub fn is_device_default_space(&self, client: u32, handle: u32) -> bool {
+        handle == 0
+            || matches!(
+                self.find_space_entry(client, handle).map(|e| e.space),
+                Some(Constructed::DeviceDefault(_))
+            )
+    }
+
+    /// True when the target hardware page directory (`space_pdb == 0` for the shared
+    /// device-default directory or `DeviceDefault` aliases; `space_pdb != 0` for an
+    /// explicit SplitVAS directory) currently hosts a live RM-managed GR object or a
+    /// retained per-TSG GR context in `engine`.
+    /// Retries pending release of quarantined RM-managed TSG GR contexts when the
+    /// target page directory currently reports one, then returns whether the global
+    /// GR circular-buffer VA range remains active in that directory.
+    #[inline(never)]
+    pub fn retry_and_check_rm_gr_global_va(
+        &self,
+        engine: &mut dyn Engine,
+        client: u32,
+        va_space_handle: u32,
+        gpu: u32,
+        space_pdb: u64,
+    ) -> bool {
+        let target_is_default =
+            space_pdb == 0 && self.is_device_default_space(client, va_space_handle);
+        if (space_pdb != 0 || target_is_default)
+            && engine.has_retained_rm_gr_ctx_in_pdb(gpu, space_pdb)
+        {
+            engine.retry_retained_rm_gr_ctxs(gpu, &self.channels);
+        }
+        self.has_active_rm_gr_global_va(engine, client, va_space_handle, gpu, space_pdb)
+    }
+
+    #[inline(never)]
+    pub fn has_active_rm_gr_global_va(
+        &self,
+        engine: &dyn Engine,
+        client: u32,
+        va_space_handle: u32,
+        gpu: u32,
+        space_pdb: u64,
+    ) -> bool {
+        let target_is_default =
+            space_pdb == 0 && self.is_device_default_space(client, va_space_handle);
+        if (space_pdb != 0 || target_is_default)
+            && engine.has_retained_rm_gr_ctx_in_pdb(gpu, space_pdb)
+        {
+            return true;
+        }
+        self.channels
+            .has_rm_gr_object_matching(gpu, |obj_client, ch_space| {
+                if self
+                    .space(obj_client, ch_space)
+                    .is_some_and(|s| s.externally_owned)
+                {
+                    return false;
+                }
+                if obj_client == client && ch_space == va_space_handle {
+                    return true;
+                }
+                if target_is_default && self.is_device_default_space(obj_client, ch_space) {
+                    return true;
+                }
+                space_pdb != 0
+                    && self
+                        .space_directory(obj_client, ch_space)
+                        .is_some_and(|dir| !dir.sysmem && dir.address == space_pdb)
+            })
+    }
     /// Resolves the SplitVAS/default page directory and owning GPU for `(client, va_space_handle)`,
     /// preserving `PageDir::sysmem` so callers never pass a sysmem root to VRAM walkers.
     ///
@@ -12697,6 +13645,12 @@ impl<const N: usize, A: RmAlloc> GpuClasses<N, A> {
         loop {
             let cand_end = cand.saturating_add(len - 1);
             let mut next_cand: Option<u64> = None;
+            if cand <= 0x0000_00ff_ffff_ffff && cand_end >= 0x0000_00f0_0000_0000 {
+                let bumped = (0x0000_0100_0000_0000u64.saturating_add(align - 1)) & !(align - 1);
+                if bumped > cand {
+                    next_cand = Some(bumped);
+                }
+            }
             for rec in self.dma_maps.iter().flatten() {
                 if dma_record_matches_space(rec, gpu, space_pdb, space_id) && rec.size != 0 {
                     let r_end = rec.va.saturating_add(rec.size - 1);
@@ -13675,6 +14629,8 @@ impl<const N: usize, A: RmAlloc> GpuClasses<N, A> {
                     while let Some(s_slot) = self.space_slot(c, h) {
                         let _ = self.clear_space_slot(s_slot);
                     }
+                    // no later free finds the entry; the surface must not go here, callbacks queued for it are to run
+                    self.semsurfs_orphaned |= entry.kind == Kind::SemaphoreSurface;
                 }
             }
         }
@@ -14835,11 +15791,14 @@ impl<const N: usize, A: RmAlloc> Bound<'_, N, A> {
             && req_offset == GUARD_PAGE_VA
             && req_size != 0
             && req_size <= GUARD_PAGE_MAX_SIZE;
-        let is_gsp_rm = self
-            .gpus
-            .facts_mut(device.gpu_id)
-            .is_some_and(|f| f.uses_gsp_rm() || f.is_gsp_rm());
-        if is_gsp_rm
+        let (is_gsp_rm, reserves_kernel_ctx_va) =
+            self.gpus
+                .facts_mut(device.gpu_id)
+                .map_or((false, false), |f| {
+                    let gsp = f.uses_gsp_rm() || f.is_gsp_rm();
+                    (gsp, gsp || f.is_gv100() || f.arch()[0] >= 0x130)
+                });
+        if reserves_kernel_ctx_va
             && !space.externally_owned
             && !is_guard_page_reservation
             && space.start >= KERNEL_CTX_VA_START
@@ -14861,15 +15820,30 @@ impl<const N: usize, A: RmAlloc> Bound<'_, N, A> {
             .map_or((false, memory::PageGeometry::V2_DEFAULT), |f| {
                 (!f.is_gv100() && f.arch()[0] >= 0x160, f.page_geometry())
             });
+        let target_space_pdb =
+            self.classes
+                .resolve_space_pdb(object.client, handle, device.handle, 0);
         let gsp_reserved = if is_gsp_rm {
             Some(memory::Extent {
                 base: 0x1_0000_0000,
                 last: 0x1_1fff_ffff,
             })
+        } else if reserves_kernel_ctx_va && !space.externally_owned {
+            let _ = self.classes.retry_and_check_rm_gr_global_va(
+                self.engine,
+                object.client,
+                handle,
+                device.gpu_id,
+                target_space_pdb,
+            );
+            Some(memory::Extent {
+                base: 0x1_0000_0000,
+                last: 0x1_01ff_ffff,
+            })
         } else {
             None
         };
-        let kernel_ctx_reserved = if is_gsp_rm && !space.externally_owned {
+        let kernel_ctx_reserved = if reserves_kernel_ctx_va && !space.externally_owned {
             Some(memory::Extent {
                 base: KERNEL_CTX_VA_START,
                 last: if is_guard_page_reservation {
@@ -14881,9 +15855,6 @@ impl<const N: usize, A: RmAlloc> Bound<'_, N, A> {
         } else {
             None
         };
-        let target_space_pdb =
-            self.classes
-                .resolve_space_pdb(object.client, handle, device.handle, 0);
         let (target_explicit_new, target_space_id) = if handle != 0 {
             self.classes
                 .find_space_entry(object.client, handle)
@@ -15635,6 +16606,7 @@ impl<const N: usize, A: RmAlloc> Bound<'_, N, A> {
         let classes = &mut *self.classes;
         let entries = &classes.entries;
         let client = object.client;
+        let gpus = &*self.gpus;
         // Objects that implement INotifier (Subdevice, Channel, EngineObject, display/sync BinaryApi
         // and ContextDma).
         let source = |handle: u32| {
@@ -15643,6 +16615,9 @@ impl<const N: usize, A: RmAlloc> Bound<'_, N, A> {
                 .flatten()
                 .find(|entry| entry.client == client && entry.handle == handle)?;
             let kind = match entry.kind {
+                Kind::Subdevice if gpus.facts(entry.gpu_id).is_some_and(GpuFacts::is_tesla_p4) => {
+                    event::Source::SubdeviceOsNonstall
+                }
                 Kind::Subdevice => event::Source::Subdevice,
                 Kind::Channel | Kind::EngineObject | Kind::BinaryApi | Kind::ContextDma => {
                     event::Source::Notifier
@@ -16354,6 +17329,8 @@ impl<const N: usize, A: RmAlloc> Bound<'_, N, A> {
                     }
                 }
             }
+            // one that a GPU teardown left would hold its memory against the new one
+            self.classes.reap_semsurfs(self.os, self.engine);
             let id = self.classes.next_semsurf_id;
             let mut memory_id = id;
             if let memory::Backing::System { pages, .. } = sem_mem.backing {
@@ -18123,7 +19100,7 @@ impl<const N: usize, A: RmAlloc> Objects for Bound<'_, N, A> {
                     }
                 } else {
                     // The domain and rate of 0x20809064.
-                    let (domain, scale) = if uses_2x_clock_domains(gpu) {
+                    let (domain, scale) = if names_2x_clock_domains(gpu) {
                         (GP100_GPC2CLK, 2)
                     } else {
                         (1, 1)
@@ -18236,11 +19213,7 @@ impl<const N: usize, A: RmAlloc> Objects for Bound<'_, N, A> {
                 crate::rmapi::nvml_ctrl::thermal_channel_status_gp100(gpu.temp_celsius, params)
             }
             CMD_THERMAL_CHANNEL_GET_STATUS if gpu.is_gv100() => {
-                crate::rmapi::nvml_ctrl::thermal_channel_status_gv100(
-                    gpu.temp_celsius,
-                    gpu.hbm_celsius,
-                    params,
-                )
+                crate::rmapi::nvml_ctrl::thermal_channel_status_gv100(gpu, params)
             }
             CMD_THERMAL_CHANNEL_GET_STATUS => {
                 crate::rmapi::nvml_ctrl::thermal_channel_status_for_gpu(gpu, params)
@@ -18259,6 +19232,13 @@ impl<const N: usize, A: RmAlloc> Objects for Bound<'_, N, A> {
                     .thermal_events
                     .or_else(|| gpu.is_pascal().then_some(pascal));
                 crate::rmapi::nvml_ctrl::thermal_event_stats(events, params)
+            }
+            // GP100's fallback thresholds are the Tesla P100's (slowdown 82 C, shutdown 85 C),
+            // not the GV100 fallback values; captured NV_THERM registers and the SW offset
+            // still drive the reply when present.
+            CMD_THERMAL_EVENT_TEMP if gpu.is_gp100() => {
+                let regs = gpu.thermal_event_regs.as_ref();
+                crate::rmapi::nvml_ctrl::thermal_event_temp_gp100(regs, params)
             }
             CMD_THERMAL_EVENT_TEMP => {
                 crate::rmapi::nvml_ctrl::thermal_event_temp_for_gpu(gpu, params)
@@ -18290,6 +19270,17 @@ impl<const N: usize, A: RmAlloc> Objects for Bound<'_, N, A> {
             {
                 tesla_clock_table(gpu, method.id, params).unwrap_or(status::NOT_SUPPORTED)
             }
+            CMD_PERF_GET_PSTATES20_BOOST
+            | CMD_PERF_PSTATES_GET_INFO
+            | CMD_PERF_GET_VIRTUAL_PSTATE_INFO
+            | CMD_PERF_GET_WORDS_1B98
+            | ctrl_ext4::CMD_CLK_9029
+            | ctrl_ext4::CMD_PERF_A06B
+            | ctrl_ext4::CMD_PERF_A0BE
+                if let Some(tables) = &gpu.vbios_gm107_clocks =>
+            {
+                tables.with_table(|clocks| gm107_clock_table(clocks, method.id, params))
+            }
             // `_nv057529rm` (`0x2080901b`, 1980 B): Pascal Boost 3.0 clock-domain group control.
             // Keep R620 2,108 B (`0x40`-stride) and virtual/non-Tesla GPUs on `ctrl_ext2` fallback.
             ctrl_ext2::CMD_CLK_901B
@@ -18310,8 +19301,9 @@ impl<const N: usize, A: RmAlloc> Objects for Bound<'_, N, A> {
             ctrl_ext4::CMD_CLK_9014 if matches!(gpu.arch(), [0x110, 7, _]) => {
                 crate::rmapi::maxwell_limits::clock_of_domain(params)
             }
-            ctrl_ext4::CMD_PERF_A079 if crate::rmapi::maxwell_limits::rated_khz(gpu).is_some() => {
-                let rated = crate::rmapi::maxwell_limits::rated_khz(gpu).unwrap_or_default();
+            ctrl_ext4::CMD_PERF_A079
+                if let Some(rated) = crate::rmapi::maxwell_limits::rated_clock(gpu) =>
+            {
                 crate::rmapi::maxwell_limits::limits_status(rated, params)
             }
             // GP100 (recorded board): NVIDIA's answer (`gp100_clock_domains::PSTATES_A060_WORDS`).
@@ -18338,6 +19330,12 @@ impl<const N: usize, A: RmAlloc> Objects for Bound<'_, N, A> {
                 } else {
                     status::INVALID_PARAM_STRUCT
                 }
+            }
+            ctrl_ext4::CMD_CLK_901D
+                if gpu.is_physical()
+                    && let Some(clocks) = gpu.tesla_clocks().filter(|c| c.clk_progs_read) =>
+            {
+                crate::rmapi::nvml_ctrl::clk_progs_info_tesla(clocks, params)
             }
             ctrl_ext4::CMD_CLK_901F
                 if gpu.is_physical()
@@ -18393,6 +19391,20 @@ impl<const N: usize, A: RmAlloc> Objects for Bound<'_, N, A> {
                     gpu.tesla_gpc_mask(),
                     params,
                 )
+            }
+            ctrl_ext4::CMD_CLK_90B2
+                if let Some(clocks) = gpu.tesla_clocks().filter(|c| c.nafll_read) =>
+            {
+                crate::rmapi::nvml_ctrl::clk_nafll_devices_control_tesla(
+                    clocks,
+                    gpu.tesla_gpc_mask(),
+                    params,
+                )
+            }
+            ctrl_ext4::CMD_PERF_A0B3
+                if let Some(clocks) = gpu.tesla_clocks().filter(|c| c.vfe_vars_read) =>
+            {
+                crate::rmapi::nvml_ctrl::perf_vfe_vars_control_tesla(clocks, params)
             }
             CMD_PERF_GET_CLOCKS_THROTTLE_REASONS_COUNTERS => {
                 crate::rmapi::nvml_ctrl::perf_clocks_throttle_reasons_counters(
@@ -18454,6 +19466,15 @@ impl<const N: usize, A: RmAlloc> Objects for Bound<'_, N, A> {
                 devs.with_table(|d| {
                     if let Some(d) = d.filter(|d| d.is_valid()) {
                         st = crate::rmapi::nvml_ctrl::pmgr_pwr_devices_info(d, params);
+                    }
+                });
+                st
+            }
+            ctrl_ext4::CMD_PMGR_A616 if let Some(eqs) = gpu.vbios_pwr_equations => {
+                let mut st = status::NOT_SUPPORTED;
+                eqs.with_table(|e| {
+                    if let Some(e) = e.filter(|e| e.is_valid()) {
+                        st = crate::rmapi::nvml_ctrl::pmgr_pwr_equations_info(e, params);
                     }
                 });
                 st
@@ -18621,17 +19642,7 @@ impl<const N: usize, A: RmAlloc> Objects for Bound<'_, N, A> {
                 gpu.uses_gsp_rm(),
             ),
             // 0x801909 `_nv022243rm` [D]: per-device CUDA limit refcount.
-            CMD_PERF_SET_CUDA_LIMIT => {
-                if params[0] == 0 {
-                    if gpu.props.cuda_limit_refs == 0 {
-                        return NvStatus(0x3f);
-                    }
-                    gpu.props.cuda_limit_refs -= 1;
-                } else {
-                    gpu.props.cuda_limit_refs = gpu.props.cuda_limit_refs.saturating_add(1);
-                }
-                status::OK
-            }
+            CMD_PERF_SET_CUDA_LIMIT => gpu.props.apply_cuda_limit(params[0]),
             // 0x2080200a `_nv058209rm` -> `_nv042113rm` -> `_nv058095rm` (8 B).
             CMD_PERF_BOOST => perf_boost(params),
             CMD_DEBUG_SET_EXCEPTION_MASK => {
@@ -19005,7 +20016,7 @@ impl<const N: usize, A: RmAlloc> Objects for Bound<'_, N, A> {
                     let base = 8 + i * 48;
                     let dom = get(params, base + 4);
                     let doubled =
-                        gp100_doubled_clock_khz(gpu, dom).filter(|_| uses_2x_clock_domains(gpu));
+                        gp100_doubled_clock_khz(gpu, dom).filter(|_| names_2x_clock_domains(gpu));
                     // Stock `_nv057542rm` (`0x188eb0..0x188ebb`) writes the domain frequency to
                     // actualFreq (+0x08), targetFreq (+0x0c), and resultFreq (+0x14). Before
                     // Pascal, libnvidia-ml (`0x10fd93..0x10fde7`) computes
@@ -19069,7 +20080,7 @@ impl<const N: usize, A: RmAlloc> Objects for Bound<'_, N, A> {
                     let base = 8 + i * 16;
                     let pub_dom = get(params, base);
                     let gp100 =
-                        gp100_public_clock_domain(pub_dom).filter(|_| uses_2x_clock_domains(gpu));
+                        gp100_public_clock_domain(pub_dom).filter(|_| names_2x_clock_domains(gpu));
                     let (clk_dom, flags, pct) = match pub_dom {
                         _ if gp100.is_some() => gp100.unwrap_or((0, 0, 0)),
                         0x1 => (0x0000_0001, 1, 100), // GRAPHICS -> GPCCLK
@@ -19491,12 +20502,13 @@ impl<const N: usize, A: RmAlloc> Objects for Bound<'_, N, A> {
                 // map is stock's. Stock answers it with the GPU utilization, two more words per
                 // domain and its own tail [O].
                 let doubled = uses_2x_clock_domains(gpu);
+                let names_2x = names_2x_clock_domains(gpu);
                 for i in 0..num_domains {
                     let dom = get(params, 4 + 16 * i);
                     let pct = match dom {
                         0x1 => gpu.live_gpu_util_pct.min(100),
                         0x10 => gpu.live_mem_util_pct.min(100),
-                        0x1000 if doubled => gpu.live_gpu_util_pct.min(100),
+                        0x1000 if names_2x => gpu.live_gpu_util_pct.min(100),
                         0x20 | 0x1000 | 0x10_0000 => 0,
                         _ => return status::INVALID_ARGUMENT,
                     };
@@ -19512,7 +20524,8 @@ impl<const N: usize, A: RmAlloc> Objects for Bound<'_, N, A> {
                     put(params, 0x488, 167_000); // samplingPeriodUs
                     put(params, 0x48c, 0); // bValid
                 } else {
-                    put(params, 0x488, 166_667); // samplingPeriodUs
+                    // samplingPeriodUs. GM107: stock's word, offline and with the new domains only [E].
+                    put(params, 0x488, if names_2x { 167_000 } else { 166_667 });
                     put(params, 0x48c, 1); // bValid
                 }
                 status::OK
@@ -19963,12 +20976,10 @@ impl<const N: usize, A: RmAlloc> Objects for Bound<'_, N, A> {
             }
             // R580 subdeviceCtrlCmdGpuGetEngineClasslist_IMPL calls gpuGetClassList for
             // one descriptor. Use the CPU-RM database and the already staged nested buffer.
-            ctrl_ext3::CMD_GPU_0124 if let Some(db) = gpu.ada_gr0_db(get(params, 0)) => {
-                use crate::gpu::class_list_gmc::Eng;
-                let records = db.iter().filter_map(|&(class, engine)| {
-                    (engine == Eng::Gr(channel::ENGINE_GR0))
-                        .then_some((class, channel::ENGDESC_GR0))
-                });
+            ctrl_ext3::CMD_GPU_0124
+                if let Some(records) =
+                    gpu.ada_engine_classes(entry.gpu_id, self.engine, get(params, 0)) =>
+            {
                 let list = (quad(params, 8) != 0).then_some(&mut *self.nested);
                 match class_db::write_class_list(records, get(params, 4), list) {
                     Ok(count) => {
@@ -19978,15 +20989,24 @@ impl<const N: usize, A: RmAlloc> Objects for Bound<'_, N, A> {
                     Err(status) => status,
                 }
             }
-            // `_nv057795rm` with the pre-Turing class database.
-            ctrl_ext3::CMD_GPU_0124 if gpu.arch()[0] < 0x160 => {
+            // TU102 uses the same descriptor walk with architecture-mapped class IDs.
+            ctrl_ext3::CMD_GPU_0124
+                if gpu.arch()[0] < 0x160
+                    || gpu.tu102_class_engine(get(params, 0), |row| {
+                        self.engine.r580_class_engine_kept(entry.gpu_id, row)
+                    }) =>
+            {
                 // A kernel caller can send a count without a list here: the reply is the count.
                 let (capacity, list) = (get(params, 4), quad(params, 8));
                 let Some(descriptor) = kernel_ce::engine_descriptor(get(params, 0)) else {
                     return status::INVALID_ARGUMENT;
                 };
-                // The stage of `CMD_ENGINES`, so both controls name the same engines.
-                let Some(stage) = gpu.engine_stage() else {
+                // The GSP engine filter above already checked the live instance.
+                let stage = if gpu.uses_gsp_rm() {
+                    Stage::Constructed
+                } else if let Some(stage) = gpu.engine_stage() {
+                    stage
+                } else {
                     return status::NOT_SUPPORTED;
                 };
                 let list = (list != 0).then_some(&mut *self.nested);
@@ -20801,6 +21821,10 @@ impl<const N: usize, A: RmAlloc> Bound<'_, N, A> {
             // `_nv058689rm` (`0x2080b209`, 524 B): VOLT 3.x Voltage Policy Table 1.0 info.
             ctrl_ext2::CMD_VOLT_B2_B209 => {
                 crate::rmapi::nvml_ctrl::volt_policies_get_info_for_gpu(gpu, params)
+            }
+            // `_nv058691rm` (`0x2080b213`, 1036 B): VOLT 3.x Voltage Rail Table 1.0 control.
+            ctrl_ext2::CMD_VOLT_B2_B213 => {
+                crate::rmapi::nvml_ctrl::volt_rails_get_control_for_gpu(gpu, params)
             }
             // `_nv017863rm` and `_nv017864rm`: is a virtual head active, and is there one. Only a vGPU makes a head
             // active, and nvdriver runs none.

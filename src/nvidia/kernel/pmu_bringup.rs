@@ -3317,6 +3317,11 @@ fn run_runtime_engines(
                                             parts: unsafe { &mut *parts_ptr },
                                         };
                                         runtime_take_messages(&mut pio, this_gpu_id);
+                                        clear_pmu_volt_if_transport_failed(
+                                            parts_ptr,
+                                            &mut p0_state.pmu_volt_loaded,
+                                            tick_aux,
+                                        );
                                     }
                                     let (gpc_lock, cur_lock_epoch) =
                                         crate::rmapi_node::gpu_locked_gpc_clocks(this_gpu_id);
@@ -4031,9 +4036,7 @@ fn run_runtime_engines(
                                     clear_pmu_volt_if_transport_failed(
                                         parts_ptr,
                                         &mut p0_state.pmu_volt_loaded,
-                                        &mut tick_aux.pending_idle_volt_uv,
-                                        &mut tick_aux.pending_idle_volt_ndiv,
-                                        &mut tick_aux.pending_volt_drop_uv,
+                                        tick_aux,
                                     );
                                     if hw_idle_sample.is_some() {
                                         work_us = work_us.saturating_add(tick_aux.busy_watch.reset_hw_idle_counters(regs));
@@ -4767,9 +4770,7 @@ fn run_runtime_engines(
                                     clear_pmu_volt_if_transport_failed(
                                         parts_ptr,
                                         &mut p0_state.pmu_volt_loaded,
-                                        &mut tick_aux.pending_idle_volt_uv,
-                                        &mut tick_aux.pending_idle_volt_ndiv,
-                                        &mut tick_aux.pending_volt_drop_uv,
+                                        tick_aux,
                                     );
                                     // Live `nvidia-smi -pl` & default VBIOS TDP power-limit
                                     // enforcement (#136): closed-loop GPC NAFLL stepping with
@@ -5112,6 +5113,19 @@ fn run_runtime_engines(
                                         unsafe { nv_rs_runtime_set_short_wait(regs.pci_token(), fast) };
                                     }
                                     runtime_hwmon_die_temperature(regs, this_gpu_id);
+                                    #[cfg(not(nv_rs_edu_guest))]
+                                    clear_pmu_volt_if_transport_failed(
+                                        parts_ptr,
+                                        &mut p0_state.pmu_volt_loaded,
+                                        tick_aux,
+                                    );
+                                    #[cfg(not(nv_rs_edu_guest))]
+                                    {
+                                        let halted = with_parts_transport(
+                                            parts_ptr, pmu_fbq::Transport::is_falcon_halted,
+                                        );
+                                        runtime_gv100_thermal_status(regs, this_gpu_id, !halted);
+                                    }
                                     // SAFETY: `regs` retains the live PCI handle. Parked ticks
                                     // use trylock so an RM ioctl waiting for this worker can proceed.
                                     unsafe {
@@ -5151,9 +5165,7 @@ fn run_runtime_engines(
                                         clear_pmu_volt_if_transport_failed(
                                             parts_ptr,
                                             &mut p0_state.pmu_volt_loaded,
-                                            &mut tick_aux.pending_idle_volt_uv,
-                                            &mut tick_aux.pending_idle_volt_ndiv,
-                                            &mut tick_aux.pending_volt_drop_uv,
+                                            tick_aux,
                                         );
                                     }
                                     #[cfg(not(nv_rs_edu_guest))]
@@ -5297,6 +5309,8 @@ struct TickAux {
 enum HwmonChannel {
     Hbm,
     Die,
+    Hotspot,
+    MaxAlarm,
 }
 
 #[cfg(not(nv_rs_edu_guest))]
@@ -5315,7 +5329,7 @@ impl HwmonChannel {
 fn runtime_hwmon_die_temperature(regs: &mut LockedGpuRegisters, gpu_id: u32) {
     use nv_rs_core::gpu::{
         hwmon_telemetry::fxp24_8_to_millic,
-        thermal_power::{DieSensor, NV_THERM_TEMP1_SENSOR_TSENSE_BASE},
+        thermal_power::gv100_tsense,
     };
 
     let acquisition = nv_rs_hwmon_worker_begin(gpu_id, HwmonChannel::Die);
@@ -5323,12 +5337,40 @@ fn runtime_hwmon_die_temperature(regs: &mut LockedGpuRegisters, gpu_id: u32) {
         return;
     }
     let acquired_ns = crate::clock::LinuxClock.monotonic_ns();
-    let temp_mc = regs
-        .read32(NV_THERM_TEMP1_SENSOR_TSENSE_BASE + 5 * 4)
-        .ok()
-        .and_then(|raw| DieSensor::Indexed.decode(raw))
+    let temp_mc = gv100_tsense(5, |offset| regs.read32(offset).ok())
         .map(|temp| fxp24_8_to_millic(temp.0));
     HwmonChannel::Die.publish(gpu_id, acquisition, acquired_ns, temp_mc);
+}
+
+/// Sample GPU_MAX and the threshold-matched comparator on the existing worker tick.
+#[cfg(not(nv_rs_edu_guest))]
+#[inline(never)]
+fn runtime_gv100_thermal_status(regs: &mut LockedGpuRegisters, gpu_id: u32, live: bool) {
+    use nv_rs_core::{
+        gpu::{hwmon_telemetry::fxp24_8_to_millic, thermal_power::gv100_tsense},
+        rmapi::nvml_ctrl::{is_qualified_pcie_gv100, gv100_thermal1_alarm},
+    };
+
+    let live = match regs.device_id() {
+        Ok(device) if is_qualified_pcie_gv100(device) => live && !regs.suspending(),
+        Ok(_) => return,
+        Err(_) => false,
+    };
+    // Unlike the hwmon-only die sample, GPU_MAX also feeds RM without hwmon
+    // admission. Date this acquisition separately, including on a late PMU halt.
+    let hotspot_id = nv_rs_hwmon_worker_begin(gpu_id, HwmonChannel::Hotspot);
+    let alarm_id = nv_rs_hwmon_worker_begin(gpu_id, HwmonChannel::MaxAlarm);
+    let acquired_ns = crate::clock::LinuxClock.monotonic_ns();
+    // Provider 6 already includes hardware calibration. The ROM channel is identity-scaled.
+    let hotspot = live.then(|| gv100_tsense(6, |offset| regs.read32(offset).ok())).flatten();
+    crate::rmapi_node::set_live_gv100_hotspot(gpu_id, acquired_ns, hotspot);
+    let alarm = (live && alarm_id != 0)
+        .then(|| gv100_thermal1_alarm(|offset| regs.read32(offset as u32).ok()))
+        .flatten();
+    HwmonChannel::Hotspot.publish(
+        gpu_id, hotspot_id, acquired_ns, hotspot.map(|temp| fxp24_8_to_millic(temp.0)),
+    );
+    HwmonChannel::MaxAlarm.publish(gpu_id, alarm_id, acquired_ns, alarm);
 }
 
 /// Reads and publishes the temperature of the HBM2. stock divergence SD-230: from the CPU.
@@ -5401,8 +5443,11 @@ fn runtime_init_tick_aux(
     let init_power_mw = ina3221_loc
         .and_then(|(port, addr)| runtime_ina3221_poll(io.registers, port, addr))
         .or_else(|| pmu_power_read(io));
+    let live_volt_uv = live_volt_uv.filter(|_| !field!(io, transport).has_failed());
     let init_power_ns = crate::clock::LinuxClock.monotonic_ns();
     runtime_hwmon_die_temperature(io.registers, init_gpu_id);
+    let halted = field!(io, transport).is_falcon_halted();
+    runtime_gv100_thermal_status(io.registers, init_gpu_id, !halted);
     // SAFETY: Startup holds the RM API lock before parking, and io retains the live PCI handle.
     unsafe {
         crate::rmapi_node::update_live_telemetry(
@@ -8015,6 +8060,11 @@ fn pmu_handle_halted_cpuctl(io: &mut PmuIo<'_, '_>, gpu_id: u32, cpuctl: u32) ->
     if cpuctl == u32::MAX || (cpuctl & 0xfff0_0000) == 0xbad0_0000 || (cpuctl & 0x10) == 0 {
         return false;
     }
+    // Stock divergence SD-47: revoke the published voltage at detection, even
+    // when a late query runs after telemetry or the RM node lock is busy.
+    if !field!(io, transport).is_falcon_halted() {
+        crate::rmapi_node::invalidate_voltage_for_hwmon(gpu_id);
+    }
     if !field!(io, transport).has_failed() {
         pmu_log_halt_icd(io, gpu_id);
     }
@@ -8037,23 +8087,21 @@ fn pmu_handle_if_halted(io: &mut PmuIo<'_, '_>, gpu_id: u32) -> bool {
     pmu_handle_halted_cpuctl(io, gpu_id, cpuctl)
 }
 
-/// Disables runtime PMU VOLT scaling and clears deferred voltage-drop retries once the PMU
-/// FBQ transport has failed (e.g. after a PMU Falcon halt) so the clock governor immediately
-/// falls back to the hardware PWM rail ceiling instead of retrying a dead PMU every second.
+/// Revokes the worker's voltage confirmation and deferred drops when its
+/// transport fails. The retained rollback record still tracks mutations.
 #[cfg(not(nv_rs_edu_guest))]
 #[inline(never)]
 fn clear_pmu_volt_if_transport_failed(
     parts_ptr: *mut Parts<'_>,
     pmu_volt_loaded: &mut bool,
-    pending_idle_volt_uv: &mut u32,
-    pending_idle_volt_ndiv: &mut u16,
-    pending_volt_drop_uv: &mut Option<u32>,
+    tick_aux: &mut TickAux,
 ) {
     if transport_has_failed(parts_ptr) {
         *pmu_volt_loaded = false;
-        *pending_idle_volt_uv = 0;
-        *pending_idle_volt_ndiv = 0;
-        *pending_volt_drop_uv = None;
+        tick_aux.live_volt_uv = None;
+        tick_aux.pending_idle_volt_uv = 0;
+        tick_aux.pending_idle_volt_ndiv = 0;
+        tick_aux.pending_volt_drop_uv = None;
     }
 }
 

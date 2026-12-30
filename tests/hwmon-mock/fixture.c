@@ -13,11 +13,27 @@
 #include <stdio.h>
 
 #include "linux/linux_mock.h"
+#define NV_RS_PCI_HOST_FIXTURE
 #include "../../kernel-open/nvidia/hwmon_adapter.c"
 
 static struct hwmon_device_mock mock_hwmon;
 static struct device mock_dev;
 #if IS_ENABLED(CONFIG_HWMON)
+struct nv_rs_pci {
+    struct device *dev;
+    bool removed;
+};
+
+struct device *nv_rs_pci_device(struct nv_rs_pci *pci)
+{
+    return pci ? pci->dev : NULL;
+}
+
+bool nv_rs_pci_is_removed(struct nv_rs_pci *pci)
+{
+    return !pci || pci->removed || pci_dev_is_disconnected(to_pci_dev(pci->dev));
+}
+
 static struct nv_rs_hwmon_sample mock_sample;
 static int mock_poll_rc;
 static int mock_poll_calls;
@@ -124,18 +140,21 @@ static long read_power(void)
     return rc ? rc : val;
 }
 
-static long read_temp_max(void)
+static long read_temp_limit(struct device *dev, u32 attr)
 {
     long val = 0;
-    int rc = nv_rs_hwmon_read(&mock_dev, hwmon_temp, hwmon_temp_max, 0, &val);
+    int rc = nv_rs_hwmon_read(dev, hwmon_temp, attr, 0, &val);
     return rc ? rc : val;
+}
+
+static long read_temp_max(void)
+{
+    return read_temp_limit(&mock_dev, hwmon_temp_max);
 }
 
 static long read_temp_crit(void)
 {
-    long val = 0;
-    int rc = nv_rs_hwmon_read(&mock_dev, hwmon_temp, hwmon_temp_crit, 0, &val);
-    return rc ? rc : val;
+    return read_temp_limit(&mock_dev, hwmon_temp_crit);
 }
 
 static long read_power_cap(void)
@@ -145,9 +164,9 @@ static long read_power_cap(void)
     return rc ? rc : val;
 }
 
-static int read_volt(long *mv)
+static int read_volt(struct device *dev, long *mv)
 {
-    return nv_rs_hwmon_read(&mock_dev, hwmon_in, hwmon_in_input, 0, mv);
+    return nv_rs_hwmon_read(dev, hwmon_in, hwmon_in_input, 0, mv);
 }
 
 static void sample_temp(int mc)
@@ -268,13 +287,13 @@ static void test_invalidated_voltage_is_gone_at_once(void)
     m.volt_mv = 825;
     m.valid_mask = NV_RS_HWMON_VALID_TEMP | NV_RS_HWMON_VALID_VOLT;
     nv_rs_hwmon_update_sample(6, &m);
-    CHECK(read_volt(&volt) == 0 && volt == 825, "published voltage");
+    CHECK(read_volt(&mock_dev, &volt) == 0 && volt == 825, "published voltage");
     nv_rs_hwmon_invalidate_volt(6);
-    CHECK(read_volt(&volt) == -ENODATA, "invalidated voltage is gone without waiting");
+    CHECK(read_volt(&mock_dev, &volt) == -ENODATA, "invalidated voltage is gone without waiting");
     CHECK(read_temp() == 40000, "other channels stay");
     m.volt_mv = 718;
     nv_rs_hwmon_update_sample(6, &m);
-    CHECK(read_volt(&volt) == 0 && volt == 718, "a voltage published later shows");
+    CHECK(read_volt(&mock_dev, &volt) == 0 && volt == 718, "a voltage published later shows");
     nv_rs_hwmon_unregister_dev(&mock_dev);
     mock_set_hwmon_poll_ms(500);
 }
@@ -298,7 +317,7 @@ static void test_invalidated_memory_clock_is_gone_at_once(void)
     nv_rs_hwmon_invalidate_mem_clk(6);
     CHECK(mem_clock_mhz_show(&mock_dev, &dev_attr_mem_clock_mhz, buf) == -ENODATA,
           "invalidated memory clock is gone without waiting");
-    CHECK(read_volt(&volt) == 0 && volt == 825, "the voltage stays");
+    CHECK(read_volt(&mock_dev, &volt) == 0 && volt == 825, "the voltage stays");
     nv_rs_hwmon_unregister_dev(&mock_dev);
     mock_set_hwmon_poll_ms(500);
 }
@@ -318,13 +337,13 @@ static void test_poll_does_not_restore_an_invalidated_voltage(void)
     CHECK(nv_rs_hwmon_register_dev(&mock_dev, 7) == 0, "register");
     mock_on_poll = invalidate_volt_during_poll;
     mock_jiffies += 1000;
-    CHECK(read_volt(&volt) == -ENODATA, "a poll in flight does not bring the voltage back");
+    CHECK(read_volt(&mock_dev, &volt) == -ENODATA, "a poll in flight does not bring the voltage back");
     mock_on_poll = NULL;
     mock_jiffies += 1000;
-    CHECK(read_volt(&volt) == 0 && volt == 825, "the next poll does");
+    CHECK(read_volt(&mock_dev, &volt) == 0 && volt == 825, "the next poll does");
     mock_jiffies += 1000;
     sample_temp(41000);
-    CHECK(read_volt(&volt) == -ENODATA, "a poll without a voltage clears it");
+    CHECK(read_volt(&mock_dev, &volt) == -ENODATA, "a poll without a voltage clears it");
     nv_rs_hwmon_unregister_dev(&mock_dev);
 }
 
@@ -467,11 +486,11 @@ static void test_temperature_age_is_independent_of_other_telemetry(void)
     m.valid_mask = NV_RS_HWMON_VALID_POWER_CAP;
     nv_rs_hwmon_update_sample(10, &m);
     CHECK(read_temp() == 40000, "limits-only publication leaves temperature readable");
-    CHECK(read_volt(&volt) == 0 && volt == 825,
+    CHECK(read_volt(&mock_dev, &volt) == 0 && volt == 825,
           "limits-only publication leaves the voltage readable");
     mock_jiffies += 1600;
     CHECK(read_temp() == -ENODATA, "temperature expired by its own age, bit still set");
-    CHECK(read_volt(&volt) == -ENODATA,
+    CHECK(read_volt(&mock_dev, &volt) == -ENODATA,
           "a voltage that later samples leave out expires too");
     CHECK(read_power_cap() == 250000000, "limits publication unaffected");
     nv_rs_hwmon_unregister_dev(&mock_dev);
@@ -1470,14 +1489,18 @@ static void test_gv100_worker_startup(void)
     nv_rs_hwmon_worker_session_open(dev);
     acquired = ktime_get_ns();
     publish_worker_sample(gpu_id, NV_RS_HWMON_WORKER_DIE, acquired, true, 45031);
+    publish_worker_sample(gpu_id, NV_RS_HWMON_WORKER_HOTSPOT, acquired, true, 57031);
     publish_worker_sample(gpu_id, NV_RS_HWMON_WORKER_HBM, acquired, true, 64);
-    CHECK(read_temp_value(dev, 0) == -ENODATA && read_hbm(&quadro) == -ENODATA,
+    CHECK(!nv_rs_hwmon_worker_begin(gpu_id, NV_RS_HWMON_WORKER_MAX_ALARM) &&
+          read_temp_value(dev, 0) == -ENODATA && read_temp_value(dev, 1) == -ENODATA &&
+          read_hbm(&quadro) == -ENODATA,
           "startup samples stay hidden until readiness");
 
     mock_jiffies += 50;
     nv_rs_hwmon_worker_ready(dev);
-    CHECK(read_temp_value(dev, 0) == 45031 && read_hbm(&quadro) == 64000,
-          "readiness exposes both startup samples without a worker tick");
+    CHECK(read_temp_value(dev, 0) == 45031 && read_temp_value(dev, 1) == 57031 &&
+          read_hbm(&quadro) == 64000,
+          "readiness exposes all three startup samples without a worker tick");
     mock_jiffies += 1949;
     CHECK(read_hbm(&quadro) == 64000 && read_temp_value(dev, 0) == 45031,
           "worker samples are fresh at 1999 ms with hwmon_poll_ms=100");
@@ -1660,6 +1683,73 @@ static void test_gv100_worker_hbm(void)
     }
 }
 
+static void test_gv100_worker_voltage_lifecycle(void)
+{
+    struct pci_bus bus = { .number = 1 };
+    struct pci_dev quadro = init_pci_dev(&bus, 0, 0x1dba);
+    struct pci_dev peer = init_pci_dev(&bus, 8, 0x1db4);
+    const u32 a = nv_rs_pci_dev_id32(&quadro), b = nv_rs_pci_dev_id32(&peer);
+    struct nv_rs_hwmon_sample voltage = { .valid_mask = NV_RS_HWMON_VALID_VOLT, .volt_mv = 750 };
+    const struct nv_rs_hwmon_sample diagnostic = {
+        .valid_mask = NV_RS_HWMON_VALID_VOLT | NV_RS_HWMON_VALID_GPC_CLK,
+        .volt_mv = 825,
+        .gpc_mhz = 1230,
+    };
+    const struct nv_rs_hwmon_sample pending = { .valid_mask = NV_RS_HWMON_VALID_TEMP, .temp_mc = 44000 };
+    const struct nv_rs_hwmon_slot *slot;
+    u64 stopped_seq;
+    long mv = 0;
+
+    reset_slot();
+    mock_poll_rc = -ENODEV;
+    quadro.dev.pci = &quadro;
+    peer.dev.pci = &peer;
+    CHECK(nv_rs_hwmon_register(&quadro) == 0 && nv_rs_hwmon_register(&peer) == 0, "register both GPUs");
+    slot = dev_get_drvdata(&quadro.dev);
+    nv_rs_hwmon_update_sample(a, &diagnostic);
+    CHECK(read_gpc_clock_mhz(&quadro.dev) == 1230, "diagnostic sample keeps its graphics clock");
+    CHECK(!(atomic_read(&slot->valid_mask) & NV_RS_HWMON_VALID_VOLT) &&
+          slot->pub_seq[NV_RS_HWMON_LIVE_VOLT] == 0, "diagnostic voltage is never published");
+    start_hwmon_worker(&quadro.dev);
+    CHECK(read_volt(&quadro.dev, &mv) == -ENODATA, "readiness cannot expose diagnostic voltage");
+
+    nv_rs_hwmon_worker_session_open(&quadro.dev);
+    nv_rs_hwmon_update_sample(a, &voltage);
+    CHECK(read_volt(&quadro.dev, &mv) == -ENODATA, "staged voltage waits for worker readiness");
+    nv_rs_hwmon_worker_ready(&quadro.dev);
+    CHECK(read_volt(&quadro.dev, &mv) == 0 && mv == 750, "readiness exposes this session's voltage");
+    start_hwmon_worker(&quadro.dev);
+    CHECK(read_volt(&quadro.dev, &mv) == -ENODATA, "session open clears voltage even without a prior stop");
+    nv_rs_hwmon_update_sample(a, &voltage);
+    start_hwmon_worker(&peer.dev);
+    nv_rs_hwmon_update_sample(b, &voltage);
+    nv_rs_hwmon_update_sample(a, &pending);
+    CHECK(read_volt(&quadro.dev, &mv) == 0 && mv == 750, "pending VID retains fresh voltage");
+
+    nv_rs_hwmon_invalidate_volt(a);
+    CHECK(read_volt(&quadro.dev, &mv) == -ENODATA, "halt removes the last confirmation immediately");
+    nv_rs_hwmon_update_sample(a, &pending);
+    CHECK(read_volt(&quadro.dev, &mv) == -ENODATA, "pending VID cannot revive a revoked confirmation");
+    CHECK(read_volt(&peer.dev, &mv) == 0 && mv == 750, "a peer retains its own confirmation");
+    voltage.volt_mv = 718;
+    nv_rs_hwmon_update_sample(a, &voltage);
+    nv_rs_hwmon_update_sample(a, &pending);
+    CHECK(read_volt(&quadro.dev, &mv) == 0 && mv == 718, "settled VID recovers and can age during a later pending read");
+
+    nv_rs_hwmon_worker_stop(&quadro.dev);
+    CHECK(read_volt(&quadro.dev, &mv) == -ENODATA, "worker stop revokes voltage immediately");
+    stopped_seq = slot->mirror_seq;
+    nv_rs_hwmon_update_sample(a, &voltage);
+    CHECK(slot->mirror_seq == stopped_seq && !(atomic_read(&slot->valid_mask) & NV_RS_HWMON_VALID_VOLT),
+          "a retiring voltage-only tick publishes nothing");
+    CHECK(read_volt(&quadro.dev, &mv) == -ENODATA, "a retiring tick stays hidden");
+    start_hwmon_worker(&quadro.dev);
+    CHECK(read_volt(&quadro.dev, &mv) == -ENODATA, "a restarted worker starts without voltage from the old session");
+    CHECK(read_volt(&peer.dev, &mv) == 0 && mv == 750, "stop and restart leave peer voltage valid");
+    nv_rs_hwmon_unregister(&quadro);
+    nv_rs_hwmon_unregister(&peer);
+}
+
 static void test_gv100_worker_die(void)
 {
     const struct nv_rs_hwmon_sample legacy = {
@@ -1743,6 +1833,169 @@ static void test_gv100_worker_die(void)
               "disconnection rejects worker reads and new acquisitions");
         quadro.disconnected = false;
         nv_rs_hwmon_unregister(&quadro);
+    }
+}
+
+static bool thermal_limits_are(struct pci_dev *pdev, long max, long crit)
+{
+    long actual_max = read_temp_limit(&pdev->dev, hwmon_temp_max);
+    long actual_crit = read_temp_limit(&pdev->dev, hwmon_temp_crit);
+
+    return actual_max == max && actual_crit == crit;
+}
+
+static void test_gv100_worker_thermal_limits(void)
+{
+    struct pci_bus bus = { .number = 1 };
+    struct pci_dev quadro = init_pci_dev(&bus, 0, 0x1dba);
+    struct pci_dev replacement = quadro;
+    struct pci_dev tesla = init_pci_dev(&bus, 8, 0x1db4);
+    struct pci_dev sxm = init_pci_dev(&bus, 16, 0x1db5);
+    struct pci_dev *const boards[] = { &quadro, &tesla, &sxm, &replacement };
+    struct nv_rs_pci q = { .dev = &quadro.dev };
+    struct nv_rs_pci t = { .dev = &tesla.dev };
+    struct nv_rs_pci other = { .dev = &sxm.dev };
+    struct nv_rs_pci new_q = { .dev = &replacement.dev };
+    struct nv_rs_pci removed_q = { .dev = &replacement.dev, .removed = true };
+    u32 gpu_id = nv_rs_pci_dev_id32(&quadro);
+    u32 peer = nv_rs_pci_dev_id32(&tesla);
+    const unsigned int intervals[] = { 0, 500 };
+
+    for (size_t i = 0; i < sizeof(boards) / sizeof(boards[0]); i++) {
+        boards[i]->dev.pci = boards[i];
+    }
+    for (size_t i = 0; i < sizeof(intervals) / sizeof(intervals[0]); i++) {
+        reset_slot();
+        mock_set_hwmon_poll_ms(intervals[i]);
+        CHECK(nv_rs_hwmon_register(&quadro) == 0, "register the Quadro thermal policy");
+        CHECK(nv_rs_hwmon_register(&tesla) == 0, "register the Tesla thermal policy");
+        CHECK(nv_rs_hwmon_is_visible(slot_of(&quadro.dev), hwmon_temp, hwmon_temp_max, 0) == 0444 &&
+              nv_rs_hwmon_is_visible(slot_of(&tesla.dev), hwmon_temp, hwmon_temp_crit, 0) == 0444,
+              "both cold board policies keep their read-only thermal limit attributes visible");
+        nv_rs_hwmon_set_limits(gpu_id, 250000, 92, 99);
+        nv_rs_hwmon_publish_gv100_thermal_limits(&q, 88000, 90000, true);
+        CHECK(thermal_limits_are(&quadro, -ENODATA, -ENODATA) &&
+              thermal_limits_are(&tesla, -ENODATA, -ENODATA),
+              "cold reads and a failed early publication never serve fallback limits");
+        const char *label = NULL;
+        CHECK(nv_rs_hwmon_is_visible(slot_of(&quadro.dev), hwmon_temp, hwmon_temp_max_alarm, 0) == 0444 &&
+              !nv_rs_hwmon_is_visible(slot_of(&quadro.dev), hwmon_temp, hwmon_temp_max_alarm, 1) &&
+              !nv_rs_hwmon_is_visible(slot_of(&quadro.dev), hwmon_temp, hwmon_temp_max_alarm, 2) &&
+              !nv_rs_hwmon_is_visible(slot_of(&quadro.dev), hwmon_temp, hwmon_temp_crit_alarm, 0) &&
+              !nv_rs_hwmon_is_visible(slot_of(&quadro.dev), hwmon_temp, hwmon_temp_crit, 2) &&
+              read_temp_limit(&quadro.dev, hwmon_temp_max_alarm) == -ENODATA &&
+              read_temp_value(&quadro.dev, 1) == -ENODATA &&
+              nv_rs_hwmon_read_string(&quadro.dev, hwmon_temp, hwmon_temp_label, 1, &label) == 0 &&
+              strcmp(label, "hotspot") == 0,
+              "cold GV100 exposes the hotspot and the matching alarm read-only");
+        start_hwmon_worker(&quadro.dev);
+        start_hwmon_worker(&tesla.dev);
+        CHECK(thermal_limits_are(&quadro, -ENODATA, -ENODATA),
+              "a ready worker with no policy still reports no limits");
+        nv_rs_hwmon_publish_gv100_thermal_limits(&q, 88000, 90000, true);
+        nv_rs_hwmon_publish_gv100_thermal_limits(&t, 87000, 90000, true);
+        CHECK(thermal_limits_are(&quadro, 88000, 90000) && thermal_limits_are(&tesla, 87000, 90000),
+              "the two workers serve their complete board policies");
+        nv_rs_hwmon_publish_gv100_thermal_limits(&q, 88031, 90062, true);
+        u64 hotspot_id = nv_rs_hwmon_worker_begin(gpu_id, NV_RS_HWMON_WORKER_HOTSPOT);
+        u64 alarm_id = nv_rs_hwmon_worker_begin(gpu_id, NV_RS_HWMON_WORKER_MAX_ALARM);
+        u64 peer_alarm = nv_rs_hwmon_worker_begin(peer, NV_RS_HWMON_WORKER_MAX_ALARM);
+        nv_rs_hwmon_worker_update(gpu_id, NV_RS_HWMON_WORKER_HOTSPOT, alarm_id, ktime_get_ns(), true, 61000);
+        nv_rs_hwmon_worker_update(gpu_id, NV_RS_HWMON_WORKER_MAX_ALARM, peer_alarm, ktime_get_ns(), true, true);
+        CHECK(read_temp_value(&quadro.dev, 1) == -ENODATA &&
+              read_temp_limit(&quadro.dev, hwmon_temp_max_alarm) == -ENODATA,
+              "alarm and peer acquisitions cannot publish another worker channel");
+        nv_rs_hwmon_worker_update(gpu_id, NV_RS_HWMON_WORKER_HOTSPOT, hotspot_id, ktime_get_ns(), true, -32);
+        nv_rs_hwmon_worker_update(gpu_id, NV_RS_HWMON_WORKER_MAX_ALARM, alarm_id, ktime_get_ns(), true, false);
+        nv_rs_hwmon_worker_update(peer, NV_RS_HWMON_WORKER_MAX_ALARM, peer_alarm, ktime_get_ns(), true, true);
+        long hotspot;
+        CHECK(read_temp_dev(&quadro.dev, 1, &hotspot) == 0 && hotspot == -32 &&
+              read_temp_limit(&quadro.dev, hwmon_temp_max_alarm) == 0 &&
+              read_temp_limit(&tesla.dev, hwmon_temp_max_alarm) == 1,
+              "the signed hotspot and both comparator levels are independent samples");
+        mock_jiffies += 2 * HZ;
+        CHECK(read_temp_value(&quadro.dev, 1) == -ENODATA &&
+              read_temp_limit(&tesla.dev, hwmon_temp_max_alarm) == -ENODATA &&
+              thermal_limits_are(&quadro, 88031, 90062),
+              "hotspot and alarm expire after two seconds while thresholds remain available");
+        publish_worker_sample(gpu_id, NV_RS_HWMON_WORKER_HOTSPOT, ktime_get_ns(), true, 61000);
+        publish_worker_sample(gpu_id, NV_RS_HWMON_WORKER_MAX_ALARM, ktime_get_ns(), true, false);
+        publish_worker_sample(gpu_id, NV_RS_HWMON_WORKER_HOTSPOT, ktime_get_ns(), false, 0);
+        CHECK(read_temp_value(&quadro.dev, 1) == -ENODATA &&
+              read_temp_limit(&quadro.dev, hwmon_temp_max_alarm) == 0,
+              "a missing hotspot clears the previous temperature independently");
+        publish_worker_sample(gpu_id, NV_RS_HWMON_WORKER_DIE, ktime_get_ns(), true, 40312);
+        publish_worker_sample(gpu_id, NV_RS_HWMON_WORKER_HBM, ktime_get_ns(), true, 55);
+        nv_rs_hwmon_publish_gv100_thermal_limits(&q, 88031, 0, true);
+        CHECK(thermal_limits_are(&quadro, -ENODATA, -ENODATA) &&
+              thermal_limits_are(&tesla, 87000, 90000) &&
+              !nv_rs_hwmon_worker_begin(gpu_id, NV_RS_HWMON_WORKER_MAX_ALARM) &&
+              read_temp_limit(&quadro.dev, hwmon_temp_max_alarm) == -ENODATA,
+              "withdrawal of one member clears both limits only on that board");
+        CHECK(read_hbm(&quadro) == 55000, "thermal policy withdrawal preserves HBM");
+        CHECK(read_temp_value(&quadro.dev, 0) == 40312,
+              "thermal policy withdrawal preserves die temperature");
+        nv_rs_hwmon_publish_gv100_thermal_limits(&q, 88031, 90062, true);
+        alarm_id = nv_rs_hwmon_worker_begin(gpu_id, NV_RS_HWMON_WORKER_MAX_ALARM);
+        nv_rs_hwmon_publish_gv100_thermal_limits(&q, 88031, 90062, false);
+        nv_rs_hwmon_worker_update(gpu_id, NV_RS_HWMON_WORKER_MAX_ALARM, alarm_id, ktime_get_ns(), true, true);
+        CHECK(!nv_rs_hwmon_worker_begin(gpu_id, NV_RS_HWMON_WORKER_MAX_ALARM) &&
+              read_temp_limit(&quadro.dev, hwmon_temp_max_alarm) == -ENODATA,
+              "a different winning comparator withdraws even an in-flight alarm");
+        mock_jiffies += 60 * HZ;
+        CHECK(thermal_limits_are(&quadro, 88031, 90062),
+              "fractional limits last for the runtime rather than the sensor TTL");
+        nv_rs_hwmon_publish_gv100_thermal_limits(&q, 88031, 90062, true);
+        publish_worker_sample(gpu_id, NV_RS_HWMON_WORKER_HOTSPOT, ktime_get_ns(), true, 61000);
+        publish_worker_sample(gpu_id, NV_RS_HWMON_WORKER_MAX_ALARM, ktime_get_ns(), true, false);
+        quadro.disconnected = true;
+        CHECK(thermal_limits_are(&quadro, -ENODATA, -ENODATA) &&
+              thermal_limits_are(&tesla, 87000, 90000) &&
+              read_temp_value(&quadro.dev, 1) == -ENODATA &&
+              read_temp_limit(&quadro.dev, hwmon_temp_max_alarm) == -ENODATA,
+              "reported PCI loss closes worker thermal readings before retirement");
+        nv_rs_hwmon_worker_stop(&quadro.dev);
+        quadro.disconnected = false;
+        nv_rs_hwmon_publish_gv100_thermal_limits(&q, 88000, 90000, true);
+        CHECK(thermal_limits_are(&quadro, -ENODATA, -ENODATA),
+              "a publication after loss and before restart cannot restore old limits");
+        start_hwmon_worker(&quadro.dev);
+        CHECK(thermal_limits_are(&quadro, -ENODATA, -ENODATA),
+              "same-BDF restart begins without a previous policy");
+        nv_rs_hwmon_publish_gv100_thermal_limits(&q, 88000, 90000, true);
+        hotspot_id = nv_rs_hwmon_worker_begin(gpu_id, NV_RS_HWMON_WORKER_HOTSPOT);
+        alarm_id = nv_rs_hwmon_worker_begin(gpu_id, NV_RS_HWMON_WORKER_MAX_ALARM);
+        nv_rs_hwmon_unregister(&quadro);
+        CHECK(nv_rs_hwmon_register(&replacement) == 0, "replace the Quadro binding at the same BDF");
+        start_hwmon_worker(&replacement.dev);
+        nv_rs_hwmon_publish_gv100_thermal_limits(&q, 88000, 90000, true);
+        CHECK(thermal_limits_are(&replacement, -ENODATA, -ENODATA),
+              "the old device pointer cannot publish into its replacement binding");
+        nv_rs_hwmon_publish_gv100_thermal_limits(&removed_q, 88000, 90000, true);
+        CHECK(thermal_limits_are(&replacement, -ENODATA, -ENODATA),
+              "a retired PCI lease cannot publish even with the same device pointer");
+        nv_rs_hwmon_publish_gv100_thermal_limits(&new_q, 88000, 90000, true);
+        nv_rs_hwmon_worker_update(gpu_id, NV_RS_HWMON_WORKER_HOTSPOT, hotspot_id, ktime_get_ns(), true, 61000);
+        nv_rs_hwmon_worker_update(gpu_id, NV_RS_HWMON_WORKER_MAX_ALARM, alarm_id, ktime_get_ns(), true, true);
+        CHECK(read_temp_value(&replacement.dev, 1) == -ENODATA &&
+              read_temp_limit(&replacement.dev, hwmon_temp_max_alarm) == -ENODATA,
+              "replacement refuses old hotspot and alarm completions");
+        CHECK(thermal_limits_are(&replacement, 88000, 90000) && thermal_limits_are(&tesla, 87000, 90000),
+              "the replacement can publish and read its own policy");
+        CHECK(mock_poll_calls == 0 && mock_rmapi_lock_calls == 0,
+              "worker limit reads perform no polling or RM lock acquisition at either interval");
+        long cap;
+        CHECK(nv_rs_hwmon_read(&replacement.dev, hwmon_power, hwmon_power_cap, 0, &cap) == -ENODATA,
+              "a limit pair alone does not publish a power cap");
+        CHECK(nv_rs_hwmon_register(&sxm) == 0, "register an unrelated legacy provider");
+        nv_rs_hwmon_set_limits(nv_rs_pci_dev_id32(&sxm), 0, 95, 100);
+        nv_rs_hwmon_publish_gv100_thermal_limits(&other, 88000, 90000, true);
+        CHECK(thermal_limits_are(&sxm, 95000, 100000), "SXM2 retains its own legacy limits");
+        CHECK(!nv_rs_hwmon_is_visible(slot_of(&sxm.dev), hwmon_temp, hwmon_temp_max_alarm, 0),
+              "unqualified boards have no max alarm attribute");
+        nv_rs_hwmon_unregister(&sxm);
+        nv_rs_hwmon_unregister(&replacement);
+        nv_rs_hwmon_unregister(&tesla);
     }
 }
 
@@ -2496,7 +2749,7 @@ static void replay_gp104(void)
         nv_rs_hwmon_update_sample(legacy_gpu_id, &values);
         CHECK(read_temp() == temperatures[i], "GP104 historical die temperature");
     }
-    CHECK(read_volt(&voltage) == 0 && voltage == 943, "GP104 reported voltage");
+    CHECK(read_volt(&mock_dev, &voltage) == 0 && voltage == 943, "GP104 reported voltage");
     check_extra(gpc_clock_mhz_show, "1733\n", "GP104 reported GPC clock");
     check_extra(mem_clock_mhz_show, "4513\n", "GP104 reported memory clock");
     check_extra(gpu_util_pct_show, "0\n", "GP104 reported idle GPU zero");
@@ -2544,6 +2797,11 @@ static void test_disabled_hwmon_stubs(void)
     nv_rs_hwmon_worker_update(77, NV_RS_HWMON_WORKER_HBM, 1, 1, true, 64);
     CHECK(nv_rs_hwmon_worker_begin(77, NV_RS_HWMON_WORKER_DIE) == 0, "disabled hwmon returns no die acquisition ID");
     nv_rs_hwmon_worker_update(77, NV_RS_HWMON_WORKER_DIE, 1, 1, true, -32);
+    CHECK(!nv_rs_hwmon_worker_begin(77, NV_RS_HWMON_WORKER_HOTSPOT) && !nv_rs_hwmon_worker_begin(77, NV_RS_HWMON_WORKER_MAX_ALARM),
+          "disabled hwmon returns no hotspot or alarm acquisition ID");
+    nv_rs_hwmon_worker_update(77, NV_RS_HWMON_WORKER_HOTSPOT, 1, 1, true, -32);
+    nv_rs_hwmon_worker_update(77, NV_RS_HWMON_WORKER_MAX_ALARM, 1, 1, true, true);
+    nv_rs_hwmon_publish_gv100_thermal_limits(NULL, 88000, 90000, true);
     nv_rs_hwmon_worker_stop(&mock_dev);
     nv_rs_hwmon_update_fan(77, NV_RS_HWMON_FAN_VALID_PWM | NV_RS_HWMON_FAN_VALID_RPM, 64, 1200);
     nv_rs_hwmon_update_sample(77, &m);
@@ -2609,6 +2867,8 @@ int main(void)
     test_hotspot_and_vram_temp_channels();
     test_gv100_worker_startup();
     test_gv100_worker_hbm();
+    test_gv100_worker_voltage_lifecycle();
+    test_gv100_worker_thermal_limits();
     test_gv100_worker_die();
     test_12vhpwr_pin_and_pmgr_rail_channels();
     test_reregister_does_not_reinit_sample_lock();

@@ -483,6 +483,8 @@ fn nv_rs_hwmon_update_fan(_: u32, mask: u32, pwm: u32, rpm: u32) {
     HWMON_FAN.set(Some((mask, pwm, rpm)));
 }
 
+fn runtime_gv100_thermal_status(_: &mut LockedGpuRegisters, _: u32, _: bool) {}
+
 fn nv_rs_fan_start_log(_: u32, step: u32, status: u32, open_fails: bool) {
     FAN_LOGS.with(|v| v.borrow_mut().push((step, status, open_fails)));
 }
@@ -496,7 +498,7 @@ thread_local! {
 fn nv_rs_hwmon_worker_begin(_: u32, channel: HwmonChannel) -> u64 {
     match channel {
         HwmonChannel::Hbm => HWMON_HBM_ACQUISITION.get(),
-        HwmonChannel::Die => 0,
+        HwmonChannel::Die | HwmonChannel::Hotspot | HwmonChannel::MaxAlarm => 0,
     }
 }
 
@@ -687,14 +689,20 @@ mod rmapi_node {
     pub fn clear_gpu_vbios_power_limits(_: u32, _: [u32; 3], _: u32) {
         VBIOS_LIMIT_OPS.with(|v| v.borrow_mut().push(None));
     }
+    pub fn invalidate_voltage_for_hwmon(gpu_id: u32) {
+        crate::PROVENANCE_VOLTAGE_INVALIDATED.set(Some((
+            gpu_id, crate::PROVENANCE_PUBLISHED_VOLTAGE.get().is_some(),
+        )));
+    }
     pub fn update_live_telemetry(
         _: u32,
         _: u32,
         _: Option<nv_rs_core::gpu::pmu_pmgr::HwUtil>,
         _: Option<u32>,
-        _: Option<u32>,
+        confirmed_uv: Option<u32>,
         _: bool,
     ) {
+        crate::PROVENANCE_PUBLISHED_VOLTAGE.set(Some(confirmed_uv));
     }
 }
 

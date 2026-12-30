@@ -470,7 +470,7 @@ pub unsafe extern "C" fn nv_rs_gpu_software_prepare(storage: *mut gpu::KernelGpu
     }
 }
 
-/// Polls live telemetry for `/sys/class/hwmon` on an active GA10x+ (GSP-RM) or GP102 GPU.
+/// Polls live telemetry for `/sys/class/hwmon` on an active GA10x+ (GSP-RM) or GP100/GP102 GPU.
 ///
 /// # Safety
 /// - If `out` is non-null, it must be valid, properly aligned, initialized, and exclusively

@@ -884,6 +884,8 @@ int nv_rs_pci_open(struct pci_dev *pdev, struct nv_rs_pci **out) {
 bool nv_rs_pci_get(struct nv_rs_pci *pci) { pci->refcount++; return true; }
 void nv_rs_pci_put(struct nv_rs_pci *pci) { pci->refcount--; }
 void nv_rs_pci_mark_removed(struct nv_rs_pci *pci) { (void)pci; }
+void nv_rs_pci_close_access(struct nv_rs_pci *pci) { (void)pci; }
+bool nv_rs_pci_is_removed(struct nv_rs_pci *pci) { (void)pci; return false; }
 int nv_rs_pci_read32(struct nv_rs_pci *pci, u64 offset, u32 *value) {
     assert(!mock_reading_status);
     (void)pci;

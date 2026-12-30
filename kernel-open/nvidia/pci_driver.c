@@ -1811,6 +1811,28 @@ static void nv_rs_shutdown(struct pci_dev *pdev)
     udelay(1);
 }
 
+static bool nv_rs_aer_access_closed(struct nv_rs_gpu_owner *owner)
+{
+    struct nv_rs_pci *lease = nv_rs_gpu_owner_pci_get(owner);
+    bool closed = true;
+
+    if (lease) {
+        closed = nv_rs_pci_is_removed(lease);
+        nv_rs_pci_put(lease);
+    }
+    return closed;
+}
+
+static void nv_rs_aer_close_access(struct nv_rs_gpu_owner *owner)
+{
+    struct nv_rs_pci *lease = nv_rs_gpu_owner_pci_get(owner);
+
+    if (lease) {
+        nv_rs_pci_close_access(lease);
+        nv_rs_pci_put(lease);
+    }
+}
+
 static pci_ers_result_t nv_rs_aer_error_detected(struct pci_dev *pdev,
                                                  pci_channel_state_t state)
 {
@@ -1842,7 +1864,10 @@ static pci_ers_result_t nv_rs_aer_error_detected(struct pci_dev *pdev,
             nv_rs_pci_put(lease);
             nv_rs_gpu_pm_mark_suspend_teardown_skipped(gpu_id);
         }
+        /* Takes runtime_lock, so this also waits for a diagnostic open in progress. */
         worker_stopped = nv_rs_gpu_owner_runtime_stop_bounded(owner, 10000);
+        if (!worker_stopped)
+            nv_rs_aer_close_access(owner);
     }
     pci_clear_master(pdev);
     /* Refuse slot reset if the runtime worker did not retire before the
@@ -1853,7 +1878,7 @@ static pci_ers_result_t nv_rs_aer_error_detected(struct pci_dev *pdev,
     if (!worker_stopped || (gpu_id && nv_rs_rmapi_runtime_retirement_pending(gpu_id))) {
         dev_err(&pdev->dev,
                 "nvidia_rs: %s during AER; disconnecting device\n",
-                !worker_stopped ? "runtime worker did not retire"
+                !worker_stopped ? "runtime worker or diagnostic open did not retire"
                                 : "runtime engine retirement still pending");
         if (gpu_id)
             nv_rs_rmapi_schedule_revoke_lost(gpu_id);
@@ -1937,11 +1962,12 @@ static pci_ers_result_t nv_rs_aer_slot_reset(struct pci_dev *pdev)
     u32 quarantine_state;
 
     /* Refuse to restore Bus Master if error_detected did not complete a full
-     * BAR1/native drain and suspend commit for this recovery attempt. */
-    if (!owner || !nv_rs_gpu_owner_aer_drain_ok(owner)) {
+     * BAR1/native drain and suspend commit for this recovery attempt, or if a
+     * stop that ran out of time closed the access for the rest of this binding. */
+    if (!owner || !nv_rs_gpu_owner_aer_drain_ok(owner) || nv_rs_aer_access_closed(owner)) {
         pci_clear_master(pdev);
         dev_err(&pdev->dev,
-                "nvidia_rs: AER error_detected did not complete BAR1 drain before slot_reset; disconnecting device\n");
+                "nvidia_rs: AER error_detected did not complete BAR1 drain, or the access is closed, before slot_reset; disconnecting device\n");
         goto err_disconnect;
     }
     /* An admitted diagnostic open can still be on its way to reserving a boot slot. */
@@ -2083,7 +2109,18 @@ static void nv_rs_aer_resume(struct pci_dev *pdev)
 
         /* Reclaim any runtime worker whose stop timed out during error_detected
          * and retired while the PCIe slot was being reset. */
-        (void)nv_rs_gpu_owner_runtime_stop_bounded(owner, 10000);
+        if (!nv_rs_gpu_owner_runtime_stop_bounded(owner, 10000))
+            nv_rs_aer_close_access(owner);
+        if (nv_rs_aer_access_closed(owner)) {
+            /* slot_reset may have enabled Bus Master again. A closed lease refuses to set it. */
+            pci_clear_master(pdev);
+            if (gpu_id)
+                nv_rs_rmapi_schedule_revoke_lost(gpu_id);
+            nv_rs_dmabuf_invalidate_pdev_nowait(pdev);
+            dev_warn(&pdev->dev,
+                     "nvidia_rs: AER stop was not confirmed or PCI access stayed closed; leaving recovery closed\n");
+            return;
+        }
         /* Restore native DMA-BUF admission before NVKMS so a contended global
          * KMS lock cannot leave native DMA-BUFs blocked after slot reset. Keep
          * aer_recovering set until both restores complete so runtime startup
