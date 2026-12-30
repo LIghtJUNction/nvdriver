@@ -4892,7 +4892,7 @@ impl<const R: usize, const C: usize> VaSpace<R, C> {
         self.channels.free(backend);
     }
 
-    /// `uvm_va_space_destroy`.
+    /// `uvm_va_space_destroy`. The caller frees the tables, also after an error ([`Self::free_tables`]).
     fn destroy(&mut self, backend: &mut impl Backend) -> Result<(), Unavailable> {
         let mut first_error = None;
         for gpu in 0..MAX_GPUS as u8 {
@@ -4933,23 +4933,8 @@ impl<const R: usize, const C: usize> VaSpace<R, C> {
                 first_error.get_or_insert(error);
             }
         }
-        for channel in self.channels.iter_mut() {
-            // Keep the address opaque so assigning None writes its discriminant
-            // without copying the large channel payload from a temporary.
-            *core::hint::black_box(channel) = None;
-        }
-        for map in self.maps.iter_mut() {
-            *map = core::hint::black_box(NO_MAP);
-        }
-        self.map_count = 0;
         for word in self.enabled_peers.iter_mut() {
             *word = core::hint::black_box(0);
-        }
-        for slot in self.range_groups.iter_mut() {
-            *slot = core::hint::black_box(0);
-        }
-        for flag in self.range_group_prevent_migration.iter_mut() {
-            *flag = core::hint::black_box(false);
         }
         for active in self.tools_queue_active.iter_mut() {
             *active = core::hint::black_box(false);

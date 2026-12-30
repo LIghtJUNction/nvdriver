@@ -26,6 +26,7 @@
 #include "irq_adapter.h"
 #include "thread_adapter.h"
 #include "gpu_owner.h"
+#include "hwmon_adapter.h"
 #include "event_work_adapter.h"
 #include "system_memory_bridge.h"
 #include "rom_fw_test.h"
@@ -42,6 +43,10 @@
 bool nv_rs_ga10x_gsp_enabled(void);
 bool nv_rs_ga10x_gsp_enabled(void) { return false; }
 void nv_rs_uvm_unmap_gpu_dev(struct device *dev) { (void)dev; }
+/* The emulated PCI device has no hwmon registration. */
+void nv_rs_hwmon_worker_stop(struct device *dev) { (void)dev; }
+void nv_rs_hwmon_worker_session_open(struct device *dev) { (void)dev; }
+void nv_rs_hwmon_worker_ready(struct device *dev) { (void)dev; }
 void *nv_rs_uvm_kvzalloc(size_t size);
 void nv_rs_uvm_kvfree(void *ptr);
 void nv_rs_uvm_cond_resched(void);
