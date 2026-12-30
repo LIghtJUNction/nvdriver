@@ -4081,19 +4081,6 @@ impl<const R: usize, const C: usize> VaSpace<R, C> {
         Ok(())
     }
 
-    fn stop_channel_with_hold(
-        &mut self,
-        backend: &mut impl Backend,
-        gpu: u8,
-        channel: u64,
-    ) -> Result<(), Unavailable> {
-        let stop = backend.stop_channel(channel, self.user_channel_stops_are_immediate);
-        if !matches!(stop, Ok(ChannelStop::Stopped)) {
-            self.hold_unstopped(backend, gpu)?;
-        }
-        stop.map(|_| ())
-    }
-
     /// Records that a channel in the GPU VA space of `gpu` was not confirmed stopped.
     /// From then on the channels
     /// of that GPU VA space stay registered and mapped (`unregister_channel`), the backend
@@ -4169,8 +4156,7 @@ impl<const R: usize, const C: usize> VaSpace<R, C> {
         };
         if let Some(channel) = self.channels[index].as_ref() {
             let gpu = channel.gpu;
-            let stop =
-                backend.stop_channel(channel.token, self.user_channel_stops_are_immediate);
+            let stop = backend.stop_channel(channel.token, self.user_channel_stops_are_immediate);
             if stop.is_err() {
                 self.hold_unstopped(backend, gpu)?;
             }
