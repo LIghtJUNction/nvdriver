@@ -797,6 +797,7 @@ MOCK_HEADERS: dict[str, str] = {
             int refs;
             const char *init_name;
             void *driver_data;
+            void *driver;
             struct dev_iommu *iommu;
             u64 bus_dma_limit;
             u64 dma_mask_val;
@@ -1326,6 +1327,34 @@ MOCK_HEADERS: dict[str, str] = {
         void misc_deregister(struct miscdevice *misc);
         int sysfs_create_link_nowarn(struct kobject *kobj, struct kobject *target, const char *name);
         void sysfs_remove_link(struct kobject *kobj, const char *name);
+        struct attribute {
+            const char *name;
+            umode_t mode;
+        };
+        struct device_attribute {
+            struct attribute attr;
+            ssize_t (*show)(struct device *dev, struct device_attribute *attr, char *buf);
+            ssize_t (*store)(struct device *dev, struct device_attribute *attr, const char *buf, size_t count);
+        };
+        struct attribute_group {
+            const char *name;
+            umode_t (*is_visible)(struct kobject *kobj, struct attribute *attr, int index);
+            struct attribute **attrs;
+        };
+        #define DEVICE_ATTR_WO(_name) \
+            struct device_attribute dev_attr_##_name = { .attr = { .name = #_name, .mode = 0200 }, .store = _name##_store }
+        #define DEVICE_ATTR_RO(_name) \
+            struct device_attribute dev_attr_##_name = { .attr = { .name = #_name, .mode = 0444 }, .show = _name##_show }
+        bool sysfs_streq(const char *s1, const char *s2);
+        int sysfs_emit(char *buf, const char *fmt, ...);
+        int device_trylock(struct device *dev);
+        void device_unlock(struct device *dev);
+        void device_lock(struct device *dev);
+        int device_is_registered(struct device *dev);
+        bool pci_dev_is_disconnected(const struct pci_dev *dev);
+        bool flush_delayed_work(struct delayed_work *dwork);
+        #define dev_err(dev, fmt, ...) ((void)(dev))
+        struct device *kobj_to_dev(struct kobject *kobj);
 
         int kern_path(const char *name, unsigned int flags, struct path *path);
         void path_put(const struct path *path);
@@ -2053,6 +2082,32 @@ MOCK_SUPPORT_C = textwrap.dedent(
         (void)kobj; (void)target; (void)name; return 0;
     }
     void sysfs_remove_link(struct kobject *kobj, const char *name) { (void)kobj; (void)name; }
+    bool sysfs_streq(const char *s1, const char *s2) {
+        size_t i = 0;
+        while (s1[i] && s2[i] && s1[i] == s2[i]) i++;
+        if (s1[i] == '\n' && s1[i + 1] == '\0' && s2[i] == '\0') return true;
+        if (s2[i] == '\n' && s2[i + 1] == '\0' && s1[i] == '\0') return true;
+        return s1[i] == s2[i];
+    }
+    int sysfs_emit(char *buf, const char *fmt, ...) {
+        va_list ap;
+        int n;
+        va_start(ap, fmt);
+        n = vsnprintf(buf, PAGE_SIZE, fmt, ap);
+        va_end(ap);
+        return n > 0 ? n : 0;
+    }
+    int device_trylock(struct device *dev) { (void)dev; return 1; }
+    void device_unlock(struct device *dev) { (void)dev; }
+    void device_lock(struct device *dev) { (void)dev; }
+    int device_is_registered(struct device *dev) { (void)dev; return 0; }
+    bool pci_dev_is_disconnected(const struct pci_dev *dev) { (void)dev; return false; }
+    bool flush_delayed_work(struct delayed_work *dwork) { (void)dwork; return false; }
+    u32 nv_rs_rmapi_gpu_open_count(void *state, int minor) { (void)state; (void)minor; return 0; }
+    bool nv_rs_dmabuf_pdev_busy(struct pci_dev *pdev) { (void)pdev; return false; }
+    int nv_rs_rmapi_gpu_prepare_reload(void *state, int minor) { (void)state; (void)minor; return 0; }
+    void nv_rs_gpu_owner_remove(struct nv_rs_gpu_owner *owner) { (void)owner; }
+    struct device *kobj_to_dev(struct kobject *kobj) { (void)kobj; return NULL; }
 
     int kern_path(const char *name, unsigned int flags, struct path *path) {
         (void)name; (void)flags;

@@ -17093,7 +17093,7 @@ static ssize_t prepare_reload_store(struct device *dev, struct device_attribute 
 out:
     mutex_unlock(&nv_rs_rmapi_lock);
     device_unlock(dev);
-    return error ? error : count;
+    return error ? (ssize_t)error : (ssize_t)count;
 }
 static DEVICE_ATTR_WO(prepare_reload);
 
