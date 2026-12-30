@@ -7,6 +7,8 @@
 #include <stdio.h>
 #include <string.h>
 
+#include "worker_state.inc"
+
 #ifdef NDEBUG
 #error "Worker trace requires active assertions"
 #endif
@@ -19,6 +21,8 @@ struct nv_rs_pci { int id; };
 enum nv_rs_gpu_open_mode {
     NV_RS_GPU_OPEN_RMAPI, NV_RS_GPU_OPEN_INVENTORY, NV_RS_GPU_OPEN_STANDALONE
 };
+struct device;
+static struct device *nv_rs_pci_device(struct nv_rs_pci *p) { (void)p; return NULL; }
 struct nv_rs_gpu_owner {
     struct nv_rs_pci *pci;
     struct task_struct *runtime_task;
@@ -30,6 +34,7 @@ struct nv_rs_gpu_owner {
     u32 runtime_hshub_pending_cfg[4], runtime_hshub_cfg[4];
     unsigned runtime_gr_reset_done, runtime_hshub_done;
     int runtime_starting;
+    enum nv_rs_worker_state worker_state;
     int key, runtime_error, runtime_gr_reset_state;
     int runtime_stop_error;
     enum nv_rs_gpu_open_mode open_mode;
@@ -43,6 +48,7 @@ struct nv_rs_gpu_owner {
 static struct nv_rs_gpu_owner *nv_rs_runtime_owners[NV_RS_MAX_RUNTIME_OWNERS];
 static struct task_struct *nv_rs_runtime_tasks[NV_RS_MAX_RUNTIME_OWNERS], *current;
 static bool runtime_owner_lock, api, access, late_stop;
+static bool hwmon_staged, hwmon_ready;
 static struct nv_rs_gpu_owner *active;
 static char trace[64];
 static size_t length;
@@ -53,10 +59,31 @@ struct scenario {
     const char *name, *expected;
     int activate, revoke, cleanup, teardown, result;
     u32 slots;
-    bool unparked, incomplete, fail_gr, fail_hshub;
+    bool unparked, incomplete, fail_gr, fail_hshub, aer;
     int injected_join, expected_error;
 };
 static const struct scenario *test;
+
+static void nv_rs_hwmon_worker_session_open(struct device *dev)
+{
+    (void)dev;
+    assert(access && !api && !hwmon_staged && !hwmon_ready);
+    hwmon_staged = true;
+}
+
+static void nv_rs_hwmon_worker_stop(struct device *dev)
+{
+    (void)dev;
+    hwmon_staged = false;
+    hwmon_ready = false;
+}
+
+static void nv_rs_hwmon_worker_ready(struct device *dev)
+{
+    (void)dev;
+    assert(access && api && hwmon_staged && !hwmon_ready && !active->runtime_ready);
+    hwmon_ready = true;
+}
 
 void record(struct nv_rs_pci *pci, unsigned char tag)
 {
@@ -185,6 +212,7 @@ static void complete(unsigned *p)
     ++*p;
     if (p == &active->runtime_ready) {
         assert(access == active->runtime_parked);
+        assert(hwmon_ready == (access && !test->aer));
         assert(active->runtime_error == (access ? 0 : test->unparked ? -EIO : test->result));
         record(active->pci, access ? 'R' : 'E');
     } else if (p == &active->runtime_gr_reset_done) {
@@ -216,7 +244,7 @@ static int nv_rs_pci_call_unless_suspend_revoked(struct nv_rs_pci *pci,
 {
     assert(!runtime_owner_lock);
     assert(pci == (publish ? active : nv_rs_runtime_owners[0])->pci);
-    if (publish)
+    if (publish && api)
         record(pci, 'A');
     if (!test->revoke && publish) {
         mutex_lock(&access);
@@ -276,6 +304,11 @@ static int nv_rs_gpu_first_open(int *key, bool inventory)
         record(active->pci, 'O');
         return -ECANCELED;
     }
+    assert(hwmon_staged == !test->revoke && !hwmon_ready);
+    if (test->aer) {
+        active->aer_recovering = true;
+        nv_rs_hwmon_worker_stop(nv_rs_pci_device(active->pci));
+    }
     if (test->unparked)
         return 0;
     mutex_lock(&api);
@@ -323,6 +356,10 @@ static void schedule_wait(struct nv_rs_gpu_owner *owner, const int *wq, bool pen
     switch (++waits) {
     case 1: // timeout
         assert(!pending);
+        if (owner->aer_recovering) {
+            assert(open_gpu_locked(owner) == -EBUSY && !hwmon_ready);
+            owner->aer_recovering = false;
+        }
         check_reuse(owner);
         nv_rs_runtime_set_short_wait(owner->pci, true);
         { struct task_struct other = {0}; current = &other; nv_rs_runtime_set_short_wait(owner->pci, false); }
@@ -468,6 +505,7 @@ static bool run_scenario(struct pm_state *pm, struct nv_rs_pci *target, bool rem
     assert(worker.result == test->result);
     assert(owner.runtime_error == (test->unparked ? -EIO : test->result));
     assert(owner.runtime_ready == 1 && owner.runtime_stopped == UINT_MAX && !api);
+    assert(!hwmon_staged && !hwmon_ready);
     assert(pm_refs == 1 && !owner.runtime_pm_parked);
     bool parked = owner.runtime_parked;
     if (parked)
@@ -501,6 +539,7 @@ void run_cases(void)
         {"incomplete PMU steps", "ARWTGgNHhghLDFXJO", .incomplete = true,
          .result = -5, .expected_error = -5},
         {"HSHUB callback fails", "ARWTGgNHhghLDFXOJ", .fail_hshub = true},
+        {"AER retires staged hwmon samples", "ARWTGgNHhghLDFXOJ", .aer = true},
         {"revoked and teardown fails", "ADFEX", .revoke = -19, .teardown = -22, .result = -22},
     };
     struct pm_state pm = {0};

@@ -65,11 +65,12 @@ for source in entry_gate acpi_power_adapter pci_adapter dma_adapter irq_adapter 
     copy_if_changed "$ROOT/kernel-open/nvidia/$source.h" "$OUT/$source.h"
 done
 copy_if_changed "$ROOT/kernel-open/nvidia/firmware_store.h" "$OUT/firmware_store.h"
+copy_if_changed "$ROOT/kernel-open/nvidia/hwmon_adapter.h" "$OUT/hwmon_adapter.h"
 copy_if_changed "$ROOT/kernel-open/nvidia/gpu_bridge.h" "$OUT/gpu_bridge.h"
 copy_if_changed "$ROOT/kernel-open/nvidia/system_memory_bridge.h" "$OUT/system_memory_bridge.h"
 copy_if_changed "$ROOT/tests/vm/gpu_close_fault.c" "$OUT/gpu_close_fault.c"
 # RM API control node: the production adapter, driven from guest userspace.
-for name in rmapi_node.c rmapi_node.h rmapi_plat_io.h uvm_node.h nv_rs_vm_flags.h nv_rs_wq.h dmabuf_p2p.c dmabuf_p2p.h ioctl_policy.h procfs_params.h; do
+for name in rmapi_node.c rmapi_node.h rmapi_plat_io.h uvm_node.h nv_rs_pci_id.h nv_rs_vm_flags.h nv_rs_wq.h dmabuf_p2p.c dmabuf_p2p.h ioctl_policy.h procfs_params.h; do
     copy_if_changed "$ROOT/kernel-open/nvidia/$name" "$OUT/$name"
 done
 # Tracepoints (rmapi_node.c reports through them) and their shared emitter header.
