@@ -259,7 +259,6 @@ struct attribute_group;
 struct pci_driver {
     const char *name;
     const struct pci_device_id *id_table;
-    const struct attribute_group **dev_groups;
     int (*probe)(struct pci_dev *dev, const struct pci_device_id *id);
     void (*remove)(struct pci_dev *dev);
     int (*sriov_configure)(struct pci_dev *dev, int num_vfs);
@@ -746,6 +745,7 @@ int nv_rs_rmapi_node_gpu_add_owned(struct pci_dev *p, u32 boot0, struct nv_rs_gp
 int nv_rs_rmapi_node_gpu_reader(struct pci_dev *p, int (*r)(void *, u64, u32 *), void (*rel)(void *), void *c)
 { (void)p; (void)r; mock_reader_release = rel; mock_reader_cookie = c; return 0; }
 int nv_rs_rmapi_node_gpu_runtime(struct pci_dev *p, struct nv_rs_gpu_owner *o) { (void)p; (void)o; return 0; }
+const struct attribute_group nv_rs_rmapi_device_group = { 0 };
 const struct attribute_group *nv_rs_rmapi_device_groups[] = { NULL };
 void nv_rs_rmapi_node_retain_removed_gpu(struct pci_dev *pdev) { (void)pdev; }
 int nv_rs_rmapi_node_gpu_remove(struct pci_dev *p)

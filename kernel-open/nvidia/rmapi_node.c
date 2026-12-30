@@ -17132,7 +17132,7 @@ static struct attribute *nv_rs_rmapi_device_attrs[] = {
     &dev_attr_prepare_reload_state.attr,
     NULL,
 };
-static const struct attribute_group nv_rs_rmapi_device_group = {
+const struct attribute_group nv_rs_rmapi_device_group = {
     .attrs = nv_rs_rmapi_device_attrs,
     .is_visible = nv_rs_rmapi_reload_visible,
 };

@@ -354,7 +354,6 @@ struct attribute_group;
 struct pci_driver {
     const char *name;
     const struct pci_device_id *id_table;
-    const struct attribute_group **dev_groups;
     int (*probe)(struct pci_dev *dev, const struct pci_device_id *id);
     void (*remove)(struct pci_dev *dev);
     int (*sriov_configure)(struct pci_dev *dev, int num_vfs);
@@ -1009,6 +1008,7 @@ int nv_rs_rmapi_node_gpu_runtime(struct pci_dev *pdev, struct nv_rs_gpu_owner *o
     (void)pdev; (void)owner;
     return 0;
 }
+const struct attribute_group nv_rs_rmapi_device_group = { 0 };
 const struct attribute_group *nv_rs_rmapi_device_groups[] = { NULL };
 void nv_rs_gpu_owner_runtime_cleanup_complete(struct nv_rs_gpu_owner *owner) { (void)owner; }
 int nv_rs_rmapi_owner_open_begin(struct nv_rs_gpu_owner *owner) { (void)owner; return 0; }

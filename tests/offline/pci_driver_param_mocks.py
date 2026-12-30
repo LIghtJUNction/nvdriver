@@ -60,7 +60,7 @@ static void assert_binding_attr_result(struct pci_dev *pdev, const struct pci_dr
     const struct attribute_group **groups = drv->driver.dev_groups;
     char buf[4096];
 
-    assert(groups && groups[0] && !groups[1]);
+    assert(groups && groups[0] && groups[1] && !groups[2]);
     assert(strcmp(groups[0]->name, "nvdriver") == 0);
     for (struct attribute **entry = groups[0]->attrs; *entry; entry++) {
         if (strcmp((*entry)->name, name) != 0)

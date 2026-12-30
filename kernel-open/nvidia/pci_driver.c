@@ -2236,12 +2236,12 @@ static const struct attribute_group nv_rs_binding_group = {
 };
 static const struct attribute_group *nv_rs_binding_groups[] = {
     &nv_rs_binding_group,
+    &nv_rs_rmapi_device_group,
     NULL
 };
 
 static struct pci_driver nv_rs_driver = {
     .name = "nvidia_rs", .id_table = nv_rs_ids,
-    .dev_groups = nv_rs_rmapi_device_groups,
     .probe = nv_rs_probe, .remove = nv_rs_remove,
 #ifdef CONFIG_PCI_IOV
     .sriov_configure = nv_rs_sriov_configure,

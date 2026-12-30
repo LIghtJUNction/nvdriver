@@ -66,6 +66,7 @@ int nv_rs_rmapi_dmabuf_admit(struct pci_dev *pdev);
 int nv_rs_rmapi_external_get(struct pci_dev *pdev);
 void nv_rs_rmapi_external_put(struct pci_dev *pdev);
 struct attribute_group;
+extern const struct attribute_group nv_rs_rmapi_device_group;
 extern const struct attribute_group *nv_rs_rmapi_device_groups[];
 void nv_rs_rmapi_node_exit(void);
 void nv_rs_rmapi_stop_backing_reclaim(void);
