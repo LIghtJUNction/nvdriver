@@ -120,6 +120,7 @@ pub mod gp100_voltage;
 pub mod gp102_nonstall;
 pub mod gp104_framebuffer;
 pub mod gp104_gr_boot;
+pub mod gp104_mclk;
 pub mod gp104_nonstall;
 pub mod gp104_nvenc;
 pub mod gp104_pmu_init;

@@ -129,6 +129,7 @@ Existing entries keep their original numbers.
   - **Measured startup raise:** `runtime_pmu_volt_init_and_scale` reads `VID0_PWM_0/1` before and after each voltage reading (`runtime_pmu_volt_sample_verified_status`). It takes the boot voltage and the raised voltage only when both PWM reads are settled and equal and agree with the PMU within one 6,250 uV step, and it reports a raise only when the lower of the two values reaches the target. Once a SET went out, a startup voltage counts as confirmed only from such a reading after the last SET; an acknowledgment alone is not enough. Symptom: no raise is reported although the log line shows `set=0x0` and a higher PWM value.
   - **Measured restore:** `runtime_pmu_volt_restore_to` takes a bracketed measurement before it sends a SET, in the same way as startup. If that one fails its check, it sends none. It takes a fresh measurement only when its last SET is less than one step from the target, each SET was acknowledged, and the connection to the PMU is still usable; if no SET is needed, the first one decides. It reports success only when both values of the deciding measurement are less than one step from the target. Otherwise the retained record keeps the highest of its earlier value, the voltages sent and the valid PMU readings, also a reading whose check against the PWM fails. A PWM value counts only from a measurement that passed its check, and from the fresh one only if the connection is still usable after it. At startup, a reading is taken after the SETs only if every one was acknowledged and the connection is still usable; its PMU value then also counts if its check fails. A boot reading that fails its check is not recorded, and startup then sends no SET. Symptom of a restore whose measurement fails: the unload note `504d007b` although no SET is outstanding; the record is kept for a later try.
   - **Rollback authorization:** A PMU voltage rollback requires the standard GV100 PWM configuration (period 160, base 300,000 µV, scale +1,000,000 µV and unit duty stride). Read it from the default LOGIC device or use the same fixed profile when a usable VBIOS has an explicitly absent voltage-device table (SD-215). The starting PWM must be settled at that period before staging or stepping, the loaded configuration must use that period, and both final voltage readings must remain inside the board limits. Startup and runtime SETs require the same board, uploaded and settled live PWM profile so the driver only starts changes it can restore. Ordinary VOLT table loads can still serve power setup. A PMU reading outside the board limits can trigger one corrective SET even within one PWM step of target. The SET uses the normal authority and live rail limits. Both readings must be in bounds after it, or recovery stays pending. Symptom: startup can log `set=0x40` for an unsupported board or loaded profile at live period 160 if it reaches the SET helper after the live rail limit check. A successful GET with another live period, including one already present at LOAD, can leave `get=0x0 set=0xffff`.
+  - **Clock admission and rollback:** Before a fresh startup SET, all four saved clock requests must fit the lower of the measured startup endpoint and the rollback floor. The floor is the clamped rollback target minus 6,249 µV, bounded by the safe minimum. Each verified endpoint must be strictly less than 6,250 µV from the target. Before restoring the LOGIC rail, the driver confirms GV100 identity and checks all four locked clock requests against that floor. A saved baseline permits clock reductions before the SET. After a verified rail restore, the driver checks the saved requests against the lower measured endpoint and restores clocks without writing PWM. With no snapshot, it rereads live requests against the same endpoint. Pending voltage can make an untouched original baseline eligible for recovery. Incomplete recovery preserves the available original clock snapshot and voltage record, including across device removal. If the rail is verified but clocks cannot be restored or verified, the voltage record keeps its target and records the verified upper endpoint as its current voltage. An incompatible saved snapshot can leave recovery pending and keep the module pinned after the rail is restored. The stock SET helper above does not check clocks locally. A failed verification leaves the `504d007b` note and recovery pending.
   - **One direction per call:** `runtime_pmu_volt_ensure_for_ndiv` only raises and `runtime_pmu_volt_step_live` only lowers. A failed raise still adds the highest voltage it sent or measured, its start included, to the retained rollback record. A transport error is never followed by a reading that would count it as done.
   - **Measured runtime steps:** `runtime_pmu_volt_ask` takes a bracketed measurement before its first SET and, if it sent one, another after the last, with the same PWM period. A raise steps from the lower of the two measured values, a drop from the higher one. It sends nothing if the target lies between them. It reports the lower value after its steps, and no voltage if the target lies between the two values or if a drop ended with the lower value at the target and the higher one still above it. A reading that fails its check confirms nothing, but in a request to raise a higher PMU value is kept for the restore record. Symptom: runtime scaling has no voltage and the clocks stay at the PWM fallback, although the PMU gives a plausible reading.
   - **Limits of runtime steps:** a target at or below the cached voltage is taken without a new measurement (`runtime_pmu_volt_ensure_for_ndiv`), as long as no SET is unretired. A SET that is acknowledged but shows no measured effect is sent again at every tick, without the pause of `VoltAskPacing`; no automatic target triggers this. A request to lower the rail to a voltage that is not a whole PWM step is never confirmed, because the PWM ends up to one step above it: one SET to the same voltage and two readings at every tick. The clock table and the override give whole steps only, so this needs a VBIOS minimum above 650,000 uV or a boot voltage above 750,000 uV that is not a whole step.
@@ -594,7 +595,10 @@ Existing entries keep their original numbers.
   1410 and 1350 MHz. The percentages are constants, not read from the VBIOS. The voltage for a GPC clock comes from
   constants made for V100-SXM2 boards, not from the curve of the card. While the PMU has not confirmed the voltage, the
   driver counts the rail 25 mV below its PWM reading, and if that is less than 718.75 mV, all four run at 555 MHz until
-  the PMU confirms the voltage. With a halted PMU the reading counts as it is. The default rail is 750 mV on a Quadro
+  the PMU confirms the voltage. The open-loop thermal targets also honor an explicit fabric limit while it is in
+  effect. A retry of a reduction required by that limit cannot raise clocks, even if a GPC sample is lower than the
+  last thermal target. A hot descent can complete with followers below their targets.
+  With a halted PMU the reading counts as it is. The default rail is 750 mV on a Quadro
   once confirmed, and the boot voltage on the Tesla. A step down for heat that cannot read or move one of the three
   lowers the GPC without it or its own lock. Ramp steps check the request before and after each write. A failed descent
   records the live fixed request when readable for the next tick. Startup and the once-a-second retune confirm the
@@ -641,6 +645,18 @@ Existing entries keep their original numbers.
 ---
 
 ## Memory and BAR1
+
+### SD-5029 — Saved static BAR1 length in PCI sysfs
+
+- **Stock:** The 580.178.04 Linux PCI driver does not publish a per-binding sysfs field for the verified
+  static BAR1 mapping length (580.178.04 `kernel-open/nvidia/nv-pci.c`, `nv_pci_driver`).
+- **nvdriver:** `nvdriver/bar1_static_bytes` reports the verified static prefix of the current GV100 runtime.
+  The read uses saved state and returns `ENODATA` when the current runtime has no verified publication.
+- **Why:** Allow a management tool to query the current static extent without opening or waking the GPU.
+- **Stock's likely reason:** Guess: static window details are internal to RM's BAR1 manager.
+- **Suspect it when:** A tool sees the extra file under the PCI binding, or sees `ENODATA` on a cold or GSP binding.
+- **Code:** `kernel-open/nvidia/pci_driver.c` (`bar1_static_bytes`, comment `stock divergence SD-5029`).
+- **Status:** open.
 
 ### SD-26: Prepend a 4 KiB guard page to large AMD-Vi translating scatterlists to avoid `NextLevel=7` IOTLB cliffs
 
@@ -1811,7 +1827,7 @@ Existing entries keep their original numbers.
   64 objects. Only what the free memory lacks moves, also when others take what became free meanwhile, nothing more once
   others have made room, and nothing when
   all that can move is not enough. A copy holds up
-  every driver call: 0.4 s for a block of 4.35 GiB, 0.6 s for its return. The system pages for it take another 0.8 s,
+  every driver call: 0.4 s for a block of 4.35 GiB, 0.55 s for its return; its old system pages are freed after that. New ones take another 0.8 s,
   got and mapped for the GPU before the copy while others can make driver calls; what moves is chosen again after that. If that has another size, or the GPU was removed and probed
   again meanwhile, the pages are freed and got again, once. Memory in several pieces moves too, one copy for each. If it
   moved while nothing mapped it, only one free range at the place of its first piece takes it back. A request that could not use system memory
@@ -4397,20 +4413,24 @@ Existing entries keep their original numbers.
 
 - **Stock:** `0x2080a613` (`_nv058590rm` `0x956080` -> `_nv051683rm` `0x955d50`) reads the PMU's
   power monitor status through the power-channel provider (call at `0x955e0e`).
-  Stock NVML reports increasing energy in millijoules while the GPU remains open.
-- **nvdriver:** gives the worker's integrated mJ at +0x01c and +0x030 on GV100 and physical
-  Maxwell/Pascal GPUs. It uses valid power readings and monotonic time, bridges gaps up to one
-  second by averaging their endpoints, and skips longer gaps.
+  Stock starts the PMGR task on GV100 (SD-189). On Quadro GV100 and Tesla V100 PCIe, live stock 580.178.04
+  energy during five-second gaps across load changes differed from an integral using only the final power
+  sample. Stock NVML reports increasing energy in millijoules while the GPU remains open.
+- **nvdriver:** gives the same host estimate in mJ at `+0x01c` and `+0x030` on GV100 and physical
+  Maxwell/Pascal GPUs. It uses valid power readings and monotonic time, bridges gaps up to one second
+  by averaging their endpoints, and skips longer gaps.
   Startup uses its first measured power for the elapsed interval because NVML 580 treats zero mJ as unsupported.
-  Concurrent opens share a monotonic, saturating 64-bit sum. A new worker or GPU removal resets it
-  (and legacy Maxwell/Pascal runtime retirement resets it too).
+  Concurrent opens and close/reopen within the same worker lifetime share a monotonic, saturating
+  64-bit sum. A new worker or GPU removal resets it (and legacy Maxwell/Pascal runtime retirement resets it too).
   Virtual non-GV100 pre-GSP chips and non-Maxwell/Pascal physical GPUs keep their existing energy template.
-- **Why:** our driver does not load stock's PMU `PMGR` power-monitor task on GV100 or legacy
-  Maxwell/Pascal boards, so energy must be integrated from the worker's polled board power readings.
-- **Stock's likely reason:** guess: the PMU tracks each power channel and samples between host polls.
+- **Why:** nvdriver leaves the PMU `PMGR` power-monitor task unloaded on GV100 and legacy Maxwell/Pascal
+  boards. The replacement GV100 COPY_OUT energy fields use the power at the next request for the elapsed
+  interval. That calculation overcounts or undercounts load changes during gaps. PCIe GV100 hwmon leaves
+  `energy1_input` absent.
+- **Stock's likely reason:** guess: background sampling can account for power changes between host queries.
 - **Suspect it when:** `nvmlDeviceGetTotalEnergyConsumption` or `NVML_FI_DEV_ENERGY` (`191`) lags
   behind stock during fast power spikes shorter than the worker tick, returns Not Supported while
-  no board power reading is available, or resets on a full close and reopen of the GPU.
+  no board power reading is available, or restarts after the GPU runtime worker has been replaced.
 - **Code:** `src/nvidia/src/gpu/thermal_power.rs` (`EnergyAccumulator`), `src/nvidia/src/rmapi/nvml_ctrl.rs`
   (`pmgr_pwr_monitor_status_with_energy`), `src/nvidia/src/rmapi/gpu.rs` (`GpuFacts::live_energy_mj`,
   `CMD_PMGR_PWR_MONITOR_GET_STATUS`), `src/nvidia/kernel/rmapi_node.rs` (`LIVE_ENERGY_MJ`,
