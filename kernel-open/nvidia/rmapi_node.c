@@ -17901,7 +17901,7 @@ int nv_rs_rmapi_kernel_open_gpu(u32 gpu_id, bool external_client)
     generation = node->generation;
     pci = nv_rs_gpu_owner_pci_get(owner);
     atomic_inc(&node->runtime_start_users);
-    mutex_unlock(&nv_rs_rmapi_lock);
+    nv_rs_rmapi_node_unlock();
     result = owner ? (pci ? nv_rs_pci_power_get(pci) : -ENODEV) : 0;
     pm_held = owner && !result;
     if (!result && owner && nv_rs_runtime_engines())
