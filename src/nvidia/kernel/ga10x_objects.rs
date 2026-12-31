@@ -7703,7 +7703,7 @@ pub(crate) mod tests {
             sys.free(a, POOL_CHUNK);
         }
         assert!(sys.chunks.iter().all(|c| c.live));
-        assert!(sys.close());
+        assert!(sys.close().is_ok());
         assert!(sys.chunks.iter().all(|c| !c.live));
         // SAFETY: `pci` came from `fixture_pci_create` above and the pool no longer uses it.
         assert_eq!(unsafe { fixture_pci_close(pci) }, 0);

@@ -34999,12 +34999,12 @@ mod tests {
         mock.with(|m| m.engine_status_read = Ok(u32::MAX));
         assert_eq!(
             unsafe { crate::rmapi_node::stop_channel_context(client, ch, true) },
-            ChannelStop::Unconfirmed
+            Ok(ChannelStop::Unconfirmed)
         );
         mock.with(|m| m.engine_status_read = Ok(0));
         assert_eq!(
             unsafe { crate::rmapi_node::stop_channel_context(client, ch, true) },
-            ChannelStop::Stopped
+            Ok(ChannelStop::Stopped)
         );
         // Schedule the group so `ch` is bound on runlist 0, then force `runlist_wait` busy
         // (`0x2284` bit 16) during `channel_free` so `ch` enters `retire_pending` with

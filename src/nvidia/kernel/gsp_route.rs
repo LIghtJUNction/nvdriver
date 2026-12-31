@@ -32563,7 +32563,7 @@ mod tests {
                 g.mem.zero_fb = true;
                 g.mem.fini();
                 g.mem.free_sys_pool_after_gsp_stop(&mut g.sys);
-                assert!(g.sys.close());
+                assert!(g.sys.close().is_ok());
             });
         });
     }

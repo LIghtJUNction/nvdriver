@@ -10209,7 +10209,7 @@ fn a_gpu_that_is_gone_gets_no_rpc_and_ends_a_wait() {
             // SAFETY: a switch of the single-threaded test adapter
             unsafe { fixture_gsp_regs(true) };
             let start = now_ns();
-            assert!(gsp.unload());
+            assert!(gsp.fini().is_ok());
             assert!(now_ns() - start < 1_000_000_000, "580 unload: waited on");
             // SAFETY: as above
             unsafe { fixture_gsp_regs(false) };
