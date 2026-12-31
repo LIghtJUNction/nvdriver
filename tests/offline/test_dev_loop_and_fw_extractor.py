@@ -759,24 +759,49 @@ class TestExtractGv100Firmware(unittest.TestCase):
         mod = importlib.util.module_from_spec(spec)
         spec.loader.exec_module(mod)
 
+        import zlib
+
+        def raw_deflate(data: bytes, level: int = zlib.Z_DEFAULT_COMPRESSION) -> bytes:
+            comp = zlib.compressobj(level=level, wbits=-15)
+            return comp.compress(data) + comp.flush()
+
+        expected_gp104_nvdec_hs = (
+            (0x23, 0x114b318, 3584, 0xb),
+            (0x18, 0x114b330, 36, 0xb),
+            (0x31, 0x114b348, 4, 0xa),
+            (0x32, 0x114b360, 4, 0xa),
+            (0x0d, 0x114b378, 16, 0xa),
+            (0x0e, 0x114b390, 16, 0xa),
+        )
+        self.assertEqual(mod.GP104_NVDEC_HS_ENTRIES, expected_gp104_nvdec_hs)
+        gp104_nvdec_specs = {
+            tag: (desc, size, flags) for tag, desc, size, flags in expected_gp104_nvdec_hs
+        }
+
         def make_recs(bundles, directs, required_tags=()):
             recs = []
             next_desc = 0x1000
             tags_by_bundle = {}
             for b, t in required_tags:
                 tags_by_bundle.setdefault(b, []).append(t)
-            for b in bundles:
+            for b in sorted(bundles):
                 for tag in tags_by_bundle.get(b, (1,)):
+                    if b == mod.GP104_NVDEC_HS_BUNDLE and tag in gp104_nvdec_specs:
+                        desc, decoded_size, flags = gp104_nvdec_specs[tag]
+                        raw = b"\x00" * decoded_size
+                        stored = raw_deflate(raw) if (flags & 1) else raw
+                    else:
+                        desc, decoded_size, flags, stored = next_desc, 4, 0, b"abcd"
+                        next_desc += 1
                     recs.append({
-                        "descriptor": next_desc,
+                        "descriptor": desc,
                         "bundle": b,
                         "tag": tag,
-                        "decoded_size": 4,
-                        "stored_bytes": 4,
-                        "flags": 0,
-                        "stored": b"abcd",
+                        "decoded_size": decoded_size,
+                        "stored_bytes": len(stored),
+                        "flags": flags,
+                        "stored": stored,
                     })
-                    next_desc += 1
             for d in directs:
                 recs.append({
                     "descriptor": d,
@@ -991,9 +1016,11 @@ class TestExtractGv100Firmware(unittest.TestCase):
                 fam_pack = Path(td) / f"{fam}-acr.fw"
                 fam_recs = make_recs(fam_bundles, fam_directs, fam_tags)
                 if fam == "gp100":
-                    for r in fam_recs:
-                        if r["descriptor"] in (0x114f6b0, 0x114f6c8):
-                            r["bundle"] = 0x1143740
+                    for idx, desc in enumerate((0x114f6b0, 0x114f6c8), start=0x10):
+                        for r in fam_recs:
+                            if r["descriptor"] == desc:
+                                r["bundle"] = 0x1143740
+                                r["tag"] = idx
                 fam_pack.write_bytes(mod.pack_container(fam_recs))
                 mod.verify_pack(fam_pack, fam)
                 for missing_tag in (0x23, 0x18):

@@ -2048,7 +2048,7 @@ void fixture_bar1_read_fails(int rc)
 UNEXPECTED_KERNEL_CALL(void, nv_rs_pci_bar1_wc_unmap, void *)
 UNEXPECTED_KERNEL_CALL(int, nv_rs_pci_bar1_wc_write_sysmem_ptes, void *, u64, const u64 *, u64, u32)
 UNEXPECTED_KERNEL_CALL(int, nv_rs_pci_bar1_write32, void *, u64, u32)
-UNEXPECTED_KERNEL_CALL(u32, nv_rs_os_pid_in_namespace, u32, u64)
+u32 nv_rs_os_pid_in_namespace(u32 tgid, u64 start) { return start ? tgid : 0; }
 // Test devices stay connected, so teardown must use the normal shutdown path.
 bool nv_rs_pci_permanently_disconnected(void *) { return false; }
 // Default unit-test ABI is 580 (matches rm_api default in rmapi_node.c).

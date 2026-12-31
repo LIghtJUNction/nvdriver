@@ -8759,6 +8759,14 @@ fn end_with_restore(
         if s.gpu_id.load(Ordering::Acquire) != gpu_id {
             continue;
         }
+        while s.gpu_id.load(Ordering::Acquire) == gpu_id
+            && s.state.load(Ordering::Acquire) == ENDING
+        {
+            s.wait_ending_complete(holds_node_lock);
+        }
+        if s.gpu_id.load(Ordering::Acquire) != gpu_id {
+            continue;
+        }
         let state = s.state.load(Ordering::Acquire);
         if matches!(state, BOOTING | BOOTING_SUSPEND_LOST) {
             result = Err(EBUSY);
@@ -8944,8 +8952,7 @@ pub(crate) fn quarantine_state(gpu_id: u32) -> u32 {
                 return None;
             }
             match state {
-                BOOTING_SUSPEND_LOST => Some(PM_QUARANTINE_BOOT_IN_PROGRESS),
-                ENDING => Some(PM_QUARANTINE_PERMANENT),
+                BOOTING_SUSPEND_LOST | ENDING => Some(PM_QUARANTINE_BOOT_IN_PROGRESS),
                 _ if s.dma_leaked.load(Ordering::Relaxed) => Some(PM_QUARANTINE_PERMANENT),
                 _ => None,
             }

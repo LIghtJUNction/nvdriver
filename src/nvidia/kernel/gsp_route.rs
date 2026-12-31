@@ -18648,6 +18648,7 @@ mod tests {
         let mut root = Alloc { root: 0, parent: 0, new: 0, class: 0x41, flags: 0 };
         let st = node.server.alloc(&caller, &mut root, false, &mut [], &mut NoObjects);
         assert_eq!(st.0, 0);
+        node.server.record_client_process_start(root.new, 1);
         root.new
     }
 

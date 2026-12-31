@@ -138,6 +138,7 @@ def run():
         if args != ["modules"]:
             raise RuntimeError("unexpected build")
         (root / "kernel-open/nvidia_rs.ko").write_text("fixture build\n")
+        (root / "kernel-open/nvidia_rs_dma_retention.ko").write_text("fixture build\n")
     elif name == "mokutil" and args == ["--sb-state"]:
         print("SecureBoot disabled")
     elif name == "lsmod":

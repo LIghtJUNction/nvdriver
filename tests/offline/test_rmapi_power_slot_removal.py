@@ -116,8 +116,11 @@ class PowerSlotRemovalTests(unittest.TestCase):
         )
         self.assertEqual(remove.count(reserve), 1)
         self.assertEqual(remove.count(release), 1)
-        first_unlock = remove.index("nv_rs_rmapi_node_unlock();")
-        self.assertLess(remove.index(reserve), first_unlock)
+        reserve_pos = remove.index(reserve)
+        last_lock_before_reserve = remove.rindex("nv_rs_rmapi_lock_acquire();", 0, reserve_pos)
+        unlock_after_reserve = remove.index("nv_rs_rmapi_node_unlock();", reserve_pos)
+        self.assertLess(last_lock_before_reserve, reserve_pos)
+        self.assertLess(reserve_pos, unlock_after_reserve)
         for step in (
             "nv_rs_rmapi_drain_starts(minor);",
             "nv_rs_gpu_owner_runtime_stop(owner);",
