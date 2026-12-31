@@ -323,7 +323,7 @@ if ! cleanup_dev_nodes; then
 fi
 
 if [ "$UNLOAD" = "1" ]; then
-  for m in nvidia_rs_drm nvidia_rs_modeset nvidia_rs_peermem nvidia_rs_modeset_bridge nvidia_rs_uvm_bridge nvidia_rs; do
+  for m in nvidia_rs_drm nvidia_rs_modeset nvidia_rs_peermem nvidia_rs_modeset_bridge nvidia_rs_uvm_bridge nvidia_rs nvidia_rs_dma_retention; do
     # A short-circuiting grep can give lsmod SIGPIPE under pipefail.
     module_list=$(lsmod)
     if grep -q "^$m " <<<"$module_list"; then

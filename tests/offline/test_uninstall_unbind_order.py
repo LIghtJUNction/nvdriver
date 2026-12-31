@@ -17,7 +17,8 @@ CAPS_SOURCE = Path(os.environ.get(
     'NV_RELOAD_CAPS_HELPER', str(SOURCE.parent / 'tools/dev_reload_caps.py')))
 CORE = 'nvidia_rs'
 MODULES = ['nvidia_rs_drm', 'nvidia_rs_modeset', 'nvidia_rs_peermem',
-           'nvidia_rs_modeset_bridge', 'nvidia_rs_uvm_bridge', CORE]
+           'nvidia_rs_modeset_bridge', 'nvidia_rs_uvm_bridge', CORE,
+           'nvidia_rs_dma_retention']
 HOOKS = r'''
 refuse() {
     printf 'unexpected:%s\n' "$*" >> /work/events
@@ -553,8 +554,9 @@ class UninstallUnbindOrder(unittest.TestCase):
 
     def test_every_bound_gpu_is_unbound_before_core_removal(self):
         ops, _ = self.exercise()
-        self.assertEqual(ops, [f'rmmod:{m}' for m in MODULES[:-1]] +
-                         ['unbind:0000:01:00.0', 'unbind:0000:02:00.0', 'rmmod:nvidia_rs'])
+        self.assertEqual(ops, [f'rmmod:{m}' for m in MODULES[:-2]] +
+                         ['unbind:0000:01:00.0', 'unbind:0000:02:00.0', 'rmmod:nvidia_rs',
+                          'rmmod:nvidia_rs_dma_retention'])
 
     def test_no_bound_gpu_still_removes_core(self):
         ops, _ = self.exercise(modules=[CORE], devices=())
