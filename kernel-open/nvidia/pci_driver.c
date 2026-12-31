@@ -2070,7 +2070,7 @@ static pci_ers_result_t nv_rs_aer_slot_reset(struct pci_dev *pdev)
                     was_revoked = nv_rs_pci_clear_suspend_dma_revoked(lease);
             }
             if (!diagnostic_only) {
-                bm_err = nv_rs_pci_bus_master(lease, true);
+                bm_err = nv_rs_pci_aer_restore_bus_master(lease);
                 if (bm_err) {
                     if (was_revoked)
                         nv_rs_pci_revoke_bus_master_for_suspend(lease);
@@ -2174,6 +2174,7 @@ static ssize_t release_retained_store(struct device_driver *driver, const char *
     struct device *dev = bus_find_device_by_name(&pci_bus_type, NULL, buf);
     struct pci_dev *pdev;
     unsigned int freed = 0;
+    bool flr_done = false;
     int error;
 
     if (!dev)
@@ -2206,14 +2207,20 @@ static ssize_t release_retained_store(struct device_driver *driver, const char *
     if (!error && !nv_rs_modeset_dma_note_gpu_quiescence(nv_rs_pdev_gpu_id(pdev), true))
         error = -ENOSPC;
     if (!error) {
+        flr_done = true;
         nv_rs_modeset_clear_disp_instmem(nv_rs_pdev_gpu_id(pdev));
         freed = nv_rs_free_retained(dev);
+        if (nv_rs_has_retained(dev))
+            error = -EBUSY;
     }
     pci_dev_unlock(pdev);
 out_put:
     pm_runtime_put_noidle(dev);
 out:
-    if (error)
+    if (error && flr_done)
+        dev_warn(dev, "nvidia_rs: FLR done, %u retained sets freed, but retained memory remains (%d)\n",
+                 freed, error);
+    else if (error)
         dev_warn(dev, "nvidia_rs: release_retained refused or failed (%d); nothing was freed\n", error);
     else
         dev_info(dev, "nvidia_rs: FLR done, %u retained sets freed; reload nvidia_rs before binding this GPU again\n",

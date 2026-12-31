@@ -203,6 +203,7 @@ class TestVmTools(unittest.TestCase):
         self.assertFalse(mod.has_defined_symbol("0000000000000000 T my_vm_rust_backing_helper\n", "vm_rust_backing"))
 
     def test_guest_report_records_resolved_build_metadata(self) -> None:
+        from subprocess import CalledProcessError
         from unittest.mock import patch
 
         mod = load_module("verify_rust_guest", "tools/vm/verify_rust_guest.py")
@@ -237,6 +238,22 @@ class TestVmTools(unittest.TestCase):
                         self.assertEqual(report["flags"], expected)
                         self.assertEqual(report["compiler"]["path"], str(compiler))
                         resolve.assert_called_with("recorded-compiler")
+
+                probe = mod.run
+
+                def fail_version(*args):
+                    if args == (str(compiler), "-vV"):
+                        raise CalledProcessError(1, args)
+                    return probe(*args)
+
+                with self.subTest(stage="compiler probe after successful verification"):
+                    path = root / "reports/vm-rust-object-validation.json"
+                    self.assertTrue(json.loads(path.read_text())["passed"])
+                    with patch.object(mod, "run", fail_version), self.assertRaises(CalledProcessError):
+                        mod.main([])
+                    self.assertFalse(path.exists())
+                    self.assertEqual(mod.main([]), 0)
+                    self.assertTrue(json.loads(path.read_text())["passed"])
 
                 # The target kernel, not the host, determines mitigation requirements.
                 for option in ("CONFIG_SLS", "CONFIG_MITIGATION_SLS"):

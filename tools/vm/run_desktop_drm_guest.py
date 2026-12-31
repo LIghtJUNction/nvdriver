@@ -131,7 +131,8 @@ def resolve_kernel_dep_closure(krel: str, project_ko_paths: list[Path]) -> list[
 
 def guest_console_text(serial: str) -> str:
     # printk can insert a full timestamped line into a userspace write to ttyS0.
-    return re.sub(r"\[ *[0-9]+\.[0-9]+\] [^\n]*\n", "", serial)
+    # CONFIG_PRINTK_CALLER places the task or CPU ID immediately after the timestamp.
+    return re.sub(r"\[ *[0-9]+\.[0-9]+\](?:\[ *[TC][0-9]+\])? [^\n]*\n", "", serial)
 
 
 def validate_desktop_serial(serial: str) -> list[str]:
