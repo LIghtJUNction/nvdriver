@@ -10204,7 +10204,7 @@ fn a_gpu_that_is_gone_gets_no_rpc_and_ends_a_wait() {
             gsp.pci = ptr::null_mut();
         });
         // the unload: its RPC is refused, and the mailbox does not say that GSP-RM suspended
-        with_test_enodev_transport(false, |gsp| {
+        with_test_enodev_transport(true, |gsp| {
             (gsp.pci, gsp.running) = (pci, true);
             // SAFETY: a switch of the single-threaded test adapter
             unsafe { fixture_gsp_regs(true) };
