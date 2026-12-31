@@ -12375,7 +12375,7 @@ static int nv_rs_rmapi_gpu_open_index(int gpu, struct inode *inode, struct file 
     result = !node->live || node->remove_pending ? -ENODEV :
              node->reload_frozen ? -EBUSY : 0;
     if (result) {
-        mutex_unlock(&nv_rs_rmapi_lock);
+        nv_rs_rmapi_node_unlock();
         kfree(context);
         return result;
     }
@@ -17355,7 +17355,7 @@ int nv_rs_rmapi_external_get(struct pci_dev *pdev)
             break;
         }
     }
-    mutex_unlock(&nv_rs_rmapi_lock);
+    nv_rs_rmapi_node_unlock();
     return error;
 }
 
@@ -17373,7 +17373,7 @@ void nv_rs_rmapi_external_put(struct pci_dev *pdev)
             break;
         }
     }
-    mutex_unlock(&nv_rs_rmapi_lock);
+    nv_rs_rmapi_node_unlock();
 }
 
 /* Start with Ada, the hardware covered by this reload workflow. Other GSP
@@ -17430,7 +17430,7 @@ static ssize_t prepare_reload_store(struct device *dev, struct device_attribute 
      * runtime thread is joined by PCI remove after this returns success. */
     error = nv_rs_rmapi_gpu_prepare_reload(nv_rs_rmapi_state, minor);
 out:
-    mutex_unlock(&nv_rs_rmapi_lock);
+    nv_rs_rmapi_node_unlock();
     device_unlock(dev);
     return error ? (ssize_t)error : (ssize_t)count;
 }
@@ -17454,7 +17454,7 @@ static ssize_t prepare_reload_state_show(struct device *dev, struct device_attri
                 result = sysfs_emit(buf, "%s\n", node->reload_frozen ? "frozen" : "open");
         }
     }
-    mutex_unlock(&nv_rs_rmapi_lock);
+    nv_rs_rmapi_node_unlock();
     return result;
 }
 static DEVICE_ATTR_RO(prepare_reload_state);
@@ -17564,7 +17564,7 @@ static int nv_rs_rmapi_node_gpu_remove_dev(u32 domain, u8 bus, u8 slot, struct p
         WRITE_ONCE(node->reload_frozen, true);
         /* The worker may take the RM mutex during shutdown. PCI removal
          * serializes this node with its retry and any later probe. */
-        mutex_unlock(&nv_rs_rmapi_lock);
+        nv_rs_rmapi_node_unlock();
         wait_event(nv_rs_rmapi_owner_wq, nv_rs_rmapi_node_start_idle(minor));
         error = nv_rs_gpu_owner_runtime_stop(node->owner);
         nv_rs_rmapi_lock_acquire();
@@ -17712,7 +17712,7 @@ static int nv_rs_rmapi_node_gpu_remove_dev(u32 domain, u8 bus, u8 slot, struct p
     return 0;
 
 retain:
-    mutex_unlock(&nv_rs_rmapi_lock);
+    nv_rs_rmapi_node_unlock();
     nv_rs_dmabuf_removal_done(&dmabuf_removal);
     return -EBUSY;
 }
@@ -17769,7 +17769,7 @@ void nv_rs_rmapi_node_retain_removed_gpu(struct pci_dev *pdev)
             break;
         }
     }
-    mutex_unlock(&nv_rs_rmapi_lock);
+    nv_rs_rmapi_node_unlock();
 }
 
 static void nv_rs_rmapi_retry_removed_gpus(struct work_struct *work)
@@ -17794,7 +17794,7 @@ static void nv_rs_rmapi_retry_removed_gpus(struct work_struct *work)
             owner = node->owner;
             generation = node->generation;
         }
-        mutex_unlock(&nv_rs_rmapi_lock);
+        nv_rs_rmapi_node_unlock();
         if (!pdev)
             continue;
 
@@ -17812,7 +17812,7 @@ static void nv_rs_rmapi_retry_removed_gpus(struct work_struct *work)
             !node->external_users && !atomic_read(&node->runtime_start_users) &&
             !nv_rs_rmapi_gpu_open_count(nv_rs_rmapi_state, i))
             retry = true;
-        mutex_unlock(&nv_rs_rmapi_lock);
+        nv_rs_rmapi_node_unlock();
         if (ready) {
             /* A disconnected function can retire host backing without
              * accessing its registers. Never retire a different binding. */
@@ -17851,7 +17851,7 @@ int nv_rs_rmapi_owner_open_begin(struct nv_rs_gpu_owner *owner)
             break;
         }
     }
-    mutex_unlock(&nv_rs_rmapi_lock);
+    nv_rs_rmapi_node_unlock();
     return result;
 }
 
@@ -17886,7 +17886,7 @@ int nv_rs_rmapi_kernel_open_gpu(u32 gpu_id, bool external_client)
     nv_rs_rmapi_lock_acquire();
     minor = nv_rs_rmapi_gpu_minor(nv_rs_rmapi_state, domain, bus, slot);
     if (minor < 0 || minor >= NV_RS_RMAPI_MAX_GPUS) {
-        mutex_unlock(&nv_rs_rmapi_lock);
+        nv_rs_rmapi_node_unlock();
         return -ENODEV;
     }
 
@@ -17894,7 +17894,7 @@ int nv_rs_rmapi_kernel_open_gpu(u32 gpu_id, bool external_client)
     result = !node->live || node->remove_pending ? -ENODEV :
              node->reload_frozen ? -EBUSY : 0;
     if (result) {
-        mutex_unlock(&nv_rs_rmapi_lock);
+        nv_rs_rmapi_node_unlock();
         return result;
     }
     owner = node->owner;

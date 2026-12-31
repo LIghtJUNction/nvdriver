@@ -49,7 +49,11 @@ static inline void nv_rs_dma_free_paged(struct nv_rs_dma_context *ctx,
 
         dma_free_coherent(ctx->device, paged->extent_bytes, extent->cpu, extent->dma);
     }
+#ifdef NV_RS_PCI_HOST_FIXTURE
+    kfree(paged);
+#else
     kvfree(paged);
+#endif
 }
 
 static inline unsigned int nv_rs_dma_release_context_allocations(struct nv_rs_dma_context *ctx)
