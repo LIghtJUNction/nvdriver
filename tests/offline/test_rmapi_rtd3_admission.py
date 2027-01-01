@@ -44,18 +44,24 @@ static bool nv_rs_rmapi_lock;
 static void *nv_rs_rmapi_state = &nv_rs_rmapi_lock;
 static struct nv_rs_pci pci;
 static struct nv_rs_gpu_owner gpu_owner;
-static int hook, wake_error, start_error, opens, releases, power_gets, power_puts, starters, ends, refs;
+static int hook, wake_error, start_error, opens, releases, power_gets, power_puts, starters, ends, refs, contexts;
 #define lockdep_assert_held(p) assert(*(p))
 #define atomic_inc(p) ++*(p)
 #define WARN_ON(x) assert(!(x))
-#define kfree(p) free(p)
+#define kfree(p) nv_rs_rmapi_context_put(p)
 static bool nv_rs_rmapi_driver_version_supported(void) { return true; }
 static bool nv_rs_runtime_engines(void) { return true; }
 static void nv_rs_rmapi_lock_acquire(void) { assert(!nv_rs_rmapi_lock); nv_rs_rmapi_lock = true; }
 static void mutex_unlock(bool *p) { assert(*p); *p = false; }
 static void nv_rs_rmapi_node_unlock(void) { mutex_unlock(&nv_rs_rmapi_lock); }
 static struct nv_rs_rmapi_file *nv_rs_rmapi_context(struct file *f, int gpu) {
-    (void)f; assert(gpu == 0); return calloc(1, sizeof(struct nv_rs_rmapi_file));
+    struct nv_rs_rmapi_file *context = calloc(1, sizeof(*context));
+    (void)f; assert(gpu == 0);
+    if (context) contexts++;
+    return context;
+}
+static void nv_rs_rmapi_context_put(struct nv_rs_rmapi_file *context) {
+    assert(context && contexts == 1); contexts--; free(context);
 }
 static void wake_hook(void) {
     struct nv_rs_rmapi_gpu_node *n = &nv_rs_rmapi_gpu_nodes[0];
@@ -113,7 +119,7 @@ static int nv_rs_rmapi_gpu_external_client(void *state, u32 gpu, int add) {
 }
 static void reset(int what, int wake, int start, bool owned) {
     struct nv_rs_rmapi_gpu_node *n = &nv_rs_rmapi_gpu_nodes[0];
-    assert(!nv_rs_rmapi_lock && refs == 0);
+    assert(!nv_rs_rmapi_lock && refs == 0 && contexts == 0);
     gpu_owner.pci = &pci;
     *n = (struct nv_rs_rmapi_gpu_node){.live=true,.generation=10,.owner=owned?&gpu_owner:NULL};
     hook=what; wake_error=wake; start_error=start;
@@ -133,7 +139,7 @@ int main(void) {
         if (!expected) {
             struct nv_rs_rmapi_file *ctx=f.private_data;
             assert(ctx->generation == 10 && ctx->pm_hold.held && releases == 0);
-            nv_rs_pci_pm_hold_release(&ctx->pm_hold); free(ctx);
+            nv_rs_pci_pm_hold_release(&ctx->pm_hold); nv_rs_rmapi_context_put(ctx);
         }
         assert(releases == 1 && nv_rs_rmapi_gpu_nodes[0].runtime_start_users == 0);
 
@@ -156,7 +162,7 @@ int main(void) {
     assert(power_gets == 1 && power_puts == 1 && starters == 1 && refs == 0 && ends == 1);
     reset(0, 0, 0, false);
     assert(nv_rs_rmapi_gpu_open_index(0, &inode, &f) == 0);
-    free(f.private_data);
+    nv_rs_rmapi_context_put(f.private_data);
     assert(ends == 1 && opens == 1 && starters == 0 && releases == 0);
     reset(0, 0, 0, false);
     assert(nv_rs_rmapi_kernel_open_gpu(0, true) == 0);
@@ -164,7 +170,7 @@ int main(void) {
     reset(0, 0, 0, true); nv_rs_rmapi_gpu_nodes[0].reload_frozen = true;
     assert(nv_rs_rmapi_gpu_open_index(0, &inode, &f) == -EBUSY);
     assert(nv_rs_rmapi_kernel_open_gpu(0, true) == -EBUSY);
-    assert(ends == 0 && power_gets == 0 && starters == 0);
+    assert(ends == 0 && power_gets == 0 && starters == 0 && contexts == 0);
     return 0;
 }
 """
