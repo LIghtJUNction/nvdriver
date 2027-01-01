@@ -11741,7 +11741,7 @@ mod log_ring_tests {
         publish_at_barrier(gsp, 0, second_record, |gsp| assert_eq!(gsp.log_read(0, &mut out), 48));
         // `put` was read before the barrier, so it does not count the record published at it; the slots were read after
         assert_eq!(out[24..], [1u64.to_le_bytes(), 0x11u64.to_le_bytes(), 0x22u64.to_le_bytes()].concat());
-        assert!(gsp.fini().dma_closed);
+        assert!(gsp.fini().is_ok());
         close_ring(pci, state);
     }
 
@@ -11774,7 +11774,7 @@ mod log_ring_tests {
             assert!((0..lost).all(|i| slot(i) == LOG_LOST_POISON));
             assert!((lost..CAP).all(|i| slot(i) == 0x1111_1111_1111_1111));
         }
-        assert!(gsp.fini().dma_closed);
+        assert!(gsp.fini().is_ok());
         close_ring(pci, state);
     }
 
@@ -11804,7 +11804,7 @@ mod log_ring_tests {
         let mut out = [0u8; 64];
         assert_eq!(gsp.log_read(0, &mut out), 64);
         assert_eq!(out[24..], [4u64, 0x33, 0x34, 0x35, 0x36].map(u64::to_le_bytes).concat());
-        assert!(gsp.fini().dma_closed);
+        assert!(gsp.fini().is_ok());
         close_ring(pci, state);
     }
 
@@ -11819,7 +11819,7 @@ mod log_ring_tests {
             assert_eq!(gsp.log_read(0, &mut out), 48);
             assert_eq!(out[24..], [2, boot[0], boot[1]].map(u64::to_le_bytes).concat());
         }
-        assert!(gsp.fini().dma_closed);
+        assert!(gsp.fini().is_ok());
         close_ring(pci, state);
     }
 
@@ -11834,7 +11834,7 @@ mod log_ring_tests {
         let mut layout = 0;
         assert_eq!(gsp.log_read_layout(0, &mut out, &mut layout), 24);
         assert_eq!(&out[..7], b"LOGINIT");
-        assert!(gsp.fini().dma_closed);
+        assert!(gsp.fini().is_ok());
         // SAFETY: the fixture lease stays live until close_ring.
         let id = unsafe { nv_rs_pci_gpu_id(pci) };
         let mut current = 0;
@@ -11856,7 +11856,7 @@ mod log_ring_tests {
             log(gsp, 2, 0x22);
             assert_eq!(gsp.pci, pci);
             if freed {
-                assert!(gsp.fini().dma_closed);
+                assert!(gsp.fini().is_ok());
             } else {
                 gsp.release_os();
                 gsp.logs[0].free(&mut gsp.dma);

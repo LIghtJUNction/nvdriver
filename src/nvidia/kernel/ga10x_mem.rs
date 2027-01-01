@@ -4777,7 +4777,7 @@ mod tests {
                 assert_eq!(g.mem.pt_counts, [102, 2, 2, 2]);
                 g.mem.fini();
                 g.mem.free_sys_pool_after_gsp_stop(&mut g.sys);
-                assert!(g.sys.close());
+                assert!(g.sys.close().is_ok());
                 // SAFETY: the pool is gone and the handle is still owned here.
                 assert_eq!(unsafe { fixture_pci_close(pci) }, 0);
             });

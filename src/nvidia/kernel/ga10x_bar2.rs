@@ -389,7 +389,7 @@ mod tests {
                     close(g);
                     g.mem.fini();
                     g.mem.free_sys_pool_after_gsp_stop(&mut g.sys);
-                    assert!(g.sys.close());
+                    assert!(g.sys.close().is_ok());
                     // SAFETY: the pool is gone and the handle is still owned here.
                     assert_eq!(unsafe { fixture_pci_close(pci) }, 0);
                 });
@@ -419,7 +419,7 @@ mod tests {
                 assert_eq!((g.mem.int_used, g.mem.test_vas_pages_len()), (0, 0));
                 g.mem.fini();
                 g.mem.free_sys_pool_after_gsp_stop(&mut g.sys);
-                assert!(g.sys.close());
+                assert!(g.sys.close().is_ok());
                 // SAFETY: the pool is gone and the handle is still owned here.
                 assert_eq!(unsafe { fixture_pci_close(pci) }, 0);
             });
@@ -470,7 +470,7 @@ mod tests {
                 assert_eq!((g.bar2_tables, g.mem.int_used), (0, gsp_bar2::BLOCK_BYTES));
                 g.mem.fini();
                 g.mem.free_sys_pool_after_gsp_stop(&mut g.sys);
-                assert!(g.sys.close());
+                assert!(g.sys.close().is_ok());
                 // SAFETY: the pool is gone and the handle is still owned here.
                 assert_eq!(unsafe { fixture_pci_close(pci) }, 0);
             });
@@ -514,7 +514,7 @@ mod tests {
                 assert!(g.transport_running());
                 g.mem.fini();
                 g.mem.free_sys_pool_after_gsp_stop(&mut g.sys);
-                assert!(g.sys.close());
+                assert!(g.sys.close().is_ok());
                 // SAFETY: the pool is gone and the handle is still owned here.
                 assert_eq!(unsafe { fixture_pci_close(pci) }, 0);
             });
