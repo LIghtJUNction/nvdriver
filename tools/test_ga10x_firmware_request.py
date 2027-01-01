@@ -586,6 +586,7 @@ struct Ga10xGsp {
     fwsec_sb: Hs,
     frts: Hs,
     vbios: *mut u8,
+    vbios_len: usize,
     gmc: bool,
     boot: DmaBuf,
     sig: DmaBuf,
@@ -619,7 +620,7 @@ impl Ga10xGsp {
             booter_load: old_hs(release, 0), booter_unload: old_hs(release, 1),
             pending_booters: ptr::null_mut(),
             fwsec_sb: unsafe { core::mem::zeroed() }, frts: unsafe { core::mem::zeroed() },
-            vbios: ptr::null_mut(), gmc: false,
+            vbios: ptr::null_mut(), vbios_len: 0, gmc: false,
             boot: empty, sig: empty, wpr_meta: empty, libos: empty, logs: [empty; 3],
             rmargs: empty, shm: empty, shm_cpu: ptr::null_mut(), shm_bytes: 0,
             sysmem_flush: empty, fmc: empty, fmc_args: empty, radix3_dma: 0,
@@ -684,7 +685,7 @@ impl Ga10xGsp {
     @LOAD_METHOD@
 }
 
-fn rom_slice(_: *mut u8) -> &'static [u8] { panic!("VBIOS signature is not a booter") }
+fn rom_slice(_: *mut u8, _: usize) -> &'static [u8] { panic!("VBIOS signature is not a booter") }
 unsafe fn nv_rs_clock_store_free(_: *mut c_void) {
     panic!("fixture owns no VBIOS or element allocation");
 }
@@ -886,6 +887,7 @@ mod attach {
     const EACCES: i32 = -13;
     const EBUSY: i32 = -16;
     const ENOMEM: i32 = -12;
+    const ETIMEDOUT: i32 = -110;
 
     thread_local! { static GMC: Cell<bool> = const { Cell::new(false) }; }
     fn gmc_active() -> bool { GMC.with(Cell::get) }
@@ -895,6 +897,9 @@ mod attach {
     struct Device {
         boot: BootId,
         wpr2_hi: u32,
+        /// The GPU's own boot is not over, and WPR2 does not read as 0 yet.
+        booting: bool,
+        gfw_error: i32,
         dma_widens: u32,
         dma_opens: u32,
         bus_master: Vec<bool>,
@@ -965,6 +970,7 @@ mod attach {
         fw_family: GspFirmwareChipFamily, sysmem_flush: FlushPage, sysmem_flush_programmed: bool,
         gmc: bool, launch_reached: bool, suspend_gen: u64, ga100_hbm_baseline: u32,
         parked: fw::Parked, park_buf: Option<Box<[u8]>>, owed_ctrl: OwedReply,
+        answered: Option<u32>,
     }
     @OWED_REPLY@
     fn alloc_zeroed(bytes: usize) -> *mut u8 {
@@ -1059,6 +1065,25 @@ mod attach {
     #[test]
     fn ad102_inherited_wpr2_refuses_attach_before_shared_dma() {
         check_inherited_wpr2(BootId::AD102, 0x1234_5678_9000, &[(0x10_0c40, 0x12), (0x10_0c10, 0x3456_7890)]);
+    }
+
+    /// Out of D3cold WPR2 reads 0xe00 until the GPU's own boot is over: that is no inherited WPR2.
+    #[test]
+    fn attach_waits_for_the_gpu_boot_before_it_judges_wpr2() {
+        for boot_id in [BootId::TU102, BootId::GA100, BootId::AD102] {
+            let waking = || Device {
+                boot: boot_id, wpr2_hi: 0xe00, booting: true, flush_addr: 0x34_5678_9000, ..Device::default()
+            };
+            let mut dev = waking();
+            assert!(boot(alloc_state().unwrap(), (&raw mut dev).cast(), 0).is_ok());
+            assert_eq!(dev.dma_opens, 1);
+
+            let mut dev = Device { gfw_error: ETIMEDOUT, ..waking() };
+            let failure = boot(alloc_state().unwrap(), (&raw mut dev).cast(), 0).err().unwrap();
+            assert_eq!(failure.error, ETIMEDOUT);
+            assert_eq!((dev.dma_widens, dev.dma_opens), (0, 0));
+            assert!(!failure.dma_leaked && !failure.launch_reached && failure.retained.is_none());
+        }
     }
 
     #[test]
