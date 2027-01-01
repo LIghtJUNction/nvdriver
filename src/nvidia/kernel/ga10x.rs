@@ -8536,9 +8536,8 @@ fn boot(
             let retained = slot.gpu.load(Ordering::Relaxed);
             if !retained.is_null()
                 && slot.boot_publishable()
-                && !unsafe {
-                    nv_rs_pci_is_removed(pci) || boot_dma_invalidated_for(pci, suspend_gen)
-                }
+                && !(crate::rmapi_engine::pci_is_removed(pci)
+                    || unsafe { boot_dma_invalidated_for(pci, suspend_gen) })
             {
                 // Preserve the pending shutdown sequence and every DMA descriptor.
                 slot.pci_token.store(pci as usize, Ordering::Relaxed);

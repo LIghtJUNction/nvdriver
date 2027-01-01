@@ -790,6 +790,7 @@ if command -v systemctl >/dev/null 2>&1 && [ -e /etc/systemd/system/nvdriver-dev
 fi
 
 # The existing lifecycle supervisor keeps the lock through reload and verification.
+release_policy_lock keep_cdi
 
 echo "== reload =="
 # shellcheck disable=SC2086
@@ -838,6 +839,7 @@ if [ "$VERIFY_STATUS" -ne 0 ] || [ -z "$loaded_src" ] || [ "$built_src" != "$loa
   echo "ABORT: loaded nvidia_rs srcversion differs from freshly built module" >&2
   VERIFY_STATUS=1
 fi
+nvdriver_verify_stock_absent "$UNLOAD_STOCK" "$AUTOLOAD" "$CONFIGURE_MODPROBE" "${STOCK_WAS_PINNED:-0}" /sys/module || VERIFY_STATUS=1
 # Only report successful binding when the explicit single-device target
 # really belongs to nvdriver. Existing wildcard/legacy modes are unchanged.
 if [ "$UNLOAD_STOCK" = "0" ]; then
@@ -859,3 +861,8 @@ if [ "$DEVICE_BIND_STATUS" -ne 0 ]; then
 fi
 [ "$VERIFY_STATUS" -eq 0 ] || exit "$VERIFY_STATUS"
 echo "nvdriver installed and verified."
+CDI_DO_REFRESH=0
+if [ "$BIND_DEV_NODES" = "1" ] && { [ ! -d /sys/module/nvidia ] || [ -L /sys/module/nvidia ]; }; then
+  CDI_DO_REFRESH=1
+fi
+nvdriver_restore_cdi_refresh "$CDI_DO_REFRESH"

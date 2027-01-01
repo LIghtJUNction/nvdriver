@@ -18035,7 +18035,7 @@ static void nv_rs_rmapi_retry_removed_gpus(struct work_struct *work)
              * accessing its registers. Never retire a different binding. */
             if (!pdev->dev.driver &&
                 (device_is_registered(&pdev->dev) || pci_dev_is_disconnected(pdev))) {
-                if (!nv_rs_rmapi_node_gpu_remove(pdev))
+                if (!nv_rs_rmapi_node_gpu_remove(pdev, NULL))
                     nv_rs_gpu_owner_remove(owner);
                 else
                     retry = true;

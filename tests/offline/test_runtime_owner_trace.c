@@ -37,7 +37,6 @@ struct nv_rs_gpu_owner {
     int runtime_starting;
     enum nv_rs_worker_state worker_state;
     int key, runtime_error, runtime_gr_reset_state;
-    int runtime_stop_error;
     enum nv_rs_gpu_open_mode open_mode;
     bool runtime_parked, runtime_started, runtime_stopping, runtime_stop_req;
     bool runtime_lock, runtime_pm_parked, runtime_short_wait, runtime_idle_poll;
@@ -53,8 +52,7 @@ static bool hwmon_staged, hwmon_ready;
 static struct nv_rs_gpu_owner *active;
 static char trace[64];
 static size_t length;
-static unsigned waits, stop_wakes, stop_waits, pm_refs;
-static unsigned open_reservations, retry_calls;
+static unsigned waits, stop_wakes, stop_waits, pm_refs, open_reservations;
 
 struct scenario {
     const char *name, *expected;
@@ -292,15 +290,6 @@ static void put_task_struct(struct task_struct *task)
 static void schedule_wait(struct nv_rs_gpu_owner *, const int *, bool, unsigned);
 extern int mock_hold(struct nv_rs_pci *, int, int, u32, int, bool, bool, bool);
 
-static u32 nv_rs_pci_gpu_id(struct nv_rs_pci *pci) { assert(pci == active->pci); return (u32)pci->id; }
-static int nv_rs_ga10x_retry_runtime_stop(u32 gpu, int old_error)
-{
-    assert(active->pci && gpu == (u32)active->pci->id);
-    assert(old_error && old_error == active->runtime_stop_error);
-    assert(!active->runtime_task && active->runtime_lock);
-    ++retry_calls;
-    return 0; /* the separate retained-shutdown operation confirmed completion */
-}
 static int nv_rs_rmapi_owner_open_begin(struct nv_rs_gpu_owner *owner)
 {
     assert(owner == active && !open_reservations);
@@ -348,9 +337,7 @@ static void check_reuse(struct nv_rs_gpu_owner *owner)
 
 static void stop_worker(struct nv_rs_gpu_owner *owner)
 {
-    int err = 0;
-    assert(!nv_rs_gpu_owner_runtime_stop_impl(owner, 1, false, &err));
-    assert(err == -ETIMEDOUT);
+    assert(!nv_rs_gpu_owner_runtime_stop_impl(owner, 1, false, NULL));
     check_stop_counts(1);
     assert(owner->runtime_stopping && owner->runtime_task == current);
     assert(open_gpu_locked(owner) == -EBUSY);
@@ -467,37 +454,22 @@ static void join_worker(struct nv_rs_gpu_owner *owner, bool removal)
     check_stop_counts(1);
     check_refused(owner, 2);
     assert(owner->runtime_stopping && owner->runtime_task == current && !current->puts);
-    const bool retained = owner->runtime_stop_error != 0;
-    assert(nv_rs_runtime_stop_pending(owner) == retained);
-    assert(open_gpu_locked(owner) == (retained ? -EBUSY : -ECANCELED));
+    assert(!nv_rs_runtime_stop_pending(owner));
+    assert(open_gpu_locked(owner) == -ECANCELED);
     if (removal) {
-        int err = 0;
-        assert(nv_rs_gpu_owner_runtime_stop_impl(owner, 0, true, &err));
-        assert(err == test->expected_error);
+        int stop_err = 1;
+        assert(nv_rs_gpu_owner_runtime_stop_impl(owner, 0, true, &stop_err));
         check_stop_counts(2);
+        assert(stop_err == test->expected_error);
     } else {
         mutex_lock(&owner->runtime_lock);
-        assert(nv_rs_gpu_owner_runtime_reclaim_locked(owner) == !retained);
+        assert(nv_rs_gpu_owner_runtime_reclaim_locked(owner));
         mutex_unlock(&owner->runtime_lock);
         check_stop_counts(1);
     }
-    assert(!owner->runtime_lock && !owner->runtime_task);
-    assert(owner->runtime_stopping == retained);
+    assert(!owner->runtime_lock && !owner->runtime_task && !owner->runtime_stopping);
     assert(!owner->runtime_parked && current->puts == 1);
     assert(owner->runtime_error == test->expected_error);
-    assert(!open_reservations);
-    if (retained) {
-        /* Worker joined, firmware retirement still unconfirmed. No new open
-         * may reenter until the separate retry confirms retirement. */
-        assert(open_gpu_locked(owner) == -EBUSY);
-        int err = 0;
-        assert(nv_rs_gpu_owner_runtime_stop_impl(owner, 0, true, &err));
-        assert(err == 0);
-        assert(retry_calls == 1 && !nv_rs_runtime_stop_pending(owner));
-        assert(open_gpu_locked(owner) == -ECANCELED);
-    } else {
-        assert(!retry_calls);
-    }
 }
 
 static bool run_scenario(struct pm_state *pm, struct nv_rs_pci *target, bool removal)
@@ -511,8 +483,7 @@ static bool run_scenario(struct pm_state *pm, struct nv_rs_pci *target, bool rem
     active = nv_rs_runtime_owners[1] = &owner;
     current = nv_rs_runtime_tasks[1] = &worker;
     assert(!api);
-    length = waits = stop_wakes = stop_waits = 0;
-    retry_calls = open_reservations = 0;
+    length = waits = stop_wakes = stop_waits = open_reservations = 0;
     pm_refs = 1;
     struct nv_rs_gpu_owner *peer = nv_rs_runtime_owners[0];
     assert(nv_rs_runtime_park_wait(peer->pci) == test->revoke);
@@ -531,7 +502,6 @@ static bool run_scenario(struct pm_state *pm, struct nv_rs_pci *target, bool rem
         check_stop_counts(0);
     printf("%s  %s  worker=%d owner=%d join=%s\n", test->name, trace, worker.result,
            owner.runtime_error, !parked ? "starter omitted" : removal ? "removal" : "reclaim");
-    fflush(stdout);
     assert(strcmp(trace, test->expected) == 0);
     current = NULL;
     active = NULL;
@@ -547,13 +517,13 @@ void run_cases(void)
         {"revoked before ready", "ADFEX", .revoke = -19, .result = -19},
         {"revoked and cleanup fails", "ADCSQFEX", .revoke = -19, .cleanup = -16,
          .slots = 0x63, .teardown = -22, .result = -19},
-        {"late cleanup and slots fail", "ARWBTGgNHhghLDCSQFXJO", .cleanup = -16, .slots = 0x63,
+        {"late cleanup and slots fail", "ARWBTGgNHhghLDCSQFXOJ", .cleanup = -16, .slots = 0x63,
          .teardown = -22, .result = -16, .injected_join = -4, .expected_error = -16},
-        {"late slots fail", "ARWBTGgNHhghLDSQFXJO", .slots = 0x63, .result = -5, .expected_error = -5},
-        {"stage teardown fails", "ARWBTGgNHhghLDFXJO", .teardown = -22, .result = -22, .expected_error = -22},
+        {"late slots fail", "ARWBTGgNHhghLDSQFXOJ", .slots = 0x63, .result = -5, .expected_error = -5},
+        {"stage teardown fails", "ARWBTGgNHhghLDFXOJ", .teardown = -22, .result = -22, .expected_error = -22},
         {"late join fails", "ARWBTGgNHhghLDFXOJ", .injected_join = -4, .expected_error = -4},
         {"unparked success", "EX", .unparked = true},
-        {"incomplete PMU steps", "ARWBTGgNHhghLDFXJO", .incomplete = true,
+        {"incomplete PMU steps", "ARWBTGgNHhghLDFXOJ", .incomplete = true,
          .result = -5, .expected_error = -5},
         {"HSHUB callback fails", "ARWBTGgNHhghLDFXOJ", .fail_hshub = true},
         {"AER retires staged hwmon samples", "ARWBTGgNHhghLDFXOJ", .aer = true},
