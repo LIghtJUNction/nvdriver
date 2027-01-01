@@ -4692,7 +4692,7 @@ mod tests {
         }
         mem.fini();
         mem.free_sys_pool_after_gsp_stop(&mut sys_pool);
-        assert!(sys_pool.close());
+        assert!(sys_pool.close().is_ok());
         assert_eq!(unsafe { fixture_pci_close(pci) }, 0);
     }
 
@@ -4735,7 +4735,7 @@ mod tests {
         assert_eq!(mem.probe4k(root, next).1, (0x2000_0000 >> 4) | 1);
         mem.fini();
         mem.free_sys_pool_after_gsp_stop(&mut sys_pool);
-        assert!(sys_pool.close());
+        assert!(sys_pool.close().is_ok());
         assert_eq!(unsafe { fixture_pci_close(pci) }, 0);
     }
 
@@ -4792,7 +4792,7 @@ mod tests {
         assert_eq!(mem.test_vas_page_count(root), Some(tables - 3));
         mem.fini();
         mem.free_sys_pool_after_gsp_stop(&mut sys_pool);
-        assert!(sys_pool.close());
+        assert!(sys_pool.close().is_ok());
         // SAFETY: `pci` came from `fixture_pci_create` above and is closed once.
         assert_eq!(unsafe { fixture_pci_close(pci) }, 0);
     }
@@ -4844,7 +4844,7 @@ mod tests {
         assert_eq!(mem.int_used, before - all as u64 * 0x1000);
         mem.fini();
         mem.free_sys_pool_after_gsp_stop(&mut sys_pool);
-        assert!(sys_pool.close());
+        assert!(sys_pool.close().is_ok());
         // SAFETY: `pci` came from `fixture_pci_create` above and is closed once.
         assert_eq!(unsafe { fixture_pci_close(pci) }, 0);
     }
@@ -4886,7 +4886,7 @@ mod tests {
         mem.free(foreign, 0x1000);
         mem.fini();
         mem.free_sys_pool_after_gsp_stop(&mut sys_pool);
-        assert!(sys_pool.close());
+        assert!(sys_pool.close().is_ok());
         // SAFETY: `pci` came from `fixture_pci_create` above and is closed once.
         assert_eq!(unsafe { fixture_pci_close(pci) }, 0);
     }
@@ -4931,7 +4931,7 @@ mod tests {
         mem.free(foreign, 0x1000);
         mem.fini();
         mem.free_sys_pool_after_gsp_stop(&mut sys_pool);
-        assert!(sys_pool.close());
+        assert!(sys_pool.close().is_ok());
         // SAFETY: `pci` came from `fixture_pci_create` above and is closed once.
         assert_eq!(unsafe { fixture_pci_close(pci) }, 0);
     }
@@ -4954,7 +4954,7 @@ mod tests {
         body(&mut mem, root);
         mem.fini();
         mem.free_sys_pool_after_gsp_stop(&mut sys_pool);
-        assert!(sys_pool.close());
+        assert!(sys_pool.close().is_ok());
         // SAFETY: `pci` came from `fixture_pci_create` above and is closed once.
         assert_eq!(unsafe { fixture_pci_close(pci) }, 0);
     }
@@ -5200,7 +5200,7 @@ mod tests {
 
         mem.fini();
         mem.free_sys_pool_after_gsp_stop(&mut sys_pool);
-        assert!(sys_pool.close());
+        assert!(sys_pool.close().is_ok());
         // SAFETY: `pci` came from `fixture_pci_create` above and is closed once.
         assert_eq!(unsafe { fixture_pci_close(pci) }, 0);
     }
@@ -5253,7 +5253,7 @@ mod tests {
         }
         mem.fini();
         mem.free_sys_pool_after_gsp_stop(&mut sys_pool);
-        assert!(sys_pool.close());
+        assert!(sys_pool.close().is_ok());
         assert_eq!(unsafe { fixture_pci_close(pci) }, 0);
     }
 

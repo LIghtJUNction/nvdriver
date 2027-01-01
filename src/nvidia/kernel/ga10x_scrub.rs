@@ -1334,7 +1334,7 @@ pub(crate) mod tests {
                 assert!(!copy_retired(g));
                 assert!(copy_retired(g));
                 assert!(copy(g, path) == ce::ScrubCeOutcome::Unavailable);
-                assert!(g.sys.close());
+                assert!(g.sys.close().is_ok());
             });
         });
         unsafe {
@@ -2114,7 +2114,7 @@ pub(crate) mod tests {
                 g.mem.test_set_pt_window(None);
                 g.mem.test_set_pool(0, 0, core::ptr::null_mut());
                 g.sys.free_dma_buf(&mut g.scrub.ring);
-                assert!(g.sys.close());
+                assert!(g.sys.close().is_ok());
             });
         });
         // SAFETY: `dma_pci` came from `fixture_pci_create` above and is closed once.
@@ -2189,7 +2189,7 @@ pub(crate) mod tests {
                 assert_eq!(alloc_userd(g), Some(floor + 0x1000), "no window");
                 g.mem.fini();
                 g.mem.free_sys_pool_after_gsp_stop(&mut g.sys);
-                assert!(g.sys.close());
+                assert!(g.sys.close().is_ok());
             });
         });
         // SAFETY: `pci` came from `fixture_pci_create` above and is closed once.

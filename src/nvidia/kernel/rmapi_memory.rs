@@ -192,6 +192,7 @@ unsafe extern "C" {
         prev_out: *mut u32,
     ) -> u32;
     fn nv_rs_rmapi_os_page_dma(gpu_id: u32, token: u64, page_index: u64, dma_out: *mut u64) -> u32;
+    fn nv_rs_rmapi_os_page_dma_batch(gpu_id: u32, token: u64, start_page: u64, count: u64, dmas_out: *mut u64) -> u32;
     fn nv_rs_rmapi_os_page_structs(token: u64, out: *mut *mut c_void, count: *mut u32) -> u32;
     fn nv_rs_rmapi_os_ctl_fd_owner(descriptor: i32) -> u64;
     fn nv_rs_rmapi_os_ns_pid(pid: u32) -> u32;
@@ -549,8 +550,10 @@ impl OsMemory for KernelOs {
         }
     }
 
-    /// One zeroed kernel page per 4 KiB page. Big and huge granules and contiguous runs of
-    /// more than one page are NOT_SUPPORTED; past the node's page budget NO_MEMORY (0x51).
+    /// Zeroed kernel pages. On a 4 KiB kernel a GPU page up to 2 MiB comes as naturally aligned runs
+    /// of its size; elsewhere only the kernel's own page size. Any other GPU page, or a `count` that
+    /// is not a whole number of runs, is NOT_SUPPORTED; a zero count is INVALID_ARGUMENT; past the
+    /// node's page budget NO_MEMORY (0x51).
     /// On x86, cache type 1 (uncached) gets an uncached (`UC-`) kernel mapping
     /// (`nv_rs_sysmem_make_uncached`) and cache type 2 (write-combined) gets a write-combining
     /// (`WC`) kernel mapping (`nv_rs_sysmem_make_wc`) when PAT is active (falling back to `UC-`
@@ -1154,6 +1157,13 @@ impl OsMemory for KernelOs {
         // SAFETY: the out pointer is a live local; the caller holds the node mutex.
         match unsafe { nv_rs_rmapi_os_page_dma(gpu, pages, page_index, &mut dma) } {
             0 => Ok(dma),
+            error => Err(NvStatus(error)),
+        }
+    }
+    fn page_dma_batch(&mut self, gpu: u32, pages: OsToken, first: u64, out: &mut [u64]) -> Result<(), NvStatus> {
+        // SAFETY: `out` is writable for its length; the C side takes its own lock.
+        match unsafe { nv_rs_rmapi_os_page_dma_batch(gpu, pages, first, out.len() as u64, out.as_mut_ptr()) } {
+            0 => Ok(()),
             error => Err(NvStatus(error)),
         }
     }

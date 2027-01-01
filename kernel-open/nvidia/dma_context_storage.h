@@ -6,6 +6,8 @@
 
 bool nvdriver_pci_dma_reserve_slot(void);
 void nvdriver_pci_dma_return_slot(void);
+bool nvdriver_pci_has_retained_claim(struct device *dev);
+unsigned int nvdriver_pci_release_retained_after_flr(struct device *dev);
 
 struct nv_rs_dma_slot {
     u64 token, bytes, alignment;
@@ -13,6 +15,18 @@ struct nv_rs_dma_slot {
     void *cpu;
     dma_addr_t dma;
     bool mapped;
+};
+
+struct nv_rs_dma_extent {
+    void *cpu;
+    dma_addr_t dma;
+};
+
+struct nv_rs_dma_paged {
+    u64 bytes;
+    size_t extent_bytes;
+    unsigned int count;
+    struct nv_rs_dma_extent extents[];
 };
 
 struct nv_rs_dma_context {
@@ -23,13 +37,34 @@ struct nv_rs_dma_context {
     struct nv_rs_dma_context *next_abandoned;
     struct mutex lock;
     u64 mask;
+    struct nv_rs_dma_paged *paged;
     struct nv_rs_dma_slot slots[NV_RS_DMA_SLOTS];
 };
+
+static inline void nv_rs_dma_free_paged(struct nv_rs_dma_context *ctx,
+                                        struct nv_rs_dma_paged *paged)
+{
+    while (paged->count) {
+        struct nv_rs_dma_extent *extent = &paged->extents[--paged->count];
+
+        dma_free_coherent(ctx->device, paged->extent_bytes, extent->cpu, extent->dma);
+    }
+#ifdef NV_RS_PCI_HOST_FIXTURE
+    kfree(paged);
+#else
+    kvfree(paged);
+#endif
+}
 
 static inline unsigned int nv_rs_dma_release_context_allocations(struct nv_rs_dma_context *ctx)
 {
     unsigned int i, count = 0;
 
+    if (ctx->paged) {
+        nv_rs_dma_free_paged(ctx, ctx->paged);
+        ctx->paged = NULL;
+        ++count;
+    }
     for (i = 0; i < NV_RS_DMA_SLOTS; ++i) {
         struct nv_rs_dma_slot *s = &ctx->slots[i];
         if (!s->cpu) continue;

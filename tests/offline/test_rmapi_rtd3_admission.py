@@ -53,6 +53,7 @@ static bool nv_rs_rmapi_driver_version_supported(void) { return true; }
 static bool nv_rs_runtime_engines(void) { return true; }
 static void nv_rs_rmapi_lock_acquire(void) { assert(!nv_rs_rmapi_lock); nv_rs_rmapi_lock = true; }
 static void mutex_unlock(bool *p) { assert(*p); *p = false; }
+static void nv_rs_rmapi_node_unlock(void) { mutex_unlock(&nv_rs_rmapi_lock); }
 static struct nv_rs_rmapi_file *nv_rs_rmapi_context(struct file *f, int gpu) {
     (void)f; assert(gpu == 0); return calloc(1, sizeof(struct nv_rs_rmapi_file));
 }
