@@ -161,6 +161,12 @@ def run():
             return 0 if service.exists() else 3
         if args == ["list-unit-files", "nvidia-cdi-refresh.service"]:
             return 1
+        if args in (
+            ["show", "-p", "LoadState", "--value", "nvidia-cdi-refresh.path"],
+            ["show", "-p", "LoadState", "--value", "nvidia-cdi-refresh.service"],
+        ):
+            print("not-found")
+            return 0
         if not privileged:
             raise RuntimeError("unexpected unprivileged systemctl mutation")
         if args == ["stop", "nvdriver-tune.service"]:
