@@ -180,6 +180,16 @@ Existing entries keep their original numbers.
 - **Code**: `src/nvidia/src/gpu/gv100_pmu_tables.rs` (`volt_rail_equations`, comment `stock divergence SD-214`), `src/nvidia/src/gpu/pmu_volt.rs` (`VoltRailEquations::NONE`).
 - **Status**: Open.
 
+### SD-5392: `pmu_fbq` fails closed with `Err(INVALID_STATE)` on PRI-fault or bus-loss register reads and skips `MSGQ_TAIL` after a faulted `MSGQ_HEAD`
+
+- **Stock**: In 580.178.04 `nv-kernel.o_binary` (`_nv052433rm`, `_nv013398rm`/`_nv013399rm`, `_nv028653rm`, `_nv013395rm`/`_nv013406rm`), BAR0 reads of `MSGQ_HEAD`, `MSGQ_TAIL`, and command-queue head registers are consumed directly without checking for NVIDIA PRI-error (`0xbad0_0000..=0xbadf_ffff`) or PCIe bus-loss (`0xffff_ffff`) words: `receive_init` returns `Ok(INVALID_STATE)` for any non-zero `MSGQ_TAIL`, and `receive_inner` reads `MSGQ_TAIL` after `MSGQ_HEAD` before validating either word.
+- **nvdriver**: `pmu_fbq` routes all nine `io.read32` sites through private `read32_checked` (using `bar0_poll::is_pri_fault_word`), failing closed immediately with `Err(INVALID_STATE)` (`0x40`): `receive_init` returns `Err(INVALID_STATE)` instead of `Ok(INVALID_STATE)` on a faulted `MSGQ_TAIL` (leaving valid non-zero `MSGQ_TAIL` semantics unchanged), and `receive_inner` returns immediately on a faulted `MSGQ_HEAD` without issuing the subsequent `MSGQ_TAIL` read.
+- **Why**: A PRI fault or bus loss must fail closed as a transport error rather than returning a non-error status, issuing redundant BAR0 reads against a faulted aperture, or corrupting queue head/tail bookkeeping.
+- **Stock's likely reason**: Guess: stock assumes the BAR0 register aperture is healthy during PMU queue polling and treats queue head/tail reads as plain scalar words.
+- **Suspect it when**: `Transport::receive_init` returns `Err(INVALID_STATE)` instead of `Ok(INVALID_STATE)` on a faulted `MSGQ_TAIL`, or `Transport::receive` skips the `MSGQ_TAIL` read after a faulted `MSGQ_HEAD`.
+- **Code**: `src/nvidia/src/gpu/pmu_fbq.rs` (`read32_checked`, `receive_init`, `receive_inner`, comments `stock divergence SD-5392`).
+- **Status**: Open.
+
 ### SD-215 — GV100 `VOLT_DEVICE` PWM limits are clamped to 650–1,050 mV instead of stock's 300–1,300 mV
 
 - **Stock**: 580.178.04 `_nv000275rm` (`0x2a92d7`/`0x2a9489`/`0x2a990e`/`0x2a9931`) decodes 24-bit `VOLT_DEVICE` bounds and `_nv060674rm` (`0x9cfe55..0x9cfe68`) copies them into `VOLT_DEVICE` (`0x0e/0x00` class `0x13`, 300–1,300 mV on Quadro GV100 and V100 PCIe); PMU `voltDeviceRoundVoltage` (`0x22783`, `0x227ce..0x227e6`) clamps rounded voltages into `[voltageMinuV, voltageMaxuV]`.
@@ -1302,6 +1312,28 @@ Existing entries keep their original numbers.
   `CONFIG_PCI_P2PDMA` and for an importer that is not a PCI device.
 - **Code:** `kernel-open/nvidia/dmabuf_p2p.c` (`nv_rs_dmabuf_topology_allowed`).
 - **Status:** open.
+
+### SD-5159: a pre-GSP GV100 dma-buf export is placed in the runtime's BAR1 identity window at export time
+- **Stock:** GV100 has no static BAR1. `kbusEnableStaticBar1Mapping` is bound to TU102 and later, and GV100 gets the
+  stub (580.178.04 `generated/g_kern_bus_nvoc.c:1024-1033`). So `rm_dma_buf_get_client_and_device` reports no static
+  physical addresses for a GV100 export (`osapi.c:5948-5951`). The export holds no BAR1 range. Each importer map places
+  it in BAR1 (`nv-dmabuf.c:1089-1096`, `rm_dma_buf_map_mem_handle`), and the last unmap releases it (see SD-34).
+- **nvdriver:** the pre-GSP GV100 runtime keeps a BAR1 identity window (VRAM `P` at BAR1 `bar1_identity_base + P`).
+  `nv_rs_rmapi_resolve_dmabuf_object` resolves the export against that window when the export is created, as stock does
+  for a static BAR1 GPU. Memory above the window goes to the dynamic BAR1 window at export time on small-BAR1 boards.
+  When the runtime stops, its exports are revoked together with the dynamic BAR1 pins. An export or append is refused
+  with `-ENODEV` while the window is not published. Maxwell and Pascal exports stay refused with `NOT_SUPPORTED`.
+- **Why:** the runtime already maps VRAM 1:1 into BAR1, so the export needs no BAR1 mapping of its own. It cannot
+  outlive the window, because the window goes away with the runtime.
+- **Stock's likely reason:** guess: without a static BAR1 mapping on Volta, stock has to map BAR1 on demand, and the
+  importer map is the first point where a BAR1 range is needed.
+- **Suspect it when:** a GV100 dma-buf importer reads wrong data at an offset near `bar1_identity_base`, exports of
+  memory above the window fail or use dynamic BAR1 while nothing has them mapped, or an importer gets `-ENODEV` after
+  the GV100 runtime stopped or restarted.
+- **Code:** `src/nvidia/kernel/rmapi_node.rs` (`nv_rs_rmapi_resolve_dmabuf_object`, `resolve_dmabuf_bar1_ranges_with`),
+  `kernel-open/nvidia/dmabuf_p2p.c` (`nv_rs_dmabuf_matches_revoke`, `nv_rs_dmabuf_runtime_static_live`), comment
+  `stock divergence SD-5159`.
+- **Status:** open. The host tests cover the offsets and the revoke. Not run on GV100 hardware.
 
 ### SD-108: GA10x page tables of a client VA space are freed only when the operation itself shows them empty
 - **Stock:** the MMU walker (`libraries/mmu/mmu_walk.c`) keeps the state of every entry of each page-table instance in
@@ -7245,6 +7277,16 @@ Existing entries keep their original numbers.
 - **Stock's likely reason:** Guess: stock assumes the target Falcon BAR0 aperture is healthy during light-secure start and unload and treats these control registers as plain scalar words.
 - **Suspect it when:** `start`, `sec2_unload`, or `falcon_unload` returns `Error::Provider(NV_ERR_INVALID_STATE)` (`0x40`) on a board where one of those control reads returns `0xbad0_0000..=0xbadf_ffff` or `0xffff_ffff`.
 - **Code:** `src/nvidia/src/gpu/falcon_ls_start.rs` (`interface_enable`, `Sec2Reset::slot_c8`, `start_with_descriptor`, `bootstrap_os`, `sec2_unload`, comment `stock divergence SD-5356`).
+- **Status:** open.
+
+### SD-5366: `gp106_sec2_boot::Loader::load` aborts before IMEM load on PRI-fault or bus-loss `HWCFG` reads
+
+- **Stock:** In 580.178.04 `_nv028470rm` / `_nv028452rm` (GP106 SEC2 HS loader, reading `BASE + 0x108` `HWCFG` before `_nv028523rm` IMEM transfer), the `HWCFG` readback is consumed as a raw word without checking for NVIDIA PRI-error (`0xbad0_0000..=0xbadf_ffff`) or PCIe bus-loss (`0xffff_ffff`) words.
+- **nvdriver:** `Loader::load` reads `BASE + 0x108` through `bar0_poll::read32_checked`, failing closed with `Error::Register(INVALID_STATE)` (`0x40`) before computing `bootloader_transfer`, loading IMEM, or writing `MAILBOX0`/`BOOTVEC`.
+- **Why:** A PRI fault or lost PCIe link in `HWCFG` would otherwise feed a bogus IMEM size field (bits `8:0`) into `bootloader_transfer` and attempt IMEM transfers against a faulted or absent SEC2 aperture.
+- **Stock's likely reason:** Guess: stock assumes the SEC2 BAR0 aperture is accessible after reset and treats `HWCFG` as a plain scalar word.
+- **Suspect it when:** `gp106_sec2_boot::Loader::load` returns `Error::Register(NV_ERR_INVALID_STATE)` (`0x40`) without loading IMEM when reading `BASE + 0x108`.
+- **Code:** `src/nvidia/src/gpu/gp106_sec2_boot.rs` (`Loader::load`, comment `stock divergence SD-5366`).
 - **Status:** open.
 
 ---
