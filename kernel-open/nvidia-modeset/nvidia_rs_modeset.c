@@ -15228,11 +15228,12 @@ static long nv_rs_modeset_notify_vblank(struct nv_rs_modeset_file *f,
 		smp_mb__after_atomic();
 		/* On physical displays, real HW vblank IRQs wake vblank_work via kms_vblank_irq_trampoline;
 		 * re-check hw_vblank_seq after publishing the waiter so an IRQ racing between arm_seq
-		 * and vblank_waiters_count still delivers promptly. */
+		 * and vblank_waiters_count still delivers promptly. As in the IRQ path, bring
+		 * forward any watchdog still pending after the last semaphore control was freed. */
 		if (kms_dev->has_physical_connectors) {
 			if ((u64)atomic64_read(&hs->hw_vblank_seq) > waiter->arm_seq &&
 			    nv_rs_kms_wq)
-				queue_delayed_work(nv_rs_kms_wq, &hs->vblank_work, 0);
+				mod_delayed_work(nv_rs_kms_wq, &hs->vblank_work, 0);
 		} else if (nv_rs_kms_wq) {
 			kms_start_vblank_locked(hs);
 		}
