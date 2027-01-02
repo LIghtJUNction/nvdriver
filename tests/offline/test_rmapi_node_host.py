@@ -2159,7 +2159,6 @@ MOCK_SUPPORT_C = textwrap.dedent(
     void device_lock(struct device *dev) { (void)dev; }
     int device_is_registered(struct device *dev) { (void)dev; return 0; }
     bool pci_dev_is_disconnected(const struct pci_dev *dev) { (void)dev; return false; }
-    bool flush_delayed_work(struct delayed_work *dwork) { (void)dwork; return false; }
     u32 nv_rs_rmapi_gpu_open_count(void *state, int minor) { (void)state; (void)minor; return 0; }
     bool nv_rs_dmabuf_pdev_busy(struct pci_dev *pdev) { (void)pdev; return false; }
     int nv_rs_rmapi_gpu_prepare_reload(void *state, int minor) { (void)state; (void)minor; return 0; }

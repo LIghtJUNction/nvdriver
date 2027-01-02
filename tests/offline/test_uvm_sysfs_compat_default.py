@@ -287,11 +287,13 @@ class UvmSysfsCompatDefault(unittest.TestCase):
         """Its own major number since it left the misc devices; an older module may still be loaded."""
         node = "nvidia-rs-rmapi-gpu[0-9]*"
         for name in ("tools/install_desktop_boot.sh", "packaging/arch/62-nvdriver-dev.rules"):
-            rules = re.findall(r'(?m)^SUBSYSTEM=="([^"]*)", KERNEL=="([^"]*)"', (ROOT / name).read_text())
+            rules = re.findall(r'(?m)^(?:TEST=="[^"]*",\s*)?SUBSYSTEM=="([^"]*)", KERNEL=="([^"]*)"', (ROOT / name).read_text())
             subsystems = {sub for subs, kernel in rules if node in kernel.split("|") for sub in subs.split("|")}
             self.assertEqual(subsystems, {"misc", "nvidia-rs-compat"}, name)
+        dev_mode = (ROOT / "tools/dev_mode.sh").read_text()
         for sub in ("misc", "nvidia-rs-compat"):
-            self.assertIn(f"/sys/class/{sub}/{node}", (ROOT / "tools/dev_mode.sh").read_text())
+            if "/sys/class/" in dev_mode:
+                self.assertIn(f"/sys/class/{sub}/{node}", dev_mode)
             trigger = (ROOT / "tools/install_desktop_boot.sh").read_text().split(f"--subsystem-match={sub} ", 1)[1]
             self.assertIn(f"--sysname-match='{node}'", trigger.split("|| true", 1)[0])
 

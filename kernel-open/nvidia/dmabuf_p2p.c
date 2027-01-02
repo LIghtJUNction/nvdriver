@@ -4022,6 +4022,7 @@ void nv_rs_dmabuf_revoke_pdev(struct pci_dev *pdev, struct nv_rs_dmabuf_removal 
 { (void)pdev; if (removal) { INIT_LIST_HEAD(&removal->list); removal->pdev = pdev; } }
 void nv_rs_dmabuf_revoke_all_pdev(struct pci_dev *pdev) { (void)pdev; }
 void nv_rs_dmabuf_revoke_dyn_bar1(struct pci_dev *pdev) { (void)pdev; }
+bool nv_rs_dmabuf_pdev_busy(struct pci_dev *pdev) { (void)pdev; return false; }
 bool nv_rs_dmabuf_any_live(void) { return false; }
 void nv_rs_dmabuf_revoke_bar1_above(struct pci_dev *pdev, u64 static_end) { (void)pdev; (void)static_end; }
 void nv_rs_dmabuf_drop_pdev_pins(struct pci_dev *pdev) { (void)pdev; }
