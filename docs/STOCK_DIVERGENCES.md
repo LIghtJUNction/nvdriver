@@ -7669,6 +7669,16 @@ See the [V100-SXM2 field report](FIELD-REPORT-v100-sxm2-dbi.md) for measurements
 - **Code:** `src/nvidia/src/gpu/gp104_nvenc.rs` (`encode_clock_gating_table`, `EngineRegisters::clock_gating_table`, `load_clock_gating`, comment `stock divergence SD-5470`).
 - **Status:** open.
 
+### SD-5361: GP104 video runtime temporarily releases `PMC_ENABLE` with readback verification and persistent reset-rehold tracking for BLCG rollback recovery
+
+- **Stock:** In 580.178.04 `nv-kernel.o_binary` (`_nv046424rm` `0x7c7000`, `_nv046446rm` `0x7c6a90` -> `_nv028772rm` `0x579320` -> `_nv028467rm(false)` `0x577470`, and `_nv046443rm` `0x7c7190`), `_nv046424rm` loads BLCG (`_nv030976rm`) and SLCG (`GPU+0x5c8`, `_nv030977rm`) and returns `NV_OK`, and `_nv046446rm` delegates to Falcon reset (`Falcon+0x90`) and returns `NV_OK`. Stock `OBJMSENC` unload does not call `_nv030310rm` (`clear_blcg`), does not temporarily release `PMC_ENABLE` with a 2 us delay and verified readback/PRI-fault check during failed-load rollback, and does not persist a reset-rehold obligation across unload retries.
+- **nvdriver:** `Gp104VideoRuntime::release_reset`, `clear_nvenc_blcg`, `rehold_nvenc_reset`, and `unwind_locked` check `PMC_ENABLE` before clearing latched `OBJMSENC` BLCG. If the encoder is already in reset (`pmc & mask == 0`), recovery writes `pmc | mask`, waits 2 us, verifies a readable non-PRI-fault `PMC_ENABLE` word with `mask` set, clears BLCG via `clock_gating::clear_blcg_for`, and re-asserts reset via `hold_reset`. A per-instance `nvenc_rehold_pending` flag is set whenever recovery enables `PMC_ENABLE` (including on post-write readback error or PRI fault) and stays persisted across unload retries — even when `PMC_ENABLE` reads enabled — until `hold_reset` confirms reset (or no engine remains).
+- **Why:** Prevents writing BLCG registers to an encoder in reset (PRI faults), avoids abandoning pending BLCG rollback after a partial load failure whose `hold_reset` already succeeded, and prevents an encoder temporarily enabled solely for BLCG recovery from being left enabled across retries when `clear_blcg_for` and `hold_reset` both fail.
+- **Stock's likely reason:** Guess: stock ignores BLCG/SLCG errors on `OBJMSENC` load (`SD-5470`), does not clear `OBJMSENC` BLCG in `_nv046446rm`, and relies on whole-GPU teardown rather than per-engine BLCG rollback recovery.
+- **Suspect it when:** A failed GP104 video load leaves `nvenc_cg_loaded` latched while `NVENC` is in reset and a subsequent `state_unload` emits a temporary `PMC_ENABLE` enable write (with 2 us delay and readback), clears BLCG, and re-asserts `PMC_ENABLE` reset (or keeps retrying `hold_reset` on subsequent unloads until confirmed).
+- **Code:** `src/nvidia/kernel/gp104_video.rs` (`Gp104VideoRuntime::release_reset`, `Gp104VideoRuntime::clear_nvenc_blcg`, `Gp104VideoRuntime::rehold_nvenc_reset`, `Gp104VideoRuntime::unwind_locked`, comment `stock divergence SD-5361`).
+- **Status:** open.
+
 ---
 
 ## GK104 offline IRQ servicer
@@ -7787,6 +7797,25 @@ See the [V100-SXM2 field report](FIELD-REPORT-v100-sxm2-dbi.md) for measurements
 - **Code:** `src/nvidia/src/gpu/gp106_early.rs` (`flush_timeout_diagnostic`, comment `stock divergence SD-5362`).
 - **Status:** open.
 
+## GP104 copy-engine PCE2LCE/GRCE programming
+
+### SD-5610: `gp104_ce::program_pce2lce_and_grce_config` omits stock `_nv047869rm` diagnostic tail-call
+
+- **Stock:** 580.178.04 `nv-kernel.o_binary` `_nv019053rm` (`0x16a380`, 682 B) ends with a tail-call to
+  `_nv047869rm` at `0x16a625` logging diagnostic tag `0x01841100` along with the programmed
+  `NV_PCE_PCE2LCE_CONFIG0` (`0x10_402c`) and `NV_PCE_GRCE_CONFIG` (`0x10_4034`) register values.
+- **nvdriver:** `program_pce2lce_and_grce_config` returns `Ok((pce2lce, grce_cfg))` directly after
+  the `0x10_4034 = 0 -> 0x10_402c -> 0x10_4034` write sequence without calling `_nv047869rm` or
+  taking a diagnostic sink.
+- **Why:** Keeps the standalone `gp104_ce` helper API minimal and consistent with the other helpers
+  in `gp104_ce.rs`, returning the programmed register pair so callers may log it if desired.
+- **Stock's likely reason:** Guess: stock emits the programmed PCE2LCE/GRCE configuration through its
+  global RM diagnostic/trace sink for bring-up visibility.
+- **Suspect it when:** a GP104 bring-up trace lacks the `0x01841100` diagnostic record after
+  PCE2LCE/GRCE override programming.
+- **Code:** `src/nvidia/src/gpu/gp104_ce.rs` (`program_pce2lce_and_grce_config`, comment `stock divergence SD-5610`).
+- **Status:** open.
+
 ## Voltage equations (VFE) of Pascal and Volta
 
 ### SD-5563: the VFE evaluator refuses some inputs that stock's PMU program calculates
@@ -7860,4 +7889,12 @@ See the [V100-SXM2 field report](FIELD-REPORT-v100-sxm2-dbi.md) for measurements
 - **Suspect it when:** a production-fused GPU is fed exclusively debug-signed firmware records and fails later at ACR authentication rather than during `gp107_wpr` shadow-image composition.
 - **Code:** `src/nvidia/src/gpu/gp107_wpr.rs` (`SignatureModes`, `signed_for`, comments `SD-3844c`).
 - **Status:** intentional caller-mode-agnostic preflight.
-||||||| 4351ca48f
+
+### SD-5281: `gp10x_fan` refuses unexercised VBIOS Fan Cooler v1.0 / Fan Policy v1.0 flags and fan-stop fields
+- **Stock (with source):** In 580.178.04 RM (`OBJFAN` / `FAN_COOLER_ACTIVE_PWM_TACH_CORR` / `FAN_POLICY_IIR_TJ_FIXED_DUAL_SLOPE_PWM`, corroborated against `NVIDIA/open-gpu-doc` `BIOS-Information-Table.html`, Nouveau `nvkm/subdev/bios/fan.c`, and the GP102 GTX 1080 Ti original-driver mmiotrace `reports/original-mmiotrace-gp102-mclk-p0/mmiotrace.txt` L779229-L779518 and L780056-L780353), stock parses general Fan Cooler v1.0 flags, non-unity scaling (`!= 0x1000`), sub-100% `max_fan_pwm_pct` (`maxFanPwm`), and semi-passive fan-stop policy fields (`+0x21..+0x30`, `fanStopPowerTopologyIdx`, `+0x32..+0x34`) and builds the corresponding PMU `UNIT_FAN` (`0x12`) class `0x16`/`0x17` payloads.
+- **nvdriver:** `gp10x_fan::FanTables::from_rom` fails closed with `Err(FanRefusal::CoolerEntry)` when cooler `flags0 != 0`, `max_fan_pwm_pct != 100`, `max_fan_hold_ms != 0 && max_fan_pwm_pct > pwm_max_pct` (matching stock `_nv027030rm`/`_nv027031rm`/`_nv013272rm`, which therefore also refuses `pwm_max_pct < 100` with a nonzero hold while `max_fan_pwm_pct == 100` is enforced), `scaling != 0x1000`, or `pwm_min_pct > pwm_max_pct`, and fails closed with `Err(FanRefusal::FanStopUnsupported)` when any semi-passive fan-stop byte (`+0x21..+0x30`, `+0x32..+0x34`) is non-zero or `fan_stop_power_topology_idx != 0xff`.
+- **Why:** Fail closed rather than guessing unverified PMU wire bit layouts for board variants whose cooler flags, scaling, or semi-passive fan-stop bytes were not exercised by the traced GP102 VBIOS and mmiotrace.
+- **Stock's likely reason:** Guess: stock RM supports the full range of Pascal AIB fan-controller configurations (including 0-dB semi-passive cards and non-unity PWM scaling tables) across partner boards.
+- **Suspect it when:** a GP10x board with a valid VBIOS Fan Cooler v1.0 / Fan Policy v1.0 table (such as a 0-dB semi-passive AIB card, a board with non-unity PWM scaling, or a board with `max_fan_pwm_pct < 100` / `pwm_max_pct < 100` with a nonzero MAXFAN hold) returns `Err(FanRefusal::CoolerEntry)` or `Err(FanRefusal::FanStopUnsupported)` from `gp10x_fan::FanTables::from_rom`.
+- **Code:** `src/nvidia/src/gpu/gp10x_fan.rs` (`parse_cooler` ~L253 and `parse_policy` ~L386, comments `stock divergence SD-5281`).
+- **Status:** open (standalone `no_std` library module; not yet wired into live PMU upload or run on hardware).
