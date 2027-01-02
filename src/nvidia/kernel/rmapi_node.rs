@@ -21924,6 +21924,35 @@ pub(crate) unsafe fn query_object_gpu_id(client: u32, handle: u32) -> Option<u32
     node.classes.find(client, handle).map(|e| e.gpu_id)
 }
 
+/// Answers `NV0073_CTRL_CMD_SYSTEM_GET_SCANLINE` against a live GPU's BAR0 registers when
+/// `(client, object)` resolves to an active non-GSP engine with a mapped PCI handle.
+/// Caller holds `nv_rs_rmapi_lock`.
+#[cfg(not(nv_rs_edu_guest))]
+pub(crate) unsafe fn disp_get_scanline_live(
+    disp: &nv_rs_core::gpu::display::display_channels::DisplayEngineState,
+    client: u32,
+    object: u32,
+    params: &mut [u8],
+) -> Option<u32> {
+    // SAFETY: Caller holds `nv_rs_rmapi_lock`, serializing access to `RMAPI_NODE_PTR`.
+    let node = unsafe { live_rmapi_node_ref() }?;
+    // Locally allocated display objects live only in the display table; their owner is the GPU
+    // recorded at allocation (`modeset_ffi::try_handle_disp_alloc`).
+    let gpu_id = match node.classes.find(client, object) {
+        Some(entry) => entry.gpu_id,
+        None => disp.channel_gpu_for(client, object)?,
+    };
+    let boot0 = node.gpus.facts(gpu_id)?.boot0;
+    // SAFETY: Caller holds `RmapiNodeLockGuard`, which serializes `LIVE_ENGINES` access.
+    let pci = unsafe { (*ptr::addr_of!(LIVE_ENGINES)).by_gpu(gpu_id) }?.pci_ptr();
+    if pci.is_null() {
+        return None;
+    }
+    let family = nv_rs_core::gpu::chip_arch::ArchFamily::from_boot0_arch((boot0 >> 20) & 0x1ff)?;
+    let mut io = crate::rmapi_engine::PciCheckedIo(pci);
+    Some(disp.handle_nv0073_get_scanline_live(params, family, &mut io))
+}
+
 /// Reserves `(client, handle)` of `class` under `parent` in the RM namespace for an object that
 /// `modeset_ffi` implements itself (`NV9010_VBLANK_CALLBACK`), with the server's handle, parent and
 /// ownership checks, so generic allocations, duplications and frees see it and a free of its parent

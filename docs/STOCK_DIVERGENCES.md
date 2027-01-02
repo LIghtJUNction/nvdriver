@@ -7208,6 +7208,17 @@ Existing entries keep their original numbers.
 - **Code:** `src/nvidia/src/gpu/vbios_memclk.rs` (`pll_words`, `dram_search`, `SEARCH_LIMIT`).
 - **Status:** open. Nothing calls the calculation yet.
 
+### SD-5463: a memory strap without any CAS latency gives no memory clock
+
+- **Stock:** 580.178.04 `_nv045776rm` stops a memory clock switch when the timing entry of the clock row has no CAS
+  latency (CL) but another row of the strap has one. If no row of the strap has a CL, it goes on.
+- **nvdriver:** `memory_clock_words` refuses each clock row whose timing entry has no CL (`NoTiming`).
+- **Why:** timings of zero are of no use. No VBIOS image that we have has a strap without any CL.
+- **Stock's likely reason:** not known.
+- **Suspect it when:** a caller gets `NoTiming` for a clock that stock can set.
+- **Code:** `src/nvidia/src/gpu/vbios_memclk.rs` (`memory_clock_words`, comment `stock divergence SD-5463`).
+- **Status:** open. Nothing calls the calculation yet.
+
 ### SD-3840: GP102 MCLK PMU SEQ scripts omit PDISP vblank wait and profiler stamps
 
 - **Stock:** In the 580.178.04 headless GP102 MCLK traces (`reports/original-mmiotrace-gp102-mclk-p0/mmiotrace.txt`,
@@ -7513,6 +7524,16 @@ Existing entries keep their original numbers.
 - **Stock's likely reason:** Guess: stock assumes the SEC2 BAR0 aperture is accessible after reset and treats `HWCFG` as a plain scalar word.
 - **Suspect it when:** `gp106_sec2_boot::Loader::load` returns `Error::Register(NV_ERR_INVALID_STATE)` (`0x40`) without loading IMEM when reading `BASE + 0x108`.
 - **Code:** `src/nvidia/src/gpu/gp106_sec2_boot.rs` (`Loader::load`, comment `stock divergence SD-5366`).
+- **Status:** open.
+
+### SD-5470: GP104 `OBJMSENC` clock-gating loader rejects overflowing table indices and propagates BLCG/SLCG errors
+
+- **Stock:** In 580.178.04 `_nv046424rm` (`OBJMSENC` clock-gating loader on GP104), the table base `(instance + 0x72) << 14` is computed with wrapping 32-bit arithmetic, `_nv030976rm` (BLCG) is called and its return value discarded, and `GPU+0x5c8` (`_nv030977rm`, SLCG) is called next and its return value discarded.
+- **nvdriver:** `gp104_nvenc::encode_clock_gating_table` (shared by `EngineRegisters::clock_gating_table` and `load_clock_gating`) rejects any `instance` whose `(instance + 0x72) << 14` would overflow `u32` with `INVALID_ARGUMENT`. `gp104_nvenc::load_clock_gating` still invokes BLCG then SLCG unconditionally (a BLCG failure does not skip SLCG), then returns `blcg.and(slcg)` so any error propagates fail-closed with BLCG's error taking precedence (matching `nvdec_gp104::load_clock_gating`).
+- **Why:** An out-of-range instance index must not silently wrap around and alias another engine's clock-gating register table, and a failed BLCG or SLCG register write/feature query must not silently report `OK`. Continuing into SLCG after a BLCG failure preserves stock's call sequence.
+- **Stock's likely reason:** Guess: stock only passes valid `OBJMSENC` instance indices (`0`/`1`) from constructed engine objects and treats clock-gating programming as best-effort during engine load.
+- **Suspect it when:** `gp104_nvenc::load_clock_gating` returns `NV_ERR_INVALID_ARGUMENT` for an out-of-range instance index or propagates an error from `load_blcg_for`/`load_slcg_for` where stock `_nv046424rm` would have ignored it.
+- **Code:** `src/nvidia/src/gpu/gp104_nvenc.rs` (`encode_clock_gating_table`, `EngineRegisters::clock_gating_table`, `load_clock_gating`, comment `stock divergence SD-5470`).
 - **Status:** open.
 
 ---
