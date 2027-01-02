@@ -5861,11 +5861,20 @@ See the [V100-SXM2 field report](FIELD-REPORT-v100-sxm2-dbi.md) for measurements
 ### SD-3222: GP104 virtual-strap reader rejects narrow indexed and VGA virtual-register descriptors
 
 - **Stock:** 580.178.04 `_nv000919rm` handles direct 8/16/32-bit BAR0 (`(1, 0..=2)`), indexed 8/16/32-bit BAR0 (`(2, 0..=2)`), VGA CRTC/SEQ/GR/AR indexed 8-bit (`(4 | 5, 0)`, optional `OBJDISP`/`OBJVGA` vtable `+0x50` falling through to BAR0 `0x601000+port` / `0x0c0000+port`), and zero-returning selectors when decoding BIT Virtual strap fields.
-- **nvdriver:** `read_strap` implements direct 8/16/32-bit BAR0 reads via aligned `read32_checked` (byte/halfword extraction matching `_nv049610rm`/`_nv049611rm`, ignoring bit 0 on 16-bit), indexed 32-bit BAR0 reads `(2, 2)` (matching `_nv053912rm`/`_nv053907rm` `shr $2` alignment, while saving/restoring `index_addr` and checking JTAG status `0x1373a0` before any FUSE-aperture address `0x21001..0x22000`), and all zero-returning selectors. It still returns `NOT_SUPPORTED` for narrow indexed `(2, 0 | 1)` and VGA `(4 | 5, 0)` descriptors.
+- **nvdriver:** `read_strap` implements direct 8/16/32-bit BAR0 reads via aligned `read32_checked` (byte/halfword extraction matching `_nv049610rm`/`_nv049611rm`, ignoring bit 0 on 16-bit), indexed 32-bit BAR0 reads `(2, 2)` (matching `_nv053912rm`/`_nv053907rm` `shr $2` alignment; see `SD-5618` for its save/restore and JTAG-guard divergences), and all zero-returning selectors. It still returns `NOT_SUPPORTED` for narrow indexed `(2, 0 | 1)` and VGA `(4 | 5, 0)` descriptors.
 - **Why:** `RegisterIo` only provides aligned 32-bit `read32`/`write32` (`nv_rs_pci_read8`/`nv_rs_pci_write8` are not exposed on `RegisterIo`, and no `write16` shim exists in `pci_adapter.c`). Emulating 8/16-bit index writes with 32-bit RMW could perform unintended reads or clobber adjacent write-sensitive bytes, and `read_strap` has no `OBJDISP`/`OBJVGA` handle for the VGA vtable path.
 - **Stock's likely reason:** `_nv000919rm` is shared across older GPU families whose VBIOS virtual-register tables used narrow indexed and VGA descriptors.
 - **Suspect it when:** a GP104 VBIOS uses an 8/16-bit indexed `(2, 0 | 1)` or VGA `(4 | 5, 0)` virtual-register descriptor in BIT `V` and `gp104_ram_type` returns `NOT_SUPPORTED`.
 - **Code:** `src/nvidia/src/gpu/rom_bit/gp104_ram.rs` (`read_strap`, `read_direct_bar0`, `read_indexed_bar0_32`), comment `stock divergence SD-3222`.
+- **Status:** open.
+
+### SD-5618: GP104 indexed 32-bit virtual-strap read saves/restores `index_addr` and checks FUSE JTAG status
+- **Stock (with source):** In 580.178.04 `nv-kernel.o_binary` (`[A]`), `_nv000919rm` (`0x265c60..0x265c9d`) handles indexed 32-bit BAR0 descriptors `(2, 2)` by calling `_nv053912rm(gpu+0x4120, 0, 0, index_addr=reg+8, index_val=reg+0xc, 0)` (which dispatches directly to `_nv053913rm` after device-group locking) and then `_nv053907rm(gpu+0x4120, 0, 0, data_addr=reg+4, 0)`. It does not read `index_addr` before writing, does not restore `index_addr` after reading `data_addr`, and does not invoke the HAL fuse-range predicate (`+0x128`, `_nv029027rm` at `0x58dc30`: `sub $0x21001,%edx; cmp $0xffe,%edx; setbe %al`) or redirect to `+0x100` on the `(2, 2)` branch (unlike direct `(1, *)` at `0x265781..0x26579b`).
+- **nvdriver:** `read_indexed_bar0_32` calls `check_fuse_jtag_addrs(io, &[data_addr, index_addr])?` (checking `REG_PDISP_FUSE_1373A0` at most once before any BAR0 access when either address lies in `0x21001..0x22000`), reads `index_addr & !3` via `read32_checked` (failing closed before writing if unreadable), writes `index_val`, reads `data_addr & !3`, and restores the saved `index_addr` value (returning the data-read error if both read and restore fail, or the restore error if only restore fails).
+- **Why:** Avoids clobbering a pre-existing shared index-register selector across callers during strap probing, and applies the same FUSE JTAG guard used on direct BAR0 reads (`_nv029027rm`) whenever either indexed address enters `0x21001..0x22000`.
+- **Stock's likely reason:** Guess: stock `_nv000919rm` assumes VBIOS virtual-register index registers may be write-only or dedicated to the strap probe without a caller-preserved selector, and relies on direct descriptors rather than indexed descriptors to access FUSE-aperture offsets.
+- **Suspect it when:** a GP104 VBIOS BIT `V` `(2, 2)` descriptor targets a write-only or unreadable `index_addr` (fails closed before writing where stock succeeds), an `index_addr` whose read and write semantics are non-idempotent (restoring the read value changes hardware state), or a `REG_PDISP_FUSE_1373A0` fault aborts an indexed descriptor touching `0x21001..0x22000` before touching `index_addr`.
+- **Code:** `src/nvidia/src/gpu/rom_bit/gp104_ram.rs` (`check_fuse_jtag_addrs`, `read_indexed_bar0_32`), comment `stock divergence SD-5618`.
 - **Status:** open.
 
 ### SD-3368: GP104 startup framebuffer probe omits stock JTAG-asserted diagnostic log
@@ -7262,20 +7271,24 @@ See the [V100-SXM2 field report](FIELD-REPORT-v100-sxm2-dbi.md) for measurements
 - **Code**: `src/nvidia/src/gpu/gv100_irq_service.rs` (`GV100_HUB_NON_REPLAYABLE_INTR_MASK`, `StormGuardedServicer::thread_service_into_with_sink`), `src/nvidia/kernel/rmapi_engine.rs` (`queue_gv100_non_replayable_mmu_fault`, `rearm_replayable_fault_irq`, comment `stock divergence SD-2209`).
 - **Status**: Open for non-replayable queue 0. NVD-1088 closes the GV100 queue 1 idle polling divergence while HUB IRQ delivery is available.
 
-### SD-5265: a TEX exception of Maxwell and Pascal is not reported, and its error register is not reset
+### SD-5265: startup enable for Maxwell and non-GP104 Pascal TEX exception registers (`TPC+0x224`, `TPC+0x48c`)
 
 - **Stock:** 580.178.04 stops the channel with Xid 13 for bit 0 (TEX, `_nv032540rm`) and bit 3 (`_nv032522rm`) of
   `TPC+0x508` on Maxwell and Pascal. It sets bit 30 of `TPC+0x224` (for each of two pipes, chosen with `TPC+0x2c4`) or
   `TPC+0x48c`. GV100 has a stub for both. On a GP102 its start-up enables both registers.
-- **nvdriver:** both bits only name the TPC in the exception log. The channel goes on and neither register is reset,
-  so the error can stay pending. Of the Pascal chips only the start of a GP104 enables both (`gp106_gr_init::init`);
-  `gp100_gr_init::init` would, but has no caller. PE, MPC and the SM errors are handled on all these chips.
-- **Why:** not built yet.
+- **nvdriver:** `gv100_irq_service.rs` now handles both bits on Maxwell and Pascal (`boot0_arch` `0x110 | 0x120 | 0x130`),
+  setting `unit_error` (Xid 13), resetting `TPC+0x224` across both pipes with `TPC+0x2c4` save/restore and readback
+  flushes (`_nv032540rm`), and resetting `TPC+0x48c` with a readback flush (`_nv032522rm`), while preserving `SD-5265b`
+  fail-closed PRI-fault handling. GV100 continues to leave both registers untouched. Of the Pascal chips only the start
+  of a GP104 enables both (`gp106_gr_init::init`); `gp100_gr_init::init` would, but has no caller. PE, MPC and the SM
+  errors are handled on all these chips.
+- **Why:** startup enable on non-GP104 Pascal (`gp100_gr_init::init` / GP102) is not wired yet.
 - **Stock's likely reason:** not applicable.
-- **Suspect it when:** a Maxwell or Pascal program waits for ever and the exception detail names a TPC without a warp ESR, or
-  graphics interrupts are masked as stuck after such an exception.
-- **Code:** `src/nvidia/src/gpu/gv100_irq_service.rs` (`TPC_EX_UNITS`, comment `stock divergence SD-5265`).
-- **Status:** open.
+- **Suspect it when:** a Maxwell or non-GP104 Pascal chip never raises `TPC+0x508` bit 0 or bit 3 because `TPC+0x224`
+  or `TPC+0x48c` was not enabled during GR init.
+- **Code:** `src/nvidia/src/gpu/gv100_irq_service.rs` (`TPC_EX_GP10X_UNITS`, `reset_gp10x_tex`, `reset_hww_inner`,
+  comment `SD-5265`).
+- **Status:** partial (IRQ handling implemented for Maxwell and Pascal; startup enable on non-GP104 Pascal still open).
 
 ### SD-5265b: a graphics error register that can't be read is no error, is read again and is not written back
 
@@ -7934,6 +7947,28 @@ See the [V100-SXM2 field report](FIELD-REPORT-v100-sxm2-dbi.md) for measurements
 - **Suspect it when:** the voltage of a notebook GTX 1070 or 1080 is different from the one with stock at the same clock.
 - **Code:** `src/nvidia/src/gpu/gp107_vfe_boards.rs` (`BoardEquations::of`, `BoardEquations::apply`; comments
   `Stock divergence SD-5581`).
+- **Status:** open.
+
+## Live engine PMGR and thermal controls
+
+### SD-5613: live `0x2080_2609` fan-mode query writes `0` to `u32@0` (`fan_1d8_val`)
+
+- **Stock:** 580.178.04 `_nv058570rm` (`0x94e740`, 8 B) writes `fan_1d8_val` to `u32@0` and the fan mode byte to `u8@4` (leaving `params[5..8]` untouched) when a fan object is present. When no fan object exists (`GPU + 0x22e8 == 0`), it returns `NOT_SUPPORTED` (`0x56`) and leaves all 8 bytes untouched (`tools/check_gpu_thermal_power_binary.py:523-530`, `tools/mock_gv100_diff.py:1517`).
+- **nvdriver:** `LiveEnginePool::handle_pmu_mig_control` returns `NvStatus::OK` for any request with `params.len() >= 8`, writing `0` to `u32@0` and `eng.pmu_get_fan_mode()` to `params[4]` (mode `2` on the default `FanPolicyState::passive_board()`, matching `ctrl_ext3.rs` and `tools/mock_gv100_diff.py:2629`) because `FanPolicyState` does not track `fan_1d8_val`.
+- **Why:** `FanPolicyState` currently tracks only the fan mode (`active`/`passive`), not the board-specific `fan_1d8_val` word.
+- **Stock's likely reason:** Guess: stock caches `fan_1d8_val` in its thermal/fan state object during board initialization.
+- **Suspect it when:** a caller issuing `0x2080_2609` on a board where stock holds a nonzero `fan_1d8_val` reads `0` at `u32@0`, or a caller on a board without a fan object receives `OK` (with mode `2` on the default passive board) instead of `0x56` with all 8 bytes untouched (the physical V100 path is unconfirmed — verify whether stock has a fan object on V100 before changing the returned status).
+- **Code:** `src/nvidia/kernel/rmapi_engine.rs` (`LiveEnginePool::handle_pmu_mig_control`, comment `stock divergence SD-5613`).
+- **Status:** open.
+
+### SD-5613b: live `0x2080_2621` power-policy `SET_CONTROL` falls through returning `NOT_SUPPORTED` (`0x56`)
+
+- **Stock:** 580.178.04 `_nv058606rm` (`0x9ca2b0`, 56 B / `0x38`) applies the power policy control request and sends the PMU RPC when power policy is enabled (`pmgr+0x152 == 0`).
+- **nvdriver:** `LiveEnginePool::handle_pmu_mig_control` intentionally leaves `0x2080_2621` unintercepted (`None`), so it falls through via `rmapi_node.rs` -> `gpu.rs` -> `ctrl_ext6.rs` and returns `status::NOT_SUPPORTED` (`0x56`) without mutating `power_policy` or `last_pmu_rpc`.
+- **Why:** the live engine has no path that sends the PMU RPC or enforces the power cap; returning `OK` without enforcing the cap would mislead callers.
+- **Stock's likely reason:** Guess: stock wires `_nv058606rm` directly into the live PMU RPC queue and power-policy enforcement loop.
+- **Suspect it when:** a live `0x2080_2621` (`NV2080_CTRL_CMD_PMGR_PWR_POLICY_SET_CONTROL`) call returns `0x56` (`NOT_SUPPORTED`) instead of applying the request.
+- **Code:** `src/nvidia/kernel/rmapi_engine.rs` (`LiveEnginePool::handle_pmu_mig_control`, comment `stock divergence SD-5613b`).
 - **Status:** open.
 
 ## WPR segment table preflight
