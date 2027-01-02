@@ -2235,7 +2235,6 @@ impl Events {
         self.sleep_quiesced.store(quiesced, Ordering::Release);
     }
 
-    #[cfg(test)]
     pub(crate) fn is_sleep_quiesced(&self) -> bool {
         self.sleep_quiesced.load(Ordering::Acquire)
     }
