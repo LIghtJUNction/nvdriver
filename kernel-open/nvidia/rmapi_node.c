@@ -14252,7 +14252,7 @@ static long nv_rs_rmapi_ioctl(struct file *file, unsigned int command, unsigned 
                      id != 0x2080a637 && id != 0x20808165 &&
                      !(id == 0x00000215u && st == 0x1fu && *(u32 *)(top + 24) == 128u) &&
                      !(id == 0x20809037u && st == 0x1fu && *(u32 *)(top + 24) == 1u) &&
-                     !((id == 0x2080012fu || id == 0x20808546u) && st == 0x56u) &&
+                     !((id == 0x00003d0eu || id == 0x2080012fu || id == 0x20808546u) && st == 0x56u) &&
                      !((id == 0x90960101u || id == 0x90960102u ||
                         id == 0x90960104u || id == 0x90960105u) && st == 0x80u))
                 pr_info_ratelimited("nvidia_rs: rt %s[%d] RM_CONTROL cmd=0x%x status=0x%x size=%u\n", current->comm, current->pid,
