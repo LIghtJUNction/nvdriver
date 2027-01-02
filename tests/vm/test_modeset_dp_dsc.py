@@ -118,6 +118,7 @@ struct nv_rs_kms_device {
         u32 rm_abi_flags;
     } caps;
     struct nv_rs_kms_dp_sink dp_sink[32];
+    struct nv_rs_kms_dp_caps_log dp_caps_log[32];
     u32 dp_sink_gen[32];
     struct mutex conn_probe_lock, commit_lock, dp_aux_lock[32];
     struct nv_rs_modeset_dma_buf core_pb;
@@ -2546,8 +2547,8 @@ class ModesetDpDscTests(unittest.TestCase):
             extract_function(source, "static bool kms_train_dp2x_uhbr_gsp("),
             extract_function(source, "static bool kms_query_dp_caps_gsp("),
             extract_function(source, "static void kms_dp_log_connect_state("),
-            extract_function(source, "static void kms_dp_log_caps("),
             extract_function(source, "static int kms_dp_sink_index("),
+            extract_function(source, "static void kms_dp_log_caps("),
             extract_function(source, "static void kms_dp_sink_make_fake("),
             extract_function(source, "static u32 kms_dp_sink_bump_obs_locked("),
             extract_function(source, "static u32 kms_dp_sink_begin_obs("),
@@ -5679,8 +5680,8 @@ int main(void) {{
             kms_fail_macro(source),
             extract_function(source, "static struct mutex *kms_dp_aux_mutex("),
             extract_function(source, "static void kms_dp_log_connect_state("),
-            extract_function(source, "static void kms_dp_log_caps("),
             extract_function(source, "static int kms_dp_sink_index("),
+            extract_function(source, "static void kms_dp_log_caps("),
             extract_function(source, "static void kms_dp_sink_make_fake("),
             extract_function(source, "static u32 kms_dp_sink_bump_obs_locked("),
             extract_function(source, "static u32 kms_dp_sink_begin_obs("),
@@ -5759,6 +5760,7 @@ struct nv_rs_kms_device {{
     int dp_unplug_seq[32];
     struct {{ u32 core_channel_class, max_sors; }} caps;
     struct nv_rs_kms_dp_sink dp_sink[32];
+    struct nv_rs_kms_dp_caps_log dp_caps_log[32];
     struct nv_rs_kms_hdmi_sink hdmi_sink[32];
     u32 dp_sink_gen[32];
     struct mutex conn_probe_lock, dp_aux_lock[32];
@@ -8239,6 +8241,108 @@ int main(void) {{
                 check=True,
             )
             self._run_probe(probe, "kms_enable_vblank_updates_vblank_irq_armed", cwd=tmp)
+
+    def test_dp_log_caps_deduplicates_per_device_and_display(self) -> None:
+        source = MODESET_SOURCE.read_text()
+        funcs = "\n\n".join(
+            [
+                extract_function(source, "static int kms_dp_sink_index("),
+                extract_function(source, "static void kms_dp_log_caps("),
+                extract_function(source, "static bool kms_dp_sink_store_checked("),
+            ]
+        )
+        harness = f"""
+#include <assert.h>
+#include <stdbool.h>
+#include <stdint.h>
+#include <string.h>
+
+typedef uint8_t u8;
+typedef uint32_t u32;
+typedef uint64_t u64;
+
+struct mutex {{ bool held; }};
+static void mutex_lock(struct mutex *m) {{ assert(!m->held); m->held = true; }}
+static void mutex_unlock(struct mutex *m) {{ assert(m->held); m->held = false; }}
+#define atomic_read(p) (*(p))
+static struct mutex nv_rs_dp_sink_lock;
+
+#include "dp_sink_caps.h"
+
+struct nv_rs_kms_device {{
+    u32 dp_link_down_mask;
+    int dp_unplug_seq[32];
+    struct nv_rs_kms_dp_sink dp_sink[32];
+    struct nv_rs_kms_dp_caps_log dp_caps_log[32];
+    u32 dp_sink_gen[32];
+    struct mutex conn_probe_lock;
+}};
+
+static u32 mock_pr_info_calls = 0U;
+static void pr_info(const char *fmt, ...) {{
+    (void)fmt;
+    mock_pr_info_calls++;
+}}
+
+{funcs}
+
+int main(void) {{
+    struct nv_rs_kms_device dev0, dev1;
+    struct nv_rs_kms_dp_sink disc;
+    int idx200;
+    u32 i;
+
+    memset(&dev0, 0, sizeof(dev0));
+    memset(&dev1, 0, sizeof(dev1));
+    memset(&disc, 0, sizeof(disc));
+    idx200 = kms_dp_sink_index(0x200U);
+    assert(idx200 >= 0);
+
+    /* Alternating 3 monitors repeatedly must log once per monitor, not on every poll. */
+    for (i = 0U; i < 10U; i++) {{
+        kms_dp_log_caps(&dev0, 0x200U, 0x83U, true, 0U, 0U, false, 0x1eU, 0xc4U, true, 0x1eU, 4U, true);
+        kms_dp_log_caps(&dev0, 0x800U, 0x83U, true, 0U, 0U, false, 0x1eU, 0xc4U, true, 0x1eU, 4U, true);
+        kms_dp_log_caps(&dev0, 0x2000U, 0x00U, false, 0x0aU, 0x84U, true, 0U, 0U, false, 0x0aU, 4U, true);
+    }}
+    assert(mock_pr_info_calls == 3U);
+
+    /* Independent GPU with the same displayId logs independently. */
+    kms_dp_log_caps(&dev1, 0x200U, 0x83U, true, 0U, 0U, false, 0x1eU, 0xc4U, true, 0x1eU, 4U, true);
+    assert(mock_pr_info_calls == 4U);
+    kms_dp_log_caps(&dev1, 0x200U, 0x83U, true, 0U, 0U, false, 0x1eU, 0xc4U, true, 0x1eU, 4U, true);
+    assert(mock_pr_info_calls == 4U);
+
+    /* Changing lanes, bw, or live state logs immediately without hash collision. */
+    kms_dp_log_caps(&dev0, 0x200U, 0x83U, true, 0U, 0U, false, 0x1eU, 0xc4U, true, 0x1eU, 2U, true);
+    assert(mock_pr_info_calls == 5U);
+    kms_dp_log_caps(&dev0, 0x200U, 0x83U, true, 0U, 0U, false, 0x1eU, 0xc4U, true, 0x1eU, 2U, false);
+    assert(mock_pr_info_calls == 6U);
+
+    /* Stale disconnect (gen != dp_sink_gen[idx]) must NOT clear dp_caps_log. */
+    dev0.dp_sink_gen[idx200] = 2U;
+    assert(kms_dp_sink_store_checked(&dev0, 0x200U, &disc, 1U, false, 0U));
+    assert(dev0.dp_caps_log[idx200].valid == 1U);
+    kms_dp_log_caps(&dev0, 0x200U, 0x83U, true, 0U, 0U, false, 0x1eU, 0xc4U, true, 0x1eU, 2U, false);
+    assert(mock_pr_info_calls == 6U);
+
+    /* Current disconnect (gen == dp_sink_gen[idx]) clears valid so replug logs again. */
+    assert(kms_dp_sink_store_checked(&dev0, 0x200U, &disc, 2U, false, 0U));
+    assert(dev0.dp_caps_log[idx200].valid == 0U);
+    kms_dp_log_caps(&dev0, 0x200U, 0x83U, true, 0U, 0U, false, 0x1eU, 0xc4U, true, 0x1eU, 2U, false);
+    assert(mock_pr_info_calls == 7U);
+    return 0;
+}}
+"""
+        with tempfile.TemporaryDirectory() as tmp:
+            probe = Path(tmp) / "dp_log_caps_probe"
+            subprocess.run(
+                [*cc_cmd(), "-std=c11", "-Wall", "-Werror", "-x", "c",
+                 f"-I{ROOT / 'kernel-open/nvidia-modeset'}", "-", "-o", str(probe)],
+                input=harness,
+                text=True,
+                check=True,
+            )
+            self._run_probe(probe, "dp_log_caps_deduplicates_per_device_and_display", cwd=tmp)
 
 
 if __name__ == "__main__":
