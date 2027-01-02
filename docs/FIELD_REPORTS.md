@@ -122,6 +122,12 @@ NVIDIA Container Toolkit 1.20.1 on `nvidia_rs`: Docker with `--gpus`, the `nvidi
 rootless Podman, each with CUDA in the container. In a VFIO guest both drivers pass the CUDA smoke suite and
 `ga10x_core_parity.py`; the report lists the `nvidia-smi` differences and an idle, load and fan time series.
 
+## GeForce RTX 4090 (AD102, `10de:2684`, 24 GiB), Linux Mint 27, Cinnamon Wayland, `620.85.02` — [full report](FIELD-REPORT-rtx-4090-ad102-620-mint-wayland.md)
+
+On `748c4defeab7`, Stage 1 drove one DisplayPort monitor at 3840×2160 160 Hz. Stage 2 reached
+the Cinnamon session target with a black screen. HBR2 ×4 training failed at 3840×2160 60 Hz
+with `st=0xffff err=0x80000000` on the initial request and fallback.
+
 ## 2× GeForce RTX 5070 Ti (GB203, `10de:2c05`, 16 GiB, ReBAR), VFIO guest, Linux `7.3.8` (`620.85.02` Stage 2) — [full report](FIELD-REPORT-2x-rtx-5070-ti-gb203-vfio-620.md)
 
 Bare `v0.5.0` (`be3dcf1c`) single- and dual-GPU Stage 2 (`nvidia_rs.ko` + `nvidia_rs_modeset.ko` + `nvidia_rs_drm.ko`,
